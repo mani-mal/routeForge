@@ -14,6 +14,37 @@ files already in this repository and need no GPU or provider account;
 | `detection_and_record_overhead.py` | Table "Detection time per prompt", the outcome-record write and the in-process end-to-end time in "Overhead". |
 | `version_check_null.py` | The null experiment of Appendix A (the exploratory version check). |
 
+## Builds behind each experiment
+
+The paper's source is tagged `arxiv-v5`. The experiments ran on earlier builds. The API
+version is the `serving-plane-api` image in `deploy/dgx_lab/` at the time of the run, matched
+to the run's `config-snapshot.json` `generated_at` (UTC) or, for the benchmark, the `git_sha`
+recorded in `run.json`. Check out the commit to inspect the code that served the run.
+
+| Experiment | Data directory | Run time (UTC) | API | Commit on `main` |
+|---|---|---|---|---|
+| Live run 1 | `live-dgx-lab-2026-10-08/` | 2026-10-08 22:23 | 0.30.0 | `818cba3` (PR #92) |
+| Live run 2 | `live-dgx-lab-2026-10-08-run2/` | 2026-10-08 23:49 | 0.30.0 | `818cba3` (PR #92); alias proxy from PR #96 |
+| Live run 3 | `live-dgx-lab-2026-10-09-run3/` | 2026-10-09 14:12 | 0.31.0 | `80352c3` (PR #98) |
+| Live run 4 | `live-dgx-lab-2026-10-09-run4/` | 2026-10-09 15:15 | 0.31.0 | `80352c3` (PR #98) |
+| Extended benchmark suite | `live-dgx-lab-2026-10-09-extended-suite/` | 2026-10-09 20:34 | 0.32.1 | `f035a07` (PR #102, from `run.json`) |
+| Trajectory probes | `trajectory-probe-2026-10-09/` | 2026-10-09 | 0.32.0, then 0.32.1 | `f035a07` (PR #102) |
+
+The scripts here import the analysis code (`app/eval/simulate.py` and the policy modules), so
+their output depends on the revision they run at. **The paper's figures were computed at
+`arxiv-v4` (`4f213d3`)**, and `arxiv-v5` changes only the paper's text. To reproduce them,
+run the scripts from a checkout of `arxiv-v4`:
+
+```bash
+git worktree add ../routeforge-arxiv-v4 arxiv-v4
+cd ../routeforge-arxiv-v4   # then the commands below
+```
+
+Later replay code replays recorded breaker states and endpoint failures (PR #204), so on
+`arxiv-v5` and later `replay_and_detector.py` reports different first-attempt and
+final-endpoint agreement for the outage runs (and 898 of 900 admissions for run 2). That
+is the newer replay, not the one the paper measured.
+
 Run both from the repository root:
 
 ```bash
