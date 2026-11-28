@@ -37,18 +37,20 @@ from operator-declared application policy, endpoint declarations and detected se
 content, and rejects the request when the set is empty. We study three things around it. First,
 enforcement: a property-based harness for the policy compiler found two fail-open defects, and in
 two live runs with cloud endpoints none of the 945 outbound attempts made for the 987 requests
-confined to on-premises compute went to a cloud endpoint. Second, evaluation: a benchmark whose
-oracle credits only eligible endpoints showed that the length-based router paid about 6.7 times
-the cheapest eligible stated price when every model answered correctly. Third, replay: re-running
-recorded, content-free routing decisions under a proposed policy reproduced the admission
-decision of all 3{,}611 requests in four live runs, but not which endpoint served during outages,
-and one prospective prediction of the cloud-bound count (180) was close to the later observation
-(178). All traffic is synthetic. We also show a restriction lost when an agent compacts its
-context, and a prototype that carries detector-derived placement restrictions across related
-calls. Finally, building on the SMARt managed-autonomy framework, we outline a design, not yet
-implemented or evaluated, that extends eligibility from privacy restrictions to a task's
-governance state, replaces length-based tiering with calibrated suitability estimates inside the
-eligible set, and replays changes to expert-defined invariant anchors over ordered trajectories.
+confined to on-premises compute went to a cloud endpoint. Second, evaluation: on a benchmark
+whose oracle credits only eligible endpoints, all 738 completed calls passed the grader and 18
+calls failed; at that ceiling the length-based router's cost was 6.7 to 6.8 times that of
+the cheapest eligible endpoint on this suite, at the stated prices. Third, replay: re-running
+recorded, content-free routing decisions under the original policy reproduced all 3{,}611
+recorded admission decisions across four live runs, while final serving-endpoint agreement fell
+to 82.1\% in one outage-affected run. In a subsequent run from the same synthetic workload
+generator, 178 requests were routed to cloud endpoints, compared with a replay estimate of 180.
+All traffic is synthetic except the records of one real coding-agent session.
+We also show a restriction lost when an agent compacts its context, and a prototype that carries
+detector-derived placement restrictions across related calls. Finally, building on the SMARt
+managed-autonomy framework, we outline a design, not implemented or evaluated, that extends
+eligibility to a task's governance state, routes by calibrated suitability inside the eligible
+set, and replays changes to expert-defined invariant anchors.
 \end{abstract}
 
 \noindent\textbf{Keywords:} LLM routing, data residency, policy compilation, replay,
@@ -252,8 +254,11 @@ The argument is: eligibility is derived before selection; selection returns a me
 eligible set or rejects; every retry and failover re-enters selection under the same execution
 context; and no other component makes an inference call. The gateway records every attempted
 endpoint, not only the one that served, so a denied attempt followed by a safe fallback would
-be visible in the record as a violation. Section~\ref{sec:exp} checks
-Eq.~\eqref{eq:invariant} on recorded attempt chains.
+be visible in the record as a violation. Section~\ref{sec:placement} checks the residency
+part of Eq.~\eqref{eq:invariant} on recorded attempt chains: that no attempt for a request
+confined to on-premises compute reached a cloud endpoint. It does not check full membership of
+every attempt in $E_{\mathrm{policy}}(r, \rho_j)$: the recorded eligible set comes from the
+first scoring decision, not from each attempt.
 
 \paragraph{Trust boundary and external calls.} Table~\ref{tab:threat} lists which components
 run inside the deployment, which make network calls, and what the paper does and does not
@@ -473,8 +478,10 @@ minimum core has size two, and the fixed order selects \{\code{residency},
 the core is not re-validated by relaxing its members and recomputing derived predicates.
 Endpoint \emph{state} (no endpoints configured, disabled, breaker open, already failed in this
 request) is reported separately and is never part of a core, so ``nothing is onboarded'' is not
-confused with contradictory policy. No remediation hint proposes relaxing a security
-requirement. Section~\ref{sec:overhead} reports the search's runtime.
+confused with contradictory policy. No structured remediation hint attached to a conflicting core
+proposes relaxing a security requirement. The separate per-endpoint explanation of an excluded
+candidate is not so restricted: it can suggest widening the application's allowed regions or
+clearing its no-retention requirement, alongside correcting the endpoint's declaration. Section~\ref{sec:overhead} reports the search's runtime.
 
 % ---------------------------------------------------------------------------
 \section{Evaluating a router that has to obey a policy}
@@ -673,7 +680,9 @@ other two applications were raised to on-premises placement because an entity wa
 Of the 987, 944 were served, 43 were rejected before any dispatch, all as router refusals whose
 conflicting core was the cost cap together with the risk floor, and none failed after an attempt. Their recorded attempt chains hold 945
 outbound attempts in all, one of them a retry, and none of the 945 was to a cloud endpoint.
-These are requests restricted by the compiled policy, not every truly sensitive request that
+This is a residency check, not a check of the full contract of Eq.~\eqref{eq:invariant}: the
+exported \code{eligible} field is the set from the first scoring decision and cannot establish
+the policy-eligible set at each later attempt. These are requests restricted by the compiled policy, not every truly sensitive request that
 could occur. Under independent Bernoulli trials, zero violations in 987 requests
 gives a one-sided 95\% upper bound on the per-request violation rate of
 $1 - 0.05^{1/987} \approx 0.30\%$;
@@ -686,7 +695,10 @@ case's eligible set.
 Pattern detection also restricts requests that carry no identifier. The traffic generator
 records which requests had an SSN and an e-mail address planted, so the detector can be scored
 against that ground truth (Table~\ref{tab:detector}; a request counts as detected when any entity
-type was found). The three applications used the regex detector. No planted request was missed in either run. False positives were confined to
+type was found). The denominator is the 1{,}756 served requests of runs 3 and 4 with matching
+client-log rows; the 43 requests rejected before dispatch are outside it. The three applications
+used the regex detector. All 479 matched requests with planted identifiers triggered at least
+one entity flag. This is a request-level result on the generated workload. False positives were confined to
 two kinds of text: every identifier-free JSON request and about a tenth of identifier-free log
 requests were flagged, because random digit strings matched credit-card and bank-number
 patterns; prose, code and questions produced none. In run 4, 83 of the 173 requests whose
@@ -698,7 +710,7 @@ ground truth covers only the two planted entity types, and the measurement is on
 \centering
 \small
 \caption{Detector against the generator's ground truth (planted SSN and e-mail), runs 3 and 4,
-all applications. FP = flagged without a planted identifier; FN = planted but not flagged.}
+all applications: the 1{,}756 served requests with matching client-log rows (878 per run). FP = flagged without a planted identifier; FN = planted but not flagged.}
 \label{tab:detector}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
@@ -749,8 +761,9 @@ router diverted because a breaker was open. Agreement with the final serving end
 whenever a retry or failover moved a request (6, 86 and 35 requests in runs 2 to 4); replay does
 not model those moves. In run
 3 replay sent 180 requests to a provider that answered 31, and its baseline cost was 26\% below
-the recorded cost; in run 4 the two costs were within 1.2\%. Replay describes the deployment
-with its endpoints healthy; it does not model breaker or failure state.
+the recorded cost; in run 4 the two costs were within 1.2\%. The replay analyser of the measured
+revision described the deployment with its endpoints healthy; it did not model breaker or
+failure state.
 
 Fidelity also depends on recording every input the router reads. An early deployment did not
 record a client's explicit model choice; replay agreement was 0.0206 over 194 rows, behind a
@@ -826,8 +839,8 @@ deterministic grader, no retries, and three samples (756 calls).
 
 \paragraph{Quality.} Of 756 calls, 18 errored (15 on the free cloud frontier endpoint:
 overload, API errors and two rate limits; three HTTP 500s on-premises) and are reported as
-endpoint failures. Every answered call passed: 738 of 738. The suite is at ceiling and cannot
-rank the models; it is an equal-quality cost stress test, not evidence of routing
+endpoint failures. All 738 completed calls passed the grader. The suite is at ceiling and
+provides little evidence about comparative model quality; it is an equal-quality cost stress test, not evidence of routing
 effectiveness. An earlier run on the starter suite had the cheap model passing 18 and 19 of 22
 cases against the mid model's 16, which invites the reading that the tier order is wrong for
 this pair. We do not make that claim. The starter suite contains cases that cannot be
@@ -855,11 +868,12 @@ sample & cheapest eligible & RouteForge router & ratio \\
 \end{tabular}
 \end{table}
 
-The router pays about 6.7 to 6.8 times the cheapest eligible price for the same result, with a
-cost regret of about \$0.0050 per case; both strategies passed every answered case. The cause is
-the length-based tier rule: a longer request targets a higher tier whether or not it is harder.
+On this suite and at the stated prices, the router's stated cost was 6.7 to 6.8 times that of
+the cheapest eligible endpoint, a cost regret of about \$0.0050 per case; both strategies passed
+every completed call. The cause was the length-based tier rule of the measured revision: a longer
+request targeted a higher tier whether or not it was harder.
 Two thirds of this suite is long by construction and the prices are stated, so the size of
-the ratio depends on the suite; that the router overpays follows from the rule.
+the ratio depends on the suite; that the router overpaid follows from the rule.
 
 Where two endpoints shared a tier and a quality default in live traffic, the cost term decided:
 all 84 unrestricted mid-tier requests in run 4 went to the cloud endpoint.
@@ -1074,9 +1088,10 @@ constant to every score preserves their order, and the tie-break (lower estimate
 read the score, so no value of $w_a$ could change a selection: a weight of 0.2 or 20 gave
 identical outcomes. Recording each term's value and source per decision is what exposed it.
 
-\paragraph{The router does not choose well among eligible models} (Section~\ref{sec:bench}). Tier
-is a function of length, and quality is a default unless measured. On a benchmark at ceiling it
-paid about 6.7 times the cheapest eligible stated price for the same answers.
+\paragraph{The measured router did not choose well among eligible models}
+(Section~\ref{sec:bench}). Tier was a function of length, and quality a default unless measured.
+On a benchmark at ceiling its stated cost was about 6.7 times that of the cheapest eligible
+endpoint.
 
 \paragraph{The initial model ranking was not supported by the extended suite.} Our first
 benchmark runs suggested the cheap model was better than the mid one. A larger suite of
@@ -1202,9 +1217,11 @@ the sensitivity rules against the union. The matched rules set placement, a sens
 and whether output verification is required; none of these is a protection axis of
 Table~\ref{tab:axes}, and no protection value is read or changed. If the store cannot be read or
 written, the request is rejected. The guarantee is therefore over detector-derived placement
-restrictions, under fixed sensitivity rules, while an observation is live: a stored type expires
-one configured lifetime (24 hours by default) after it was last detected, and inherited types do
-not renew it. If the rules change, inherited types are re-matched under the new rules, which can
+restrictions, under fixed sensitivity rules, while a stored observation is live. Each stored
+observation expires one configured lifetime (24 hours by default) after it was written. A repeat
+detection of the same types writes no new observation while a live one covering them has at
+least half its lifetime left, so a type can stop counting as early as about half a lifetime after
+it was last detected. Inherited types never write an observation and so never renew one. If the rules change, inherited types are re-matched under the new rules, which can
 loosen a restriction; a general monotone envelope would need to persist resolved constraints or
 version how policy updates compose. Two modes differ in whom they trust:
 \begin{itemize}
@@ -1686,10 +1703,16 @@ not claim an information-flow guarantee about model outputs.
 \label{sec:artifact}
 
 RouteForge's source code and the research artifact are public at \repourl. The revision that
-accompanies this version of the paper is tagged \code{arxiv-v4} and contains this paper's source;
-the tags \code{arxiv-v1} to \code{arxiv-v3} mark the revisions for earlier drafts. The live experiments ran on
-earlier builds (API versions 0.30.0 to 0.32.1); the research notes in \code{docs/research/}
-identify the build or pull request behind each run, and the code has changed since. No archival
+accompanies this version of the paper is tagged \code{arxiv-v5} and contains this paper's source;
+the tags \code{arxiv-v1} to \code{arxiv-v4} mark the revisions for earlier drafts. The live
+experiments ran on earlier builds (API versions 0.30.0 to 0.32.1); the README of
+\code{docs/research/data/paper-revision/} lists the build and commit behind each run, and the
+research notes in \code{docs/research/} describe each run. The code has changed since: later
+revisions add an optional tier advisor and replay of recorded breaker states and endpoint
+failures, neither of which the measured builds had. The results reported here are for the
+archived builds and configurations, and the released scripts reproduce the paper's figures
+when run with the analysis code at tag \code{arxiv-v4}; later replay code gives different
+agreement figures for the outage runs. No archival
 DOI has been minted. The code is released under the Apache License 2.0; this paper is
 distributed under arXiv's license, which is separate from the code license.
 
