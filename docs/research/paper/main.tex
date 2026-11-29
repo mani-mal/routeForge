@@ -47,10 +47,10 @@ to 82.1\% in one outage-affected run. In a subsequent run from the same syntheti
 generator, 178 requests were routed to cloud endpoints, compared with a replay estimate of 180.
 All traffic is synthetic except the records of one real coding-agent session.
 We also show a restriction lost when an agent compacts its context, and a prototype that carries
-detector-derived placement restrictions across related calls. Finally, building on the SMARt
-managed-autonomy framework, we outline a design, not implemented or evaluated, that extends
-eligibility to a task's governance state, routes by calibrated suitability inside the eligible
-set, and replays changes to expert-defined invariant anchors.
+detector-derived placement restrictions across related calls. Finally, building on SMARt's
+separation of probabilistic model proposals from deterministic execution authority, we outline a
+design, not implemented or evaluated, that extends eligibility from where a call may run to
+whether, and with what authority, an agent may act.
 \end{abstract}
 
 \noindent\textbf{Keywords:} LLM routing, data residency, policy compilation, replay,
@@ -106,8 +106,11 @@ and cloud endpoints:
     records, with scenario comparison, minimal conflicting cores, empirical prices of single
     requirements and bootstrap ranges, and its fidelity measured on live runs, including where it
     fails (Sections~\ref{sec:sim} and~\ref{sec:exp}).
-  \item \textbf{A design for governed autonomy (not evaluated).} An integration of the SMARt
-    managed-autonomy hierarchy~\cite{smartma,smartbounded} with eligibility, routing and replay:
+  \item \textbf{A design for governed autonomy (not evaluated).} A shift from \emph{where} a call
+    may run (placement eligibility, Sections~\ref{sec:system}--\ref{sec:traj}) to \emph{whether},
+    and with what authority, an agent may act (governance eligibility), anchored in the separation
+    of probabilistic model proposals from deterministic execution authority. It integrates the
+    SMARt managed-autonomy hierarchy~\cite{smartma,smartbounded} with eligibility, routing and replay:
     a persistent authority state that can only narrow the eligible set, calibrated suitability
     routing inside it, and replay of versioned invariant anchors, with the properties and
     experiments that would test it (Section~\ref{sec:smart}). It adds no experimental results.
@@ -1304,9 +1307,14 @@ regret against a feasible trajectory oracle once it is defined.
 \section{Governed autonomy along a trajectory: a design}
 \label{sec:smart}
 
-The envelope of Section~\ref{sec:traj} constrains \emph{where} the next call of a task may run.
-It says nothing about \emph{what} the agent may do when the evidence it is acting on
-deteriorates. Consider a procurement assistant preparing a purchase order when a trusted
+The envelope of Section~\ref{sec:traj} constrains \emph{where} the next call of a task may run;
+it does not constrain what the agent is authorised to do when task evidence deteriorates. In an
+agentic workflow, an LLM output is a probabilistic proposal, whereas a tool invocation alters
+external state. Treating a high-confidence recommendation as execution permission collapses model
+capability into operational authority. A gateway positioned between applications and endpoints
+sits on this boundary: it cannot make a probabilistic model certain, but it can enforce
+deterministic limits on when a task may proceed autonomously, when it must pause to gather
+evidence, and when authority must be revoked. Consider a procurement assistant preparing a purchase order when a trusted
 inventory tool and a trusted vendor record disagree about the required part. Nothing sensitive
 was detected, so the envelope does not move, and the assistant keeps the authority to place the
 order. Routing the next call to an on-premises model does not help by itself; what matters is
@@ -1319,8 +1327,11 @@ Bounded Autonomy~\cite{smartbounded} adds invariant anchors defined by subject-m
 (SMEs) and a finite governance abstraction over which it states convergence under explicit
 assumptions; it also discusses external enforcement for black-box deployments, which is the
 position a gateway is in. Managed Autonomy at Runtime~\cite{smartgears} distinguishes execution
-gears from the four governance states. This section describes how these concepts map onto
-RouteForge's eligibility, routing and replay.
+gears from the four governance states. The governance states, multi-signal authority model and
+invariant-anchor abstractions are pre-existing foundations of the SMARt
+framework~\cite{smartma,smartbounded,smartgears}; this section specifies their black-box mapping
+onto RouteForge's eligibility filter, router admission and content-free replay, without assuming
+access to internal model-layer estimators.
 
 \textbf{Nothing in this section is implemented in the tagged revision or evaluated.} It is a
 design, with the properties and experiments that would test it. Throughout, we separate what a
@@ -1338,36 +1349,73 @@ model; investigating a hard case may need a more capable local model.
 \begin{table}[t]
 \centering
 \small
-\caption{A proposed RouteForge policy for the four SMARt states. The particular restrictions and
-recovery limits are deployment choices, not requirements of SMARt.}
+\caption{A proposed RouteForge policy for the four SMARt states, with the decision region each
+belongs to. The particular restrictions and recovery limits are deployment choices, not
+requirements of SMARt.}
 \label{tab:smart}
-\begin{tabular}{@{}p{2.3cm}p{5.4cm}p{6.2cm}@{}}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.75cm}p{5.2cm}p{5.95cm}@{}}
 \toprule
 state & gateway behaviour & permission boundary \\
 \midrule
-S: Stable & select an eligible model and run the configured checks &
+S: Stable\newline\emph{clear yes; autonomous} & select an eligible model and run the configured checks &
   approved actions and authoritative output proceed; existing placement and protection apply \\
-M: Meta-cognitive & bounded internal diagnosis, optionally on a designated local recovery model &
+M: Meta-cognitive\newline\emph{gray zone; bounded diagnosis} & bounded internal diagnosis, optionally on a designated local recovery model &
   the contested external action and authoritative answer are held; internal drafts are marked
   as such \\
-A: Assisted & request approved evidence, tools or expert assistance &
+A: Assisted\newline\emph{gray zone; bounded recovery} & request approved evidence, tools or expert assistance &
   only separately authorised recovery operations; the contested action does not resume
   automatically \\
-R: Regulated & stop contested autonomous execution; create a human-review item &
+R: Regulated\newline\emph{clear no; revoked} & stop contested autonomous execution; create a human-review item &
   no automatic model or tool call for the contested action \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\paragraph{State.} Each server-bound task carries a record with its application, an opaque task
-key, a state $\sigma_t \in \{S, M, A, R\}$, a state version, the active anchor-bundle version,
-reason codes, deadlines and a count of recovery attempts. A pure transition function
+\paragraph{State, decision regions and typed evidence.} Each server-bound task carries a record
+with its application, an opaque task key, a governance state $\sigma_t \in \{S, M, A, R\}$, a
+state version, the active anchor-bundle version, reason codes, deadlines and a count of recovery
+attempts. Following SMARt~\cite{smartma,smartbounded}, the four states partition runtime
+operation into three decision regions rather than a binary allow/deny gate: an autonomous region
+($S$: clear yes), a bounded gray zone for structured diagnosis and escalation ($M$, $A$: measure,
+question or ask), and a hard revocation boundary ($R$: clear no). Rather than gating authority on
+model confidence alone, a pure transition function
 \begin{equation}
-  \sigma_t = \delta\bigl(\sigma_{t-1},\, \mathrm{evidence}_t,\, \mathcal{A}\bigr)
+  \sigma_t = \delta\bigl(\sigma_{t-1},\, \mathbf{e}_t,\, \mathcal{A}\bigr), \qquad
+  \mathbf{e}_t = \bigl(D_t,\, B_t,\, r_t^{\mathrm{risk}},\, \Omega_t,\, \Phi_t\bigr),
   \label{eq:smartdelta}
 \end{equation}
-maps the previous state, the evidence observed so far and the active anchor bundle
-$\mathcal{A}$ to the current state (Table~\ref{tab:smart}). The first triggers are observable:
+maps the prior state, a five-part gateway evidence tuple $\mathbf{e}_t$ and the active anchor
+bundle $\mathcal{A}$ to the current state (Table~\ref{tab:smart}). Adapted to a black-box gateway
+boundary from~\cite{smartma,smartbounded}, the five components are: (i) $D_t$, a scalar deviation
+of observed task telemetry from an expected operating profile; (ii) $B_t$, the remaining
+uncertainty or recovery budget (allowed retries, diagnosis turns or cost reserve); (iii)
+$r_t^{\mathrm{risk}}$, a declared composite risk level combining action criticality and
+operational exposure; (iv) $\Omega_t$, deterministic validation and cross-tool consistency
+outcomes; and (v) $\Phi_t$, the verdicts of the SME-defined domain predicates in $\mathcal{A}$
+(Section~\ref{sec:smart-anchor}). We write $r_t^{\mathrm{risk}}$ and $\Phi_t$ to avoid the
+Regulated state $R$, the registry state $\rho_j$ of Section~\ref{sec:system} and the placement
+restrictions $P_t^{\pm}$ of Section~\ref{sec:traj}.
+
+\paragraph{Black-box telemetry deviation.} An OpenAI-compatible gateway does not inspect model
+weights or hidden reasoning, so $D_t$ would be computed only from externally observable,
+content-free telemetry, in a sense--fuse--compare step over $k$ normalised signals $y_i^t$ (for
+example validator failure rates, cross-tool disagreement counts, retry bursts, token-estimate
+divergence or latency anomalies):
+\begin{equation}
+  D_t = \Bigl(\sum_{i=1}^{k} w_i \bigl(y_i^t - y_i^{\mathrm{ref}}\bigr)^2\Bigr)^{1/2},
+  \label{eq:smartdev}
+\end{equation}
+a weighted distance from a workload reference profile $y^{\mathrm{ref}}$, with the weights $w_i$
+and the profile declared and versioned in configuration. A distance alone lets one large signal
+dominate, so a transition out of $S$ on $D_t$ would also require corroboration, for example a
+threshold on $D_t$ together with a minimum number of signals outside their own ranges: the
+intent is that isolated noise does not trigger revocation while a sustained multi-signal
+disturbance moves the task into the gray zone ($M$ or $A$). Whether a given choice of weights
+and thresholds achieves that is empirical. Every $y_i^t$, the weights and the reference version
+are content-free and would be recorded in the outcome record, so that the step can be replayed
+deterministically (Section~\ref{sec:smart-anchor}).
+
+\paragraph{Triggers.} The first triggers are observable and enter $\Omega_t$ and $\Phi_t$:
 missing required fields, disagreeing trusted tool results, failed validators, stale evidence,
 repeated failed attempts and explicit human revocation. Model-derived uncertainty is added only
 once it is calibrated, and no hidden chain of thought is collected. Example rules: missing
@@ -1424,7 +1472,15 @@ entropy score, but entropy is neither task difficulty nor business risk: a hard 
 a confident wrong answer, and a creative one many valid answers. The design keeps three
 questions apart---how large the request is (context window and cost), which model is likely to
 succeed (selection), and what consequence is permitted (governance, Section~\ref{sec:smart-state})---and
-lets an uncertainty estimate inform only the second.
+lets an uncertainty estimate inform only the second. Relying on a raw probability or a
+low-entropy sample also ignores base rates and unobserved failure modes: a confident score on a
+rare failure class, or a routing model calibrated only on completed responses that omits
+timed-out, truncated or reasoning-only calls (Section~\ref{sec:tokens}), understates risk.
+Confining model-derived uncertainty to the recovery budget $B_t$ and to
+$\widehat{P}(\mathrm{success} \mid x, e)$ in Eq.~\eqref{eq:smartselect} is intended to let
+probabilistic estimates guide efficiency inside $\E_t^{\mathrm{dispatch}}$, while deterministic
+validators ($\Omega_t$) and domain predicates ($\Phi_t$) retain control over execution
+authority.
 
 Each candidate signal has a cost. Token entropy needs an inference pass and probability
 information; it is not a property of the prompt. Semantic entropy~\cite{semanticentropy}
@@ -1467,7 +1523,9 @@ from an allowlisted checker type with structured parameters (never an expression
 configuration), units, behaviour on missing or invalid evidence, and the governance response it
 triggers. The approved artifact is stored immutably with its hash. Calling a rule an anchor does
 not make it safer; its predicate, evidence, scope and response have to be defined and validated.
-An example, in a schema that is proposed rather than shipped:
+An illustrative gateway-side configuration format for invoking a versioned SMARt anchor
+check~\cite{smartbounded}, decoupled from any specific rule compiler and proposed rather than
+shipped, is:
 \begin{verbatim}
 anchor_id: procurement.supplier_evidence_freshness
 version: 2
@@ -1661,11 +1719,12 @@ OCELOT~\cite{ocelot} budgets what an adversary can infer about a secret across a
 prototype of Section~\ref{sec:envelope} is a much coarser instance of the same idea---a label
 carried across calls---applied to a different decision: which endpoints may serve the next call.
 
-\paragraph{Managed autonomy and uncertainty-aware routing.} The governance states, triggers and
-invariant anchors of Section~\ref{sec:smart} are those of the SMARt
+\paragraph{Managed autonomy and uncertainty-aware routing.} The governance states, multi-signal
+triggers and invariant anchors of Section~\ref{sec:smart} are those of the SMARt
 framework~\cite{smartma,smartbounded}, and the separation of execution gears from governance
-states is from~\cite{smartgears}; the design contributes their mapping onto a gateway's eligible
-set, router and replay, not the states themselves. Semantic entropy~\cite{semanticentropy}
+states is from~\cite{smartgears}; this paper contributes their black-box mapping onto a
+gateway's eligible set, router admission and content-free replay, not the underlying governance
+theory or internal runtime estimators. Semantic entropy~\cite{semanticentropy}
 estimates uncertainty over the meanings of sampled answers; Zhang et al.~\cite{uncertaintyrouting}
 route on uncertainty estimates, and Wang et al.~\cite{misguided} caution, for the benchmark and
 routers they study, that dynamic routers' gains can depend on weak baselines. AutoMix~\cite{automix}
@@ -1714,7 +1773,11 @@ archived builds and configurations, and the released scripts reproduce the paper
 when run with the analysis code at tag \code{arxiv-v4}; later replay code gives different
 agreement figures for the outage runs. No archival
 DOI has been minted. The code is released under the Apache License 2.0; this paper is
-distributed under arXiv's license, which is separate from the code license.
+distributed under arXiv's license, which is separate from the code license. No implementation
+of the SMARt runtime or of external governance estimators is included in the repository; a
+future integration of Section~\ref{sec:smart} is intended to operate across an explicit
+black-box adapter interface, so that gateway enforcement and external governance engines remain
+decoupled.
 
 The repository contains: the policy compiler, eligibility function, router and gateway; the
 property-based harness (\code{tests/policy\_compiler/}), its counterexample fixtures for the two
@@ -1747,10 +1810,11 @@ good enough, it paid several times the cheapest eligible stated price. Replay of
 content-free decisions reproduced every admission decision but not the serving endpoint during
 outages. For agent trajectories, a restriction was lost to context compaction, and a small
 prototype carried detector-derived placement restrictions across calls; the broader provenance,
-identity, expiry and cost questions remain open. With SMARt we outlined how a task's governance
-state, calibrated suitability estimates and versioned invariant anchors could enter the same
-order of operations---eligibility first, optimisation only inside it---and what would have to
-be measured before any of it is claimed.
+identity, expiry and cost questions remain open. Grounded in SMARt's separation of
+probabilistic proposals from deterministic authority, we outlined how a task's governance state,
+typed operational evidence, calibrated suitability estimates and versioned invariant anchors
+could enter RouteForge's order of operations---eligibility first, optimisation only inside
+it---along with the invariants and experiments required before any empirical claim is made.
 
 % ---------------------------------------------------------------------------
 \begin{thebibliography}{99}
