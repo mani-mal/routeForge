@@ -186,7 +186,7 @@ a whole; RouteForge does not pin or observe the upstream provider.
   \item \emph{Gate.} The detector runs on the request text and tool-call arguments; the
     application's policy is compiled, and sensitivity rules may raise placement on a detected
     entity type. A gate error rejects the request.
-  \item \emph{Eligibility.} One function computes $E_{\mathrm{policy}}$ from the compiled policy
+  \item \emph{Eligibility.} One function computes $\E_{\mathrm{policy}}$ from the compiled policy
     and the registry: placement (residency and allowed providers); the application's region and
     retention requirements against each endpoint's declaration; the raw-sensitive rule, which
     excludes an endpoint declared not to accept unredacted sensitive text when this request
@@ -194,9 +194,9 @@ a whole; RouteForge does not pin or observe the upstream provider.
     sensitive content was detected or detection is off); the application's tier and model
     allowlists; a model the client named; and per-model registry gates. Two operational
     exclusions follow, endpoints that already failed for this request and endpoints whose
-    circuit breaker is open; neither is policy. An empty $E_{\mathrm{policy}}$ is \emph{policy
+    circuit breaker is open; neither is policy. An empty $\E_{\mathrm{policy}}$ is \emph{policy
     infeasibility}.
-  \item \emph{Router.} Inside $E_{\mathrm{policy}}$ the router picks a target tier from request
+  \item \emph{Router.} Inside $\E_{\mathrm{policy}}$ the router picks a target tier from request
     length, raises it to the request's risk floor, applies the per-request cost cap to each
     candidate's estimated cost, and scores what remains (Eq.~\eqref{eq:score}). The cost cap and
     the risk floor are router admission rules, not eligibility: a request whose eligible set is
@@ -208,9 +208,9 @@ a whole; RouteForge does not pin or observe the upstream provider.
 endpoints. The application requires region \code{us} and no prompt retention, sends input
 unredacted (\code{model\_input: raw}), and caps estimated cost at \$0.01 per request; a
 sensitivity rule raises placement to \code{onprem\_only} when an SSN is detected. For a request
-with no detected entity, $E_{\mathrm{policy}} = \{A\}$: B fails the region requirement and C the
+with no detected entity, $\E_{\mathrm{policy}} = \{A\}$: B fails the region requirement and C the
 retention requirement. For a request containing an SSN, C is excluded by residency instead,
-because placement is checked first and its reason is the one recorded; $E_{\mathrm{policy}}$ is
+because placement is checked first and its reason is the one recorded; $\E_{\mathrm{policy}}$ is
 still $\{A\}$. The router then estimates A's cost against the cap. If the call to A fails, A is
 excluded, the set is recomputed and is empty, so the request ends as \emph{failed} rather than
 being sent to B or C. Later sections return to this example for replay and conflicting cores.
@@ -232,12 +232,12 @@ C & cloud & us & retained & refused & retention / residency \\
 \end{tabular}
 \end{table}
 
-\paragraph{The enforcement contract.} Write $E_{\mathrm{policy}}(r, \rho)$ for the endpoints
+\paragraph{The enforcement contract.} Write $\E_{\mathrm{policy}}(r, \rho)$ for the endpoints
 that satisfy request $r$'s compiled policy against registry state $\rho$, and
 $\mathrm{Attempts}(r)$ for the endpoints the gateway sends $r$ to, in order. The property
 RouteForge is designed to hold is
 \begin{equation}
-  \forall r,\ \forall e_j \in \mathrm{Attempts}(r):\quad e_j \in E_{\mathrm{policy}}(r, \rho_j),
+  \forall r,\ \forall e_j \in \mathrm{Attempts}(r):\quad e_j \in \E_{\mathrm{policy}}(r, \rho_j),
   \label{eq:invariant}
 \end{equation}
 where $\rho_j$ is the registry state when attempt $j$ is selected. The execution context
@@ -260,7 +260,7 @@ endpoint, not only the one that served, so a denied attempt followed by a safe f
 be visible in the record as a violation. Section~\ref{sec:placement} checks the residency
 part of Eq.~\eqref{eq:invariant} on recorded attempt chains: that no attempt for a request
 confined to on-premises compute reached a cloud endpoint. It does not check full membership of
-every attempt in $E_{\mathrm{policy}}(r, \rho_j)$: the recorded eligible set comes from the
+every attempt in $\E_{\mathrm{policy}}(r, \rho_j)$: the recorded eligible set comes from the
 first scoring decision, not from each attempt.
 
 \paragraph{Trust boundary and external calls.} Table~\ref{tab:threat} lists which components
@@ -438,7 +438,7 @@ representation (\code{model\_input}), the registry and operational state. If $\p
 as strict as $\pi$ on every placement and endpoint-requirement setting of Table~\ref{tab:axes},
 then
 \[
-  E_{\mathrm{policy}}(r, \pi') \subseteq E_{\mathrm{policy}}(r, \pi).
+  \E_{\mathrm{policy}}(r, \pi') \subseteq \E_{\mathrm{policy}}(r, \pi).
 \]
 The statement does not hold across protection settings: changing \code{model\_input} from
 \code{raw} to \code{redact}, the protective direction, can add an endpoint. Nor does it extend to
@@ -544,11 +544,11 @@ because routing is a pure function of recorded inputs.
 
 \paragraph{What kind of counterfactual.} Separate policy eligibility from operational readiness:
 \[
-  E_{\mathrm{dispatch}}(r,t) = E_{\mathrm{policy}}(r) \cap H(t),
+  \E_{\mathrm{dispatch}}(r,t) = \E_{\mathrm{policy}}(r) \cap H(t),
 \]
 where $H(t)$ is the set of endpoints that are not disabled and whose breakers are not open at
 time $t$ (with the bypass of Section~\ref{sec:system} as an operational exception, never an
-exception to $E_{\mathrm{policy}}$). Replay evaluates the first decision with \emph{frozen
+exception to $\E_{\mathrm{policy}}$). Replay evaluates the first decision with \emph{frozen
 latency and availability signals} from the snapshot and assumes $H(t)$ contains every enabled
 endpoint: it is replay of a healthy deployment. It does not replay retries or failover, breaker
 state, or the health evolution a different allocation would cause. Its strongest claims are
@@ -1359,10 +1359,10 @@ state & gateway behaviour & permission boundary \\
 \midrule
 S: Stable\newline\emph{clear yes; autonomous} & select an eligible model and run the configured checks &
   approved actions and authoritative output proceed; existing placement and protection apply \\
-M: Meta-cognitive\newline\emph{gray zone; bounded diagnosis} & bounded internal diagnosis, optionally on a designated local recovery model &
+M: Meta-cognitive\newline\emph{grey zone; bounded diagnosis} & bounded internal diagnosis, optionally on a designated local recovery model &
   the contested external action and authoritative answer are held; internal drafts are marked
   as such \\
-A: Assisted\newline\emph{gray zone; bounded recovery} & request approved evidence, tools or expert assistance &
+A: Assisted\newline\emph{grey zone; bounded recovery} & request approved evidence, tools or expert assistance &
   only separately authorised recovery operations; the contested action does not resume
   automatically \\
 R: Regulated\newline\emph{clear no; revoked} & stop contested autonomous execution; create a human-review item &
@@ -1376,15 +1376,15 @@ with its application, an opaque task key, a governance state $\sigma_t \in \{S, 
 state version, the active anchor-bundle version, reason codes, deadlines and a count of recovery
 attempts. Following SMARt~\cite{smartma,smartbounded}, the four states partition runtime
 operation into three decision regions rather than a binary allow/deny gate: an autonomous region
-($S$: clear yes), a bounded gray zone for structured diagnosis and escalation ($M$, $A$: measure,
+($S$: clear yes), a bounded grey zone for structured diagnosis and escalation ($M$, $A$: measure,
 question or ask), and a hard revocation boundary ($R$: clear no). Rather than gating authority on
 model confidence alone, a pure transition function
 \begin{equation}
-  \sigma_t = \delta\bigl(\sigma_{t-1},\, \mathbf{e}_t,\, \mathcal{A}\bigr), \qquad
-  \mathbf{e}_t = \bigl(D_t,\, B_t,\, r_t^{\mathrm{risk}},\, \Omega_t,\, \Phi_t\bigr),
+  \sigma_t = \delta\bigl(\sigma_{t-1},\, \mathbf{g}_t,\, \mathcal{A}\bigr), \qquad
+  \mathbf{g}_t = \bigl(D_t,\, B_t,\, r_t^{\mathrm{risk}},\, \Omega_t,\, \Phi_t\bigr),
   \label{eq:smartdelta}
 \end{equation}
-maps the prior state, a five-part gateway evidence tuple $\mathbf{e}_t$ and the active anchor
+maps the prior state, a five-part gateway evidence tuple $\mathbf{g}_t$ and the active anchor
 bundle $\mathcal{A}$ to the current state (Table~\ref{tab:smart}). Adapted to a black-box gateway
 boundary from~\cite{smartma,smartbounded}, the five components are: (i) $D_t$, a scalar deviation
 of observed task telemetry from an expected operating profile; (ii) $B_t$, the remaining
@@ -1405,12 +1405,12 @@ divergence or latency anomalies):
   D_t = \Bigl(\sum_{i=1}^{k} w_i \bigl(y_i^t - y_i^{\mathrm{ref}}\bigr)^2\Bigr)^{1/2},
   \label{eq:smartdev}
 \end{equation}
-a weighted distance from a workload reference profile $y^{\mathrm{ref}}$, with the weights $w_i$
+a weighted distance from a workload reference profile $y^{\mathrm{ref}}$, with weights $w_i \ge 0$
 and the profile declared and versioned in configuration. A distance alone lets one large signal
 dominate, so a transition out of $S$ on $D_t$ would also require corroboration, for example a
 threshold on $D_t$ together with a minimum number of signals outside their own ranges: the
 intent is that isolated noise does not trigger revocation while a sustained multi-signal
-disturbance moves the task into the gray zone ($M$ or $A$). Whether a given choice of weights
+disturbance moves the task into the grey zone ($M$ or $A$). Whether a given choice of weights
 and thresholds achieves that is empirical. Every $y_i^t$, the weights and the reference version
 are content-free and would be recorded in the outcome record, so that the step can be replayed
 deterministically (Section~\ref{sec:smart-anchor}).
@@ -1419,8 +1419,8 @@ deterministically (Section~\ref{sec:smart-anchor}).
 missing required fields, disagreeing trusted tool results, failed validators, stale evidence,
 repeated failed attempts and explicit human revocation. Model-derived uncertainty is added only
 once it is calibrated, and no hidden chain of thought is collected. Example rules: missing
-evidence moves S to M; a bounded diagnosis that does not succeed moves M to A; a critical
-anchor breach or an unanswered request for assistance moves the task to R, from any state. As
+evidence moves $S$ to $M$; a bounded diagnosis that does not succeed moves $M$ to $A$; a critical
+anchor breach or an unanswered request for assistance moves the task to $R$, from any state. As
 with Eq.~\eqref{eq:envelope}, the state is updated from evidence already available
 \emph{before} the call it affects is dispatched; a new restriction never waits for the next
 request.
@@ -1460,7 +1460,7 @@ effect. The task key is bound by the server, and a child or resumed task inherit
 restrictions; a new identifier is not evidence of a clean task. A human release is
 authenticated, scoped to one task, action and anchor version, expiring and recorded, and a
 timeout is never an approval. In a first version automatic transitions only restrict; restoring
-authority needs an explicit release, and returning to S never removes an inherited placement
+authority needs an explicit release, and returning to $S$ never removes an inherited placement
 restriction.
 
 \subsection{Calibrated suitability instead of length}
@@ -1540,7 +1540,7 @@ owner_role: procurement-sme
 \end{verbatim}
 Suppose an SME proposes tightening the freshness limit from 24 hours to four. Before deployment,
 the replay of Section~\ref{sec:sim} should say how many tasks would lack fresh evidence, how many
-would enter M, A or R, which calls would move on-premises under the recovery policy, and how
+would enter $M$, $A$ or $R$, which calls would move on-premises under the recovery policy, and how
 much additional checking, model use and human review would follow. That needs three extensions.
 Records must keep the anchor's inputs (here the evidence age at decision time, with source and
 validator versions), not only its verdict. Replay must group records by authenticated task,
@@ -1588,7 +1588,7 @@ The properties to check, over generated event sequences in the manner of
 Section~\ref{sec:envelope}, are:
 \begin{enumerate}
   \item every mediated endpoint attempt lies in $\E_t^{\mathrm{dispatch}}$;
-  \item a contested action cannot execute in R without a separately authenticated release that
+  \item a contested action cannot execute in $R$ without a separately authenticated release that
     satisfies the current policy;
   \item changing the client's task identifier does not remove a restriction on inherited
     context;
