@@ -481,6 +481,21 @@ onboarding restrictions, and drops disabled models.
            "max_model_len": 131072}]}
 ```
 
+**Aliases.** If your application's policy has `model_aliases` (see
+[`per-app-config.md`](per-app-config.md#model_aliases----stable-names-for-pinned-models)),
+each alias whose target your app may request is listed too, after the slugs:
+
+```json
+{"id": "df.patch-worker", "object": "model", "created": 0, "owned_by": "alias",
+ "alias_of": "qwen3.8-27b", "max_model_len": 262144}
+```
+
+`alias_of` is the model the alias resolves to now (an extra field OpenAI
+clients ignore); `max_model_len` is the target's, under the rule below. An
+alias whose target is filtered out of this list (residency, allowlists, a
+disabled model) is omitted with it. If an alias shares its name with a slug,
+the alias wins at request time, so only the alias entry is listed.
+
 A request whose content raises residency (for example PII under an
 `onprem_only` rule) can narrow the choice further than this list. `created` is
 always `0`. Omitting `model` still lets RouteForge route.

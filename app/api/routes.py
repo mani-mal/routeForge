@@ -292,17 +292,32 @@ async def list_models(request: Request) -> dict:
     registry = request.app.state.registry
     await registry.ensure_loaded(request.app.state.db)
     models = requestable_models(request.app.state.settings, registry, tenant, app_policy)
-    data = []
-    for c in models:
-        entry = {"id": c.name, "object": "model", "created": 0,
-                 "owned_by": c.provider}
-        # vLLM's field name: the one clients already read. Omitted entirely
-        # when unknown -- a guessed context window overflows the request it
-        # was meant to size (B50).
-        if c.context_window:
-            entry["max_model_len"] = c.context_window
+    by_name = {c.name: c for c in models}
+    # This app's own aliases, each listed only when its target is in the
+    # feasible set above -- so a listed alias is never rejected for policy,
+    # exactly like a listed slug. `alias_of` is an extra field OpenAI clients
+    # ignore; it names what the alias resolves to now. An alias wins over a
+    # same-named slug at request time, so it does here too: one entry per id.
+    aliases = [(alias, by_name[slug]) for alias, slug in app_policy.model_aliases or ()
+               if slug in by_name]
+    alias_names = {alias for alias, _ in aliases}
+    data = [_model_entry(c.name, c, c.provider) for c in models
+            if c.name not in alias_names]
+    for alias, target in aliases:
+        entry = _model_entry(alias, target, "alias")
+        entry["alias_of"] = target.name
         data.append(entry)
     return {"object": "list", "data": data}
+
+
+def _model_entry(model_id: str, c, owned_by: str) -> dict:
+    entry = {"id": model_id, "object": "model", "created": 0, "owned_by": owned_by}
+    # vLLM's field name: the one clients already read. Omitted entirely when
+    # unknown -- a guessed context window overflows the request it was meant
+    # to size (B50).
+    if c.context_window:
+        entry["max_model_len"] = c.context_window
+    return entry
 
 
 def _resolve_stream_mode(body: ChatRequest, app_policy: AppPolicyView, s) -> str | None:

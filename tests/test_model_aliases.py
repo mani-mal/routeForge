@@ -217,3 +217,90 @@ def test_aliased_app_fails_closed_when_the_registry_never_loaded(monkeypatch):
         assert r.status_code == 503, r.text
         assert v1_error(r)["code"] == "policy_unavailable"
         assert CALLS == []
+
+
+# --- GET /v1/models lists the app's aliases (DevFoundry, 2026-12-08) --------
+
+def _listed(app) -> dict[str, dict]:
+    r = app.client.get("/v1/models", headers=app.headers)
+    assert r.status_code == 200, r.text
+    return {m["id"]: m for m in r.json()["data"]}
+
+
+def test_models_lists_aliases_with_target_and_its_context_window():
+    with _client() as c:
+        add_model(c, "slug-a", context_window=262144)
+        add_model(c, "slug-b")
+        app = onboard(c, "alias-app")
+        assert _put_policy(c, "alias-app", {"model_aliases": {PLANNER: "slug-a",
+                                                              WORKER: "slug-b"}}
+                           ).status_code == 200
+        listed = _listed(app)
+        assert listed[PLANNER] == {"id": PLANNER, "object": "model", "created": 0,
+                                   "owned_by": "alias", "alias_of": "slug-a",
+                                   "max_model_len": 262144}
+        # Unknown window on the target: omitted, never null or 0 (B50 rule).
+        assert listed[WORKER]["alias_of"] == "slug-b"
+        assert "max_model_len" not in listed[WORKER]
+        # The slugs themselves are still listed alongside.
+        assert {"slug-a", "slug-b"} <= set(listed)
+        Model = pytest.importorskip("openai.types").Model
+        for m in listed.values():
+            Model.model_validate(m)
+
+
+def test_models_lists_only_aliases_whose_target_the_app_may_request(monkeypatch):
+    _with_azure_enabled(monkeypatch)
+    with _client() as c:
+        add_model(c, "slug-a")
+        app = onboard(c, "alias-onprem", residency="onprem_only")
+        assert _put_policy(c, "alias-onprem",
+                           {"model_aliases": {PLANNER: "azure-gpt-mid",
+                                              WORKER: "slug-a"}}
+                           ).status_code == 200
+        listed = _listed(app)
+        assert PLANNER not in listed and "azure-gpt-mid" not in listed
+        assert listed[WORKER]["alias_of"] == "slug-a"
+
+
+def test_models_drops_an_alias_whose_target_is_disabled():
+    with _client() as c:
+        app = _with_aliases(c)
+        assert PLANNER in _listed(app)
+        add_model(c, "slug-a", enabled=False)
+        assert PLANNER not in _listed(app)
+
+
+def test_app_without_aliases_lists_no_alias_entries():
+    with _client() as c:
+        add_model(c, "slug-a")
+        app = onboard(c, "plain-app")
+        assert all(m["owned_by"] != "alias" for m in _listed(app).values())
+
+
+def test_alias_that_shadows_a_later_onboarded_slug_is_listed_once_as_the_alias():
+    """Resolution says the alias wins for that app, so the list must too:
+    one entry, describing what the name actually resolves to."""
+    with _client() as c:
+        add_model(c, "slug-a", context_window=8192)
+        app = onboard(c, "alias-app")
+        assert _put_policy(c, "alias-app", {"model_aliases": {"slug-c": "slug-a"}}
+                           ).status_code == 200
+        add_model(c, "slug-c", context_window=32768)
+        r = app.client.get("/v1/models", headers=app.headers)
+        ids = [m["id"] for m in r.json()["data"]]
+        assert ids.count("slug-c") == 1
+        entry = _listed(app)["slug-c"]
+        assert entry["alias_of"] == "slug-a" and entry["max_model_len"] == 8192
+
+
+def test_every_listed_alias_is_accepted_as_a_model(monkeypatch):
+    install_dual_fake(monkeypatch)
+    with _client() as c:
+        app = _with_aliases(c, aliases={PLANNER: "slug-a", WORKER: "slug-b"})
+        aliases = [m for m in _listed(app).values() if m["owned_by"] == "alias"]
+        assert {m["id"] for m in aliases} == {PLANNER, WORKER}
+        for m in aliases:
+            r = app.chat({**HELLO, "model": m["id"]})
+            assert r.status_code == 200, (m["id"], r.text)
+            assert CALLS[-1]["model"].endswith(m["alias_of"])
