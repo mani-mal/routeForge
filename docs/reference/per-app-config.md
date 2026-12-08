@@ -1008,6 +1008,11 @@ to a slug the request may not use fails exactly as pinning that slug directly wo
   reuses an alias name as a slug, the alias wins for that app.
 - **Outcome rows.** `routing_outcomes.requested_alias` records the alias sent;
   `requested_model` and `chosen` are the slug.
+- **Discovery.** `GET /v1/models`, called with the app's own token, lists each alias
+  whose target the app may request now, as `owned_by: "alias"` with `alias_of` (the
+  current target) and the target's `max_model_len` when known. An alias whose target is
+  infeasible (residency, allowlists, disabled) is not listed. See
+  [`api-reference.md`](api-reference.md#get-v1models).
 
 **Deploy.** Run before rolling the image. The ORM names the column in every policy
 `SELECT`, so without `app_policies.model_aliases` every policy read fails -- effectively
