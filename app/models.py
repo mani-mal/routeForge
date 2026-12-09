@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from typing import Literal
 
 from pydantic import (
     BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer,
