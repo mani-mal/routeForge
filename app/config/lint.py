@@ -338,14 +338,14 @@ def lint_settings(s: Settings) -> list[str]:
             f"must be a number from 0.0 to 1.0; got {bar!r}")
     # Content guard deployment limits: bounded so a typo can neither disable
     # the timeout nor make a scan unbounded.
-    for _name, _lo, _hi in (("content_guard_timeout_ms", 100, 30000),
+    for name, lo, hi in (("content_guard_timeout_ms", 100, 30000),
                             ("content_guard_max_scan_chars", 1000, 200000),
                             ("content_guard_max_chunks", 1, 64)):
-        _v = getattr(s.serving, _name)
-        if isinstance(_v, bool) or not isinstance(_v, int) or not _lo <= _v <= _hi:
+        v = getattr(s.serving, name)
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
             errs.append(
-                f"CONTENT_GUARD_LIMIT_OUT_OF_RANGE serving.yaml policy.{_name} "
-                f"must be an integer from {_lo} to {_hi}; got {_v!r}")
+                f"CONTENT_GUARD_LIMIT_OUT_OF_RANGE serving.yaml policy.{name} "
+                f"must be an integer from {lo} to {hi}; got {v!r}")
     # B69: the types the bar applies to. Each a non-empty string; never a
     # PROTECTED type -- the list can never put US_SSN under the bar (the bar
     # never exempts it anyway; this makes the misconfiguration loud).

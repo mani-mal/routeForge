@@ -521,3 +521,19 @@ def test_content_guard_keys_flattened(tmp_path, caplog):
     assert errs == []
     assert any("UNKNOWN_CONFIG_KEY" in r.message and "content_guard_timeout_ms" in r.message
                for r in caplog.records)
+
+
+@pytest.mark.parametrize("bad", [True, 2.9, "fast"])
+def test_content_guard_non_integer_yaml_is_named_violation(tmp_path, bad):
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r["policy"].update(
+        content_guard_max_chunks=bad)})
+    errs = lint_settings(load_settings(d))
+    assert any(e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE") and "max_chunks" in e
+               for e in errs)
+
+
+def test_content_guard_non_numeric_env_is_named_violation(monkeypatch):
+    monkeypatch.setenv("SP_CONTENT_GUARD_TIMEOUT_MS", "abc")
+    errs = lint_settings(load_settings())
+    assert any(e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE") and "timeout_ms" in e
+               for e in errs)
