@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 import regex
 
+from app.policy.recognizers import _REDOS_PROBES
+
 GuardMode = Literal["off", "monitor", "enforce"]
 
 MAX_RULES = 50
@@ -22,6 +24,7 @@ MAX_JUDGE_CATEGORIES = 32
 MAX_BLOCK_CATEGORIES = 64
 MAX_CODE_LEN = 64
 DEFAULT_MIN_SCORE = 0.5
+REGEX_TIMEOUT_S = 0.05
 
 _SLUG = regex.compile(r"^[a-z0-9_-]{1,64}$")
 _TOP_KEYS = {"mode", "scan", "on_oversize", "deterministic", "classifier", "judge"}
@@ -78,7 +81,7 @@ def canonical_json(raw: dict) -> str:
 
 
 def _slug(v: Any) -> str:
-    if not isinstance(v, str) or not _SLUG.match(v):
+    if not isinstance(v, str) or not _SLUG.fullmatch(v):
         raise GuardConfigError("bad_slug")
     return v
 
@@ -90,7 +93,7 @@ def _obj(v: Any, allowed: set[str]) -> dict:
 
 
 def _str(v: Any) -> str:
-    if not isinstance(v, str) or not v:
+    if not isinstance(v, str) or not v.strip():
         raise GuardConfigError("bad_shape")
     return v
 
@@ -103,6 +106,7 @@ def _parse_rules(block: Any) -> tuple[GuardRule, ...]:
     if len(raw_rules) > MAX_RULES:
         raise GuardConfigError("too_many_rules")
     rules: list[GuardRule] = []
+    seen: set[str] = set()
     for r in raw_rules:
         r = _obj(r, {"id", "kind", "value", "category"})
         if set(r) != {"id", "kind", "value", "category"}:
@@ -121,6 +125,15 @@ def _parse_rules(block: Any) -> tuple[GuardRule, ...]:
                 pat = regex.compile(value)
         except regex.error:
             raise GuardConfigError("bad_regex") from None
+        if rid in seen:
+            raise GuardConfigError("duplicate_rule_id")
+        seen.add(rid)
+        if kind == "regex":
+            for probe in _REDOS_PROBES:
+                try:
+                    pat.search(probe, timeout=REGEX_TIMEOUT_S)
+                except TimeoutError:
+                    raise GuardConfigError("regex_too_slow") from None
         rules.append(GuardRule(rid, kind, value, cat, pat))
     return tuple(rules)
 
