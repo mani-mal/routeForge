@@ -23,6 +23,20 @@ NO_AUTH_KEY = "sk-noauth"
 
 
 @dataclass(frozen=True)
+class GuardModel:
+    """An onboarded `role=guard` row, as the content guard sees it. Returned
+    for enabled AND disabled rows (`enabled` reflects the row); callers decide."""
+    slug: str
+    provider: str
+    endpoint: str
+    api_key_env: str | None
+    protocol: str | None
+    price: PriceCfg | None
+    enabled: bool
+    candidate: PoolCandidate
+
+
+@dataclass(frozen=True)
 class _OnboardedRow:
     slug: str
     display_name: str
@@ -62,6 +76,10 @@ class _OnboardedRow:
     # None when there is no stored key OR it no longer decrypts (key
     # rotated/missing) -- `api_key_source` still says "stored" in that case.
     stored_key: SecretStr | None = field(default=None, repr=False, compare=False)
+    # `chat` (routable) | `guard` (content-guard model, never routed). A NULL
+    # column reads as `chat`.
+    role: str = "chat"
+    guard_protocol: str | None = None
 
 
 class ModelRegistry:
@@ -135,6 +153,8 @@ class ModelRegistry:
             accepts_raw_sensitive=r.accepts_raw_sensitive,
             price_cached_input=r.price_cached_input,
             context_window=r.context_window,
+            role=getattr(r, "role", None) or "chat",
+            guard_protocol=getattr(r, "guard_protocol", None),
             probe_status=probe_status, **cred)
 
     def _credential(self, r) -> dict:
@@ -240,17 +260,39 @@ class ModelRegistry:
                 "region": region, "prompt_retention": retention,
                 "accepts_raw_sensitive": raw, "data_handling_source": src}))
         for r in self._onboarded().values():
-            if r.enabled:
-                region, retention, raw, src = self._resolve_data_handling(
-                    model_region=r.region, model_retention=r.prompt_retention,
-                    model_raw_sensitive=r.accepts_raw_sensitive, provider=r.provider)
-                pool.append(PoolCandidate(
-                    name=r.slug, provider=r.provider, tier=r.tier,
-                    display_name=r.display_name, quality=r.quality,
-                    region=region, prompt_retention=retention,
-                    accepts_raw_sensitive=raw, data_handling_source=src,
-                    context_window=r.context_window))
+            # A guard model never answers user traffic.
+            if r.enabled and r.role != "guard":
+                pool.append(self._candidate(r))
         return pool
+
+    def _candidate(self, r: _OnboardedRow) -> PoolCandidate:
+        """One onboarded row as a candidate, data handling resolved."""
+        region, retention, raw, src = self._resolve_data_handling(
+            model_region=r.region, model_retention=r.prompt_retention,
+            model_raw_sensitive=r.accepts_raw_sensitive, provider=r.provider)
+        return PoolCandidate(
+            name=r.slug, provider=r.provider, tier=r.tier,
+            display_name=r.display_name, quality=r.quality,
+            region=region, prompt_retention=retention,
+            accepts_raw_sensitive=raw, data_handling_source=src,
+            context_window=r.context_window)
+
+    def guard_model(self, slug: str) -> GuardModel | None:
+        """The onboarded guard row `slug`, enabled or not; None for an unknown
+        slug or a non-guard row."""
+        r = self._onboarded().get(slug)
+        if r is None or r.role != "guard":
+            return None
+        return GuardModel(
+            slug=r.slug, provider=r.provider, endpoint=r.endpoint,
+            api_key_env=r.api_key_env, protocol=r.guard_protocol,
+            price=self.price_for(slug), enabled=r.enabled,
+            candidate=self._candidate(r))
+
+    def guard_slugs(self) -> tuple[str, ...]:
+        """Sorted slugs of enabled guard rows."""
+        return tuple(sorted(slug for slug, r in self._onboarded().items()
+                            if r.role == "guard" and r.enabled))
 
     def registry_version(self) -> str:
         """First 12 hex of sha256 over the effective pool's identity + the
@@ -349,5 +391,5 @@ class ModelRegistry:
         return app_id in r.allowed_app_ids
 
     def has_healthy_onprem(self) -> bool:
-        return any(r.enabled and r.provider == "onprem"
+        return any(r.enabled and r.provider == "onprem" and r.role != "guard"
                    for r in self._onboarded().values())

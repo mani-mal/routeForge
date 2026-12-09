@@ -95,6 +95,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     # NULL = inherit (the deployment ceiling capped at shadow; rate 1.0).
     ("adaptive_routing", "VARCHAR(16)", "VARCHAR(16)"),
     ("adaptive_routing_sample_rate", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-09 content guard -- per-app guard config. NULL = mode off.
+    ("content_guard", "JSON", "JSON"),
 ]
 
 # The endpoint-side half of the same feature: what an operator DECLARED about
@@ -119,6 +121,10 @@ MODEL_COLUMNS: list[tuple[str, str, str]] = [
     # ENCRYPTION_KEY. NULL on every existing row = no stored key; the row keeps
     # using its api_key_env (or the provider default) exactly as before.
     ("api_key_enc", "TEXT", "TEXT"),
+    # 2026-12-09 content guard -- guard-role models. NULL role reads as `chat`,
+    # so every existing row is unchanged.
+    ("role", "VARCHAR(16)", "VARCHAR(16)"),
+    ("guard_protocol", "VARCHAR(40)", "VARCHAR(40)"),
 ]
 
 # 2026-09-19 P2a cached-token accounting. Nullable with no default: an existing
@@ -137,6 +143,8 @@ USAGE_COLUMNS: list[tuple[str, str, str]] = [
     ("routing_saved_usd", "DOUBLE PRECISION", "FLOAT"),
     ("prompt_cache_saved_usd", "DOUBLE PRECISION", "FLOAT"),
     ("semantic_cache_saved_usd", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-09 content guard -- guard model call cost. NULL = no guard call.
+    ("guard_cost_usd", "DOUBLE PRECISION", "FLOAT"),
 ]
 
 

@@ -1075,7 +1075,10 @@ def test_policy_in_fields_match_the_store_authority(client):
     # contradiction check silently stops covering it.
     from app.api.admin_routes import PolicyIn
     from app.apps.store import POLICY_FIELDS
-    assert set(PolicyIn.model_fields) - {"reset"} == set(POLICY_FIELDS)
+    # content_guard is storable (store.POLICY_FIELDS) before the admin API
+    # exposes it: PolicyIn gains it, with write-path validation, in the admin
+    # task. Remove this exemption then.
+    assert set(PolicyIn.model_fields) - {"reset"} == set(POLICY_FIELDS) - {"content_guard"}
 
 
 def test_policy_put_unrelated_to_capture_never_decrypts_langfuse_creds(client, monkeypatch):

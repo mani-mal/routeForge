@@ -183,6 +183,7 @@ async def record_usage(
     routing_saved_usd: float | None = None,
     prompt_cache_saved_usd: float | None = None,
     semantic_cache_saved_usd: float | None = None,
+    guard_cost_usd: float | None = None,
 ) -> UsageRecord:
     """Persist one usage row (caller commits)."""
     row = UsageRecord(
@@ -208,6 +209,7 @@ async def record_usage(
         routing_saved_usd=routing_saved_usd,
         prompt_cache_saved_usd=prompt_cache_saved_usd,
         semantic_cache_saved_usd=semantic_cache_saved_usd,
+        guard_cost_usd=guard_cost_usd,
     )
     session.add(row)
     return row
@@ -598,7 +600,7 @@ POLICY_FIELDS: frozenset[str] = frozenset({
     "escalate_residency_on_detection",
     "allowed_regions", "require_no_retention", "trajectory_mode",
     "tool_args_min_score", "model_aliases", "quality_floors", "quality_floor_mode",
-    "adaptive_routing", "adaptive_routing_sample_rate"})
+    "adaptive_routing", "adaptive_routing_sample_rate", "content_guard"})
 
 
 async def upsert_policy(session: AsyncSession, app_id: str, **fields) -> AppPolicy:
@@ -1145,7 +1147,8 @@ _ONBOARDED_FIELDS = {
     "price_output", "price_cached_input", "endpoint", "api_key_env", "api_key_enc",
     "context_window", "context_window_source", "enabled", "allowed_app_ids",
     "probe_status", "probe_error", "notes",
-    "region", "prompt_retention", "accepts_raw_sensitive"}
+    "region", "prompt_retention", "accepts_raw_sensitive",
+    "role", "guard_protocol"}
 
 
 async def list_onboarded(session: AsyncSession) -> list[OnboardedModel]:
