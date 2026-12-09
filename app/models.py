@@ -529,6 +529,29 @@ class VerificationRecord(BaseModel):
     latency_ms: float = 0.0
 
 
+class GuardLayerResult(BaseModel):
+    layer: Literal["deterministic", "classifier", "judge"]
+    model: str | None = None  # slug for classifier/judge
+    outcome: Literal["allow", "block", "error", "oversize"]
+    categories: list[str] = []  # rule category / model codes; never text
+    rule_ids: list[str] = []  # deterministic only
+    score: float | None = None
+    error: str | None = None  # error class name / reason code; never text
+    latency_ms: float = 0.0
+    cost_usd: float = 0.0
+
+
+class GuardRecord(BaseModel):
+    step: Literal["content_guard"] = "content_guard"
+    mode: Literal["off", "monitor", "enforce"]
+    verdict: Literal["allow", "block", "error", "skipped"]  # what the request got
+    would_block: bool = False  # monitor: a layer said block
+    partial: bool = False  # on_oversize=allow left text unscanned
+    layers: list[GuardLayerResult] = []  # one per layer that ran
+    latency_ms: float = 0.0
+    cost_usd: float = 0.0
+
+
 class CompressionRecord(BaseModel):
     step: str = "compression"
     enabled: bool

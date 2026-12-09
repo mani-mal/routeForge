@@ -1,0 +1,142 @@
+import pytest
+
+from app.models import GuardLayerResult, GuardRecord
+from app.policy.guard.config import (
+    GuardConfigError,
+    canonical_json,
+    parse_guard_config,
+)
+
+
+def _rule(**kw):
+    r = {"id": "r1", "kind": "keyword", "value": "x", "category": "c"}
+    r.update(kw)
+    return r
+
+
+def _cfg(**kw):
+    c = {"mode": "enforce", "deterministic": {"rules": [_rule()]}}
+    c.update(kw)
+    return c
+
+
+def _reason(raw):
+    with pytest.raises(GuardConfigError) as e:
+        parse_guard_config(raw)
+    return e.value.reason
+
+
+def test_none_is_none():
+    assert parse_guard_config(None) is None
+
+
+def test_minimal_enforce_with_one_rule_parses():
+    cfg = parse_guard_config(_cfg())
+    assert cfg.mode == "enforce" and cfg.has_layers
+    assert cfg.rules[0].kind == "keyword"
+    assert cfg.rules[0].pattern.search("an X here")
+    hash(cfg)
+
+
+def test_keyword_is_literal_case_insensitive():
+    cfg = parse_guard_config(_cfg(deterministic={"rules": [_rule(value="a.b")]}))
+    p = cfg.rules[0].pattern
+    assert p.search("A.B") and not p.search("axb")
+
+
+def test_mode_off_needs_no_layers():
+    assert parse_guard_config({"mode": "off"}).mode == "off"
+    assert parse_guard_config(_cfg(mode="off")).mode == "off"
+
+
+def test_monitor_without_layers_rejected():
+    assert _reason({"mode": "monitor"}) == "no_layers"
+    assert _reason({"mode": "enforce", "deterministic": {"rules": []}}) == "no_layers"
+
+
+def _judge(**kw):
+    j = {"model": "m", "policy": "p"}
+    j.update(kw)
+    return {"mode": "enforce", "judge": j}
+
+
+@pytest.mark.parametrize(
+    "raw,reason",
+    [
+        (_cfg(mode="bogus"), "bad_mode"),
+        ({"deterministic": {"rules": [_rule()]}}, "bad_mode"),
+        (_cfg(deterministic={"rules": [_rule(id=f"r{i}") for i in range(51)]}), "too_many_rules"),
+        (_cfg(deterministic={"rules": [_rule(value="a" * 201)]}), "rule_value_too_long"),
+        (_cfg(deterministic={"rules": [_rule(value="a" * 200)] * 50}), None),
+        (_cfg(deterministic={"rules": [_rule(id="Bad Id")]}), "bad_slug"),
+        (_cfg(deterministic={"rules": [_rule(category="a" * 65)]}), "bad_slug"),
+        (_cfg(deterministic={"rules": [_rule(kind="regex", value="(")]}), "bad_regex"),
+        (_judge(policy="p" * 4001), "policy_too_long"),
+        (_judge(categories=[f"c{i}" for i in range(33)]), "too_many_categories"),
+        (_judge(categories=["Not Slug"]), "bad_slug"),
+        (
+            {"mode": "enforce", "classifier": {"model": "m", "block_categories": ["S"] * 65}},
+            "too_many_categories",
+        ),
+        ({"mode": "enforce", "classifier": {"model": "m", "min_score": 1.5}}, "bad_min_score"),
+        ({"mode": "enforce", "classifier": {"model": "m", "min_score": -0.1}}, "bad_min_score"),
+        ({"mode": "enforce", "classifier": {"model": "m", "min_score": "x"}}, "bad_min_score"),
+        ({"mode": "enforce", "classifier": {"model": "m", "block_categories": [1]}}, "bad_shape"),
+        ("nope", "bad_shape"),
+        (_cfg(scan="sometimes"), "bad_shape"),
+    ],
+)
+def test_limits(raw, reason):
+    if reason is None:
+        assert parse_guard_config(raw) is not None
+    else:
+        assert _reason(raw) == reason
+
+
+def test_invalid_regex_rejected():
+    assert _reason(_cfg(deterministic={"rules": [_rule(kind="regex", value="[a-")]})) == "bad_regex"
+
+
+def test_regex_rule_compiled_as_given():
+    cfg = parse_guard_config(
+        _cfg(deterministic={"rules": [_rule(kind="regex", value="(?i)ignore (all )?previous")]})
+    )
+    assert cfg.rules[0].pattern.search("IGNORE all Previous")
+
+
+def test_defaults():
+    cfg = parse_guard_config({"mode": "enforce", "classifier": {"model": "m"}})
+    assert cfg.scan == "new_turn" and cfg.on_oversize == "block"
+    assert cfg.classifier.min_score == 0.5 and cfg.classifier.block_categories == ()
+    assert cfg.judge is None and cfg.rules == ()
+
+
+def test_judge_categories_tuple():
+    cfg = parse_guard_config(_judge(categories=["a", "b"]))
+    assert cfg.judge.categories == ("a", "b")
+    assert parse_guard_config(_judge()).judge.categories == ()
+
+
+def test_unknown_top_level_key_rejected():
+    assert _reason(_cfg(extra=1)) == "bad_shape"
+
+
+def test_error_does_not_leak_value():
+    secret = "SECRET-PATTERN-("
+    with pytest.raises(GuardConfigError) as e:
+        parse_guard_config(_cfg(deterministic={"rules": [_rule(kind="regex", value=secret)]}))
+    assert secret not in str(e.value) and secret not in repr(e.value.args)
+
+
+def test_canonical_json_is_key_order_independent():
+    assert canonical_json({"b": 1, "a": 2}) == canonical_json({"a": 2, "b": 1})
+
+
+def test_guard_record_has_no_text_fields():
+    assert set(GuardRecord.model_fields) == {
+        "step", "mode", "verdict", "would_block", "partial", "layers", "latency_ms", "cost_usd",
+    }
+    assert set(GuardLayerResult.model_fields) == {
+        "layer", "model", "outcome", "categories", "rule_ids", "score", "error",
+        "latency_ms", "cost_usd",
+    }
