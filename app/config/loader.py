@@ -197,6 +197,17 @@ def load_settings(config_dir: str = "config") -> Settings:
         # B69: .get() with the default so an older serving.yaml without the
         # key still boots; the range is the config lint's job.
         tool_args_min_score=serving_raw["policy"].get("tool_args_min_score", 0.5),
+        # Content guard limits: .get() defaults so an older serving.yaml boots;
+        # SP_CONTENT_GUARD_* env overrides, the range is the config lint's job.
+        content_guard_timeout_ms=int(os.environ.get(
+            "SP_CONTENT_GUARD_TIMEOUT_MS",
+            serving_raw["policy"].get("content_guard_timeout_ms", 2000))),
+        content_guard_max_scan_chars=int(os.environ.get(
+            "SP_CONTENT_GUARD_MAX_SCAN_CHARS",
+            serving_raw["policy"].get("content_guard_max_scan_chars", 16000))),
+        content_guard_max_chunks=int(os.environ.get(
+            "SP_CONTENT_GUARD_MAX_CHUNKS",
+            serving_raw["policy"].get("content_guard_max_chunks", 8))),
         tool_args_bar_types=serving_raw["policy"].get(
             "tool_args_bar_types", list(TOOL_ARGS_BAR_TYPES_DEFAULT)),
         reject_stream_requests=serving_raw["server"]["reject_stream_requests"],

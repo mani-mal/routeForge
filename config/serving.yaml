@@ -90,6 +90,11 @@ policy:
   # `-n1`) pass through, counted on the trace. Never exempts US_SSN, regex or
   # custom-recognizer matches. Detection and message text are unaffected.
   tool_args_min_score: 0.5       # 0.0-1.0; per-app override: tool_args_min_score
+  # Content guard deployment limits (see docs/reference/content-guard.md).
+  # Env overrides: SP_CONTENT_GUARD_TIMEOUT_MS / _MAX_SCAN_CHARS / _MAX_CHUNKS.
+  content_guard_timeout_ms: 2000        # 100-30000, per guard layer call
+  content_guard_max_scan_chars: 16000   # 1000-200000, text scanned per request
+  content_guard_max_chunks: 8           # 1-64, chunks that scan is split into
   # The ONLY entity types the bar applies to (the noisy ones seen misfiring on
   # shell text). Every other type is always redacted inside tool arguments --
   # Presidio scores real PII low too (PHONE_NUMBER 0.4 without a context word).

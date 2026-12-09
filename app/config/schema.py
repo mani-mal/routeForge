@@ -448,6 +448,13 @@ class ServingCfg(BaseModel):
     # (TOOL_ARGS_MIN_SCORE_OUT_OF_RANGE). Defaulted for the upgrade-safety
     # reason given above.
     tool_args_min_score: float = 0.5
+    # Content guard deployment limits (docs/reference/content-guard.md): the
+    # per-layer call timeout, the max characters scanned per request, and the
+    # max chunks that scan is split into. Ranges are checked by the config
+    # lint (CONTENT_GUARD_LIMIT_OUT_OF_RANGE). Defaulted for upgrade safety.
+    content_guard_timeout_ms: int = 2000
+    content_guard_max_scan_chars: int = 16000
+    content_guard_max_chunks: int = 8
     # B69: the entity types the tool-argument bar applies to at all. Every
     # other type is always rewritten inside tool-call arguments. Never a
     # PROTECTED type (config lint, TOOL_ARGS_BAR_TYPE_PROTECTED).
