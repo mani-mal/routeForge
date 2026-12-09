@@ -11,6 +11,7 @@ from app.main import create_app
 from tests.test_admin_api import _login
 
 FORBIDDEN_KEYS = {"endpoint", "api_key_env", "observability", "pii_exempt_patterns",
+                  "content_guard",
                   "recognizers", "langfuse_public_key", "langfuse_secret_key",
                   "langfuse_secret_enc", "public_key", "secret_key"}
 
@@ -169,3 +170,15 @@ def test_snapshot_bounds_and_app_floors_round_trip():
             await close_scenario(scn)
     assert asyncio.run(go()) == {("local-8b", "claims"): (0.9, "cal-1"),
                                  ("local-8b", None): (0.7, "cal-0")}
+
+
+def test_policy_dict_omits_content_guard():
+    """The guard config carries operator patterns and judge policy text, so
+    the content-free snapshot leaves it out, like pii_exempt_patterns."""
+    from app.apps.policy import AppPolicyView
+    from app.apps.snapshot import policy_dict
+
+    view = AppPolicyView(content_guard={"mode": "enforce", "deterministic": {
+        "rules": [{"id": "r", "kind": "keyword", "value": "falcon",
+                   "category": "topic"}]}})
+    assert "content_guard" not in policy_dict(view)

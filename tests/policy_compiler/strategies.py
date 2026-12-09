@@ -82,6 +82,18 @@ CONTENT_INTEGRITIES = ("exact", "transformations_allowed")
 STREAM_MODES = ("off", "verified_then_stream", "stream_unverified",
                 "incremental_verify")
 
+#: The content guard axis (content guard spec §5.2). Its per-app value is a
+#: config object, not an enum member, so it is drawn from a few small, valid
+#: configs rather than from a vocabulary; what it compiles to is a mode.
+#: Spelled out here, not imported, for the same reason as the enums above.
+GUARD_MODES = ("off", "monitor", "enforce")
+GUARD_CONFIGS = (
+    {"mode": "enforce", "deterministic": {"rules": [
+        {"id": "r1", "kind": "keyword", "value": "falcon", "category": "topic"}]}},
+    {"mode": "monitor", "deterministic": {"rules": [
+        {"id": "r1", "kind": "keyword", "value": "falcon", "category": "topic"}]}},
+)
+
 #: Values no axis accepts. `"sometimes"` is CE-2's own counterexample; the rest
 #: are the near-misses an operator or a migration script actually produces
 #: (case drift, a YAML bool that stringified, an empty column).
@@ -152,6 +164,7 @@ COMPILED_RANK = {
     "detection": RANK["pii_detection"],
     "content_integrity": RANK["content_integrity"],
     "stream_mode": RANK["stream_mode"],
+    "content_guard_mode": {"off": 0, "monitor": 1, "enforce": 2},
 }
 
 #: Every entity type `config/policy.yaml`'s own `sensitivity_rules` names, in
@@ -320,7 +333,15 @@ def app_policies(draw, *, invalid: bool = True, explicit: bool = False):
         stream_mode=draw(_axis(STREAM_MODES, invalid=invalid, none=none)),
         escalate_residency_on_detection=draw(
             st.sampled_from([True, False] + ([None] if none else []))),
+        # `None` is kept even when `explicit`: the guard is not in `RANK`, so
+        # no tightening comparison ever moves it.
+        content_guard=draw(content_guards()),
     )
+
+
+def content_guards():
+    """None (guard off) or one of the small valid configs."""
+    return st.sampled_from((None,) + GUARD_CONFIGS)
 
 
 def valid_app_policies(**kw):
@@ -343,7 +364,9 @@ def protection_axes():
     """One protection axis and one legal value for it — the perturbation
     invariants 2 and 3 apply."""
     return st.sampled_from([(f, v) for f, vs in PROTECTION_VALUES.items()
-                            for v in vs])
+                            for v in vs]
+                           + [("content_guard", c)
+                              for c in (None,) + GUARD_CONFIGS])
 
 
 # --- the eligible candidate set ---------------------------------------------

@@ -31,7 +31,7 @@ from app.policy.compile import (
 from app.routing.router import Router
 from tests.policy_compiler.strategies import (
     CAPTURE_IOS, CLOUD, CLOUD_PROVIDERS, COMPILED_RANK, DETECTIONS,
-    EMPTY_REGISTRY, INVALID_VALUES, ONPREM_REGISTRY, PROTECTION_FIELDS,
+    EMPTY_REGISTRY, GUARD_MODES, INVALID_VALUES, ONPREM_REGISTRY, PROTECTION_FIELDS,
     PROTECTION_VALUES, RANK, RESIDENCIES, app_policies, compiled_placement,
     context_for, deployments, entity_types, protection_axes,
     valid_app_policies, _settings,
@@ -409,6 +409,7 @@ def test_every_compiled_value_is_legal_and_malformed_defaults_deny(view,
     """
     eff = compile_policy(view, deployment)
     assert eff.placement.residency in RESIDENCIES
+    assert eff.protection.content_guard_mode in GUARD_MODES
     for field, attr in PROTECTION_FIELDS.items():
         value = getattr(eff.protection, attr)
         assert value in PROTECTION_VALUES[field], (

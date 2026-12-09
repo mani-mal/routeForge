@@ -12,13 +12,14 @@ import hashlib
 import json
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.apps.models import Application, UsageRecord
+from app.policy.guard.config import canonical_json
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,12 @@ class AppPolicyView:
     # protection (CLAUDE.md rule 2a): no policy axis reads it.
     adaptive_routing: str | None = None
     adaptive_routing_sample_rate: float | None = None
+    # Content guard (an input-side request blocker in step 2): the stored
+    # config object, validated and compiled by app/policy/compile.py. None =
+    # off; there is no deployment default and no preset. Kept out of repr
+    # (rule values are operator patterns, never logged) and out of the hash
+    # (a dict is unhashable; equality still compares it).
+    content_guard: dict | None = field(default=None, repr=False, hash=False)
 
     def alias_target(self, name: str) -> str | None:
         """The slug this app's alias `name` points at, or None if it has none."""
@@ -161,6 +168,9 @@ class AppPolicyView:
             fields["adaptive_routing"] = self.adaptive_routing
         if self.adaptive_routing_sample_rate is not None:
             fields["adaptive_routing_sample_rate"] = self.adaptive_routing_sample_rate
+        # Content guard: canonical JSON (key-order independent), same rule.
+        if self.content_guard is not None:
+            fields["content_guard"] = canonical_json(self.content_guard)
         blob = json.dumps(fields, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
@@ -217,6 +227,9 @@ def policy_view_from(app: Application) -> AppPolicyView:
         quality_floor_mode=p.quality_floor_mode,
         adaptive_routing=p.adaptive_routing,
         adaptive_routing_sample_rate=p.adaptive_routing_sample_rate,
+        # getattr: the column lands with the migration task; until then every
+        # row reads as None (guard off).
+        content_guard=getattr(p, "content_guard", None),
     )
 
 

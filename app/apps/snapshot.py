@@ -43,7 +43,8 @@ SERVING_POLICY_FIELDS = ("pii_detection", "allow_app_pii_downgrade",
 #: two tool-argument keys; they stay loadable (the simulator then uses the
 #: schema defaults -- the bar is rewriting-only and never affects routing).
 SERVING_POLICY_REQUIRED = SERVING_POLICY_FIELDS[:4]
-_EXCLUDED_POLICY_FIELDS = frozenset({"pii_exempt_patterns"})
+#: Operator-written patterns and policy text: content, never exported.
+_EXCLUDED_POLICY_FIELDS = frozenset({"pii_exempt_patterns", "content_guard"})
 
 
 def _jsonable(value):

@@ -3,8 +3,8 @@
 **The rule the whole design rests on: placement is computed only from the
 application's `residency` and from declared cross-axis rules. No protection
 axis may ever appear in a placement computation.** `residency` says *where*
-compute may run; `model_input`, `client_output`, `telemetry_io`, `detection`
-and `content_integrity` say *how much is done to the data*. A protection
+compute may run; `model_input`, `client_output`, `telemetry_io`, `detection`,
+`content_integrity` and `content_guard` say *how much is done to the data*. A protection
 setting must never move placement, and placement must never weaken protection.
 The only path from a protection observation to placement is the declared
 `sensitivity_rules` cross-axis rule, applied by `apply_signals`, gated by the
@@ -31,13 +31,15 @@ This module wires nothing into the request path; consumers land in later tasks.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Mapping
 
 from app.config.schema import Settings
 from app.policy.enums import (PII_MODES, POLICY_MODES, RESIDENCY, STREAM_MODES,
                               TOOL_ARGS_BAR_TYPES_DEFAULT)
+from app.policy.guard.config import (GuardConfig, GuardConfigError, GuardMode,
+                                     parse_guard_config)
 from app.policy.trajectory import resolve_trajectory_mode
 
 if TYPE_CHECKING:
@@ -58,6 +60,7 @@ MODEL_INPUTS = ("raw", "redact")
 CLIENT_OUTPUTS = ("raw", "redact")
 TELEMETRY_IOS = ("off", "redacted", "full")
 CONTENT_INTEGRITY = ("exact", "transformations_allowed")
+CONTENT_GUARD_MODES = ("off", "monitor", "enforce")
 
 #: Axis values the design names but deliberately does not implement (design §9).
 #: They are rejected rather than faked — a policy naming one gets a 422 from the
@@ -84,12 +87,14 @@ _DENY = {
     "detection": "presidio",
     "content_integrity": "exact",
     "stream_mode": "off",
+    "content_guard": "enforce",
 }
 
 #: Every axis this module resolves. Kept beside `_DENY` so a future axis cannot
 #: be added to one and forgotten in the other.
 _AXES = ("residency", "policy_mode", "model_input", "client_output",
-         "telemetry_io", "detection", "content_integrity", "stream_mode")
+         "telemetry_io", "detection", "content_integrity", "stream_mode",
+         "content_guard")
 assert set(_AXES) == set(_DENY), "every axis needs a fail-closed deny value"
 
 #: The legal vocabulary of each axis, so `validate_effective` can tell an
@@ -104,6 +109,7 @@ _LEGAL = {
     "detection": PII_MODES,
     "content_integrity": CONTENT_INTEGRITY,
     "stream_mode": STREAM_MODES,
+    "content_guard": CONTENT_GUARD_MODES,
 }
 assert set(_AXES) == set(_LEGAL), "every axis needs its legal vocabulary"
 
@@ -121,6 +127,16 @@ APP_SOURCE = "app_policy"
 _APP = APP_SOURCE
 _CEILING = "ceiling"
 _DEFAULT = "deployment_default"
+#: `sources["content_guard"]` when the app names no guard. Not
+#: `deployment_default`: this axis has no deployment default to inherit
+#: (content guard spec §5.2) -- unset simply means off.
+_GUARD_UNSET = "default"
+
+#: What a stored guard that cannot be parsed compiles to: enforce with no
+#: usable layer, so every request for that app is refused (503
+#: content_guard_unavailable at request time), never served unguarded.
+_GUARD_DENY = GuardConfig(mode="enforce", scan="new_turn", on_oversize="block",
+                          rules=(), classifier=None, judge=None)
 
 
 # --- types (design §2.1) -----------------------------------------------------
@@ -163,6 +179,13 @@ class Protection:
     #: `serving.yaml` `policy.tool_args_bar_types` (deployment-level only, no
     #: per-app list). Every other type is always rewritten in tool arguments.
     tool_args_bar_types: frozenset[str] = frozenset()
+    #: Content guard (spec §5.2): the compiled mode, and the validated,
+    #: regex-compiled config it runs. `off` with `None` when the app names no
+    #: guard; `enforce` with a layerless config when the stored one cannot be
+    #: parsed. Kept out of repr: rule values are operator patterns, and this
+    #: object is interpolated into invariant error messages.
+    content_guard_mode: GuardMode = "off"
+    content_guard: GuardConfig | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -569,6 +592,30 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
     bar_types = frozenset(getattr(deployment.serving, "tool_args_bar_types",
                                   TOOL_ARGS_BAR_TYPES_DEFAULT) or ())
 
+    # Content guard (spec §5.2): explicit per-app value, else off. No preset
+    # (`policy_mode` never sets it), no deployment default, no ceiling, and it
+    # reads nothing about placement. Unparseable denies to enforce with no
+    # usable layer, recording only the parser's reason code -- never a rule
+    # value -- so the write is refused and a stored corrupt row fails closed.
+    stored_guard = _get(app_policy, "content_guard")
+    guard: GuardConfig | None = None
+    guard_mode: str = "off"
+    if stored_guard is None:
+        sources["content_guard"] = _GUARD_UNSET
+    else:
+        try:
+            guard = parse_guard_config(stored_guard)
+        except GuardConfigError as exc:
+            rejected.append(("content_guard", exc.reason))
+        except Exception:                   # compile_policy never raises
+            rejected.append(("content_guard", "bad_shape"))
+        if guard is None:
+            guard = _GUARD_DENY
+            sources["content_guard"] = _CEILING
+        else:
+            sources["content_guard"] = _APP
+        guard_mode = guard.mode
+
     protection = Protection(
         model_input=model_input,
         client_output=client_output,
@@ -580,6 +627,8 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
         tool_args_min_score=bar,
         tool_args_min_score_axis=bar_axis,
         tool_args_bar_types=bar_types,
+        content_guard_mode=guard_mode,
+        content_guard=guard,
     )
 
     escalate = _get(app_policy, "escalate_residency_on_detection")
@@ -701,6 +750,7 @@ _OPERATOR_NAME = {
     "detection": "pii_detection",
     "content_integrity": "content_integrity",
     "stream_mode": "stream_mode",
+    "content_guard": "content_guard",
 }
 
 
@@ -776,6 +826,14 @@ def validate_effective(eff: EffectivePolicy, deployment: Settings, *,
                 '["us", "eu"]. Tokens are normalised to lowercase. An empty '
                 'list is refused; to remove the constraint send '
                 'reset: ["allowed_regions"].')
+        if axis == "content_guard":
+            # `value` is the parser's reason code (app/policy/guard/config.py),
+            # never the offending rule text.
+            raise PolicyViolation(
+                "CONTENT_GUARD_INVALID",
+                f"CONTENT_GUARD_INVALID: {value}; content_guard must be null "
+                "(off) or a valid guard config with mode 'off', 'monitor' or "
+                "'enforce' (monitor and enforce need at least one layer).")
         if value in UNIMPLEMENTED:
             # Design §9: named in the design, deliberately not built. Rejected
             # rather than faked — a policy that asks for tokenization must not
@@ -942,7 +1000,7 @@ _RESIDENCY_BY_RANK: tuple[str, ...] = tuple(
 #: protection axis alone can never move placement, and (b) to probe that
 #: asking for the strict end never resolves to something less protective than
 #: asking for the loose end.
-_PROTECTION_EXTREMES: tuple[tuple[str, str | float, str | float], ...] = (
+_PROTECTION_EXTREMES: tuple[tuple[str, object, object], ...] = (
     ("model_input", "raw", "redact"),
     ("client_output", "raw", "redact"),
     ("capture_io", "full", "off"),
@@ -952,7 +1010,21 @@ _PROTECTION_EXTREMES: tuple[tuple[str, str | float, str | float], ...] = (
     # B69: a higher bar rewrites fewer spans inside tool-call arguments, so
     # 1.0 is the loose end and 0.0 (rewrite everything detected) the strict.
     ("tool_args_min_score", 1.0, 0.0),
+    # Content guard: the per-app value is a config object, so the loose end
+    # is "unset" (off) and the strict end a one-rule enforce config. They are
+    # compared by their compiled modes (`_RESOLVED_ENDS`). A plain dict, as
+    # the parser requires; nothing mutates it.
+    ("content_guard", None,
+     {"mode": "enforce", "deterministic": {"rules": [
+         {"id": "probe", "kind": "keyword", "value": "probe",
+          "category": "probe"}]}}),
 )
+
+#: For an axis whose per-app values are not themselves the compiled values,
+#: the compiled (loose, strict) pair the monotonicity check ranks instead.
+_RESOLVED_ENDS: Mapping[str, tuple[str, str]] = MappingProxyType({
+    "content_guard": ("off", "enforce"),
+})
 
 #: `AppPolicyView` field name -> the `Protection` attribute it resolves to.
 #: Needed because the stored column names and the compiler's internal axis
@@ -968,6 +1040,7 @@ _FIELD_TO_PROTECTION_ATTR = {
     # in `pii_score_threshold`, which can pin both extremes to the threshold
     # and make the monotonicity check below compare nothing.
     "tool_args_min_score": "tool_args_min_score_axis",
+    "content_guard": "content_guard_mode",
 }
 
 #: A fixed, small set of detected-entity signals, ordered from no signal to
@@ -979,8 +1052,8 @@ _ENTITY_TUPLES: tuple[tuple[str, ...], ...] = ((), ("PERSON",), ("US_SSN",))
 
 #: The fixed, bounded grid the save-time check compiles over for the one app
 #: being saved: the full residency axis (3, "the residency neighbours" of
-#: any point on it), both extremes of every protection axis (14), and the
-#: three detected-entity signals (3) -- 20 points total. A module-level
+#: any point on it), both extremes of every protection axis (16), and the
+#: three detected-entity signals (3) -- 22 points total. A module-level
 #: constant, built once at import time from literals: no I/O, no dependence
 #: on the app or deployment being checked, so the write path's cost is the
 #: same for every app and every write. `test_policy_save_validation.py`
@@ -1023,7 +1096,7 @@ def check_invariants(view: "AppPolicyView", deployment: Settings) -> None:
     this app still cannot be saved.
 
     Bounded and I/O-free by construction: `_INVARIANT_GRID` is a module-level
-    constant (20 points), and every grid point is one `compile_policy` call
+    constant (22 points), and every grid point is one `compile_policy` call
     (pure, no DB/clock/request) plus, for the three entity points, one
     `apply_signals` call. The admin write path pays a small, fixed number of
     extra pure-function calls, never unbounded work.
@@ -1150,7 +1223,8 @@ def check_invariants(view: "AppPolicyView", deployment: Settings) -> None:
             # fall outside the pair and be skipped silently.
             less_protective = float(strict_value) > float(loose_value)
         else:
-            rank = {loose: 0, strict: 1}
+            lo, hi = _RESOLVED_ENDS.get(axis, (loose, strict))
+            rank = {lo: 0, hi: 1}
             if loose_value not in rank or strict_value not in rank:
                 continue
             less_protective = rank[strict_value] < rank[loose_value]
