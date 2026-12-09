@@ -5,6 +5,7 @@ from app.policy.guard.config import (
     GuardConfigError,
     canonical_json,
     parse_guard_config,
+    screen_guard_regexes,
 )
 
 
@@ -75,7 +76,6 @@ def _judge(**kw):
         (_cfg(deterministic={"rules": [_rule(category="a\n")]}), "bad_slug"),
         (_judge(categories=["a\n"]), "bad_slug"),
         (_cfg(deterministic={"rules": [_rule(), _rule()]}), "duplicate_rule_id"),
-        (_cfg(deterministic={"rules": [_rule(kind="regex", value="(a+)+$")]}), "regex_too_slow"),
         (_judge(policy="   "), "bad_shape"),
         (_judge(model=" "), "bad_shape"),
         ({"mode": "enforce", "classifier": {"model": "  "}}, "bad_shape"),
@@ -151,3 +151,67 @@ def test_guard_record_has_no_text_fields():
         "layer", "model", "outcome", "categories", "rule_ids", "score", "error",
         "latency_ms", "cost_usd",
     }
+
+
+# --- ReDoS screen: write path only, split from parsing ------------------------
+
+def test_parse_does_not_screen_slow_regex():
+    """Parsing is static (no clock): a catastrophic pattern parses; the timed
+    screen is a separate, write-time step."""
+    cfg = parse_guard_config(_cfg(deterministic={"rules": [_rule(kind="regex", value="(a+)+$")]}))
+    assert cfg.rules[0].kind == "regex"
+
+
+def test_screen_rejects_slow_regex():
+    cfg = parse_guard_config(_cfg(deterministic={"rules": [_rule(kind="regex", value="(a+)+$")]}))
+    with pytest.raises(GuardConfigError) as e:
+        screen_guard_regexes(cfg)
+    assert e.value.reason == "regex_too_slow"
+    assert "(a+)+$" not in str(e.value)
+
+
+def test_screen_passes_benign_and_keyword_rules():
+    cfg = parse_guard_config(_cfg(deterministic={"rules": [
+        _rule(id="k", value="(a+)+$"),                        # keyword: escaped literal
+        _rule(id="r", kind="regex", value="(?i)ignore (all )?previous")]}))
+    screen_guard_regexes(cfg)                                 # no raise
+
+
+# --- memoised parsing ---------------------------------------------------------
+
+def test_parse_is_memoised_by_canonical_json(monkeypatch):
+    import app.policy.guard.config as gc
+
+    calls = []
+    real = gc._parse_uncached
+    monkeypatch.setattr(gc, "_parse_uncached", lambda raw: calls.append(1) or real(raw))
+    raw = _cfg(deterministic={"rules": [_rule(id="memo-ok", value="memo ok")]})
+    a = parse_guard_config(raw)
+    b = parse_guard_config(dict(reversed(list(raw.items()))))    # same canonical JSON
+    assert a is b
+    assert len(calls) == 1
+
+
+def test_parse_error_is_memoised_too(monkeypatch):
+    import app.policy.guard.config as gc
+
+    calls = []
+    real = gc._parse_uncached
+    monkeypatch.setattr(gc, "_parse_uncached", lambda raw: calls.append(1) or real(raw))
+    raw = {"mode": "enforce", "deterministic": {"rules": [_rule(id="memo-bad", kind="regex", value="(")]}}
+    assert _reason(raw) == "bad_regex"
+    assert _reason(raw) == "bad_regex"
+    assert len(calls) == 1
+
+
+def test_parse_cache_is_bounded():
+    import app.policy.guard.config as gc
+
+    for i in range(gc._PARSE_CACHE_MAX + 20):
+        parse_guard_config(_cfg(deterministic={"rules": [_rule(id=f"b{i}")]}))
+    assert len(gc._PARSE_CACHE) <= gc._PARSE_CACHE_MAX
+
+
+def test_canonical_json_total_never_raises():
+    assert isinstance(canonical_json({"a": {1, 2}}, total=True), str)
+    assert isinstance(canonical_json({1: "a", "b": 2}, total=True), str)

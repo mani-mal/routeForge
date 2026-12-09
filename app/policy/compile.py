@@ -31,6 +31,7 @@ This module wires nothing into the request path; consumers land in later tasks.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Mapping
@@ -39,11 +40,13 @@ from app.config.schema import Settings
 from app.policy.enums import (PII_MODES, POLICY_MODES, RESIDENCY, STREAM_MODES,
                               TOOL_ARGS_BAR_TYPES_DEFAULT)
 from app.policy.guard.config import (GuardConfig, GuardConfigError, GuardMode,
-                                     parse_guard_config)
+                                     parse_guard_config, screen_guard_regexes)
 from app.policy.trajectory import resolve_trajectory_mode
 
 if TYPE_CHECKING:
     from app.apps.policy import AppPolicyView
+
+_log = logging.getLogger("serving.policy")
 
 # --- axis vocabularies -------------------------------------------------------
 
@@ -607,7 +610,10 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
             guard = parse_guard_config(stored_guard)
         except GuardConfigError as exc:
             rejected.append(("content_guard", exc.reason))
-        except Exception:                   # compile_policy never raises
+        except Exception as exc:            # compile_policy never raises
+            # Class name only: the message could quote stored content.
+            _log.warning("content_guard parse failed unexpectedly (%s); "
+                         "denying to enforce", type(exc).__name__)
             rejected.append(("content_guard", "bad_shape"))
         if guard is None:
             guard = _GUARD_DENY
@@ -849,6 +855,20 @@ def validate_effective(eff: EffectivePolicy, deployment: Settings, *,
             f"{name.upper()}_UNKNOWN_VALUE",
             f"bad {name} {value!r}; legal values: "
             f"{', '.join(repr(v) for v in sorted(_LEGAL[axis]))}.")
+
+    # --- 1b. content guard ReDoS screen. Write path only: it is timed (reads
+    # the clock), so it lives here and never in `compile_policy`, whose answer
+    # must not vary with load. Stored patterns are bounded at request time by
+    # the per-match timeout.
+    if p.content_guard is not None and p.sources.get("content_guard") == _APP:
+        try:
+            screen_guard_regexes(p.content_guard)
+        except GuardConfigError as exc:
+            raise PolicyViolation(
+                "CONTENT_GUARD_INVALID",
+                f"CONTENT_GUARD_INVALID: {exc.reason}; a regex rule is too "
+                "slow on adversarial input (catastrophic backtracking). "
+                "Simplify the pattern or use a keyword rule.") from None
 
     # --- 2. deployment ceilings. A locked-down deployment forbids the posture
     # install-wide, so no app may reach it — including by way of the

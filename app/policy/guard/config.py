@@ -8,6 +8,8 @@ available. Errors carry a reason code only, never the offending value.
 from __future__ import annotations
 
 import json
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -75,9 +77,20 @@ class GuardConfig:
         return bool(self.rules) or self.classifier is not None or self.judge is not None
 
 
-def canonical_json(raw: dict) -> str:
-    """Sorted-key JSON, stable across key order, for hashing."""
-    return json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+def canonical_json(raw: dict, *, total: bool = False) -> str:
+    """Sorted-key JSON, stable across key order, for hashing.
+
+    Strict by default (raises on a non-JSON value). ``total=True`` never
+    raises: non-JSON values are stringified, and a dict whose keys cannot be
+    sorted falls back to ``repr`` -- for callers that must not fail, such as
+    ``AppPolicyView.version()`` under ``compile_policy``."""
+    if not total:
+        return json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    try:
+        return json.dumps(raw, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return repr(raw)
 
 
 def _slug(v: Any) -> str:
@@ -128,12 +141,6 @@ def _parse_rules(block: Any) -> tuple[GuardRule, ...]:
         if rid in seen:
             raise GuardConfigError("duplicate_rule_id")
         seen.add(rid)
-        if kind == "regex":
-            for probe in _REDOS_PROBES:
-                try:
-                    pat.search(probe, timeout=REGEX_TIMEOUT_S)
-                except TimeoutError:
-                    raise GuardConfigError("regex_too_slow") from None
         rules.append(GuardRule(rid, kind, value, cat, pat))
     return tuple(rules)
 
@@ -171,10 +178,62 @@ def _parse_judge(block: Any) -> JudgeCfg:
     return JudgeCfg(model, policy, tuple(_slug(c) for c in cats))
 
 
+def screen_guard_regexes(cfg: GuardConfig) -> None:
+    """Timed ReDoS screen of every ``regex`` rule; raises
+    ``GuardConfigError("regex_too_slow")``. WRITE PATH ONLY (called from
+    ``validate_effective``): it reads the clock, so its answer can vary with
+    load, and the compiler must stay static. Stored patterns are bounded at
+    request time by the per-match timeout instead."""
+    for rule in cfg.rules:
+        if rule.kind != "regex":
+            continue
+        for probe in _REDOS_PROBES:
+            try:
+                rule.pattern.search(probe, timeout=REGEX_TIMEOUT_S)
+            except TimeoutError:
+                raise GuardConfigError("regex_too_slow") from None
+
+
+#: Parse memo, keyed by canonical JSON: ``compile_policy`` runs several times
+#: per request, and recompiling up to 50 regexes each time is wasted work.
+#: Values are the (frozen, shareable) ``GuardConfig`` or the error reason.
+_PARSE_CACHE_MAX = 256
+_PARSE_CACHE: OrderedDict[str, GuardConfig | str] = OrderedDict()
+_PARSE_LOCK = threading.Lock()
+
+
 def parse_guard_config(raw: dict | None) -> GuardConfig | None:
-    """Validate and compile a stored ``content_guard`` dict. None in, None out."""
+    """Validate and compile a stored ``content_guard`` dict. None in, None out.
+
+    Static: shape and regex compilation only, no clock (the ReDoS screen is
+    ``screen_guard_regexes``). Memoised by canonical JSON in a bounded LRU; a
+    value that is not JSON-serialisable is parsed uncached."""
     if raw is None:
         return None
+    try:
+        key = canonical_json(raw)
+    except (TypeError, ValueError):
+        return _parse_uncached(raw)
+    with _PARSE_LOCK:
+        hit = _PARSE_CACHE.get(key)
+        if hit is not None:
+            _PARSE_CACHE.move_to_end(key)
+    if hit is None:
+        try:
+            hit = _parse_uncached(raw)
+        except GuardConfigError as exc:
+            hit = exc.reason
+        with _PARSE_LOCK:
+            _PARSE_CACHE[key] = hit
+            _PARSE_CACHE.move_to_end(key)
+            while len(_PARSE_CACHE) > _PARSE_CACHE_MAX:
+                _PARSE_CACHE.popitem(last=False)
+    if isinstance(hit, str):
+        raise GuardConfigError(hit)
+    return hit
+
+
+def _parse_uncached(raw: Any) -> GuardConfig:
     raw = _obj(raw, _TOP_KEYS)
     mode = raw.get("mode")
     if mode not in ("off", "monitor", "enforce"):

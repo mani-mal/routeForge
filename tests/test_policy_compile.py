@@ -377,7 +377,7 @@ def test_guard_app_value_wins():
 @pytest.mark.parametrize("bad,reason", [
     ({"mode": "enforce"}, "no_layers"),
     ({"mode": "sometimes"}, "bad_mode"),
-    ("not-a-dict", None),
+    ("not-a-dict", "bad_shape"),
 ])
 def test_guard_unparseable_denies_to_enforce_no_layers(bad, reason):
     eff = compile_policy(AppPolicyView(residency="any", content_guard=bad), S)  # no raise
@@ -470,3 +470,57 @@ def test_view_repr_does_not_carry_guard_patterns():
     assert "project falcon" not in repr(AppPolicyView(content_guard=_GUARD))
     eff = compile_policy(AppPolicyView(residency="any", content_guard=_GUARD), S)
     assert "project falcon" not in repr(eff.protection)
+
+
+
+def test_compile_does_not_run_the_redos_screen():
+    """compile_policy is static (no clock): a slow regex compiles as given; the
+    timed screen runs only on the write path, in validate_effective."""
+    slow = {"mode": "enforce", "deterministic": {"rules": [
+        {"id": "slow", "kind": "regex", "value": "(a+)+$", "category": "c"}]}}
+    eff = compile_policy(AppPolicyView(residency="any", content_guard=slow), S)
+    assert eff.rejected == ()
+    assert eff.protection.content_guard_mode == "enforce"
+    assert eff.protection.sources["content_guard"] == "app_policy"
+
+
+def test_validate_effective_refuses_slow_regex_at_write():
+    slow = {"mode": "enforce", "deterministic": {"rules": [
+        {"id": "slow", "kind": "regex", "value": "(a+)+$", "category": "c"}]}}
+    eff = compile_policy(AppPolicyView(residency="any", content_guard=slow), S)
+    with pytest.raises(PolicyViolation) as exc:
+        validate_effective(eff, S, has_own_langfuse_project=False)
+    assert exc.value.code == "CONTENT_GUARD_INVALID"
+    assert exc.value.message.startswith("CONTENT_GUARD_INVALID: regex_too_slow")
+    assert "(a+)+$" not in exc.value.message
+
+
+def test_two_compiles_share_one_parsed_guard():
+    a = compile_policy(AppPolicyView(residency="any", content_guard=_GUARD), S)
+    b = compile_policy(AppPolicyView(residency="onprem_only", content_guard=dict(_GUARD)), S)
+    assert a.protection.content_guard is b.protection.content_guard
+
+
+def test_version_and_compile_total_on_non_json_guard():
+    for odd in ({"mode": {1, 2}}, {1: "a", "mode": "enforce"}):
+        view = AppPolicyView(residency="any", content_guard=odd)
+        assert isinstance(view.version(), str)
+        eff = compile_policy(view, S)                    # must not raise
+        assert eff.protection.content_guard_mode == "enforce"
+        assert any(axis == "content_guard" for axis, _ in eff.rejected)
+
+
+def test_unexpected_parse_error_logs_class_name_only(monkeypatch, caplog):
+    import logging
+
+    import app.policy.compile as c
+
+    def boom(raw):
+        raise RuntimeError("SECRET-CONTENT")
+
+    monkeypatch.setattr(c, "parse_guard_config", boom)
+    with caplog.at_level(logging.WARNING):
+        eff = c.compile_policy(AppPolicyView(residency="any", content_guard=_GUARD), S)
+    assert ("content_guard", "bad_shape") in eff.rejected
+    assert "RuntimeError" in caplog.text
+    assert "SECRET-CONTENT" not in caplog.text

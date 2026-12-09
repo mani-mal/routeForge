@@ -10,7 +10,8 @@ pricing and policy config sections, which hold no secrets, plus the four
 deployment posture values in `SERVING_POLICY_FIELDS` (not secrets). Excluded: endpoint
 URLs, `api_key_env`, `api_key_enc` (B68: a stored endpoint key, write-only),
 `serving.observability` (Langfuse), `pii_exempt_patterns`
-(operator regexes), custom recognizers, and per-app credential columns.
+(operator regexes), `content_guard` (operator patterns and judge policy
+text), custom recognizers, and per-app credential columns.
 """
 from __future__ import annotations
 

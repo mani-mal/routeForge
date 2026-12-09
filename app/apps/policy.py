@@ -169,8 +169,9 @@ class AppPolicyView:
         if self.adaptive_routing_sample_rate is not None:
             fields["adaptive_routing_sample_rate"] = self.adaptive_routing_sample_rate
         # Content guard: canonical JSON (key-order independent), same rule.
+        # `total` so a corrupt stored value can never make version() raise.
         if self.content_guard is not None:
-            fields["content_guard"] = canonical_json(self.content_guard)
+            fields["content_guard"] = canonical_json(self.content_guard, total=True)
         blob = json.dumps(fields, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
