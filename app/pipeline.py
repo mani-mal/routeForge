@@ -8,12 +8,13 @@ from typing import AsyncIterator, Callable, TYPE_CHECKING
 from app.apps.outcomes import decision_trace, outcome_context, outcome_trace, reply_shape
 from app.cache.store import CacheEntry, DeterministicSemanticCache
 from app.config.schema import ContextOptimizationCfg, PoolCandidate, Settings
-from app.errors import PolicyGateError
+from app.errors import ContentBlocked, ContentGuardUnavailable, PolicyGateError
 from app.gateway.backends.base import count_tokens
 from app.gateway.gateway import Gateway
 from app.models import (
     CacheRecord, ChatRequest, Choice, CompressionRecord, DecisionRecord,
-    ExecutionPolicyContext, GenerationResult, MemoryRecord,
+    ExecutionPolicyContext, GenerationResult, GuardLayerResult, GuardRecord,
+    MemoryRecord,
     Message, TERMINAL_BACKEND_FINISH_REASONS, Usage, VerificationRecord,
     client_finish_reason, output_cap_reached,
 )
@@ -39,6 +40,7 @@ from app.memory.store import MemoryStore
 
 if TYPE_CHECKING:
     from app.apps.registry import ModelRegistry
+    from app.policy.guard.guard import ContentGuard
     from app.routing.switchyard import SwitchyardAdvisor
 
 log = logging.getLogger("serving.cache")
@@ -124,7 +126,8 @@ class Pipeline:
                  ccr: CCRStore, registry: "ModelRegistry | None" = None,
                  memory: MemoryStore | None = None,
                  cache: "DeterministicSemanticCache | None" = None,
-                 advisor: "SwitchyardAdvisor | None" = None) -> None:
+                 advisor: "SwitchyardAdvisor | None" = None,
+                 content_guard: "ContentGuard | None" = None) -> None:
         self._s = settings
         self._gate = gate
         self._detector = detector
@@ -173,6 +176,11 @@ class Pipeline:
         # only when `routing.switchyard.mode != off`. None means the advisor
         # code path never runs and the request path is exactly as before.
         self._advisor = advisor
+        # Content guard (step 2, spec 5.9): built once by main.py with the
+        # registry and the gateway's own backend. Only called for an app
+        # whose compiled `content_guard_mode` is not `off`; None with a
+        # configured guard fails closed (`_run_content_guard`).
+        self._content_guard = content_guard
 
     async def _advise(self, request_id: str, ctx: ExecutionPolicyContext,
                       messages: list[Message],
@@ -461,7 +469,8 @@ class Pipeline:
                      det: Detector, endpoint_registry_version: str,
                      endpoint_data_handling: dict,
                      chosen_scoring: dict | None = None,
-                     tool_args: ToolArgStats | None = None) -> dict:
+                     tool_args: ToolArgStats | None = None,
+                     guard: GuardRecord | None = None) -> dict:
         """The per-axis fields of the decision certificate (design P1a §6)
         common to every response shape. Reads straight off the already-
         compiled `eff` (placement + protection + the cross-axis rules that
@@ -522,7 +531,12 @@ class Pipeline:
         ingress and egress summed: spans rewritten inside tool-call arguments,
         spans that passed through below the bar, and the latter's entity TYPES
         -- counts and types, never a value. Stamped beside the effective bar
-        itself (`tool_args_min_score`) so a skipped match is never silent."""
+        itself (`tool_args_min_score`) so a skipped match is never silent.
+
+        `guard` (content guard spec 5.10) is the request's `GuardRecord`, or
+        None when the compiled `content_guard_mode` is `off` (no guard ran):
+        then the four `content_guard_*` keys read off / skipped / "" / False.
+        Layer names and a verdict only -- never text, a rule value or a span."""
         ran = detection_ran(det)
         tool_args = tool_args or ToolArgStats()
         return {
@@ -557,7 +571,81 @@ class Pipeline:
             "tool_arg_redactions": tool_args.redacted,
             "tool_arg_skipped": tool_args.skipped,
             "tool_arg_skipped_types": sorted(tool_args.skipped_types),
+            # Content guard (spec 5.10): what ran, never what was asked for.
+            "content_guard_mode": eff.protection.content_guard_mode,
+            "content_guard_verdict": guard.verdict if guard is not None else "skipped",
+            "content_guard_layers": (",".join(l.layer for l in guard.layers)
+                                     if guard is not None else ""),
+            "content_guard_would_block": (bool(guard.would_block)
+                                          if guard is not None else False),
         }
+
+    async def _run_content_guard(self, eff: EffectivePolicy,
+                                 ctx: ExecutionPolicyContext,
+                                 model_messages: list[Message], det: Detector,
+                                 internals: dict | None) -> GuardRecord | None:
+        """Step 2's content guard (spec 5.9): called once the gate has
+        returned and the model's view is known, before anything downstream --
+        the pinned-model check, memory, the semantic cache, compression, the
+        advisor and the gateway -- so a blocked request reaches none of them.
+
+        `model_messages` is exactly what the model would receive (sanitized
+        under `model_input: redact`, raw under `raw`), so the guard never sees
+        more than the model. `det` is the gate's own detector: the
+        deterministic layer runs on the detector executor like the gate.
+
+        `off` is a single branch: no call, no record (returns None). Otherwise
+        the record is stashed in `internals["guard_record"]` BEFORE any raise,
+        so the route can meter and export a blocked request. `ContentBlocked`
+        and `ContentGuardUnavailable` propagate unchanged -- this runs outside
+        the gate's `PolicyGateError` wrapper. Fail closed: a configured guard
+        with no `ContentGuard` wired, or an unexpected error out of
+        `evaluate`, is `ContentGuardUnavailable` in enforce (an error record
+        in monitor), never allow."""
+        mode = eff.protection.content_guard_mode
+        if mode == "off":
+            return None
+        cfg = eff.protection.content_guard
+
+        def failed(code: str) -> GuardRecord:
+            layer = ("deterministic" if cfg is None or cfg.rules else
+                     "classifier" if cfg.classifier is not None else "judge")
+            return GuardRecord(mode=mode, verdict="error", layers=[
+                GuardLayerResult(layer=layer, outcome="error", error=code)])
+
+        try:
+            if self._content_guard is None or cfg is None:
+                raise ContentGuardUnavailable(failed("content_guard_not_wired"))
+            try:
+                record = await self._content_guard.evaluate(
+                    cfg, ctx, model_messages, detector=det)
+            except (ContentBlocked, ContentGuardUnavailable):
+                raise
+            except Exception as exc:  # noqa: BLE001 -- fail closed, class name only
+                _obs_log.warning("content guard failed unexpectedly (%s)",
+                                 type(exc).__name__)
+                record = failed(type(exc).__name__)
+                if mode == "enforce":
+                    raise ContentGuardUnavailable(record) from None
+        except (ContentBlocked, ContentGuardUnavailable) as e:
+            if internals is not None:
+                internals["guard_record"] = e.record
+            raise
+        if internals is not None:
+            internals["guard_record"] = record
+        return record
+
+    @staticmethod
+    def _add_guard_cost(cost: dict, guard: GuardRecord | None) -> None:
+        """Fold the guard's spend into the request's actual cost (spec 5.7)
+        as a separate `guard_cost_usd` line item. Called AFTER the per-lever
+        savings are computed on the answering call, so routing / compression
+        / prompt-cache savings are unchanged by guard spend. A request with
+        the guard off gets no new key (byte-identical cost dict)."""
+        if guard is None:
+            return
+        cost["total_usd"] = cost["total_usd"] + guard.cost_usd
+        cost["guard_cost_usd"] = guard.cost_usd
 
     def _endpoint_registry_version(self) -> str:
         """`ModelRegistry.registry_version()`, or `""` with no registry (the
@@ -818,7 +906,8 @@ class Pipeline:
                                 sanitized: str, model_text: str, entry: CacheEntry,
                                 det: Detector, client_output: str,
                                 check_latency_ms: float,
-                                eff: EffectivePolicy) -> dict | None:
+                                eff: EffectivePolicy,
+                                guard: GuardRecord | None = None) -> dict | None:
         """C4 keystone: re-verify the cached text against the CURRENT
         request's per-app detector + ctx before ever serving it -- this is
         the step-9 verification for the served response; compress/gateway/
@@ -882,6 +971,13 @@ class Pipeline:
             blocked_cloud_entries=self._cache.blocked_cloud_entries,
             latency_ms=check_latency_ms)
         trace = [vrec.model_dump(), cache_rec.model_dump()]
+        if guard is not None:
+            trace.append(guard.model_dump())
+        cost = {"total_usd": 0.0, "baseline_usd": baseline,
+                "routing_saved_usd": 0.0, "compression_saved_usd": 0.0,
+                "prompt_cache_saved_usd": 0.0,
+                "cache_saved_usd": baseline}
+        self._add_guard_cost(cost, guard)
         # No router ran this request (the cache short-circuits it) -- so there
         # is no "fallback" to check, and `chosen_in_eligible_set` is True by
         # CONSTRUCTION rather than by measurement: the guard at the top of this
@@ -908,10 +1004,7 @@ class Pipeline:
                            total_tokens=tokens_in + tokens_out,
                            cached_prompt_tokens=None).model_dump(),
             "trace": trace,
-            "cost": {"total_usd": 0.0, "baseline_usd": baseline,
-                     "routing_saved_usd": 0.0, "compression_saved_usd": 0.0,
-                     "prompt_cache_saved_usd": 0.0,
-                     "cache_saved_usd": baseline},
+            "cost": cost,
             "quality": {"sum": 0.0, "chosen": None, "source": None},
             "policy": {"sensitivity": ctx.sensitivity, "onprem_only": ctx.onprem_only,
                        "allowed_providers": sorted(ctx.allowed_providers),
@@ -933,7 +1026,7 @@ class Pipeline:
                        # reuse it rather than looking `entry.model` up again.
                        **self._certificate(
                            eff, ctx, det, self._endpoint_registry_version(),
-                           self._endpoint_declaration(served)),
+                           self._endpoint_declaration(served), guard=guard),
                        # B80: no router ran on a cache hit, so no floor
                        # decided this answer.
                        "quality_floor": None,
@@ -1035,23 +1128,6 @@ class Pipeline:
         sanitized = (reps.text_redacted if reps.text_redacted is not None
                      else reps.text_raw)
         model_text = reps.text_raw if eff.protection.model_input == "raw" else sanitized
-        if ctx.requested_model is not None:
-            pool = self._reg.effective_pool() if self._reg else self._s.routing.model_pool
-            # Asked of `app/policy/feasible.py`, not re-derived. The inline set
-            # this replaced was a second authority over eligibility: it gated
-            # app scope on `model_scope_active` (so a context-side rule was
-            # ignored for every app that set no allowlist) and knew nothing of
-            # P1b's data-handling stage, so a pinned model excluded for its
-            # region read the generic "not permitted for application" instead
-            # of the rule that actually refused it. `ctx.requested_model` is
-            # already set, so the seam's own pin stage leaves exactly the
-            # pinned candidate eligible when it survives every other stage.
-            permitted = {c.name for c in feasible_set(
-                self._s, self._reg, ctx, tenant_id=tenant_id).eligible}
-            if ctx.requested_model not in permitted:
-                raise PipelineRejected(
-                    f"requested model {ctx.requested_model!r} is not permitted or "
-                    f"unavailable: {pinned_model_reason(pool, ctx, self._reg, tenant_id, ctx.requested_model)}")
         mem_cfg = self._s.serving.memory
         # A client that supplies `tools` (or replays assistant/tool turns) is
         # driving its OWN agent loop: RouteForge serves a SINGLE completion that
@@ -1098,10 +1174,36 @@ class Pipeline:
             # strictly after the gate on whatever this is (CLAUDE.md rule 7).
             san_messages = [Message(role=request.messages[-1].role, content=model_text)]
 
+        # Content guard (step 2, spec 5.9): on exactly the messages the model
+        # would be sent (`san_messages`, built just above from `model_input`'s
+        # view), BEFORE the pinned-model check, memory, the semantic cache,
+        # compression, the advisor and the gateway. Outside the gate's
+        # PolicyGateError wrapper: a block / unavailable propagates unchanged.
+        guard = await self._run_content_guard(eff, ctx, san_messages, det, internals)
+
+        if ctx.requested_model is not None:
+            pool = self._reg.effective_pool() if self._reg else self._s.routing.model_pool
+            # Asked of `app/policy/feasible.py`, not re-derived. The inline set
+            # this replaced was a second authority over eligibility: it gated
+            # app scope on `model_scope_active` (so a context-side rule was
+            # ignored for every app that set no allowlist) and knew nothing of
+            # P1b's data-handling stage, so a pinned model excluded for its
+            # region read the generic "not permitted for application" instead
+            # of the rule that actually refused it. `ctx.requested_model` is
+            # already set, so the seam's own pin stage leaves exactly the
+            # pinned candidate eligible when it survives every other stage.
+            permitted = {c.name for c in feasible_set(
+                self._s, self._reg, ctx, tenant_id=tenant_id).eligible}
+            if ctx.requested_model not in permitted:
+                raise PipelineRejected(
+                    f"requested model {ctx.requested_model!r} is not permitted or "
+                    f"unavailable: {pinned_model_reason(pool, ctx, self._reg, tenant_id, ctx.requested_model)}")
+
+        if not tool_mode:
             # Memory READ (Feature 5, Task 2): after san_messages (post-gate)
-            # and before compress() -- recalled context is prepended
-            # so it gets compressed + priced like any other request tokens, no
-            # separate untracked token path.
+            # and the content guard, and before compress() -- recalled
+            # context is prepended so it gets compressed + priced like any
+            # other request tokens, no separate untracked token path.
             #
             # Partition key note: `run()` is never handed a distinct
             # application_id -- "the application id equals the tenant slug"
@@ -1179,7 +1281,7 @@ class Pipeline:
                     # through to compress/gateway/verify), never served.
                     hit_resp = await self._serve_from_cache(
                         request_id, ctx, sanitized, model_text, entry, det,
-                        client_output, check_latency_ms, eff)
+                        client_output, check_latency_ms, eff, guard)
                     if hit_resp is not None:
                         return hit_resp
                 # `refused` is recorded on the trace but deliberately NOT
@@ -1363,6 +1465,8 @@ class Pipeline:
             trace.append(recall.record.model_dump())
         if cache_record is not None:
             trace.append(cache_record.model_dump())
+        if guard is not None:
+            trace.append(guard.model_dump())
 
         # Only the SERVED attempt's quality counts here, not every attempt's.
         # Gateway.run appends one step="router" DecisionRecord PER ATTEMPT, so
@@ -1388,6 +1492,8 @@ class Pipeline:
             # Omitted entirely when the feature is off (C7: byte-for-byte
             # unchanged serving behavior).
             cost["cache_saved_usd"] = 0.0
+        # After `sv` above: guard spend is actual cost, never lost savings.
+        self._add_guard_cost(cost, guard)
 
         # Tool-calling turn: the model asked to call tools, so the assistant
         # message carries `tool_calls` with `content: null` and the choice's
@@ -1441,7 +1547,7 @@ class Pipeline:
                            eff, ctx, det, self._endpoint_registry_version(),
                            self._endpoint_declaration(
                                self._candidate_by_name(result.model)),
-                           self._served_scoring(records), tool_args),
+                           self._served_scoring(records), tool_args, guard),
                        # B80: the served router hop's quality-floor record.
                        "quality_floor": self._served_quality_floor(records),
                        **self._adaptive_stamp(ctx),
@@ -1661,12 +1767,20 @@ class Pipeline:
                     reps.detector, self._tool_turn_messages, reps, eff,
                     hop_label="tool_view"))
             recall = RecallResult([], None)
-            comp = self._tool_turn_compression(san_messages, tools)
             # B69: ingress only -- a live tool turn's egress arguments are
             # never rewritten (only `client_output: raw` streams them live).
             self._record_tool_arg_stats(internals, reps.tool_arg_stats())
         else:
             san_messages = [Message(role=request.messages[-1].role, content=model_text)]
+        # Content guard (step 2, spec 5.9): the same call run() makes, on the
+        # same model view, before memory, compression, the advisor and the
+        # gateway -- so a block raises here, eagerly, before any token. It
+        # sits AFTER the StreamFallback checks above (pure, nothing external)
+        # on purpose: a fallback re-enters run(), which runs the guard itself,
+        # and running it here too would pay for (and meter) the guard twice.
+        guard = await self._run_content_guard(eff, ctx, san_messages, det, internals)
+        if tool_mode:
+            comp = self._tool_turn_compression(san_messages, tools)
         # Memory READ only (Feature 5, Task 2) -- mirrors run()'s hook. NEVER
         # a WRITE on this path: step-9 verify() never runs while streaming
         # (waived, by design -- see this method's docstring), so there is no
@@ -1747,7 +1861,7 @@ class Pipeline:
             meta.update(self._assemble_stream_meta(
                 request_id, ctx, sanitized, comp, records, result, eff,
                 det, recall.record, tool_mode=tool_mode,
-                tool_args=reps.tool_arg_stats()))
+                tool_args=reps.tool_arg_stats(), guard=guard))
 
         def get_meta() -> dict:
             if not meta:
@@ -1784,7 +1898,8 @@ class Pipeline:
                               eff: EffectivePolicy, det: Detector,
                               mem_record: MemoryRecord | None = None,
                               tool_mode: bool = False,
-                              tool_args: ToolArgStats | None = None) -> dict:
+                              tool_args: ToolArgStats | None = None,
+                              guard: GuardRecord | None = None) -> dict:
         """Assemble the final streaming metadata dict, mirroring run()'s record,
         two-lever cost, and quality assembly. Step-9 verification is WAIVED on
         this path: a VerificationRecord(performed=False, passed=True) is recorded
@@ -1805,6 +1920,14 @@ class Pipeline:
         trace.append(comp.record.model_dump())
         if mem_record is not None:
             trace.append(mem_record.model_dump())
+        if guard is not None:
+            trace.append(guard.model_dump())
+        cost = {"total_usd": total, "baseline_usd": baseline_usd,
+                "routing_saved_usd": sv.routing_saved_usd,
+                "compression_saved_usd": sv.compression_saved_usd,
+                "prompt_cache_saved_usd": sv.prompt_cache_saved_usd}
+        # After `sv` above: guard spend is actual cost, never lost savings.
+        self._add_guard_cost(cost, guard)
 
         qrecs = [r for r in records if r.quality_score is not None]
         chosen_q = qrecs[-1] if qrecs else None
@@ -1820,10 +1943,7 @@ class Pipeline:
                            cached_prompt_tokens=result.cached_prompt_tokens
                            ).model_dump(),
             "trace": trace,
-            "cost": {"total_usd": total, "baseline_usd": baseline_usd,
-                     "routing_saved_usd": sv.routing_saved_usd,
-                     "compression_saved_usd": sv.compression_saved_usd,
-                     "prompt_cache_saved_usd": sv.prompt_cache_saved_usd},
+            "cost": cost,
             "quality": {"sum": quality_sum,
                         "chosen": chosen_q.quality_score if chosen_q else None,
                         "source": chosen_q.quality_source if chosen_q else None},
@@ -1846,7 +1966,7 @@ class Pipeline:
                            eff, ctx, det, self._endpoint_registry_version(),
                            self._endpoint_declaration(
                                self._candidate_by_name(result.model)),
-                           self._served_scoring(records), tool_args),
+                           self._served_scoring(records), tool_args, guard),
                        # B80: the served router hop's quality-floor record.
                        "quality_floor": self._served_quality_floor(records),
                        **self._adaptive_stamp(ctx),

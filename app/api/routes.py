@@ -1599,6 +1599,10 @@ async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
             routing_saved_usd=float(cost.get("routing_saved_usd", 0.0)),
             prompt_cache_saved_usd=float(cost.get("prompt_cache_saved_usd", 0.0)),
             semantic_cache_saved_usd=float(cost.get("cache_saved_usd", 0.0)),
+            # Content guard spend (spec 5.7): already inside `cost_usd`; a
+            # separate line item, NULL when no guard ran.
+            guard_cost_usd=(float(cost["guard_cost_usd"])
+                            if cost.get("guard_cost_usd") is not None else None),
             latency_ms=latency_ms,
             sensitivity=str(policy.get("sensitivity", "?")),
             onprem_only=bool(policy.get("onprem_only", False)),
