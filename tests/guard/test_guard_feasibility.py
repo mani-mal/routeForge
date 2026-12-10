@@ -83,3 +83,11 @@ def test_request_pin_ignored():
     ctx = _ctx(requested_model="other")
     assert guard_feasibility(_cand(), enabled=True, ctx=ctx,
                              registry=None) is None
+
+
+def test_onprem_only_overrides_inconsistent_allowed_providers():
+    ctx = _ctx(providers=("onprem", "azure"), onprem_only=True)
+    assert guard_feasibility(_cand("azure"), enabled=True, ctx=ctx,
+                             registry=None) == "placement"
+    assert guard_feasibility(_cand(), enabled=True, ctx=ctx,
+                             registry=None) is None

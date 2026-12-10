@@ -482,7 +482,11 @@ def guard_feasibility(c: PoolCandidate, *, enabled: bool,
     """
     if not enabled:
         return "disabled"
-    if c.provider not in ctx.allowed_providers:
+    providers = ctx.allowed_providers
+    if ctx.onprem_only:
+        # B52: onprem_only wins whatever allowed_providers says.
+        providers = providers & ONPREM_ONLY_PROVIDERS
+    if not provider_placeable(c, providers):
         return "placement"
     rejected = _data_handling_rejection(c, DataHandling.from_context(ctx))
     if rejected is not None:
