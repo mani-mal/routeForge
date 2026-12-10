@@ -93,3 +93,23 @@ def test_chunk_small_max_chars_terminates():
 
 def test_chunk_empty():
     assert chunk("", 3, 2) == ([], False)
+
+
+def _tc(**fn):
+    return Message(role="assistant", content=None, tool_calls=[{"id": "1", "type": "function", "function": fn}])
+
+
+def test_dict_arguments_are_scanned():
+    m = _tc(name="f", arguments={"q": {"deep": "DICT-KW"}})
+    assert "DICT-KW" in scan_text([m]) and "DICT-KW" in deterministic_text([m])
+
+
+def test_function_name_is_scanned():
+    m = _tc(name="NAME-KW", arguments="{}")
+    assert "NAME-KW" in deterministic_text([m])
+
+
+def test_malformed_tool_calls_do_not_crash():
+    m = Message(role="assistant", content="hi", tool_calls=["x", 3, None, {}, {"function": "s"},
+                                                            {"function": {"name": 5, "arguments": None}}])
+    assert scan_text([m]) == "hi"

@@ -9,10 +9,10 @@ Two entry points, deliberately separate:
 
 from __future__ import annotations
 
+import json
 from typing import Literal
 
 from app.models import Message
-from app.policy.gate import message_scan_text
 
 CHUNK_OVERLAP = 512
 
@@ -34,10 +34,30 @@ def select_scan_messages(
     return list(messages)
 
 
+def guard_message_text(m: Message) -> str:
+    """Everything in one message that reaches the model: content plus each tool
+    call's function name and arguments. Non-string arguments (the backend gets
+    them unvalidated) are serialised so they cannot hide text. Malformed
+    entries are skipped, never raised on."""
+    parts = [m.content or ""]
+    for tc in m.tool_calls or []:
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        if isinstance(name, str):
+            parts.append(name)
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            parts.append(args)
+        elif args is not None:
+            parts.append(json.dumps(args, ensure_ascii=False, sort_keys=True, default=str))
+    return "\n".join(parts)
+
+
 def scan_text(messages: list[Message]) -> str:
-    """Per-message text exactly as the gate scans it (content plus tool-call
-    function arguments), joined with a blank line."""
-    return "\n\n".join(message_scan_text(m) for m in messages)
+    """Per-message guard text joined with a blank line."""
+    return "\n\n".join(guard_message_text(m) for m in messages)
 
 
 def deterministic_text(messages: list[Message]) -> str:
