@@ -255,10 +255,11 @@ def redact_tool_calls_with_entities(tool_calls: list[dict] | None,
     object-typed `arguments` is serialised first (`_arguments_text`, B126) and,
     if redacted, comes back as the spec's JSON string. `id`, `type` and every
     other key are preserved exactly; a non-dict call or a missing `function`
-    passes through untouched, as does every call nothing was found in. Never mutates the caller's dicts. Shared by ingress
-    (`redact_message` below) and egress (output verification) so both
-    directions redact tool-call arguments the same way, and egress takes the
-    entity types from here instead of running detection again.
+    passes through untouched, as does every call nothing was found in. Never
+    mutates the caller's dicts. Shared by ingress (`redact_message` below) and
+    egress (output verification) so both directions redact tool calls the same
+    way, and egress takes the entity types from here instead of running
+    detection again.
 
     Arguments are machine-consumed JSON, so redaction must never break the
     JSON: valid JSON is redacted value by value (a matched number becomes the
