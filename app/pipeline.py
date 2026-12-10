@@ -601,17 +601,32 @@ class Pipeline:
         the gate's `PolicyGateError` wrapper. Fail closed: a configured guard
         with no `ContentGuard` wired, or an unexpected error out of
         `evaluate`, is `ContentGuardUnavailable` in enforce (an error record
-        in monitor), never allow."""
+        in monitor), never allow.
+
+        Once per request: the route can run this request twice through the
+        pipeline with the SAME `internals` -- `run_stream` (stream_unverified)
+        and then, when the backend fails before its first chunk
+        (`routes._prime_stream` -> StreamFallback), the buffered `run()`. The
+        record a passing first run stored (`guard_passed`) is reused instead
+        of evaluating again, so the guard is paid for, metered and shown the
+        text once. Only a passing record is reused: a raising run ends the
+        request, it never reaches a second pass."""
         mode = eff.protection.content_guard_mode
         if mode == "off":
             return None
+        if internals is not None and internals.get("guard_passed"):
+            prior = internals.get("guard_record")
+            if isinstance(prior, GuardRecord) and prior.mode == mode:
+                return prior
         cfg = eff.protection.content_guard
 
         def failed(code: str) -> GuardRecord:
-            layer = ("deterministic" if cfg is None or cfg.rules else
-                     "classifier" if cfg.classifier is not None else "judge")
+            # Fail-closed record for a guard that produced no verdict of its
+            # own (not wired, or crashed). The `layer` is nominal -- always
+            # "deterministic", the first layer in order; the reason is in
+            # `error` (a fixed code or an exception class name, never text).
             return GuardRecord(mode=mode, verdict="error", layers=[
-                GuardLayerResult(layer=layer, outcome="error", error=code)])
+                GuardLayerResult(layer="deterministic", outcome="error", error=code)])
 
         try:
             if self._content_guard is None or cfg is None:
@@ -622,6 +637,9 @@ class Pipeline:
             except (ContentBlocked, ContentGuardUnavailable):
                 raise
             except Exception as exc:  # noqa: BLE001 -- fail closed, class name only
+                # `evaluate` catches its own layer failures, so this is a bug
+                # path. Any guard spend made before the crash is lost with the
+                # record it lived in: the fail-closed record carries cost 0.
                 _obs_log.warning("content guard failed unexpectedly (%s)",
                                  type(exc).__name__)
                 record = failed(type(exc).__name__)
@@ -633,6 +651,7 @@ class Pipeline:
             raise
         if internals is not None:
             internals["guard_record"] = record
+            internals["guard_passed"] = True
         return record
 
     @staticmethod
@@ -1164,7 +1183,6 @@ class Pipeline:
                     reps.detector, self._tool_turn_messages, reps, eff,
                     hop_label="tool_view"))
             recall = RecallResult([], None)
-            self._record_tool_arg_stats(internals, reps.tool_arg_stats())
         else:
             # Step 4 (task mode) always decides "direct" -- agent loops are
             # client-driven, so there is no internal multi-step mode to divert
@@ -1199,7 +1217,11 @@ class Pipeline:
                     f"requested model {ctx.requested_model!r} is not permitted or "
                     f"unavailable: {pinned_model_reason(pool, ctx, self._reg, tenant_id, ctx.requested_model)}")
 
-        if not tool_mode:
+        if tool_mode:
+            # B69: recorded after the pin check, as before the guard moved the
+            # view construction up -- a rejected pin's row stays unchanged.
+            self._record_tool_arg_stats(internals, reps.tool_arg_stats())
+        else:
             # Memory READ (Feature 5, Task 2): after san_messages (post-gate)
             # and the content guard, and before compress() -- recalled
             # context is prepended so it gets compressed + priced like any
@@ -1776,8 +1798,10 @@ class Pipeline:
         # same model view, before memory, compression, the advisor and the
         # gateway -- so a block raises here, eagerly, before any token. It
         # sits AFTER the StreamFallback checks above (pure, nothing external)
-        # on purpose: a fallback re-enters run(), which runs the guard itself,
-        # and running it here too would pay for (and meter) the guard twice.
+        # so those fallbacks never run it here at all. A LATER fallback (the
+        # route's `_prime_stream`, a backend failing before its first chunk)
+        # re-enters run() with the same `internals`; `_run_content_guard`
+        # reuses this passing record there rather than evaluating twice.
         guard = await self._run_content_guard(eff, ctx, san_messages, det, internals)
         if tool_mode:
             comp = self._tool_turn_compression(san_messages, tools)

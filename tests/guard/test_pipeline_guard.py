@@ -18,7 +18,8 @@ from app.errors import ContentBlocked, ContentGuardUnavailable
 from app.gateway.backends.base import StreamChunk
 from app.gateway.gateway import Gateway
 from app.models import ChatRequest, GenerationResult, GuardRecord, Message
-from app.pipeline import Pipeline
+from app.api.routes import _prime_stream
+from app.pipeline import Pipeline, PipelineRejected, StreamFallback
 from app.policy.detectors import make_detector
 from app.policy.gate import Gate
 from app.policy.guard.guard import ContentGuard
@@ -140,7 +141,7 @@ def _guard_steps(out):
 
 # --- off ---------------------------------------------------------------------
 
-def test_off_never_constructs_or_calls_guard():
+def test_off_never_calls_guard():
     spy = SpyGuard()
     pipe, _ = _pipeline(_settings(), guard=spy)
     out = _run(pipe, _BENIGN)
@@ -345,3 +346,75 @@ def test_guard_record_in_trace_list():
     assert out["policy"]["content_guard_verdict"] == "allow"
     assert out["policy"]["content_guard_layers"] == "deterministic"
     assert out["policy"]["content_guard_would_block"] is False
+
+
+# --- fix round 1 ----------------------------------------------------------------
+
+class FailingStreamBackend(CountingBackend):
+    """A backend whose stream fails before its first chunk (buffered OK)."""
+
+    async def generate_stream(self, *a, **kw):
+        raise ConnectionError("endpoint down")
+        yield  # pragma: no cover -- makes this an async generator
+
+
+def test_stream_fallback_reuses_guard_record_no_double_run():
+    """Replicates routes.py's stream_unverified sequence: run_stream (guard
+    runs), `_prime_stream` raises StreamFallback because the backend failed
+    before its first chunk, then the buffered run() with the SAME internals.
+    The guard must be called and metered exactly once."""
+    s = _settings()
+    gb = GuardBackend(cost=0.25)
+    det = make_detector(s.serving.pii_detection)
+    registry = make_test_registry(s)
+    co = s.serving.context_optimization
+    backend = FailingStreamBackend(s)
+    gateway = Gateway(s, backend, Router(s, registry=registry), registry)
+    pipe = Pipeline(s, Gate(s, det, registry=registry), det, gateway,
+                    co_cfg_provider=lambda: co, ccr=CCRStore(3600),
+                    registry=registry,
+                    content_guard=ContentGuard(s, registry, gb))
+    policy = AppPolicyView(content_guard=_judge_guard(), stream_mode="stream_unverified")
+    req = ChatRequest(messages=[Message(role="user", content=_BENIGN)])
+    internals: dict = {}
+
+    async def go():
+        try:
+            deltas, _ = await pipe.run_stream("req-1", "acme", req, app_policy=policy,
+                                              internals=internals)
+            await _prime_stream(deltas)
+        except StreamFallback:
+            pass
+        else:
+            raise AssertionError("expected StreamFallback")
+        return await pipe.run("req-1", "acme", req, app_policy=policy,
+                              internals=internals)
+
+    out = asyncio.run(go())
+    assert gb.calls == [_JUDGE]
+    assert out["cost"]["guard_cost_usd"] == pytest.approx(0.25)
+    assert len(_guard_steps(out)) == 1
+    assert out["policy"]["content_guard_verdict"] == "allow"
+
+
+def test_rejected_pin_tool_mode_records_no_ingress_tool_arg_stats(monkeypatch):
+    """The tool view is built before the guard now, but the ingress tool-arg
+    stats are still recorded only after the pin check -- a rejected pin's
+    outcome row carries the zero stats it always did (guard off)."""
+    pipe, _ = _pipeline(_settings(), guard=None)
+    recorded: list = []
+    real = Pipeline._record_tool_arg_stats
+
+    def spy(internals, stats):
+        recorded.append(stats)
+        return real(internals, stats)
+
+    monkeypatch.setattr(pipe, "_record_tool_arg_stats", spy)
+    tools = [{"type": "function", "function": {
+        "name": "lookup", "parameters": {"type": "object", "properties": {}}}}]
+    req = ChatRequest(model="bedrock-frontier", tools=tools,
+                      messages=[Message(role="user", content=_BENIGN)])
+    with pytest.raises(PipelineRejected):
+        asyncio.run(pipe.run("req-1", "acme", req, internals={}))
+    assert len(recorded) == 1  # only the initial zero record, as before
+    assert recorded[0].redacted == 0 and recorded[0].skipped == 0
