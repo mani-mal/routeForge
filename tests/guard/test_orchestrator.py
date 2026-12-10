@@ -246,6 +246,15 @@ def test_oversize_block_monitor_would_block():
     rec = _run(ContentGuard(s, REG, b), _cfg("monitor", rules=False), _msgs(_long_text()))
     assert rec.verdict == "allow" and rec.would_block
     assert rec.layers[0].outcome == "oversize"
+    # The model layers still ran, on the capped chunks only: text unscanned.
+    assert rec.partial
+    assert [l.layer for l in rec.layers] == ["classifier", "classifier", "judge"]
+
+
+def test_no_overflow_not_partial():
+    b = FakeBackend({"judge-m": ALLOW_J})
+    rec = _run(ContentGuard(_settings(), REG, b), _cfg("monitor", rules=False))
+    assert not rec.partial
 
 
 def test_oversize_allow_sets_partial_and_skips_extra():
@@ -265,12 +274,21 @@ def test_empty_text_skips_model_layers():
 
 
 def test_chunks_called_concurrently():
-    b = FakeBackend(delay=0.2)
+    spans = []
+
+    class Timed(FakeBackend):
+        async def generate(self, model, *a, **k):
+            t0 = time.perf_counter()
+            res = await super().generate(model, *a, **k)
+            spans.append((t0, time.perf_counter()))
+            return res
+
     s = _settings(max_chars=1000, max_chunks=8)
-    t0 = time.perf_counter()
-    rec = _run(ContentGuard(s, REG, b), _cfg(rules=False, judge=None), _msgs(_long_text()))
-    assert time.perf_counter() - t0 < 0.5
-    assert rec.verdict == "allow" and len(b.calls) == 4
+    rec = _run(ContentGuard(s, REG, Timed(delay=0.1)), _cfg(rules=False, judge=None),
+               _msgs(_long_text()))
+    assert rec.verdict == "allow" and len(spans) == 4
+    # Every call started before any call finished: they overlapped.
+    assert max(st for st, _ in spans) < min(end for _, end in spans)
 
 
 def test_block_wins_over_error_across_chunks():
@@ -361,3 +379,85 @@ def test_record_contains_no_text():
     b2 = FakeBackend(exc=GuardProtocolError("llama_guard_bad_verdict"))
     rec2 = _run(ContentGuard(_settings(), REG, b2), _cfg("monitor"), _msgs(SECRET))
     assert SECRET not in rec2.model_dump_json()
+
+
+def test_layer_backstop_times_out_pending_chunk(monkeypatch):
+    import app.policy.guard.guard as G
+
+    async def stuck_classify(*a, **k):  # ignores its per-call timeout
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(G, "classify", stuck_classify)
+    t0 = time.perf_counter()
+    rec = _run(ContentGuard(_settings(timeout_ms=100), REG, FakeBackend()),
+               _cfg("monitor", rules=False, judge=None))
+    assert time.perf_counter() - t0 < 2.0
+    assert rec.layers[0].outcome == "error" and rec.layers[0].error == "timeout"
+
+
+def test_cancelled_evaluate_cancels_inflight_chunks(caplog):
+    import gc
+    import logging
+
+    cancelled = []
+
+    class Slow(FakeBackend):
+        async def generate(self, model, *a, **k):
+            self.calls.append(model)
+            if len(self.calls) == 1:
+                raise RuntimeError("chunk failed " + SECRET)
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                cancelled.append(model)
+                raise
+
+    b = Slow()
+    s = _settings(timeout_ms=5000, max_chars=1000, max_chunks=8)
+
+    async def go():
+        t = asyncio.ensure_future(ContentGuard(s, REG, b).evaluate(
+            _cfg("monitor", rules=False, judge=None), _ctx(), _msgs(_long_text()),
+            detector=None))
+        await asyncio.sleep(0.1)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+
+    with caplog.at_level(logging.ERROR, logger="asyncio"):
+        asyncio.run(go())
+        gc.collect()
+    assert len(b.calls) == 4 and len(cancelled) == 3
+    assert "never retrieved" not in caplog.text and SECRET not in caplog.text
+
+
+def test_backstop_names_layer_in_progress(monkeypatch):
+    import app.policy.guard.guard as G
+
+    def boom(*a, **k):
+        raise RuntimeError("bad " + SECRET)
+
+    monkeypatch.setattr(G, "chunk", boom)
+    with pytest.raises(ContentGuardUnavailable) as ei:
+        _run(ContentGuard(_settings(), REG, FakeBackend()), _cfg(rules=False))
+    last = ei.value.record.layers[-1]
+    assert (last.layer, last.outcome, last.error) == ("classifier", "error", "RuntimeError")
+    assert SECRET not in ei.value.record.model_dump_json()
+    rec = _run(ContentGuard(_settings(), REG, FakeBackend()), _cfg("monitor", rules=False))
+    assert rec.verdict == "error" and rec.layers[-1].error == "RuntimeError"
+
+
+def test_backstop_record_build_failure_still_unavailable(monkeypatch):
+    import app.policy.guard.guard as G
+    real = G.GuardRecord
+
+    def fragile(**kw):
+        if kw.get("layers"):
+            raise ValueError("cannot build")
+        return real(**kw)
+
+    monkeypatch.setattr(G, "chunk", lambda *a, **k: (_ for _ in ()).throw(RuntimeError()))
+    monkeypatch.setattr(G, "GuardRecord", fragile)
+    with pytest.raises(ContentGuardUnavailable) as ei:
+        _run(ContentGuard(_settings(), REG, FakeBackend()), _cfg(rules=False))
+    assert ei.value.record.verdict == "error" and ei.value.record.layers == []

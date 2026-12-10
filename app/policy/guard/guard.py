@@ -67,6 +67,33 @@ def _error_code(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+def _minimal_record(mode: str, verdict: str) -> GuardRecord:
+    try:
+        return GuardRecord(mode=mode, verdict=verdict)
+    except Exception:  # noqa: BLE001 -- an unknown mode is reported as enforce
+        return GuardRecord(mode="enforce", verdict=verdict)
+
+
+async def _reap(tasks: list[asyncio.Future]) -> None:
+    """Cancel every unfinished task, wait for all to settle (shielded, so a
+    second cancellation cannot abandon them), and retrieve each outcome."""
+    left = [t for t in tasks if not t.done()]
+    for t in left:
+        t.cancel()
+    if left:
+        settle = asyncio.gather(*left, return_exceptions=True)
+        try:
+            await asyncio.shield(settle)
+        except asyncio.CancelledError:
+            # Cancelled again: the gather keeps running and retrieves the
+            # children itself; mark its own result retrieved too.
+            settle.add_done_callback(lambda f: f.cancelled() or f.exception())
+            raise
+    for t in tasks:
+        if t.done() and not t.cancelled():
+            t.exception()
+
+
 class _Stop(Exception):
     """Internal: enforce mode hit a blocking or erroring layer."""
 
@@ -108,13 +135,19 @@ class ContentGuard:
         layers: list[GuardLayerResult] = []
         partial = False
 
+        current = "deterministic"  # the layer in progress, for the backstop
+
         def record(verdict: str) -> GuardRecord:
-            return GuardRecord(
-                mode=cfg.mode, verdict=verdict,
-                would_block=any(l.outcome in ("block", "oversize") for l in layers),
-                partial=partial, layers=list(layers),
-                latency_ms=(time.perf_counter() - start) * 1000.0,
-                cost_usd=sum(l.cost_usd for l in layers))
+            try:
+                return GuardRecord(
+                    mode=cfg.mode, verdict=verdict,
+                    would_block=any(l.outcome in ("block", "oversize") for l in layers),
+                    partial=partial, layers=list(layers),
+                    latency_ms=(time.perf_counter() - start) * 1000.0,
+                    cost_usd=sum(l.cost_usd for l in layers))
+            except Exception:  # noqa: BLE001 -- a minimal record, never a raw error
+                log.warning("content guard record build failed; minimal record")
+                return _minimal_record(cfg.mode, verdict)
 
         def add(res: GuardLayerResult) -> None:
             layers.append(res)
@@ -132,8 +165,10 @@ class ContentGuard:
                 add(GuardLayerResult(layer="deterministic", outcome="error",
                                      error="no_usable_layer"))
             if cfg.rules:
+                current = "deterministic"
                 add(await self._deterministic(cfg, model_messages, detector))
             if cfg.classifier is not None or cfg.judge is not None:
+                current = "classifier" if cfg.classifier is not None else "judge"
                 text = scan_text(select_scan_messages(model_messages, cfg.scan))
                 chunks, overflow = chunk(
                     text, int(self._s.serving.content_guard_max_scan_chars),
@@ -144,22 +179,30 @@ class ContentGuard:
                         layer="classifier" if cfg.classifier is not None else "judge",
                         model=first.model, outcome="oversize",
                         categories=["oversize"]))
-                elif overflow:
-                    partial = True
+                # Reached only when the model layers will still run (allow, or
+                # monitor + block): they scan the capped chunks, so part of the
+                # text goes unscanned.
+                partial = overflow
                 if chunks:
                     if cfg.classifier is not None:
                         add(await self._model_layer(
                             "classifier", cfg.classifier.model, chunks,
                             self._resolve(self._classifier_call, cfg, ctx)))
                     if cfg.judge is not None:
+                        current = "judge"
                         add(await self._model_layer(
                             "judge", cfg.judge.model, chunks,
                             self._resolve(self._judge_call, cfg, ctx)))
         except _Stop:
             pass
-        except Exception:  # noqa: BLE001 -- fail closed, below
+        except Exception as exc:  # noqa: BLE001 -- fail closed, below
             # Backstop: every layer catches its own failures, so this is a bug
-            # path. Fail closed with the layers recorded so far.
+            # path. Fail closed, naming the layer in progress (class name only).
+            try:
+                layers.append(GuardLayerResult(layer=current, outcome="error",
+                                               error=type(exc).__name__))
+            except Exception:  # noqa: BLE001 -- record() still fails closed
+                log.warning("content guard backstop layer build failed")
             rec = record("error")
             if enforce:
                 raise ContentGuardUnavailable(rec) from None
@@ -262,11 +305,14 @@ class ContentGuard:
         # wait_for(gather)) so chunks that finished before the backstop still
         # count -- their verdicts and their cost.
         tasks = [asyncio.ensure_future(call(c)) for c in chunks]
-        done_set, pending = await asyncio.wait(tasks, timeout=self._timeout_s * 2)
-        for t in pending:
-            t.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            done_set, pending = await asyncio.wait(tasks, timeout=self._timeout_s * 2)
+        finally:
+            # Also on cancellation of evaluate itself (client disconnect, a
+            # deadline wrapper): never leave a guard call running unmetered,
+            # and retrieve every outcome so no exception (whose repr could
+            # carry content) is logged as "never retrieved".
+            await _reap(tasks)
 
         cost = 0.0
         blocked = False

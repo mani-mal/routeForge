@@ -547,7 +547,7 @@ class GuardRecord(BaseModel):
     mode: Literal["off", "monitor", "enforce"]
     verdict: Literal["allow", "block", "error", "skipped"]  # what the request got
     would_block: bool = False  # monitor: a layer said block
-    partial: bool = False  # on_oversize=allow left text unscanned
+    partial: bool = False  # model layers ran on capped chunks: some text unscanned
     layers: list[GuardLayerResult] = []  # one per layer that ran
     latency_ms: float = 0.0
     cost_usd: float = 0.0
