@@ -1,0 +1,300 @@
+"""Content guard orchestrator (step 2; spec 5.3, 5.4, 5.8).
+
+Runs the configured layers cheapest first -- deterministic rules, then the
+classifier, then the LLM judge -- in `enforce` or `monitor` mode, and returns
+a content-free `GuardRecord`.
+
+* `enforce` stops at the first layer that blocks (raises `ContentBlocked`) or
+  errors (raises `ContentGuardUnavailable`). Fail closed: an error is never
+  read as allow.
+* `monitor` runs every layer and never raises; the verdict is `allow` (with
+  `would_block` when a layer blocked) unless some layer errored -> `error`.
+
+Content-free: records carry rule ids, operator-declared or protocol
+vocabulary categories, slugs and reason codes only -- never request text,
+matched spans, rule values or raw model output.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Awaitable, Callable
+
+import httpx
+
+from app.apps.registry import ModelRegistry
+from app.config.schema import Settings
+from app.errors import ContentBlocked, ContentGuardUnavailable
+from app.gateway.backends.base import InferenceBackend
+from app.models import ExecutionPolicyContext, GuardLayerResult, GuardRecord, Message
+from app.policy.detector_pool import run_detector_for
+from app.policy.feasible import guard_feasibility
+from app.policy.guard.adapters import (
+    GuardProtocolError,
+    GuardVerdict,
+    apply_block_filter,
+    classify,
+)
+from app.policy.guard.config import GuardConfig
+from app.policy.guard.deterministic import run_deterministic
+from app.policy.guard.judge import judge
+from app.policy.guard.scan import (
+    chunk,
+    deterministic_text,
+    scan_text,
+    select_scan_messages,
+)
+
+#: One chunk call: text -> (verdict, cost). Block decision applied by caller.
+_ChunkCall = Callable[[str], Awaitable[tuple[GuardVerdict, float]]]
+_REST_PROTOCOLS = ("nemoguard_jailbreak_detect", "sequence_classifier")
+NOT_PERMITTED = "guard_model_not_permitted:"
+
+log = logging.getLogger(__name__)
+
+
+def _error_code(exc: BaseException) -> str:
+    """A reason code for a failed guard call; never the exception's message
+    (except GuardProtocolError, whose message is a fixed reason code)."""
+    if isinstance(exc, GuardProtocolError):
+        return str(exc) or "protocol_error"
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    if isinstance(exc, httpx.HTTPError):
+        return "http_error"
+    return type(exc).__name__
+
+
+class _Stop(Exception):
+    """Internal: enforce mode hit a blocking or erroring layer."""
+
+
+class ContentGuard:
+    def __init__(self, settings: Settings, registry: ModelRegistry | None,
+                 backend: InferenceBackend, http: httpx.AsyncClient | None = None,
+                 observe: Callable[[str, str, str], None] | None = None) -> None:
+        self._s = settings
+        self._registry = registry
+        self._backend = backend
+        self._http = http
+        self._owns_http = False
+        self._observe = observe
+
+    @property
+    def _timeout_s(self) -> float:
+        return float(self._s.serving.content_guard_timeout_ms) / 1000.0
+
+    def _client(self) -> httpx.AsyncClient:
+        if self._http is None:
+            self._http = httpx.AsyncClient()
+            self._owns_http = True
+        return self._http
+
+    async def aclose(self) -> None:
+        """Close the HTTP client this guard created itself (never a passed one)."""
+        if self._owns_http and self._http is not None:
+            await self._http.aclose()
+            self._http = None
+            self._owns_http = False
+
+    async def evaluate(self, cfg: GuardConfig, ctx: ExecutionPolicyContext,
+                       model_messages: list[Message], *, detector: object) -> GuardRecord:
+        if cfg.mode == "off":
+            return GuardRecord(mode="off", verdict="skipped")
+        start = time.perf_counter()
+        enforce = cfg.mode == "enforce"
+        layers: list[GuardLayerResult] = []
+        partial = False
+
+        def record(verdict: str) -> GuardRecord:
+            return GuardRecord(
+                mode=cfg.mode, verdict=verdict,
+                would_block=any(l.outcome in ("block", "oversize") for l in layers),
+                partial=partial, layers=list(layers),
+                latency_ms=(time.perf_counter() - start) * 1000.0,
+                cost_usd=sum(l.cost_usd for l in layers))
+
+        def add(res: GuardLayerResult) -> None:
+            layers.append(res)
+            if self._observe is not None:
+                try:
+                    self._observe(res.layer, res.outcome, cfg.mode)
+                except Exception:  # noqa: BLE001 -- metrics never decide a request
+                    log.warning("content guard observe hook failed (ignored)")
+            if enforce and res.outcome != "allow":
+                raise _Stop
+
+        try:
+            if not cfg.has_layers:
+                # A corrupt stored config compiles to a mode with no usable layer.
+                add(GuardLayerResult(layer="deterministic", outcome="error",
+                                     error="no_usable_layer"))
+            if cfg.rules:
+                add(await self._deterministic(cfg, model_messages, detector))
+            if cfg.classifier is not None or cfg.judge is not None:
+                text = scan_text(select_scan_messages(model_messages, cfg.scan))
+                chunks, overflow = chunk(
+                    text, int(self._s.serving.content_guard_max_scan_chars),
+                    int(self._s.serving.content_guard_max_chunks))
+                if overflow and cfg.on_oversize == "block":
+                    first = cfg.classifier or cfg.judge
+                    add(GuardLayerResult(
+                        layer="classifier" if cfg.classifier is not None else "judge",
+                        model=first.model, outcome="oversize",
+                        categories=["oversize"]))
+                elif overflow:
+                    partial = True
+                if chunks:
+                    if cfg.classifier is not None:
+                        add(await self._model_layer(
+                            "classifier", cfg.classifier.model, chunks,
+                            self._resolve(self._classifier_call, cfg, ctx)))
+                    if cfg.judge is not None:
+                        add(await self._model_layer(
+                            "judge", cfg.judge.model, chunks,
+                            self._resolve(self._judge_call, cfg, ctx)))
+        except _Stop:
+            pass
+        except Exception:  # noqa: BLE001 -- fail closed, below
+            # Backstop: every layer catches its own failures, so this is a bug
+            # path. Fail closed with the layers recorded so far.
+            rec = record("error")
+            if enforce:
+                raise ContentGuardUnavailable(rec) from None
+            return rec
+
+        if any(l.outcome == "error" for l in layers):
+            rec = record("error")
+            if enforce:
+                raise ContentGuardUnavailable(rec)
+            return rec
+        if enforce and any(l.outcome in ("block", "oversize") for l in layers):
+            raise ContentBlocked(record("block"))
+        return record("allow")
+
+    async def _deterministic(self, cfg: GuardConfig, messages: list[Message],
+                             detector: object) -> GuardLayerResult:
+        t0 = time.perf_counter()
+        try:
+            return await run_detector_for(
+                detector, run_deterministic, cfg.rules, deterministic_text(messages),
+                hop_label="content_guard")
+        except Exception as exc:  # noqa: BLE001 -- a layer error, never allow
+            return GuardLayerResult(
+                layer="deterministic", outcome="error", error=type(exc).__name__,
+                latency_ms=(time.perf_counter() - t0) * 1000.0)
+
+    # -- model layer resolution ---------------------------------------------
+    @staticmethod
+    def _resolve(fn: Callable[[GuardConfig, ExecutionPolicyContext], _ChunkCall | str],
+                 cfg: GuardConfig, ctx: ExecutionPolicyContext) -> _ChunkCall | str:
+        """Resolve a layer's call; an unexpected failure is a layer error code."""
+        try:
+            return fn(cfg, ctx)
+        except Exception as exc:  # noqa: BLE001 -- a layer error, never allow
+            return type(exc).__name__
+
+    def _classifier_call(self, cfg: GuardConfig,
+                         ctx: ExecutionPolicyContext) -> _ChunkCall | str:
+        """The per-chunk call, or a not-permitted reason code."""
+        assert cfg.classifier is not None
+        ccfg = cfg.classifier
+        reg = self._registry
+        if reg is None:
+            return NOT_PERMITTED + "no_registry"
+        gm = reg.guard_model(ccfg.model)
+        if gm is None:
+            return NOT_PERMITTED + "disabled"
+        code = guard_feasibility(gm.candidate, enabled=gm.enabled, ctx=ctx, registry=reg)
+        if code is not None:
+            return NOT_PERMITTED + code
+        api_key = reg.api_key_for(gm.slug)
+        http = self._client() if gm.protocol in _REST_PROTOCOLS else self._http
+        timeout_s = self._timeout_s
+
+        async def call(text: str) -> tuple[GuardVerdict, float]:
+            v, cost = await classify(gm, text, ccfg, backend=self._backend, http=http,
+                                     timeout_s=timeout_s, api_key=api_key)
+            if not apply_block_filter(v, ccfg):
+                v = GuardVerdict(False, (), v.score)
+            return v, cost
+        return call
+
+    def _judge_call(self, cfg: GuardConfig,
+                    ctx: ExecutionPolicyContext) -> _ChunkCall | str:
+        assert cfg.judge is not None
+        jcfg = cfg.judge
+        reg = self._registry
+        if reg is None:
+            return NOT_PERMITTED + "no_registry"
+        cand = next((c for c in reg.effective_pool() if c.name == jcfg.model), None)
+        if cand is None:
+            return NOT_PERMITTED + "disabled"
+        code = guard_feasibility(cand, enabled=True, ctx=ctx, registry=reg)
+        if code is not None:
+            return NOT_PERMITTED + code
+        price = reg.price_for(jcfg.model)
+        timeout_s = self._timeout_s
+
+        async def call(text: str) -> tuple[GuardVerdict, float]:
+            return await judge(jcfg.model, price, jcfg, text, backend=self._backend,
+                               timeout_s=timeout_s)
+        return call
+
+    async def _model_layer(self, layer: str, model: str, chunks: list[str],
+                           call: _ChunkCall | str) -> GuardLayerResult:
+        t0 = time.perf_counter()
+
+        def done(outcome: str, *, categories=(), score=None, error=None,
+                 cost=0.0) -> GuardLayerResult:
+            return GuardLayerResult(
+                layer=layer, model=model, outcome=outcome, categories=list(categories),
+                score=score, error=error, cost_usd=cost,
+                latency_ms=(time.perf_counter() - t0) * 1000.0)
+
+        if isinstance(call, str):
+            return done("error", error=call)
+
+        # Chunks run concurrently. Each call has its own timeout; the layer as a
+        # whole is bounded at twice that as a backstop. asyncio.wait (not
+        # wait_for(gather)) so chunks that finished before the backstop still
+        # count -- their verdicts and their cost.
+        tasks = [asyncio.ensure_future(call(c)) for c in chunks]
+        done_set, pending = await asyncio.wait(tasks, timeout=self._timeout_s * 2)
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        cost = 0.0
+        blocked = False
+        categories: list[str] = []
+        scores: list[float] = []
+        errors: list[str] = ["timeout"] if pending else []
+        for t in tasks:
+            if t not in done_set:
+                continue
+            exc = t.exception()
+            if exc is not None:
+                if isinstance(exc, GuardProtocolError):
+                    cost += exc.cost_usd
+                errors.append(_error_code(exc))
+                continue
+            v, c = t.result()
+            cost += c
+            if v.score is not None:
+                scores.append(v.score)
+            if v.unsafe:
+                blocked = True
+                for cat in v.categories:
+                    if cat not in categories:
+                        categories.append(cat)
+        score = max(scores) if scores else None
+        # Block wins over error: a definite block is a verdict.
+        if blocked:
+            return done("block", categories=categories, score=score, cost=cost)
+        if errors:
+            return done("error", score=score, error=errors[0], cost=cost)
+        return done("allow", score=score, cost=cost)

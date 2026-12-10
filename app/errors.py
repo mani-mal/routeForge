@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from app.models import GuardRecord
     from app.policy.core import ConflictingCore
 
 
@@ -97,3 +98,24 @@ class ContextWindowExceeded(ValueError):
         super().__init__(*args)
         self.attempted_models = tuple(attempted_models)
         self.routing_trace = routing_trace
+
+
+class ContentBlocked(Exception):
+    """The content guard (step 2, enforce mode) blocked the request. Route maps
+    -> 400 `content_blocked`. The message is fixed; `record` is the
+    content-free `GuardRecord` (layer, categories, rule ids -- never text)."""
+
+    def __init__(self, record: GuardRecord) -> None:
+        super().__init__("request blocked by content policy")
+        self.record = record
+
+
+class ContentGuardUnavailable(Exception):
+    """The content guard (enforce mode) could not produce a verdict: a layer
+    errored, timed out, answered unparseably, or its model is not permitted
+    for this request. Fail closed. Route maps -> 503
+    `content_guard_unavailable`. `record` carries the reason codes."""
+
+    def __init__(self, record: GuardRecord) -> None:
+        super().__init__("content policy check unavailable")
+        self.record = record
