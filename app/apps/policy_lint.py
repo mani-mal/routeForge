@@ -76,27 +76,38 @@ def guard_warnings(settings: Settings, registry, view: AppPolicyView) -> list[st
     cfg = eff.protection.content_guard
     if cfg is None or cfg.mode == "off":
         return []
-    slugs = [m.model for m in (cfg.classifier, cfg.judge) if m is not None]
-    pool = {c.name: c for c in settings.routing.model_pool}
-    providers = settings.serving.providers
+    pool = {c.name: c for c in registry.effective_pool()}
     onprem_only = eff.placement.residency == "onprem_only"
     out: list[str] = []
-    for slug in dict.fromkeys(slugs):
-        guard = registry.guard_model(slug)
-        if guard is not None:
-            provider, enabled = guard.provider, guard.enabled
-        elif slug in pool:
-            provider = pool[slug].provider
-            enabled = bool(providers.get(provider) and providers[provider].enabled)
-        elif slug in registry.known_slugs():
-            provider, enabled = "onprem", registry.is_enabled(slug)
-        else:
-            continue   # unknown slug: the write path already refuses it
+
+    def check(slug: str, provider: str, enabled: bool) -> None:
         if onprem_only and provider != "onprem":
             out.append(f"content guard model {slug} is not permitted for this "
                        "app's placement")
         if not enabled:
             out.append(f"content guard model {slug} is disabled")
+
+    if cfg.classifier is not None:
+        slug = cfg.classifier.model
+        guard = registry.guard_model(slug)
+        if guard is None:
+            out.append(f"content guard classifier {slug} is not an onboarded "
+                       "guard-role model; enforce mode will return 503")
+        else:
+            check(slug, guard.provider, guard.enabled)
+    if cfg.judge is not None:
+        slug = cfg.judge.model
+        cand = pool.get(slug)
+        yaml_entry = next((c for c in settings.routing.model_pool if c.name == slug), None)
+        if cand is None and yaml_entry is not None and onprem_only \
+                and yaml_entry.provider != "onprem":
+            out.append(f"content guard model {slug} is not permitted for this "
+                       "app's placement")
+        if cand is None:
+            out.append(f"content guard judge {slug} is not an enabled chat model "
+                       "in the pool; enforce mode will return 503")
+        else:
+            check(slug, cand.provider, True)
     return out
 
 

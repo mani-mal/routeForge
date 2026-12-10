@@ -282,3 +282,56 @@ def test_other_protocols_do_not_fall_back(monkeypatch):
     r = asyncio.run(probe_endpoint("http://jb", "jb", None,
                                    guard_protocol="llama_guard"))
     assert not r.ok and seen == ["/models"]
+
+
+def test_jailbreak_probe_v1_base_does_not_double_v1(monkeypatch):
+    from app.apps.probe import probe_endpoint
+    seen = _mock_routes(monkeypatch, {"/v1/health/ready": 200})
+    r = asyncio.run(probe_endpoint("http://jb/v1", "jb", None,
+                                   guard_protocol="nemoguard_jailbreak_detect"))
+    assert r.ok and seen == ["/v1/models", "/v1/health/ready"]
+
+
+@pytest.mark.parametrize("status", [404, 500, 503])
+def test_jailbreak_health_failure_leaves_probe_failed(monkeypatch, status):
+    from app.apps.probe import probe_endpoint
+    _mock_routes(monkeypatch, {"/v1/health/ready": status})
+    r = asyncio.run(probe_endpoint("http://jb", "jb", None,
+                                   guard_protocol="nemoguard_jailbreak_detect"))
+    assert not r.ok and r.status == "unreachable"
+
+
+# --- fix round 1 ---------------------------------------------------------------
+
+def test_snapshot_excludes_guard_rows(adm):
+    assert adm.post("/admin/infra/models", json=_GUARD_ROW).status_code == 200
+    assert adm.post("/admin/infra/models", json=_CHAT_ROW).status_code == 200
+    slugs = {m["slug"] for m in adm.get("/admin/config-snapshot").json()["onboarded"]}
+    assert "chat1" in slugs and "lg" not in slugs
+
+
+def test_classifier_no_longer_resolving_warns(adm):
+    assert adm.post("/admin/infra/models", json=_GUARD_ROW).status_code == 200
+    assert _put(adm, {"mode": "enforce", "classifier": {"model": "lg"}}).status_code == 200
+    assert adm.delete("/admin/infra/models/lg").status_code == 200
+    r = adm.put("/admin/applications/g1/policy", json={"max_rpm": 5})
+    assert any(w.startswith("content guard classifier lg ") for w in r.json()["warnings"])
+
+
+def test_judge_not_in_pool_warns(adm):
+    assert adm.post("/admin/infra/models", json=_CHAT_ROW).status_code == 200
+    g = {"mode": "enforce", "judge": {"model": "chat1", "policy": "refuse x"}}
+    assert _put(adm, g).status_code == 200
+    assert adm.delete("/admin/infra/models/chat1").status_code == 200
+    r = adm.put("/admin/applications/g1/policy", json={"max_rpm": 5})
+    assert any(w.startswith("content guard judge chat1 ") for w in r.json()["warnings"])
+
+
+def test_refused_guard_write_leaves_policy_unchanged(adm):
+    assert adm.put("/admin/applications/g1/policy",
+                   json={"max_rpm": 7, "content_guard": _det()}).status_code == 200
+    before = adm.get("/admin/applications/g1").text
+    r = adm.put("/admin/applications/g1/policy",
+                json={"max_rpm": 9, "content_guard": _det(rules=(_RULE, _RULE))})
+    assert _reason(r) == "duplicate_rule_id"
+    assert adm.get("/admin/applications/g1").text == before

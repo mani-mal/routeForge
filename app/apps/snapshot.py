@@ -95,6 +95,8 @@ async def build_config_snapshot(session, *, settings, registry, quality, signals
                                 now: dt.datetime) -> dict:
     onboarded = []
     for r in await store.list_onboarded(session):
+        if (getattr(r, "role", None) or "chat") == "guard":
+            continue   # a guard row is never routed; the snapshot is the routable pool
         row = {k: getattr(r, k) for k in _ONBOARDED_FIELDS}
         row["enabled"] = bool(row["enabled"])
         row["allowed_app_ids"] = (list(row["allowed_app_ids"])

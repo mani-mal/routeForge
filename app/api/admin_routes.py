@@ -6,6 +6,7 @@ audience. The dashboard (Phase 4) is the only intended client.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import logging
@@ -1079,7 +1080,12 @@ async def set_policy(app_id: str, body: PolicyIn, request: Request,
         # only the writes that actually depend on the answer.
         from app.apps.langfuse_provision import load_app_langfuse
         try:
-            validate_effective(
+            # Off the event loop: the content-guard ReDoS screen times up to
+            # 50 regexes. Safe in a thread: the compiled policy is plain data
+            # and the callable only reads already-loaded column attributes of
+            # `app` (loaded above, not expired, no DB I/O).
+            await asyncio.to_thread(
+                validate_effective,
                 compile_policy(post_write, settings), settings,
                 has_own_langfuse_project=lambda: load_app_langfuse(app) is not None)
             # A policy can pass every rule in `validate_effective` and still

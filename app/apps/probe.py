@@ -105,8 +105,10 @@ async def probe_endpoint(endpoint: str, slug: str, api_key_env: str | None,
             resp = await c.get(url, headers=headers)
             if (resp.status_code == 404
                     and guard_protocol == "nemoguard_jailbreak_detect"):
-                resp = await c.get(endpoint.rstrip("/") + "/v1/health/ready",
-                                   headers=headers)
+                base = endpoint.rstrip("/")
+                ready = (f"{base}/health/ready" if base.endswith("/v1")
+                         else f"{base}/v1/health/ready")
+                resp = await c.get(ready, headers=headers)
                 if resp.status_code not in (401, 403):
                     resp.raise_for_status()
                     return ProbeResult(True, "ok")
