@@ -170,6 +170,39 @@ def test_edit_validates_role_too(adm):
     assert r.status_code == 422 and "GUARD_PROTOCOL_WITHOUT_ROLE" in r.text
 
 
+def _put_model(c, slug, row):
+    return c.put(f"/admin/infra/models/{slug}", json=row)
+
+
+def test_put_omitting_role_keeps_guard_and_out_of_pool(adm):
+    assert adm.post("/admin/infra/models", json=_GUARD_ROW).status_code == 200
+    row = {k: v for k, v in _GUARD_ROW.items() if k not in ("role", "guard_protocol")}
+    assert _put_model(adm, "lg", {**row, "display_name": "renamed"}).status_code == 200
+    m = next(m for m in adm.get("/admin/infra/models").json() if m["slug"] == "lg")
+    assert (m["role"], m["guard_protocol"], m["display_name"]) == (
+        "guard", "llama_guard", "renamed")
+    reg = adm.app.state.registry
+    assert "lg" not in {c.name for c in reg.effective_pool()}
+    assert reg.guard_model("lg") is not None
+
+
+def test_put_explicit_role_change_works(adm):
+    assert adm.post("/admin/infra/models", json=_GUARD_ROW).status_code == 200
+    chat = {**_GUARD_ROW, "role": "chat", "guard_protocol": None}
+    assert _put_model(adm, "lg", chat).status_code == 200
+    m = next(m for m in adm.get("/admin/infra/models").json() if m["slug"] == "lg")
+    assert (m["role"], m["guard_protocol"]) == ("chat", None)
+    assert "lg" in {c.name for c in adm.app.state.registry.effective_pool()}
+
+
+def test_put_role_chat_alone_on_guard_row_422(adm):
+    # the stored protocol is kept, so chat + protocol is refused
+    assert adm.post("/admin/infra/models", json=_GUARD_ROW).status_code == 200
+    row = {k: v for k, v in _GUARD_ROW.items() if k != "guard_protocol"}
+    r = _put_model(adm, "lg", {**row, "role": "chat"})
+    assert r.status_code == 422 and "GUARD_PROTOCOL_WITHOUT_ROLE" in r.text
+
+
 def test_onboard_guard_listed_with_role(adm):
     assert adm.post("/admin/infra/models", json=_GUARD_ROW).status_code == 200
     assert adm.post("/admin/infra/models", json=_CHAT_ROW).status_code == 200

@@ -479,8 +479,7 @@ class OnboardIn(BaseModel):
     prompt_retention: str | None = None       # none|retained|unknown, or None (undeclared)
     # Content guard: a `guard` row is a classifier endpoint, never routed for
     # user traffic. None reads as chat. `guard_protocol` is required for guard
-    # and refused otherwise (`_static_validate_guard_role`). Full-replace on
-    # PUT, like region: the body is the new stored state.
+    # and refused otherwise (`_static_validate_guard_role`). On PUT an omitted value keeps the stored one (a guard row never silently becomes chat); explicit values replace.
     role: Literal["chat", "guard"] | None = None
     guard_protocol: str | None = None
     # JSON boolean; None (undeclared). UNLIKE every other optional field on
@@ -1494,17 +1493,31 @@ async def _validate_guard_refs(raw: dict, settings, session, app_id: str | None)
                 refuse("judge_not_allowed_for_app")
 
 
-def _static_validate_guard_role(body: "OnboardIn") -> None:
-    if body.role == "guard":
-        if not body.guard_protocol:
+def _resolved_guard_role(body: "OnboardIn", existing) -> tuple[str | None, str | None]:
+    """(role, guard_protocol) this write stores. Omitted keeps the stored
+    value (PUT only; `existing` is None otherwise), so an unrelated edit can
+    never turn a guard row into a routable chat row; an explicit value
+    (including null) replaces."""
+    role, proto = body.role, body.guard_protocol
+    if existing is not None:
+        if "role" not in body.model_fields_set:
+            role = existing.role
+        if "guard_protocol" not in body.model_fields_set:
+            proto = existing.guard_protocol
+    return role, proto
+
+
+def _static_validate_guard_role(role: str | None, guard_protocol: str | None) -> None:
+    if role == "guard":
+        if not guard_protocol:
             raise HTTPException(
                 422, "GUARD_PROTOCOL_REQUIRED: a guard-role model needs a "
                 f"guard_protocol; one of {list(GUARD_PROTOCOLS)}")
-        if body.guard_protocol not in GUARD_PROTOCOLS:
+        if guard_protocol not in GUARD_PROTOCOLS:
             raise HTTPException(
-                422, f"GUARD_PROTOCOL_UNKNOWN: {body.guard_protocol!r}; legal "
+                422, f"GUARD_PROTOCOL_UNKNOWN: {guard_protocol!r}; legal "
                 f"values: {list(GUARD_PROTOCOLS)}")
-    elif body.guard_protocol is not None:
+    elif guard_protocol is not None:
         raise HTTPException(
             422, "GUARD_PROTOCOL_WITHOUT_ROLE: guard_protocol is only legal "
             "with role 'guard'")
@@ -1521,7 +1534,6 @@ def _onboard_warnings(s, body: OnboardIn) -> list[str]:
 
 
 def _static_validate_onboard(body: OnboardIn, s) -> None:
-    _static_validate_guard_role(body)
     tiers = set(s.routing.tiers)
     if body.tier not in tiers:
         raise HTTPException(422, f"bad tier {body.tier!r}")
@@ -1636,10 +1648,10 @@ def _resolved_api_key(body: OnboardIn, existing, *, preserve: bool
     return enc, None, decrypt_or_none(enc)
 
 
-def _probe_guard_kwargs(body: OnboardIn) -> dict:
+def _probe_guard_kwargs(role: str | None, protocol: str | None) -> dict:
     """`guard_protocol=` for `probe_endpoint` only for a guard-role row, so the
     chat probe call (and stand-ins written against it) is unchanged."""
-    return {"guard_protocol": body.guard_protocol} if body.role == "guard" else {}
+    return {"guard_protocol": protocol} if role == "guard" else {}
 
 
 def _probe_key_kwargs(probe_key: str | None) -> dict:
@@ -1751,6 +1763,8 @@ async def onboard_model(body: OnboardIn, request: Request,
     reg = request.app.state.registry
     yaml_names = {c.name for c in s.routing.model_pool}
     _static_validate_onboard(body, s)
+    role, proto = _resolved_guard_role(body, None)
+    _static_validate_guard_role(role, proto)
     async with request.app.state.db.session() as session:
         # yaml cloud-pool names are never re-onboardable. An existing onboarded
         # row 409s only when it is ENABLED (edit a working model with PUT); a
@@ -1769,7 +1783,7 @@ async def onboard_model(body: OnboardIn, request: Request,
             body, existing, preserve=False)
         _probe = await probe_endpoint(body.endpoint, body.slug, api_key_env,
                                       **_probe_key_kwargs(probe_key),
-                                      **_probe_guard_kwargs(body))
+                                      **_probe_guard_kwargs(role, proto))
         ok, detail = _probe.ok, _probe.detail
         # `enabled` is explicit admin intent, ANDed with probe result: an
         # unreachable model can NEVER end up enabled (registry.has_healthy_onprem()
@@ -1804,7 +1818,7 @@ async def onboard_model(body: OnboardIn, request: Request,
             # row re-enables.
             region=_normalized_region(body.region),
             prompt_retention=body.prompt_retention,
-            role=body.role, guard_protocol=body.guard_protocol,
+            role=role, guard_protocol=proto,
             accepts_raw_sensitive=_resolved_accepts_raw_sensitive(body, existing))
         await session.commit()
     await reg.refresh(request.app.state.db)
@@ -1830,6 +1844,8 @@ async def edit_onboarded_model(slug: str, body: OnboardIn, request: Request,
         existing = await store.get_onboarded(session, slug)
         if existing is None:
             raise HTTPException(404, f"onboarded model {slug!r} not found")
+        role, proto = _resolved_guard_role(body, existing)
+        _static_validate_guard_role(role, proto)
         if body.allowed_app_ids:
             for aid in body.allowed_app_ids:
                 if await store.get_application(session, aid) is None:
@@ -1838,7 +1854,7 @@ async def edit_onboarded_model(slug: str, body: OnboardIn, request: Request,
             body, existing, preserve=True)
         _probe = await probe_endpoint(body.endpoint, slug, api_key_env,
                                       **_probe_key_kwargs(probe_key),
-                                      **_probe_guard_kwargs(body))
+                                      **_probe_guard_kwargs(role, proto))
         ok, detail = _probe.ok, _probe.detail
         # Same intent-AND-probe rule as onboard_model — see comment there.
         final_enabled = body.enabled and ok
@@ -1860,7 +1876,7 @@ async def edit_onboarded_model(slug: str, body: OnboardIn, request: Request,
             # exception -- see _resolved_accepts_raw_sensitive.
             region=_normalized_region(body.region),
             prompt_retention=body.prompt_retention,
-            role=body.role, guard_protocol=body.guard_protocol,
+            role=role, guard_protocol=proto,
             accepts_raw_sensitive=_resolved_accepts_raw_sensitive(body, existing))
         await session.commit()
     await reg.refresh(request.app.state.db)
