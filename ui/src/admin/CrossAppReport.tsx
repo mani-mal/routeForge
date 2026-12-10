@@ -5,6 +5,7 @@
 import { useEffect, useState } from "react";
 import { adminApi } from "../api";
 import type { AdminApp, UsageByApp } from "../api";
+import { savedUsd } from "../console/savings";
 import { Panel, formatUsd, formatPct, formatDensity, provenanceNote, QUALITY_CAVEAT } from "../components/common";
 
 interface JoinedRow {
@@ -37,6 +38,7 @@ function joinRows(apps: AdminApp[], usage: UsageByApp[]): JoinedRow[] {
     const count = u?.count ?? 0;
     const total_usd = u?.total_usd ?? 0;
     const baseline_usd = u?.baseline_usd ?? 0;
+    const guard_usd = u?.guard_cost_usd ?? 0;
     const onprem_count = u?.onprem_count ?? 0;
     return {
       appId: app.id,
@@ -45,7 +47,7 @@ function joinRows(apps: AdminApp[], usage: UsageByApp[]): JoinedRow[] {
       error_count: u?.error_count ?? 0,
       total_usd,
       baseline_usd,
-      saved_usd: baseline_usd - total_usd,
+      saved_usd: savedUsd(baseline_usd, total_usd, guard_usd),
       onprem_pct: count > 0 ? (onprem_count / count) * 100 : 0,
       top_tier: topTier(u?.tier_distribution ?? {}),
       cost_intelligence_density: u?.cost_intelligence_density ?? 0,

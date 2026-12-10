@@ -76,8 +76,9 @@ true in the compiler *and* in `app/policy/context.py`, which calls the same
 | `stream_mode` | `off` \| `verified_then_stream` \| `stream_unverified` \| `incremental_verify` | How `stream: true` is served. No deployment-wide default — `null` means the app never opted in. See [`stream_mode`](#stream_mode) below. |
 | `tool_args_min_score` | float in `[0.0, 1.0]` (deployment default `0.5`) | The **tool-argument bar**: inside tool-call `function.arguments` only, a detected span of a type in the deployment's `tool_args_bar_types` list is rewritten only if its detector score is at least this; every other type is always rewritten. Rewriting only — detection, classification and message text are unchanged. See [`tool_args_min_score`](#tool_args_min_score--the-tool-argument-bar) below. |
 | `escalate_residency_on_detection` | `true` (default when `null`) \| `false` | Whether a declared `sensitivity_rules` entry may **raise** this app's residency. It can only ever prevent a tightening; it can never loosen placement, and `false` does not stop the rule from setting `require_verification` or the sensitivity label. |
+| `content_guard` | `null` (off) \| an object (below) | An **input-side request blocker** in step 2: deterministic rules, a safety classifier and/or an LLM judge, in `monitor` or `enforce` mode. `null` = no guard, no cost, no behaviour change. No deployment default and no preset sets it. See [`content_guard`](#content_guard----block-disallowed-requests-and-prompt-injection) and [`content-guard.md`](content-guard.md). |
 
-`policy_mode` is **not a seventh axis.** It is a preset over two of them — see below.
+`policy_mode` is **a preset, not an axis.** It is a preset over two of them — see below.
 
 ### Precedence — how a value is resolved
 
@@ -251,6 +252,8 @@ auditor never has to infer one axis from another:
 sp.placement, sp.placement_sources
 sp.model_input_mode, sp.client_output_mode, sp.telemetry_io_mode
 sp.detection_mode, sp.content_integrity_mode, sp.stream_mode
+sp.content_guard_mode, sp.content_guard_verdict,         # the content guard: what ran, what it
+sp.content_guard_layers, sp.content_guard_would_block    #   decided (never any text)
 sp.cross_axis_rules_fired, sp.detected_entity_types     # types only, never values
 sp.candidates, sp.app_policy_version, sp.routing_policy_version
 sp.endpoint_registry_version, endpoint_data_handling    # the endpoint declarations a decision rested on
@@ -897,6 +900,73 @@ declared no-protection posture in its own right.
 Under `client_output: "raw"` the response's `detected_entities` on the egress side is
 always empty — not because nothing was there, but because nothing looked. The trace says
 so rather than implying a clean verification.
+
+## `content_guard` -- block disallowed requests and prompt injection
+
+`content_guard` is a protection axis (rule 2a): it decides whether a request is **refused**
+before any model sees it. It never reads or changes placement, and `policy_mode` presets
+do not set it (`passthrough` leaves the guard as configured). Full behaviour, the
+classifier protocols and worked configs are in [`content-guard.md`](content-guard.md); this
+section is the field reference.
+
+```jsonc
+"content_guard": {
+  "mode": "off" | "monitor" | "enforce",
+  "scan": "all" | "new_turn",              // default "all"
+  "on_oversize": "block" | "allow",        // default "block"
+  "deterministic": {"rules": [
+    {"id": "no-merger", "kind": "keyword" | "regex", "value": "...", "category": "confidential_topic"}
+  ]},
+  "classifier": {"model": "<role=guard slug>", "block_categories": ["S1"], "min_score": 0.5},
+  "judge": {"model": "<role=chat slug>", "policy": "plain English", "categories": ["slug", ...]}
+}
+```
+
+- **Absent or `null` is `off`.** There is no inheritance: each app that wants a guard
+  carries its complete config. `mode: off` runs nothing whatever else is set.
+- `monitor` and `enforce` need at least one layer. `classifier.model` must name an
+  onboarded `role=guard` model; `judge.model` a `role=chat` model (onboarded or YAML pool)
+  that is allowed for this app (`allowed_app_ids`).
+- **`scan` defaults to `all`.** `new_turn` is opt-in and trusts client-supplied history (a
+  client can fabricate an `assistant` turn to push content out of scope); deterministic
+  rules scan every message regardless.
+- **`on_oversize` defaults to `block`.** Model-layer chunks are
+  `content_guard_max_scan_chars` long, overlap by 512 chars and are capped at
+  `content_guard_max_chunks`; `allow` sets `partial` on the record.
+- Limits: at most 50 rules; rule `value` at most 200 chars; `id`/`category` slugs
+  `^[a-z0-9_-]{1,64}$`; judge `policy` at most 4000 chars; judge `categories` at most 32;
+  `block_categories` at most 64; `min_score` in `0..1` (default 0.5). `keyword` is a
+  case-insensitive literal; a `regex` is compiled and ReDoS-screened at write time.
+- **Placement:** classifier and judge calls obey the request's placement (`onprem_only`,
+  including mid-request escalation, `allowed_providers`, data-handling declarations, the
+  endpoint's `allowed_app_ids`); scope, pin, exclusions and breakers are not consulted. A
+  guard model that is not permitted is an error, which `enforce` turns into a 503.
+- **Cost** is metered (request cost, `guard_cost_usd`, the daily budget), including for
+  blocked requests, and excluded from the savings math.
+
+**Writes.** The PUT **replaces the whole `content_guard` object** (it is not merged per
+key). `null` does not clear it; use `"reset": ["content_guard"]`. An invalid config is a
+422 `CONTENT_GUARD_INVALID: <reason>` where the reason is a code, never the offending value:
+`bad_mode`, `bad_shape`, `bad_slug`, `bad_regex`, `regex_too_slow`, `no_layers`,
+`too_many_rules`, `rule_value_too_long`, `duplicate_rule_id`, `policy_too_long`,
+`too_many_categories`, `bad_min_score`, `unknown_classifier_model`,
+`classifier_not_guard_role`, `unknown_judge_model`, `judge_not_chat_role`,
+`judge_not_allowed_for_app`. A guard whose model is currently unusable under the app's
+placement saves with a **warning**, not an error. A stored value that no longer parses
+(corruption, downgrade) compiles to `enforce` with no usable layer: every request is a 503,
+never an unguarded pass.
+
+**Evidence.** The response certificate and the trace carry `content_guard_mode` (the
+*compiled* mode that ran), `content_guard_verdict` (`allow | block | error | skipped`),
+`content_guard_layers` and `content_guard_would_block`. The non-null config is folded into
+`app_policy_version`, so a guarded app's version moves when the guard changes; an unguarded
+app's version is unchanged from before the feature.
+
+**Migration.** `app_policies.content_guard` is a new nullable JSON column, and
+`scripts/migrate_app_policies.py` adds it (plus `onboarded_models.role` /
+`guard_protocol`, `usage_records.guard_cost_usd`, and widens `routing_outcomes.status` to
+32 characters). Run the script on an already-deployed database before using the guard. See
+the [CHANGELOG](../../CHANGELOG.md) upgrade note.
 
 ## `content_integrity`
 

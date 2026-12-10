@@ -158,6 +158,56 @@ def test_invariant_grid_is_bounded():
     assert len(c._INVARIANT_GRID) <= 64
 
 
+
+def test_invariant_grid_covers_content_guard():
+    """The content guard axis is probed at both ends by the save-time check:
+    loose = unset (off), strict = a one-rule enforce config."""
+    import app.policy.compile as c
+
+    [(field, loose, strict)] = [e for e in c._PROTECTION_EXTREMES
+                                if e[0] == "content_guard"]
+    assert loose is None
+    assert strict["mode"] == "enforce"
+    assert c._FIELD_TO_PROTECTION_ATTR["content_guard"] == "content_guard_mode"
+    assert any(p.get("axis") == "content_guard" for p in c._INVARIANT_GRID)
+
+
+def test_save_time_check_passes_with_a_content_guard():
+    import app.policy.compile as c
+    from app.apps.policy import AppPolicyView
+    from app.config.loader import load_settings
+
+    S = load_settings()
+    guard = {"mode": "monitor", "deterministic": {"rules": [
+        {"id": "r1", "kind": "keyword", "value": "falcon", "category": "topic"}]}}
+    for residency in ("any", "onprem_only"):
+        c.check_invariants(AppPolicyView(residency=residency, content_guard=guard), S)
+
+
+def test_save_time_check_catches_a_guard_that_loosens(monkeypatch):
+    """A compiler bug that resolved the strict guard end to `off` is refused."""
+    import app.policy.compile as c
+    from app.apps.policy import AppPolicyView
+    from app.config.loader import load_settings
+
+    from dataclasses import replace
+
+    S = load_settings()
+    real = c.compile_policy
+
+    def broken(view, deployment):
+        # Swaps the two ends: the guarded app compiles to off, the bare one
+        # to enforce -- a non-monotonic compiler.
+        eff = real(view, deployment)
+        mode = "off" if view.content_guard is not None else "enforce"
+        return replace(eff, protection=replace(eff.protection,
+                                               content_guard_mode=mode))
+
+    monkeypatch.setattr(c, "compile_policy", broken)
+    with pytest.raises(c.PolicyViolation) as e:
+        c.check_invariants(AppPolicyView(residency="any"), S)
+    assert e.value.code == "INVARIANT_PROTECTION_AXIS_NOT_MONOTONIC"
+
 # --- P1b requirements: allowed_regions shape validation (design doc §3) -----
 
 def test_allowed_regions_is_normalised_and_rejected_when_not_a_list_of_tokens(admin):

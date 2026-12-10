@@ -28,6 +28,7 @@ import { adminApi, getPrivacy } from "../api";
 import type { AdminApp, AdminPolicy, DeploymentEnvelope, LangfuseSummary } from "../api";
 import { BUILTIN_ENTITIES, PrivacyRulesEditor } from "./PrivacyRulesEditor";
 import { TokenReveal } from "./clipboard";
+import { ContentGuardEditor, guardLayerCount, isGuardError, normalizeGuard } from "./ContentGuardEditor";
 
 const TIERS = ["cheap", "mid", "frontier"];
 const PROVIDERS = ["onprem", "azure", "bedrock"];
@@ -127,7 +128,7 @@ function resetList(stored: AdminPolicy | null, next: AdminPolicy): string[] {
 // wrong one.
 const STEP_FIELDS: Record<number, (keyof AdminPolicy)[]> = {
   2: ["residency", "allowed_providers", "allowed_tiers", "allowed_models"],
-  3: ["policy_mode", "pii_detection", "pii_score_threshold", "pii_entity_denylist", "pii_exempt_patterns"],
+  3: ["policy_mode", "pii_detection", "pii_score_threshold", "pii_entity_denylist", "pii_exempt_patterns", "content_guard"],
   4: ["capture_io"],
   5: ["stream_mode", "compression_enabled", "max_rpm", "max_spend_usd_per_day", "monthly_budget_usd", "max_cost_usd_per_request",
     "quality_floors", "quality_floor_mode", "adaptive_routing", "adaptive_routing_sample_rate"],
@@ -136,8 +137,13 @@ const STEP_FIELDS: Record<number, (keyof AdminPolicy)[]> = {
 // Order-insensitive comparison, so re-toggling a chip back to where it started
 // doesn't leave a phantom dirty dot.
 function sameValue(a: unknown, b: unknown): boolean {
-  const norm = (v: unknown) =>
-    JSON.stringify(Array.isArray(v) ? [...(v as string[])].sort() : (v ?? null));
+  // Objects (content_guard) compare by value, key order aside.
+  const canon = (v: unknown): unknown =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([x], [y]) => x.localeCompare(y)).map(([k, x]) => [k, canon(x)]))
+      : Array.isArray(v) && v.every((x) => typeof x === "string") ? [...(v as string[])].sort()
+      : Array.isArray(v) ? v.map(canon) : v;
+  const norm = (v: unknown) => JSON.stringify(canon(v ?? null));
   return norm(a) === norm(b);
 }
 
@@ -322,6 +328,16 @@ function placementSummary(p: AdminPolicy, app: AdminApp, models: string[]): stri
   parts.push(p.allowed_tiers?.length ? `tiers: ${p.allowed_tiers.join(", ")}` : "all tiers");
   parts.push(models.length ? `${plural(models.length, "model")} pinned` : "all models");
   return parts.join(" · ");
+}
+
+// One line for the Content guard group: the form's mode and layer count, and
+// the server's compiled answer for the saved policy when it differs.
+function guardSummary(p: AdminPolicy, app: AdminApp): string {
+  const g = p.content_guard;
+  const saved = app.effective?.content_guard_mode;
+  if (!g) return saved && saved !== "off" ? `unset (saved: ${saved})` : "off — no guard";
+  const n = guardLayerCount(g);
+  return `${g.mode}${g.mode === "off" ? "" : ` · ${plural(n, "layer")}`}`;
 }
 
 function protectionSummary(p: AdminPolicy, effPolicyMode: string, effPii: string | null): string {
@@ -1147,6 +1163,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
       pii_entity_denylist: null, pii_score_threshold: null, pii_exempt_patterns: null,
       quality_floors: null, quality_floor_mode: null,
       adaptive_routing: null, adaptive_routing_sample_rate: null,
+      content_guard: null,
     });
   const [modelsText, setModelsText] = useState((app.policy?.allowed_models ?? []).join(", "));
   const [busy, setBusy] = useState(false);
@@ -1156,6 +1173,9 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
   // collapsed to its one-line summary under `passthrough`, where it is inert.
   // Set once the operator opens or closes it by hand, and then it is theirs.
   const [detectionOverride, setDetectionOverride] = useState<boolean | null>(null);
+  // The Content guard group opens when the app has one (or a save was refused
+  // for it); otherwise it is one collapsed summary line.
+  const [guardOpen, setGuardOpen] = useState(!!app.policy?.content_guard);
 
   // The exact policy body this form would send. Used by `save`, and by the
   // render to tell the operator which stored values a save would clear.
@@ -1166,7 +1186,10 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
     const patterns = p.pii_exempt_patterns === null
       ? null
       : p.pii_exempt_patterns.map((s) => s.trim()).filter(Boolean);
-    return { ...p, allowed_models: models.length ? models : null, pii_exempt_patterns: patterns };
+    // content_guard: blank scaffolding dropped; null (inherit) stays null so
+    // resetList puts it in `reset`.
+    return { ...p, allowed_models: models.length ? models : null, pii_exempt_patterns: patterns,
+      content_guard: normalizeGuard(p.content_guard) };
   }
 
   async function save() {
@@ -1183,7 +1206,9 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
       // Every posture clamp is enforced server-side and answers with a 422
       // whose detail names the rule that fired and the way out. Showing it is
       // the whole point — it's the operator's only guidance here.
-      setErr(e instanceof Error ? e.message : "Could not save policy.");
+      const msg = e instanceof Error ? e.message : "Could not save policy.";
+      setErr(msg);
+      if (isGuardError(msg)) setGuardOpen(true); // show the refusal where it applies
     } finally {
       setBusy(false);
     }
@@ -1792,6 +1817,17 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
               {exemptPatterns.some(Boolean) && <ExemptPatternTester patterns={exemptPatterns} />}
             </div>
           </Row>
+        </SubGroup>
+
+        <SubGroup title="Content guard"
+          summary={guardSummary(p, app)}
+          open={guardOpen} onToggle={() => setGuardOpen(!guardOpen)}>
+          <ContentGuardEditor
+            value={p.content_guard ?? null}
+            onChange={(v) => setP({ ...p, content_guard: v })}
+            serverError={err}
+            effectiveMode={app.effective?.content_guard_mode}
+            effectiveLayers={app.effective?.content_guard_layers} />
         </SubGroup>
 
         {saveFor(3)}

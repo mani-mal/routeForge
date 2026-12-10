@@ -11,6 +11,8 @@ import { CostSection } from "./sections/CostSection";
 import { MetricsSection } from "./sections/MetricsSection";
 import { PrivacySection } from "./sections/PrivacySection";
 import { TrafficSection } from "./sections/TrafficSection";
+import { addBlocked, rejectedFor } from "./streamEvents";
+import type { BlockedRow } from "./streamEvents";
 import { RequestDrilldown } from "./RequestDrilldown";
 import { RequestList } from "../components/RequestList";
 import { AppConfig } from "../admin/ApplicationsPanel";
@@ -33,6 +35,8 @@ export function AppPage({ appId, onBack }: { appId: string; onBack: () => void }
   const [tab, setTab] = useState<Tab>("overview");
   const [app, setApp] = useState<AdminApp | null>(null);
   const [requests, setRequests] = useState<RequestSummary[]>([]);
+  // Content-guard refusals seen live on the decision stream (content-free).
+  const [blocked, setBlocked] = useState<BlockedRow[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<ChatResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -53,6 +57,7 @@ export function AppPage({ appId, onBack }: { appId: string; onBack: () => void }
   useEffect(() => {
     let cancelled = false;
     setRequests([]);
+    setBlocked([]);
     setSelectedId(null);
 
     api.requests(REQUEST_CAP, appId)
@@ -61,6 +66,11 @@ export function AppPage({ appId, onBack }: { appId: string; onBack: () => void }
 
     const unsubscribe = subscribeStream((evt) => {
       if (cancelled) return;
+      const rej = rejectedFor(evt, appId);
+      if (rej) {
+        setBlocked((prev) => addBlocked(prev, rej, REQUEST_CAP));
+        return;
+      }
       if (evt.type !== "request") return; // drilldown re-fetches full detail on select
       if (evt.summary.tenant_id !== appId) return;
       setRequests((prev) => [evt.summary, ...prev].slice(0, REQUEST_CAP));
@@ -127,7 +137,7 @@ export function AppPage({ appId, onBack }: { appId: string; onBack: () => void }
         {tab === "traffic" && <TrafficSection requests={requests} />}
         {tab === "requests" && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-            <RequestList requests={requests} selectedId={selectedId} onSelect={setSelectedId} />
+            <RequestList requests={requests} blocked={blocked} selectedId={selectedId} onSelect={setSelectedId} />
             <RequestDrilldown
               detail={selectedDetail}
               summary={requests.find((r) => r.id === selectedId) ?? null}

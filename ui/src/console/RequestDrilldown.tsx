@@ -11,7 +11,7 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
 import { STEPS, stepMeta, TIER_COLOR, api } from "../api";
-import type { AdvisorRecord, ChatResponse, QualityFloorRecord, RequestSummary, TraceRecord } from "../api";
+import type { AdvisorRecord, ChatResponse, GuardLayerResult, QualityFloorRecord, RequestSummary, TraceRecord } from "../api";
 import { TIER_HEX, SIGNAL_HEX } from "../tokens";
 import type { Tier } from "../tokens";
 import { Panel, StatTile, TierDot, formatUsd, formatUsdPrecise, formatMs, formatPct } from "../components/common";
@@ -123,6 +123,52 @@ function formatCheck(v: boolean | null | undefined): string {
   return v == null ? "n/a" : v ? "yes" : "no";
 }
 
+// The content guard's trace record (app/models.py GuardRecord): what ran per
+// layer. Categories and rule ids are codes, never request text.
+interface GuardTrace {
+  mode?: string;
+  verdict?: string;
+  would_block?: boolean;
+  partial?: boolean;
+  layers?: GuardLayerResult[];
+  cost_usd?: number;
+}
+
+function GuardLayerTable({ layers }: { layers: GuardLayerResult[] }) {
+  if (layers.length === 0) return null;
+  const cell = "py-1 pr-3 align-top";
+  return (
+    <div className="pt-2 overflow-x-auto" data-testid="guard-layers">
+      <table className="w-full text-left text-xs">
+        <thead>
+          <tr className="text-[10px] uppercase tracking-wide text-gray-600">
+            <th className={cell}>layer</th>
+            <th className={cell}>model</th>
+            <th className={cell}>outcome</th>
+            <th className={cell}>categories</th>
+            <th className={cell}>rule ids</th>
+            <th className={`${cell} text-right`}>latency</th>
+          </tr>
+        </thead>
+        <tbody>
+          {layers.map((l, i) => (
+            <tr key={`${l.layer}-${i}`} className="border-t border-edge/60 text-gray-300">
+              <td className={`${cell} font-mono`}>{l.layer}</td>
+              <td className={`${cell} font-mono`}>{l.model ?? "—"}</td>
+              <td className={`${cell} ${l.outcome === "block" ? "text-frontier font-semibold" : l.outcome === "error" ? "text-mid" : ""}`}>
+                {l.outcome}{l.error ? ` (${l.error})` : ""}
+              </td>
+              <td className={cell}>{l.categories?.length ? l.categories.join(", ") : "—"}</td>
+              <td className={`${cell} font-mono`}>{l.rule_ids?.length ? l.rule_ids.join(", ") : "—"}</td>
+              <td className={`${cell} text-right font-mono`}>{formatMs(l.latency_ms)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 // One labelled row of detail — lifted from DecisionInspector.
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -210,6 +256,7 @@ function StepBody({ stepKey, detail }: { stepKey: string; detail: ChatResponse }
   const compRecs = t.filter((r) => r.step === "compression");
   const gatewayRecs = t.filter((r) => r.step === "gateway");
   const verify = t.find((r) => r.step === "verify");
+  const guard = t.find((r) => r.step === "content_guard") as unknown as GuardTrace | undefined;
   const p = detail.policy;
 
   switch (stepKey) {
@@ -254,6 +301,16 @@ function StepBody({ stepKey, detail }: { stepKey: string; detail: ChatResponse }
               "none"
             )}
           </Row>
+          {guard && (
+            <>
+              <Row label="content guard">
+                {guard.verdict ?? "—"}
+                {guard.would_block && <span className="ml-1 text-mid">(would block)</span>}
+                {guard.partial && <span className="ml-1 text-gray-500">(partial scan)</span>}
+              </Row>
+              <GuardLayerTable layers={guard.layers ?? []} />
+            </>
+          )}
           <p className="text-xs text-gray-500 pt-2">
             PII/PHI is detected and redacted here, before any model, tool, or telemetry sees it.
           </p>
@@ -284,6 +341,16 @@ function StepBody({ stepKey, detail }: { stepKey: string; detail: ChatResponse }
               <Row label="client output">{p.client_output_mode ?? "—"}</Row>
               <Row label="telemetry capture">{p.telemetry_io_mode ?? "—"}</Row>
               <Row label="detection">{p.detection_mode ?? "—"}</Row>
+            </>
+          )}
+          {/* Content guard certificate: what RAN (not what was configured). */}
+          {(p.content_guard_mode != null || p.content_guard_verdict != null
+            || p.content_guard_layers != null || p.content_guard_would_block != null) && (
+            <>
+              <Row label="content guard mode">{p.content_guard_mode ?? "—"}</Row>
+              <Row label="content guard verdict">{p.content_guard_verdict ?? "—"}</Row>
+              <Row label="content guard layers">{p.content_guard_layers ? p.content_guard_layers : "none"}</Row>
+              <Row label="content guard would block">{String(p.content_guard_would_block ?? false)}</Row>
             </>
           )}
           {p.cross_axis_rules_fired != null && (
@@ -433,6 +500,9 @@ function StepBody({ stepKey, detail }: { stepKey: string; detail: ChatResponse }
         <>
           <Row label="tokens">{detail.usage.total_tokens} total</Row>
           <Row label="actual spend">{formatUsdPrecise(detail.cost.total_usd)}</Row>
+          {(detail.cost.guard_cost_usd ?? 0) > 0 && (
+            <Row label="guard overhead">{formatUsdPrecise(detail.cost.guard_cost_usd ?? 0)}</Row>
+          )}
           <Row label="all-frontier baseline">{formatUsd(detail.cost.baseline_usd)}</Row>
           <Row label="routing saved">{formatUsd(detail.cost.routing_saved_usd)}</Row>
           <Row label="compression saved">{formatUsd(detail.cost.compression_saved_usd)}</Row>

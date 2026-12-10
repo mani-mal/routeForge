@@ -4,6 +4,7 @@
 import { useEffect, useState } from "react";
 import { api, adminApi, TIER_COLOR } from "../api";
 import type { AdminApp, FleetRow } from "../api";
+import { savedPct as pctSaved, savedUsd } from "./savings";
 import { Panel, StatTile, TierDot, formatUsd, formatUsdFleet, formatMs } from "../components/common";
 
 const POLL_MS = 3000;
@@ -37,8 +38,9 @@ function joinRows(apps: AdminApp[], fleet: FleetRow[]): JoinedRow[] {
     const f = byApp.get(app.id);
     const total_usd = f?.total_usd ?? 0;
     const baseline_usd = f?.baseline_usd ?? 0;
-    const saved_usd = baseline_usd - total_usd;
-    const saved_pct = baseline_usd > 0 ? (saved_usd / baseline_usd) * 100 : 0;
+    const guard_usd = f?.guard_cost_usd ?? 0;
+    const saved_usd = savedUsd(baseline_usd, total_usd, guard_usd);
+    const saved_pct = pctSaved(baseline_usd, total_usd, guard_usd);
     const pii_count = f?.pii_count ?? 0;
     const served_onprem_count = f?.served_onprem_count ?? 0;
     return {
@@ -196,8 +198,9 @@ export function FleetOverview({ onOpenApp }: { onOpenApp: (appId: string) => voi
   const totalRequests = fleet.reduce((a, r) => a + r.count, 0);
   const totalSpend = fleet.reduce((a, r) => a + r.total_usd, 0);
   const totalBaseline = fleet.reduce((a, r) => a + r.baseline_usd, 0);
-  const totalSaved = totalBaseline - totalSpend;
-  const savedPct = totalBaseline > 0 ? (totalSaved / totalBaseline) * 100 : 0;
+  const totalGuard = fleet.reduce((a, r) => a + (r.guard_cost_usd ?? 0), 0);
+  const totalSaved = savedUsd(totalBaseline, totalSpend, totalGuard);
+  const savedPct = pctSaved(totalBaseline, totalSpend, totalGuard);
   const totalServedOnprem = fleet.reduce((a, r) => a + r.served_onprem_count, 0);
   const totalRequiredOnprem = fleet.reduce((a, r) => a + r.required_onprem_count, 0);
 
@@ -239,7 +242,11 @@ export function FleetOverview({ onOpenApp }: { onOpenApp: (appId: string) => voi
       <div className="flex justify-end">{windowPicker}</div>
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <StatTile label="Requests" value={totalRequests.toLocaleString()} />
-        <StatTile label="Spend" value={formatUsdFleet(totalSpend)} />
+        <StatTile
+          label="Spend"
+          value={formatUsdFleet(totalSpend)}
+          sub={totalGuard > 0 ? `incl. ${formatUsdFleet(totalGuard)} guard overhead` : undefined}
+        />
         <StatTile
           label="Saved"
           value={formatUsdFleet(totalSaved)}

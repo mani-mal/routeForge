@@ -39,10 +39,12 @@ from app.gateway.backends.factory import resolve_backend
 from app.gateway.breaker import CircuitBreaker
 from app.gateway.gateway import Gateway
 from app.memory.store import DeterministicMemoryStore
+from app.obs import metrics
 from app.obs.log_config import configure_logging
 from app.pipeline import Pipeline
 from app.policy.detectors import make_detector
 from app.policy.gate import Gate
+from app.policy.guard.guard import ContentGuard
 from app.routing.observations import ObservationSink
 from app.routing.quality import QualityResolver, QualityScore
 from app.routing.router import Router
@@ -413,11 +415,24 @@ def create_app() -> FastAPI:
                 "switchyard advisor construction failed (%s); serving without it",
                 type(exc).__name__)
     app.state.switchyard_advisor = advisor
+    # Content guard (step 2, spec 5.9): ONE per process, built with the
+    # registry and the gateway's OWN backend instance (judge calls go through
+    # the same `InferenceBackend.generate`; chat-protocol classifier calls go
+    # through `generate_guard`, which resolves only role=guard rows -- guard
+    # rows are never routable). No I/O here: its HTTP client (for
+    # REST classifier protocols) is created lazily on the serving loop and
+    # closed by the shutdown handler below. Only called for an app whose
+    # compiled `content_guard_mode` is not `off`.
+    # Each layer result feeds `routeforge_content_guard_total` (a no-op
+    # without the observability extra).
+    content_guard = ContentGuard(settings, registry, gateway.backend,
+                                 observe=metrics.observe_content_guard)
+    app.state.content_guard = content_guard
     app.state.pipeline = Pipeline(
         settings, gate, detector, gateway,
         co_cfg_provider=lambda: app.state.co_cfg, ccr=ccr, registry=registry,
         memory=memory,
-        cache=cache, advisor=advisor)
+        cache=cache, advisor=advisor, content_guard=content_guard)
     # Live decision stream (Phase 6a Task 2): in-process asyncio pub/sub
     # feeding GET /api/stream (SSE) for the flow visualizer. Bounded,
     # drop-oldest per-subscriber queues — see app/api/bus.py.
@@ -457,6 +472,15 @@ def create_app() -> FastAPI:
     @app.on_event("shutdown")
     async def _stop_bridge() -> None:
         await app.state.bridge.stop()
+
+    @app.on_event("shutdown")
+    async def _close_content_guard() -> None:
+        """Close the guard's lazily created HTTP client. Never raises."""
+        try:
+            await app.state.content_guard.aclose()
+        except Exception:
+            logging.getLogger("serving.policy").warning(
+                "content guard close failed", exc_info=True)
 
     app.state.schema_missing = []
 

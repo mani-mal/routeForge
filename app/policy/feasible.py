@@ -467,6 +467,35 @@ def registry_permits(registry: "ModelRegistry | None", c, tenant_id: str) -> boo
     return endpoint_allows_app(c, registry, tenant_id) and not is_disabled(c, registry)
 
 
+def guard_feasibility(c: PoolCandidate, *, enabled: bool,
+                      ctx: ExecutionPolicyContext,
+                      registry: "ModelRegistry | None") -> str | None:
+    """Content guard (step 2): may this one guard model see this request's text?
+
+    A reason code, or `None` when permitted. Checked in order, first failure
+    wins: `disabled`; `placement` (provider not in `ctx.allowed_providers`, so
+    an `onprem_only` request never reaches a cloud judge -- rules 1 and 3);
+    the data-handling code exactly as `_data_handling_rejection` returns it;
+    `app_not_allowed` (the endpoint's `allowed_app_ids`). Scope, the request
+    pin, exclusions and breakers are deliberately NOT consulted: a guard is
+    not a routing candidate.
+    """
+    if not enabled:
+        return "disabled"
+    providers = ctx.allowed_providers
+    if ctx.onprem_only:
+        # B52: onprem_only wins whatever allowed_providers says.
+        providers = providers & ONPREM_ONLY_PROVIDERS
+    if not provider_placeable(c, providers):
+        return "placement"
+    rejected = _data_handling_rejection(c, DataHandling.from_context(ctx))
+    if rejected is not None:
+        return rejected[1]
+    if not endpoint_allows_app(c, registry, ctx.tenant_id):
+        return "app_not_allowed"
+    return None
+
+
 def _placement_providers(settings: Settings, residency: str,
                          app_policy: "AppPolicyView | None",
                          registry: "ModelRegistry | None") -> set[str]:

@@ -347,3 +347,180 @@ def test_placement_raised_by_names_only_the_rule_matched_types():
     off = compile_policy(AppPolicyView(residency="any",
                                        escalate_residency_on_detection=False), S)
     assert apply_signals(off, ("CREDIT_CARD",), rule).placement_raised_by == ()
+
+
+# --- content_guard: a protection axis (content guard spec §5.2) --------------
+
+_GUARD = {"mode": "enforce", "deterministic": {"rules": [
+    {"id": "no-falcon", "kind": "keyword", "value": "project falcon",
+     "category": "confidential_topic"}]}}
+
+
+def test_guard_absent_is_off():
+    eff = compile_policy(AppPolicyView(residency="any"), S)
+    assert eff.protection.content_guard_mode == "off"
+    assert eff.protection.content_guard is None
+    assert eff.protection.sources["content_guard"] == "default"
+    assert eff.rejected == ()
+
+
+def test_guard_app_value_wins():
+    eff = compile_policy(AppPolicyView(residency="any", content_guard=_GUARD), S)
+    assert eff.protection.content_guard_mode == "enforce"
+    assert eff.protection.sources["content_guard"] == "app_policy"
+    cfg = eff.protection.content_guard
+    assert cfg is not None and cfg.mode == "enforce"
+    assert [r.id for r in cfg.rules] == ["no-falcon"]
+    assert eff.rejected == ()
+
+
+@pytest.mark.parametrize("bad,reason", [
+    ({"mode": "enforce"}, "no_layers"),
+    ({"mode": "sometimes"}, "bad_mode"),
+    ("not-a-dict", "bad_shape"),
+])
+def test_guard_unparseable_denies_to_enforce_no_layers(bad, reason):
+    eff = compile_policy(AppPolicyView(residency="any", content_guard=bad), S)  # no raise
+    p = eff.protection
+    assert p.content_guard_mode == "enforce"
+    assert p.content_guard is not None
+    assert p.content_guard.mode == "enforce"
+    assert p.content_guard.has_layers is False
+    assert p.sources["content_guard"] == "ceiling"
+    [(axis, got)] = [r for r in eff.rejected if r[0] == "content_guard"]
+    if reason is not None:
+        assert got == reason
+
+
+def test_guard_rejection_carries_reason_code_not_content():
+    """A rejected rule's pattern value must never appear in the evidence."""
+    bad = {"mode": "enforce", "deterministic": {"rules": [
+        {"id": "x", "kind": "regex", "value": "secret(unclosed",
+         "category": "c"}]}}
+    eff = compile_policy(AppPolicyView(residency="any", content_guard=bad), S)
+    assert ("content_guard", "bad_regex") in eff.rejected
+    assert "secret" not in repr(eff)
+
+
+def test_validate_effective_refuses_bad_guard():
+    eff = compile_policy(
+        AppPolicyView(residency="any", content_guard={"mode": "enforce"}), S)
+    with pytest.raises(PolicyViolation) as exc:
+        validate_effective(eff, S, has_own_langfuse_project=False)
+    assert exc.value.code == "CONTENT_GUARD_INVALID"
+    assert exc.value.message.startswith("CONTENT_GUARD_INVALID: no_layers")
+
+
+def test_validate_effective_accepts_good_guard():
+    eff = compile_policy(AppPolicyView(residency="any", content_guard=_GUARD), S)
+    validate_effective(eff, S, has_own_langfuse_project=False)
+
+
+def test_passthrough_preset_leaves_guard():
+    open_ = S.model_copy(update={"serving": S.serving.model_copy(
+        update={"allow_app_passthrough": True})})
+    eff = compile_policy(AppPolicyView(residency="any", policy_mode="passthrough",
+                                       content_guard=_GUARD), open_)
+    assert eff.protection.model_input == "raw"          # the preset did apply
+    assert eff.protection.content_guard_mode == "enforce"
+    assert eff.protection.sources["content_guard"] == "app_policy"
+    # and a passthrough app with no guard is still off, not preset to anything
+    none = compile_policy(AppPolicyView(residency="any", policy_mode="passthrough"),
+                          open_)
+    assert none.protection.content_guard_mode == "off"
+
+
+def test_residency_does_not_change_guard():
+    onprem = compile_policy(
+        AppPolicyView(residency="onprem_only", content_guard=_GUARD), S)
+    cloud = compile_policy(AppPolicyView(residency="any", content_guard=_GUARD), S)
+    assert onprem.protection.content_guard == cloud.protection.content_guard
+    assert onprem.protection.content_guard_mode == cloud.protection.content_guard_mode
+    assert onprem.protection.sources["content_guard"] == \
+        cloud.protection.sources["content_guard"]
+
+
+def test_guard_never_moves_placement():
+    base = compile_policy(AppPolicyView(residency="any"), S)
+    with_guard = compile_policy(AppPolicyView(residency="any", content_guard=_GUARD), S)
+    assert base.placement == with_guard.placement
+
+
+def test_version_unchanged_without_guard():
+    """Hashes captured from AppPolicyView.version() before the axis existed:
+    an app with no guard keeps its app_policy_version."""
+    assert AppPolicyView().version() == "39260c5ee1ad"
+    assert AppPolicyView(residency="onprem_only", policy_mode="passthrough",
+                         model_input="raw").version() == "49f71ccc847b"
+    assert AppPolicyView(content_guard=None).version() == "39260c5ee1ad"
+
+
+def test_version_changes_with_guard():
+    plain = AppPolicyView(residency="any")
+    guarded = AppPolicyView(residency="any", content_guard=_GUARD)
+    assert guarded.version() != plain.version()
+    # key order does not matter: the canonical JSON is folded in
+    reordered = AppPolicyView(residency="any", content_guard=dict(reversed(_GUARD.items())))
+    assert reordered.version() == guarded.version()
+    monitor = AppPolicyView(residency="any", content_guard={**_GUARD, "mode": "monitor"})
+    assert monitor.version() != guarded.version()
+
+
+def test_view_repr_does_not_carry_guard_patterns():
+    assert "project falcon" not in repr(AppPolicyView(content_guard=_GUARD))
+    eff = compile_policy(AppPolicyView(residency="any", content_guard=_GUARD), S)
+    assert "project falcon" not in repr(eff.protection)
+
+
+
+def test_compile_does_not_run_the_redos_screen():
+    """compile_policy is static (no clock): a slow regex compiles as given; the
+    timed screen runs only on the write path, in validate_effective."""
+    slow = {"mode": "enforce", "deterministic": {"rules": [
+        {"id": "slow", "kind": "regex", "value": "(a+)+$", "category": "c"}]}}
+    eff = compile_policy(AppPolicyView(residency="any", content_guard=slow), S)
+    assert eff.rejected == ()
+    assert eff.protection.content_guard_mode == "enforce"
+    assert eff.protection.sources["content_guard"] == "app_policy"
+
+
+def test_validate_effective_refuses_slow_regex_at_write():
+    slow = {"mode": "enforce", "deterministic": {"rules": [
+        {"id": "slow", "kind": "regex", "value": "(a+)+$", "category": "c"}]}}
+    eff = compile_policy(AppPolicyView(residency="any", content_guard=slow), S)
+    with pytest.raises(PolicyViolation) as exc:
+        validate_effective(eff, S, has_own_langfuse_project=False)
+    assert exc.value.code == "CONTENT_GUARD_INVALID"
+    assert exc.value.message.startswith("CONTENT_GUARD_INVALID: regex_too_slow")
+    assert "(a+)+$" not in exc.value.message
+
+
+def test_two_compiles_share_one_parsed_guard():
+    a = compile_policy(AppPolicyView(residency="any", content_guard=_GUARD), S)
+    b = compile_policy(AppPolicyView(residency="onprem_only", content_guard=dict(_GUARD)), S)
+    assert a.protection.content_guard is b.protection.content_guard
+
+
+def test_version_and_compile_total_on_non_json_guard():
+    for odd in ({"mode": {1, 2}}, {1: "a", "mode": "enforce"}):
+        view = AppPolicyView(residency="any", content_guard=odd)
+        assert isinstance(view.version(), str)
+        eff = compile_policy(view, S)                    # must not raise
+        assert eff.protection.content_guard_mode == "enforce"
+        assert any(axis == "content_guard" for axis, _ in eff.rejected)
+
+
+def test_unexpected_parse_error_logs_class_name_only(monkeypatch, caplog):
+    import logging
+
+    import app.policy.compile as c
+
+    def boom(raw):
+        raise RuntimeError("SECRET-CONTENT")
+
+    monkeypatch.setattr(c, "parse_guard_config", boom)
+    with caplog.at_level(logging.WARNING):
+        eff = c.compile_policy(AppPolicyView(residency="any", content_guard=_GUARD), S)
+    assert ("content_guard", "bad_shape") in eff.rejected
+    assert "RuntimeError" in caplog.text
+    assert "SECRET-CONTENT" not in caplog.text

@@ -1,6 +1,6 @@
 import datetime
 import logging
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -448,6 +448,15 @@ class ServingCfg(BaseModel):
     # (TOOL_ARGS_MIN_SCORE_OUT_OF_RANGE). Defaulted for the upgrade-safety
     # reason given above.
     tool_args_min_score: float = 0.5
+    # Content guard deployment limits (docs/reference/content-guard.md): the
+    # per-layer call timeout, the max characters scanned per request, and the
+    # max chunks that scan is split into. Ranges are checked by the config
+    # lint (CONTENT_GUARD_LIMIT_OUT_OF_RANGE). Defaulted for upgrade safety.
+    # Typed Any on purpose: a non-integer must reach the lint to be named,
+    # not fail pydantic validation (or be coerced) at load.
+    content_guard_timeout_ms: Any = 2000
+    content_guard_max_scan_chars: Any = 16000
+    content_guard_max_chunks: Any = 8
     # B69: the entity types the tool-argument bar applies to at all. Every
     # other type is always rewritten inside tool-call arguments. Never a
     # PROTECTED type (config lint, TOOL_ARGS_BAR_TYPE_PROTECTED).

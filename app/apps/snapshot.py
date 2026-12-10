@@ -10,7 +10,8 @@ pricing and policy config sections, which hold no secrets, plus the four
 deployment posture values in `SERVING_POLICY_FIELDS` (not secrets). Excluded: endpoint
 URLs, `api_key_env`, `api_key_enc` (B68: a stored endpoint key, write-only),
 `serving.observability` (Langfuse), `pii_exempt_patterns`
-(operator regexes), custom recognizers, and per-app credential columns.
+(operator regexes), `content_guard` (operator patterns and judge policy
+text), custom recognizers, and per-app credential columns.
 """
 from __future__ import annotations
 
@@ -43,7 +44,8 @@ SERVING_POLICY_FIELDS = ("pii_detection", "allow_app_pii_downgrade",
 #: two tool-argument keys; they stay loadable (the simulator then uses the
 #: schema defaults -- the bar is rewriting-only and never affects routing).
 SERVING_POLICY_REQUIRED = SERVING_POLICY_FIELDS[:4]
-_EXCLUDED_POLICY_FIELDS = frozenset({"pii_exempt_patterns"})
+#: Operator-written patterns and policy text: content, never exported.
+_EXCLUDED_POLICY_FIELDS = frozenset({"pii_exempt_patterns", "content_guard"})
 
 
 def _jsonable(value):
@@ -93,6 +95,8 @@ async def build_config_snapshot(session, *, settings, registry, quality, signals
                                 now: dt.datetime) -> dict:
     onboarded = []
     for r in await store.list_onboarded(session):
+        if (getattr(r, "role", None) or "chat") == "guard":
+            continue   # a guard row is never routed; the snapshot is the routable pool
         row = {k: getattr(r, k) for k in _ONBOARDED_FIELDS}
         row["enabled"] = bool(row["enabled"])
         row["allowed_app_ids"] = (list(row["allowed_app_ids"])

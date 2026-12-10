@@ -17,6 +17,19 @@ from app.prompts.store import prompt_version, resolve_active
 _ENV_PAT = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)(?::-([^}]*))?\}")
 
 
+def _env_or_raw(name: str, yaml_value):
+    """An env override parsed as an int, else the raw string (garbage stays
+    garbage); with no env var, the raw YAML value untouched. The config lint
+    reports a non-integer by name rather than the load crashing."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return yaml_value
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return raw
+
+
 def _float_or_nan(v) -> float:
     """A number, or NaN when `v` does not parse -- left for the config lint to
     report by name rather than crashing the load."""
@@ -197,6 +210,17 @@ def load_settings(config_dir: str = "config") -> Settings:
         # B69: .get() with the default so an older serving.yaml without the
         # key still boots; the range is the config lint's job.
         tool_args_min_score=serving_raw["policy"].get("tool_args_min_score", 0.5),
+        # Content guard limits: .get() defaults so an older serving.yaml boots;
+        # SP_CONTENT_GUARD_* env overrides, the range is the config lint's job.
+        content_guard_timeout_ms=_env_or_raw(
+            "SP_CONTENT_GUARD_TIMEOUT_MS",
+            serving_raw["policy"].get("content_guard_timeout_ms", 2000)),
+        content_guard_max_scan_chars=_env_or_raw(
+            "SP_CONTENT_GUARD_MAX_SCAN_CHARS",
+            serving_raw["policy"].get("content_guard_max_scan_chars", 16000)),
+        content_guard_max_chunks=_env_or_raw(
+            "SP_CONTENT_GUARD_MAX_CHUNKS",
+            serving_raw["policy"].get("content_guard_max_chunks", 8)),
         tool_args_bar_types=serving_raw["policy"].get(
             "tool_args_bar_types", list(TOOL_ARGS_BAR_TYPES_DEFAULT)),
         reject_stream_requests=serving_raw["server"]["reject_stream_requests"],

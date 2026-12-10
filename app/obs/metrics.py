@@ -50,6 +50,13 @@ if AVAILABLE:
         "routeforge_detector_run_seconds",
         "Time a detector-executor job ran on the worker.",
         ["hop", "outcome"], buckets=_DETECTOR_BUCKETS)
+    # Content guard (step 2): one per layer result. `layer`, `outcome` and
+    # `mode` are closed enums (GuardLayerResult / GuardConfig) -- never a
+    # tenant, rule id, category or model.
+    _content_guard = Counter(
+        "routeforge_content_guard_total",
+        "Content guard layer results, by layer, outcome and compiled mode.",
+        ["layer", "outcome", "mode"])
 
 
 def observe_request(model: str, status: str) -> None:
@@ -96,6 +103,14 @@ def observe_detector_job(hop: str, outcome: str, queue_s: float,
         _detector_queue.labels(hop=hop, outcome=outcome).observe(max(0.0, queue_s))
         if run_s is not None:
             _detector_run.labels(hop=hop, outcome=outcome).observe(max(0.0, run_s))
+
+
+def observe_content_guard(layer: str, outcome: str, mode: str) -> None:
+    """One content-guard layer result (`ContentGuard`'s `observe` hook, wired
+    in app/main.py). `layer` is `deterministic | classifier | judge`,
+    `outcome` `allow | block | error | oversize`, `mode` `monitor | enforce`."""
+    if AVAILABLE:
+        _content_guard.labels(layer=layer, outcome=outcome, mode=mode).inc()
 
 
 def render() -> tuple[bytes, str]:

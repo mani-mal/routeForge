@@ -384,7 +384,8 @@ def test_admin_app_carries_the_effective_block(client):
                         "allowed_regions", "require_no_retention",
                         "tool_args_min_score",
                         # B108: the effective (ceiling-capped) advisor mode.
-                        "adaptive_routing", "adaptive_routing_sample_rate"}
+                        "adaptive_routing", "adaptive_routing_sample_rate",
+                        "content_guard_mode", "content_guard_layers"}
     # Default app (no policy row, enforced): both data-handling axes redact.
     assert eff["model_input"] == "redact"
     assert eff["client_output"] == "redact"

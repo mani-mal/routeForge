@@ -247,6 +247,9 @@ class AppPolicy(Base):
     # shipped: a deployed DB needs the ALTERs in docs/reference/per-app-config.md.
     adaptive_routing: Mapped[str | None] = mapped_column(String(16), nullable=True)
     adaptive_routing_sample_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Content guard config (input-side request blocker, step 2). NULL = mode
+    # off. Added after the table's first release: scripts/migrate_app_policies.py.
+    content_guard: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     application: Mapped[Application] = relationship(back_populates="policy")
 
@@ -315,6 +318,9 @@ class UsageRecord(Base):
     routing_saved_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
     prompt_cache_saved_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
     semantic_cache_saved_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Cost of content-guard model calls for this request (USD); NULL = none made.
+    # Added after the table's first release: scripts/migrate_app_policies.py.
+    guard_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     sensitivity: Mapped[str] = mapped_column(String(20), default="?")
     onprem_only: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -353,7 +359,9 @@ class RoutingOutcome(Base):
         String(64), ForeignKey("applications.id", ondelete="CASCADE"), index=True)
     ts: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    status: Mapped[str] = mapped_column(String(20))
+    # Widened 20 -> 32 for the content guard's `content_guard_unavailable`
+    # (25 chars); a deployed Postgres is widened by migrate_app_policies.py.
+    status: Mapped[str] = mapped_column(String(32))
     app_policy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     endpoint_registry_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     routing_policy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -640,6 +648,12 @@ class OnboardedModel(Base):
     region: Mapped[str | None] = mapped_column(String(64), nullable=True)
     prompt_retention: Mapped[str | None] = mapped_column(String(16), nullable=True)  # none|retained|unknown
     accepts_raw_sensitive: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # `chat` | `guard`; NULL reads as `chat`. A guard model never routes user
+    # traffic. Added after the table's first release:
+    # scripts/migrate_app_policies.py.
+    role: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # Required when role=guard; one of app/policy/guard/adapters.py::GUARD_PROTOCOLS.
+    guard_protocol: Mapped[str | None] = mapped_column(String(40), nullable=True)
     probe_status: Mapped[str] = mapped_column(String(16), default="unknown")
     probe_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)

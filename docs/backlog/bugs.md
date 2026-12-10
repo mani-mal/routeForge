@@ -190,6 +190,111 @@ the audit trail in that sweep's task report.
 > **Order:** B101 → B100 → B102 → (B103 ∥ B104 ∥ B107) → B105 → B106 → B109 → B108.
 > B110 starts as soon as B100 lands. B111 is gated on B109's go decision (GO, 2026-11-15). B112 is optional.
 
+## B126 — BUG: the privacy gate misses PII in dict-typed tool-call arguments and in function names  🔴 OPEN
+
+**Found 2026-12-09** while building the content guard. A pre-existing gap on `main`,
+outside that feature.
+
+- `Message.tool_calls` is `list[dict]` with no inner validation (`app/models.py`).
+- `app/gateway/backends/litellm_backend.py` (~131-132) forwards `tool_calls` to the
+  backend verbatim.
+- `app/policy/gate.py::tool_call_arg_text` only collects `function.arguments` when it is a
+  **string**, and never collects `function.name`.
+
+So an SSN in a tool call whose `arguments` is a JSON **object** (not a string), or in a
+function **name**, is neither detected nor redacted by the privacy gate, yet reaches the
+model. That is a hole in rule 1 and in `model_input: redact`. Placement escalation
+(`escalate_residency_on_detection`) also never sees it. The content guard's own text
+extraction (`app/policy/guard/scan.py::guard_message_text`) covers both cases, so the
+guard sees what the gate does not.
+
+**To do:** validate the shape at the boundary (reject or normalise a non-string
+`arguments`), and extend `tool_call_arg_text` to scan serialised non-string arguments and
+function names, with the redaction applied on the forwarded copy. Add a consumer-contract
+test for an OpenAI-shaped replay with an object-typed `arguments`.
+
+## B127 — `/health` does not detect a too-narrow `routing_outcomes.status` column  🔴 OPEN
+
+`/health` `schema_missing` reports missing columns and tables. It cannot see that a
+column is too narrow. `routing_outcomes.status` was `VARCHAR(20)`; the content guard adds
+`content_guard_unavailable` (25 chars), so a Postgres deployment that skips
+`scripts/migrate_app_policies.py` (which widens it to 32) **silently drops those outcome
+rows**. SQLite does not enforce the length, so tests do not catch it either.
+
+**To do:** have the schema check compare declared VARCHAR widths for the columns in the
+migration script's `WIDEN` list, and report them as `schema_too_narrow`.
+
+## B128 — Blocked and guard-unavailable requests are missing from request history  🔴 OPEN
+
+A `content_blocked` or `content_guard_unavailable` request appears in the live console
+decision stream, in the outcome table and in the failure trace, but **not in request
+history**, which stores served requests only. An operator reviewing yesterday's blocks in
+the console cannot find them.
+
+**To do:** decide whether history should store rejected requests (content-free rows), or
+add a "rejections" view over the outcome rows.
+
+## B129 — The UI has no test runner, so the new content-guard helpers have no committed tests  🔴 OPEN
+
+`ui/` has no unit-test runner (only `npm run build` and the type check). The pure helpers
+added with the content guard, `savings.ts` (baseline minus total-minus-guard),
+`streamEvents.ts` and `normalizeGuard`, were exercised ad hoc but have **no committed
+tests**.
+
+**To do:** add Vitest to `ui/`, wire it into CI, and commit tests for those three helpers.
+
+## B130 — FEATURE (content guard v2): output-side guard in step 9  🔴 OPEN
+
+Judge the model's **answer** as well as the request. Deferred because it forces
+non-streaming semantics (`verified_then_stream`) for any app that enables it. The v1 design
+leaves room for it. See `docs/superpowers/specs/2026-12-09-content-guard-design.md` §11.
+
+## B131 — FEATURE (content guard v2): a deployment ceiling and shared guard presets  🔴 OPEN
+
+A deployment ceiling, `content_guard_required: enforce`, so apps cannot turn the guard off
+(and the precedence rules in `compile_policy` for it), and deployment-level shared guard
+presets so many apps reuse one config instead of each carrying a full copy. v1 has neither:
+each app carries its own complete config and no ceiling applies.
+
+## B132 — FEATURE (content guard v2): circuit breaker and health tracking for guard endpoints  🔴 OPEN
+
+Guard endpoints currently get a plain per-call timeout and fail closed. A slow or down
+classifier makes every `enforce` request for its apps wait the full timeout and then 503.
+Add a breaker and health state (reusing the gateway's breaker where it fits) so a dead
+guard endpoint fails fast, and surface its health in the console.
+
+## B133 — FEATURE (content guard v2): per-category actions  🔴 OPEN
+
+Block some categories and only monitor others, inside one app's guard. v1 has one mode per
+app and `block_categories` narrows only which classifier categories block.
+
+## B134 — Policy simulator: recorded and replayed cost drift by the guard spend  🔴 OPEN
+
+**Found 2026-12-09** in the content guard's final review. A guarded request's outcome row
+records `cost_usd` **including** its content guard spend (spec 5.7), but
+`scripts/policy_simulate.py` replays only the routing decision, so its replayed cost has no
+guard term. Every guarded request therefore shows a recorded-vs-replayed cost delta equal
+to its guard spend, and the scorecard reads that as a routing effect.
+
+**To do:** carry the guard spend as its own field on the outcome row (or derive it), and
+have the simulator compare like with like: subtract it from the recorded cost, or add the
+same guard spend to the replayed cost. Report guard spend as a separate scorecard line.
+
+## B135 — Usage status `rejected` mixes budget, policy and guard refusals  🔴 OPEN
+
+**Found 2026-12-09** in the content guard's final review. A usage row with
+`status="rejected"` is now written for a daily-budget refusal (cost 0), a content guard
+block or unavailable (cost = guard spend), and, since the fix for the final review's I1,
+any other non-served exit after a guard that spent money (pinned-model refusal,
+`no_eligible`, `context_overflow`, `verify_failed`). The usage table cannot tell these
+apart, so a console count of "rejected" requests mixes budget exhaustion with policy and
+content refusals. The outcome row has the precise status; the usage row does not.
+
+**To do:** add a content-free `reason` (closed enum: `budget`, `content_blocked`,
+`content_guard_unavailable`, `pinned_model`, `no_eligible`, `context_overflow`,
+`verify_failed`) to usage rows, nullable for existing rows and added by
+`scripts/migrate_app_policies.py`, or split the statuses, and show it in the console.
+
 ## B125 — Lab "Saved" is −220% because the on-prem mid model is priced above the frontier baseline, and its cached tokens bill at the full input rate  🔴 OPEN (needs owner decision)
 
 **Found 2026-11-26** while filing B124. Over 30 days the DGX lab console shows spend of $15,425

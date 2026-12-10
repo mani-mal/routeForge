@@ -77,3 +77,20 @@ class InferenceBackend(Protocol):
         ...
 
     async def health(self) -> BackendHealth: ...
+
+
+class GuardCallBackend(Protocol):
+    """What the content guard needs from a backend (step 2): `generate` for the
+    LLM judge (a routable chat model) and `generate_guard` for a chat-protocol
+    classifier on an onboarded `role=guard` row, which `generate` cannot
+    resolve by design (guard rows are never in the routable pool)."""
+
+    async def generate(self, model: str, messages: list[Message], price: PriceCfg,
+                        tier: str, hint: dict,
+                        tools: list[dict] | None = None,
+                        tool_choice: str | dict | None = None,
+                        params: dict | None = None) -> GenerationResult: ...
+
+    async def generate_guard(self, model: str, messages: list[Message],
+                             price: PriceCfg, *,
+                             params: dict | None = None) -> GenerationResult: ...

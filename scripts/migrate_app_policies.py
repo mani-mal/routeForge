@@ -9,7 +9,8 @@ keeps the old shape and any admin write touching the new field fails with a raw
 DB error instead of a clean 422 — until this runs.
 
 This adds every column added to an existing table after that table's first
-release (and the later-added indexes) that is missing, and is
+release (and the later-added indexes) that is missing, widens the VARCHAR
+columns listed in `WIDEN` on Postgres, and is
 safe to run repeatedly: a column that already exists is left untouched. Works
 against Postgres (deployment) and SQLite (dev/offline). Reads `DATABASE_URL`
 exactly like the app (`app/apps/db.py`).
@@ -95,6 +96,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     # NULL = inherit (the deployment ceiling capped at shadow; rate 1.0).
     ("adaptive_routing", "VARCHAR(16)", "VARCHAR(16)"),
     ("adaptive_routing_sample_rate", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-09 content guard -- per-app guard config. NULL = mode off.
+    ("content_guard", "JSON", "JSON"),
 ]
 
 # The endpoint-side half of the same feature: what an operator DECLARED about
@@ -119,6 +122,10 @@ MODEL_COLUMNS: list[tuple[str, str, str]] = [
     # ENCRYPTION_KEY. NULL on every existing row = no stored key; the row keeps
     # using its api_key_env (or the provider default) exactly as before.
     ("api_key_enc", "TEXT", "TEXT"),
+    # 2026-12-09 content guard -- guard-role models. NULL role reads as `chat`,
+    # so every existing row is unchanged.
+    ("role", "VARCHAR(16)", "VARCHAR(16)"),
+    ("guard_protocol", "VARCHAR(40)", "VARCHAR(40)"),
 ]
 
 # 2026-09-19 P2a cached-token accounting. Nullable with no default: an existing
@@ -137,6 +144,8 @@ USAGE_COLUMNS: list[tuple[str, str, str]] = [
     ("routing_saved_usd", "DOUBLE PRECISION", "FLOAT"),
     ("prompt_cache_saved_usd", "DOUBLE PRECISION", "FLOAT"),
     ("semantic_cache_saved_usd", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-09 content guard -- guard model call cost. NULL = no guard call.
+    ("guard_cost_usd", "DOUBLE PRECISION", "FLOAT"),
 ]
 
 
@@ -205,6 +214,17 @@ EXTERNAL_SNAPSHOTS_COLUMNS: list[tuple[str, str, str]] = [
     ("dated_at_upload", "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0"),
 ]
 
+# (table, column, new VARCHAR length) -- string columns widened after their
+# table's first release. Postgres enforces a VARCHAR's length, so a value that
+# outgrew the old width fails the write; SQLite does not, so this is a
+# Postgres-only step. Widening a VARCHAR is a catalog-only change there (no
+# table rewrite). Never narrows: a column already at least this wide, or
+# unbounded, is left untouched.
+WIDEN: list[tuple[str, str, int]] = [
+    # 2026-12-09 content guard -- `content_guard_unavailable` is 25 chars.
+    ("routing_outcomes", "status", 32),
+]
+
 # (index name, table, columns) -- indexes added to a table after its first
 # release. Created with IF NOT EXISTS (CONCURRENTLY on Postgres).
 INDEXES: list[tuple[str, str, str]] = [
@@ -246,6 +266,32 @@ async def _create_indexes(engine, dialect: str) -> None:
             await conn.execute(text(
                 f"CREATE INDEX {conc}IF NOT EXISTS {name} ON {table} ({cols})"))
             print(f"    + {name}: created")
+
+
+async def _widen_columns(engine, dialect: str) -> None:
+    print("  widen:")
+    if dialect != "postgresql":
+        print("    ~ not needed on this dialect (VARCHAR length not enforced)")
+        return
+    for table, column, length in WIDEN:
+        async with engine.begin() as conn:
+            try:
+                types = await conn.run_sync(
+                    lambda sync_conn, t=table: {
+                        c["name"]: c["type"] for c in inspect(sync_conn).get_columns(t)})
+            except NoSuchTableError:
+                print(f"    ~ {table}.{column}: table absent, skipped")
+                continue
+            if column not in types:
+                print(f"    ~ {table}.{column}: column absent, skipped")
+                continue
+            current = getattr(types[column], "length", None)
+            if current is None or current >= length:
+                print(f"    = {table}.{column}: already wide enough")
+                continue
+            await conn.execute(text(
+                f"ALTER TABLE {table} ALTER COLUMN {column} TYPE VARCHAR({length})"))
+            print(f"    + {table}.{column}: widened VARCHAR({current}) -> VARCHAR({length})")
 
 
 async def _run() -> int:
@@ -290,6 +336,7 @@ async def _run() -> int:
                     await conn.execute(
                         text(f'ALTER TABLE {table} ADD COLUMN {name} {col_type}'))
                     print(f"    + {name}: added ({col_type})")
+        await _widen_columns(engine, dialect)
         await _create_indexes(engine, dialect)
     finally:
         await engine.dispose()

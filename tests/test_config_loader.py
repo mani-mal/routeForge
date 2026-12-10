@@ -96,3 +96,34 @@ def test_shipped_config_declares_no_data_handling_keys():
         assert c.region is None, c.name
         assert c.prompt_retention is None, c.name
         assert c.accepts_raw_sensitive is None, c.name
+
+
+# --- content guard deployment limits -----------------------------------------
+
+def _serving_without_guard_keys(tmp_path):
+    import pathlib
+
+    import yaml
+
+    raw = yaml.safe_load(pathlib.Path("config/serving.yaml").read_text())
+    for k in ("content_guard_timeout_ms", "content_guard_max_scan_chars",
+              "content_guard_max_chunks"):
+        raw["policy"].pop(k, None)
+    (tmp_path / "serving.yaml").write_text(yaml.safe_dump(raw))
+    for f in ("policy.yaml", "routing.yaml", "pricing.yaml"):
+        (tmp_path / f).write_text(pathlib.Path("config", f).read_text())
+    return str(tmp_path)
+
+
+def test_content_guard_defaults_when_absent(tmp_path, monkeypatch):
+    for v in ("TIMEOUT_MS", "MAX_SCAN_CHARS", "MAX_CHUNKS"):
+        monkeypatch.delenv(f"SP_CONTENT_GUARD_{v}", raising=False)
+    s = load_settings(config_dir=_serving_without_guard_keys(tmp_path))
+    assert s.serving.content_guard_timeout_ms == 2000
+    assert s.serving.content_guard_max_scan_chars == 16000
+    assert s.serving.content_guard_max_chunks == 8
+
+
+def test_content_guard_env_override(monkeypatch):
+    monkeypatch.setenv("SP_CONTENT_GUARD_TIMEOUT_MS", "500")
+    assert load_settings().serving.content_guard_timeout_ms == 500

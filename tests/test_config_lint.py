@@ -499,3 +499,41 @@ def test_every_serving_field_is_a_yaml_section_or_flattened():
     top = set(yaml.safe_load(open("config/serving.yaml")))
     stray = set(ServingCfg.model_fields) - top - _SERVING_FLATTENED
     assert not stray, f"add to _SERVING_FLATTENED or serving.yaml: {sorted(stray)}"
+
+
+@pytest.mark.parametrize("key,bad", [
+    ("content_guard_timeout_ms", 99), ("content_guard_timeout_ms", 30001),
+    ("content_guard_max_scan_chars", 999), ("content_guard_max_scan_chars", 200001),
+    ("content_guard_max_chunks", 0), ("content_guard_max_chunks", 65),
+])
+def test_content_guard_limits_out_of_range(tmp_path, key, bad):
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r["policy"].update({key: bad})})
+    errs = lint_settings(load_settings(d))
+    hit = [e for e in errs if e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE")]
+    assert hit and key in hit[0]
+
+
+def test_content_guard_keys_flattened(tmp_path, caplog):
+    import logging
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r.update(content_guard_timeout_ms=500)})
+    with caplog.at_level(logging.WARNING, logger="app.config.lint"):
+        errs = lint_settings(load_settings(d))
+    assert errs == []
+    assert any("UNKNOWN_CONFIG_KEY" in r.message and "content_guard_timeout_ms" in r.message
+               for r in caplog.records)
+
+
+@pytest.mark.parametrize("bad", [True, 2.9, "fast"])
+def test_content_guard_non_integer_yaml_is_named_violation(tmp_path, bad):
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r["policy"].update(
+        content_guard_max_chunks=bad)})
+    errs = lint_settings(load_settings(d))
+    assert any(e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE") and "max_chunks" in e
+               for e in errs)
+
+
+def test_content_guard_non_numeric_env_is_named_violation(monkeypatch):
+    monkeypatch.setenv("SP_CONTENT_GUARD_TIMEOUT_MS", "abc")
+    errs = lint_settings(load_settings())
+    assert any(e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE") and "timeout_ms" in e
+               for e in errs)

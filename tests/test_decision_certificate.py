@@ -47,6 +47,9 @@ _CERT_KEYS = (
     "placement", "placement_sources", "model_input_mode", "client_output_mode",
     "telemetry_io_mode", "detection_mode", "stream_mode",
     "cross_axis_rules_fired", "detected_entity_types",
+    # Content guard (spec 5.10): off by default -> off/skipped/""/False.
+    "content_guard_mode", "content_guard_verdict", "content_guard_layers",
+    "content_guard_would_block",
 )
 
 # P1b Task 6 (design §6): the registry version and the served endpoint's

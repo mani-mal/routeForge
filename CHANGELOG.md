@@ -1,0 +1,66 @@
+# Changelog
+
+Notable changes to RouteForge. Versions follow the serving-plane image tags
+(the lab was last deployed at 0.45.0).
+
+## 0.46.0 - Content guard
+
+### Added
+
+- **Content guard** (step 2): an optional, per-application input-side blocker that can
+  refuse a request before any model sees it. Three layers, cheapest first and each
+  optional: deterministic regex/keyword rules, a safety classifier (Llama Guard, NemoGuard
+  content safety and jailbreak detect, Granite Guardian, vLLM sequence classifiers such as
+  Prompt Guard 2), and a pinned LLM judge with operator-written policy text. `monitor` mode
+  records what would be blocked and serves the request; `enforce` blocks (400
+  `content_blocked`) and fails closed (503 `content_guard_unavailable`). Off unless an app
+  sets `content_guard`: unguarded apps see no behaviour change and no latency. See
+  [`docs/reference/content-guard.md`](docs/reference/content-guard.md).
+- `content_guard` is a protection axis (rule 2a). It never reads or moves placement, and
+  the `policy_mode` presets do not set it. Guard models obey the request's placement,
+  including `onprem_only` and mid-request escalation, data-handling declarations and the
+  endpoint app allowlist.
+- Guard models: `POST/PUT /admin/infra/models` accept `role` (`chat | guard`) and
+  `guard_protocol`. A `role=guard` row never enters the routable pool, `/v1/models`, or
+  the config snapshot. On `PUT`, omitting `role`/`guard_protocol` keeps the stored values;
+  switching a guard row to chat needs an explicit `guard_protocol: null`.
+- Guard spend is metered into the request cost, the new `guard_cost_usd` line item and the
+  daily budget, including for blocked requests. Savings are computed as
+  `baseline - (total - guard)`, so guard spend never shows as lost savings. The console
+  shows it as "guard overhead".
+- Evidence on every response and trace: `content_guard_mode`, `content_guard_verdict`,
+  `content_guard_layers`, `content_guard_would_block` (`sp.content_guard_*`), a per-layer
+  content-free `GuardRecord`, failure traces for blocked requests, and the
+  `routeforge_content_guard_total{layer,outcome,mode}` metric. Nothing carries request
+  text, a matched span, a rule value or raw model output.
+- Deployment keys in `serving.yaml` `policy:`: `content_guard_timeout_ms` (2000),
+  `content_guard_max_scan_chars` (16000), `content_guard_max_chunks` (8), range-checked by
+  config lint (`CONTENT_GUARD_LIMIT_OUT_OF_RANGE`).
+- Console: a content-guard editor in the app's protection settings, guard-role onboarding
+  and labelling, and the guard record in the request drill-down.
+
+### Defaults worth knowing
+
+- Scan scope defaults to `all`. `new_turn` is opt-in and trusts client-supplied history (a
+  client can fabricate an assistant turn to push content out of scope); deterministic
+  rules always scan every message.
+- Oversize text blocks by default (`on_oversize: block`). Model-layer chunks overlap by 512
+  chars and are capped at `content_guard_max_chunks`.
+
+### Database changes (upgrade note)
+
+New nullable columns, all added by `scripts/migrate_app_policies.py`:
+
+- `app_policies.content_guard` (JSON)
+- `onboarded_models.role`, `onboarded_models.guard_protocol`
+- `usage_records.guard_cost_usd`
+
+**Run `scripts/migrate_app_policies.py` before rolling a Postgres deployment.** Skipping
+it breaks serving, not just reporting: the ORM selects the new columns, so loading any
+application's policy (every authenticated request) and refreshing the model registry fail
+against a database that lacks them. `/health`
+`schema_missing` names the missing columns after a roll. The script also widens
+`routing_outcomes.status` from 20 to 32 characters, because `content_guard_unavailable`
+is 25; `schema_missing` **does not detect a too-narrow column**, so a database that has the
+columns but not the widening silently drops `content_guard_unavailable` outcome rows
+(Postgres enforces VARCHAR length; SQLite does not). Existing rows are unchanged.

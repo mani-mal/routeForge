@@ -6,9 +6,13 @@ import json
 import logging
 import time
 from collections import namedtuple
+from typing import TYPE_CHECKING
 
 from app.obs.otel import app_trace_url, get_app_tracer, get_tracer, trace_url
 from app.obs.redact import redact_tree, redact_value, redacted_copy
+
+if TYPE_CHECKING:
+    from app.models import GuardRecord
 
 log = logging.getLogger("serving.obs")
 
@@ -298,16 +302,48 @@ def _set_detector_timing(root, detector_timing: dict | None) -> None:
         log.warning("detector timing attributes failed (skipped)", exc_info=True)
 
 
+# The `GuardLayerResult` fields a guard span carries: layer/model/outcome enums
+# and slugs, operator-declared categories and rule ids, a reason code, numbers.
+# Never text: the record has none (spec 5.8), and naming the keys here keeps a
+# field added later from reaching a span unreviewed.
+_GUARD_LAYER_KEYS = ("layer", "model", "outcome", "categories", "rule_ids", "score",
+                     "error", "latency_ms", "cost_usd")
+
+
+def _set_guard_root(root, *, mode: str, verdict: str, layers: str,
+                    would_block: bool) -> None:
+    """The four `sp.content_guard_*` root attributes (spec 5.10): what ran,
+    the verdict, the comma list of layers that ran, and monitor's would-block."""
+    root.set_attribute("sp.content_guard_mode", str(mode))
+    root.set_attribute("sp.content_guard_verdict", str(verdict))
+    root.set_attribute("sp.content_guard_layers", str(layers or ""))
+    root.set_attribute("sp.content_guard_would_block", bool(would_block))
+
+
+def _set_guard_step(span, rec: dict) -> None:
+    """A `content_guard` step span's per-layer results, JSON-encoded like
+    `sp.candidates` -- see `_GUARD_LAYER_KEYS`. Guarded: a malformed record
+    loses this attribute, never the span."""
+    try:
+        layers = [{k: layer.get(k) for k in _GUARD_LAYER_KEYS}
+                  for layer in (rec.get("layers") or []) if isinstance(layer, dict)]
+        span.set_attribute("sp.content_guard_record", json.dumps(redact_tree(layers)))
+    except Exception:
+        log.warning("content guard step attributes failed (skipped)", exc_info=True)
+
+
 def export_failure_trace(*, request_id: str, application_id: str, status: str,
                          latency_ms: float, attempts: tuple[str, ...] = (),
                          app_langfuse=None, session_id: str | None = None,
                          started_ns: int | None = None,
                          request_shape: dict | None = None,
                          backend_error_kinds: tuple[str, ...] = (),
-                         detector_timing: dict | None = None) -> None:
+                         detector_timing: dict | None = None,
+                         guard: "GuardRecord | None" = None) -> None:
     """Export one minimal root span for a request that ended `cancelled` or
-    `error` (B78) -- neither reaches `export_trace`, so without this Langfuse
-    shows no trace for them and no ERROR-level observation at all.
+    `error` (B78), or that the content guard refused (`content_blocked` /
+    `content_guard_unavailable`) -- none reaches `export_trace`, so without
+    this Langfuse shows no trace for them and no ERROR-level observation at all.
 
     Content-free by construction: ids, the status enum, elapsed time and the
     model names attempted. It takes no prompt or completion, so it is safe in
@@ -318,12 +354,17 @@ def export_failure_trace(*, request_id: str, application_id: str, status: str,
     level; `cancelled` is a Langfuse WARNING (the client left, nothing broke).
     `detector_timing` (B119) adds the request's `sp.detector_*` timings, so
     a convoy wait that ended in a client timeout is on the trace too.
-    Best effort: never raises."""
+
+    `guard` (content guard spec 5.10) is the request's `GuardRecord`, when
+    one ran: the root gets the four `sp.content_guard_*` attributes and
+    `sp.cost_guard_usd`, and the record becomes an `sp.step` child span.
+    `content_blocked` is a WARNING (the policy worked; nothing broke);
+    `content_guard_unavailable` is an ERROR. Best effort: never raises."""
     try:
         per_app = _app_tracer(app_langfuse, full=False) if app_langfuse is not None else None
         tracer = per_app if per_app is not None else get_tracer()
         kwargs = {"start_time": started_ns} if started_ns else {}
-        is_error = status != "cancelled"
+        is_error = status not in ("cancelled", "content_blocked")
         with tracer.start_as_current_span("serving.request", **kwargs) as root:
             root.set_attribute("sp.request_id", request_id)
             root.set_attribute("sp.application_id", application_id)
@@ -346,6 +387,16 @@ def export_failure_trace(*, request_id: str, application_id: str, status: str,
             if is_error and set_status is not None:
                 from opentelemetry.trace import Status, StatusCode
                 set_status(Status(StatusCode.ERROR, status))
+            if guard is not None:
+                _set_guard_root(root, mode=guard.mode, verdict=guard.verdict,
+                                layers=",".join(l.layer for l in guard.layers),
+                                would_block=guard.would_block)
+                root.set_attribute("sp.cost_guard_usd", float(guard.cost_usd))
+                rec = guard.model_dump()
+                with tracer.start_as_current_span("serving.content_guard") as sp:
+                    sp.set_attribute("sp.step", "content_guard")
+                    sp.set_attribute("sp.latency_ms", float(guard.latency_ms))
+                    _set_guard_step(sp, rec)
     except Exception:  # telemetry must never break serving
         log.exception("failure trace export failed for %s (swallowed)", request_id)
 
@@ -582,6 +633,17 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                 # chosen on the first hop (nothing to check). See
                 # `Pipeline._eligibility_checks`.
                 root.set_attribute("sp.checks", json.dumps(checks))
+            if "content_guard_mode" in policy:
+                # Content guard (spec 5.10): the certificate's four keys,
+                # read from the SAME `policy` dict the response carries.
+                _set_guard_root(
+                    root, mode=policy["content_guard_mode"],
+                    verdict=policy.get("content_guard_verdict", ""),
+                    layers=policy.get("content_guard_layers", ""),
+                    would_block=bool(policy.get("content_guard_would_block")))
+            if cost.get("guard_cost_usd") is not None:
+                # Guard spend: inside `sp.cost_total_usd`, also its own line.
+                root.set_attribute("sp.cost_guard_usd", float(cost["guard_cost_usd"]))
             if prompt_version:
                 # Feature 3 (DSPy prompt-optimization) Task 1: sha256[:12]
                 # over the active managed-prompt texts (Settings.prompt_version).
@@ -665,6 +727,8 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                             sp.set_attribute("sp.backend_error", json.dumps(
                                 {k: rec["backend_error"].get(k)
                                  for k in ("type", "http_status", "kind")}))
+                        if step == "content_guard":
+                            _set_guard_step(sp, rec)
                         for k in ("hop_index", "actual_cost_usd", "est_cost_usd", "latency_ms"):
                             if rec.get(k) is not None:
                                 sp.set_attribute(f"sp.{k}", float(rec[k]))

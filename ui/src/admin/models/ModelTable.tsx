@@ -49,7 +49,7 @@ const COLS: Col[] = [
   {
     key: "spend",
     label: "Spend",
-    tip: "Total cost of this model's requests in the window.",
+    tip: "Total cost of this model's requests in the window (includes content-guard spend).",
     sort: (r) => r.spend,
     render: (r) => <span className="font-mono">{money(r.spend)}</span>,
   },

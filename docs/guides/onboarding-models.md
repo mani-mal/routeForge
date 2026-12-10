@@ -60,6 +60,8 @@ Field reference (`OnboardIn`):
 | `region` | str \| null | no | Data-handling declaration — see (e2). Free customer vocabulary, stored lowercased. |
 | `prompt_retention` | str \| null | no | Data-handling declaration — `none \| retained \| unknown`. |
 | `accepts_raw_sensitive` | bool \| null | no | Data-handling declaration — JSON boolean here. |
+| `role` | `chat` \| `guard` \| null | no | `null` reads as `chat`. A `guard` row is a content-guard classifier and is **never routed** — see (h). |
+| `guard_protocol` | str \| null | required iff `role=guard` | One of `llama_guard`, `nemoguard_content_safety`, `nemoguard_jailbreak_detect`, `granite_guardian`, `sequence_classifier`. Refused (422) with any other role. |
 
 Edit an onboarded model with `PUT /admin/infra/models/{slug}` (same body,
 full replace — it re-probes on every edit). Remove one with
@@ -352,6 +354,48 @@ On a database from **before** this pivot: `create_all` will add
 `onboarded_models` but will not touch or drop the old `infra_models` /
 `infra_settings` tables it replaces. The operator must drop those two
 orphaned tables manually — routeForge no longer reads or writes them.
+
+## (h) Guard models (`role=guard`)
+
+A **guard model** is a safety classifier (Llama Guard, NemoGuard, Granite Guardian, Prompt
+Guard 2) that an application's [content guard](../reference/content-guard.md) calls to judge
+a request *before* it is routed. You deploy and run it yourself, like any other endpoint;
+RouteForge only calls it.
+
+Onboard it on the same route with `role: "guard"` and a `guard_protocol` (the table in
+(b)). The probe uses the endpoint's model-list or health route as usual.
+
+```bash
+curl -X POST $RF/admin/infra/models -H "$ADMIN" -H 'content-type: application/json' -d '{
+  "slug": "llama-guard-3", "display_name": "Llama Guard 3", "tier": "cheap",
+  "endpoint": "http://vllm-guard:8000/v1",
+  "price_input": 0, "price_output": 0,
+  "role": "guard", "guard_protocol": "llama_guard" }'
+```
+
+What `role=guard` changes:
+
+- **Never routed.** A guard row is excluded from the routable pool, from
+  `has_healthy_onprem()`, from `/v1/models` and from `GET /admin/config-snapshot`, even
+  if an app lists its slug in `allowed_models`. It can only be named as a
+  `content_guard.classifier.model`.
+- `guard_protocol` is required with `role=guard` (`GUARD_PROTOCOL_REQUIRED`), must be one
+  of the five values (`GUARD_PROTOCOL_UNKNOWN`), and is refused without it
+  (`GUARD_PROTOCOL_WITHOUT_ROLE`).
+- **Placement still applies.** The guard sees request text, so a guard model is checked
+  against the request's placement and its data-handling declarations (`region`,
+  `prompt_retention`, `accepts_raw_sensitive`) and `allowed_app_ids`. An `onprem_only` app
+  can only use an on-prem guard (every onboarded row is on-prem).
+- **`PUT` keeps the stored `role` and `guard_protocol` when you omit them**, so an
+  unrelated edit cannot turn a guard row into a routable chat row. Send them explicitly to
+  change them. To switch a row from guard to chat you must send `"role": "chat"` **and**
+  `"guard_protocol": null`; omitting the protocol keeps the stored one, which is refused.
+- A guard model's price is optional: a priced chat-protocol one (`llama_guard`,
+  `nemoguard_content_safety`, `granite_guardian`) adds to the request's `guard_cost_usd`, an
+  unpriced one costs zero. The REST protocols (`nemoguard_jailbreak_detect`,
+  `sequence_classifier`) are **not metered**: their cost is always 0, even when priced.
+- A judge is **not** a guard-role model: it is an ordinary `role=chat` model
+  (onboarded or from the YAML pool) named in `content_guard.judge.model`.
 
 ## (g) The pool boots empty
 
