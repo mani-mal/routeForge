@@ -61,11 +61,17 @@ def _fake(monkeypatch):
 # (one plain completion, then the tool-call replay, in a fresh client).
 # Normalised by _norm(): the keys in _VOLATILE are dropped because they differ
 # per run -- id/created (request id, clock), session_id (derived id),
-# latency_ms (wall-clock timing), app_policy_version / endpoint_registry_version
-# (content hashes that legitimately move when policy/registry schema grows).
+# latency_ms (wall-clock timing), endpoint_registry_version (a content hash that
+# legitimately moves when the registry schema grows). app_policy_version is NOT
+# normalised: it is pinned below (PRE_GUARD_APP_POLICY_VERSION).
 # Everything else is deterministic under the fake and compared by value.
 _VOLATILE = {"id", "created", "session_id", "latency_ms",
-             "app_policy_version", "endpoint_registry_version"}
+             "endpoint_registry_version"}
+
+# app_policy_version of the unguarded app these tests build, captured on main at
+# de9fa78 (before the content guard). content_guard is folded into the version
+# only when non-None, so an unguarded app must still hash to exactly this.
+PRE_GUARD_APP_POLICY_VERSION = "39260c5ee1ad"
 
 BASELINE_PLAIN = {'choices': [{'finish_reason': 'stop',
               'index': 0,
@@ -348,6 +354,8 @@ def test_unguarded_app_unchanged():
     # The only addition is the four certificate keys, reading off.
     for body in (plain, tool):
         assert [body["policy"][k] for k in GUARD_KEYS] == ["off", "skipped", "", False]
+    for body in (plain, tool):
+        assert body["policy"].pop("app_policy_version") == PRE_GUARD_APP_POLICY_VERSION
     # Everything else equals the pre-guard baseline: same top-level, policy,
     # choice and message keys, and the same values.
     assert _norm(_without_guard_keys(plain)) == BASELINE_PLAIN
