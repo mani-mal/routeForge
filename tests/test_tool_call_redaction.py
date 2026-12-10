@@ -293,3 +293,13 @@ def test_pii_in_tool_call_function_name_is_classified_and_redacted(client, monke
     assert body["policy"]["onprem_only"] is True
     assert "US_SSN" in body["policy"]["detected_entities"]
     assert SSN not in json.dumps(CALLS[-1]["messages"])
+
+
+def test_non_string_tool_call_function_name_is_a_422(client, monkeypatch):
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_recording_acompletion(make_response(content="found it")))
+    r = _replay(client, {"id": "c1", "type": "function",
+                         "function": {"name": {"ssn": SSN}, "arguments": "{}"}})
+    assert r.status_code == 422, r.text
+    assert SSN not in r.text
+    assert not CALLS

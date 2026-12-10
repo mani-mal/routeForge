@@ -116,9 +116,14 @@ class Message(BaseModel):
         # Works on copies; anything malformed is left for the gate to skip.
         if not isinstance(v, list):
             return v
+        # A non-string `function.name` is refused (422): the spec makes it a
+        # string, and a name nothing can scan must never reach the backend.
         out = []
         for tc in v:
             fn = tc.get("function") if isinstance(tc, dict) else None
+            if isinstance(fn, dict) and fn.get("name") is not None \
+                    and not isinstance(fn["name"], str):
+                raise ValueError("a tool call's 'function.name' must be a string")
             args = fn.get("arguments") if isinstance(fn, dict) else None
             if args is not None and not isinstance(args, str):
                 tc = {**tc, "function": {**fn, "arguments": json.dumps(args, ensure_ascii=False)}}

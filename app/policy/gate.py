@@ -34,8 +34,8 @@ def tool_call_arg_text(m: Message) -> str:
     `function.name` and `function.arguments` -- for scanning alongside
     `content` so an SSN reachable only through a replayed tool call is still
     classified (CLAUDE.md rule 1/3). Object-typed arguments are serialised
-    (`_arguments_text`, B126). Skips a call with a missing `function` and any
-    non-string name -- a malformed value must never crash the gate.
+    (`_arguments_text`, B126), and so is a non-string name. Skips a call with
+    a missing `function` -- a malformed value must never crash the gate.
     `tool_calls` is `None`/absent on every ordinary (non-tool) message, so
     this returns "" for them and the flattened scan text is unchanged."""
     if not m.tool_calls:
@@ -45,8 +45,8 @@ def tool_call_arg_text(m: Message) -> str:
         fn = tc.get("function") if isinstance(tc, dict) else None
         if not isinstance(fn, dict):
             continue
-        name = fn.get("name")
-        if isinstance(name, str) and name:
+        name = _arguments_text(fn.get("name"))
+        if name:
             parts.append(name)
         args = _arguments_text(fn.get("arguments"))
         if args is not None:
@@ -181,7 +181,7 @@ class _Target:
 
     def scan_text(self) -> str:
         """The call's text exactly as `tool_call_arg_text` classifies it."""
-        parts = [self.fn["name"]] if self.name_leaf is not None else []
+        parts = [self.name_leaf.text] if self.name_leaf is not None else []
         if self.args is not None:
             parts.append(self.args)
         return "\n".join(parts)
@@ -309,9 +309,11 @@ def redact_tool_calls_with_entities(tool_calls: list[dict] | None,
         fn = tc.get("function") if isinstance(tc, dict) else None
         if not isinstance(fn, dict):
             continue
-        name = fn.get("name")
+        # A non-string name (the boundary refuses one; egress could still be
+        # handed one) is serialised like `arguments`, so it cannot hide text.
+        name = _arguments_text(fn.get("name"))
         args = _arguments_text(fn.get("arguments"))
-        has_name = isinstance(name, str) and bool(name)
+        has_name = bool(name)
         if not has_name and args is None:
             continue
         target = _Target(index=i, args=args, is_json=False, fn=dict(fn))

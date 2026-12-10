@@ -339,3 +339,18 @@ def test_value_found_elsewhere_never_renames_a_tool():
     fn = out[0]["function"]
     assert fn["name"] == "find_support_ticket"
     assert json.loads(fn["arguments"]) == {"q": "REDACTED_PERSON_1"}
+
+
+def test_non_string_function_name_is_refused_at_the_boundary():
+    from pydantic import ValidationError
+    from app.models import Message
+    with pytest.raises(ValidationError):
+        Message(role="assistant", content=None, tool_calls=[
+            {"id": "c1", "type": "function", "function": {"name": {"x": SSN}, "arguments": "{}"}}])
+
+
+def test_non_string_function_name_handed_to_the_redactor_is_scanned():
+    call = {"id": "c1", "type": "function", "function": {"name": {"x": SSN}, "arguments": "{}"}}
+    out = redact_tool_calls_with_entities([call], RegexDetector())
+    assert "US_SSN" in out.entity_types
+    assert SSN not in json.dumps(out.tool_calls)
