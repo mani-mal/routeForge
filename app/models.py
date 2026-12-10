@@ -110,10 +110,11 @@ class Message(BaseModel):
     @classmethod
     def _stringify_object_arguments(cls, v):
         # B126: the OpenAI spec makes `function.arguments` a JSON string, but
-        # some clients replay it as an object. Normalise it to the string form
-        # here, at the boundary, so the gate scans and redacts exactly what
-        # the backend is sent and a server that requires a string accepts it.
-        # Works on copies; anything malformed is left for the gate to skip.
+        # some clients replay it as an object. Normalise an object or list to
+        # the string form here, at the boundary, so the gate scans and redacts
+        # exactly what the backend is sent and a server that requires a string
+        # accepts it. Works on copies. Any other non-string value is left
+        # as-is: the gate still serialises it for scanning (`_arguments_text`).
         if not isinstance(v, list):
             return v
         # A non-string `function.name` is refused (422): the spec makes it a
@@ -125,7 +126,7 @@ class Message(BaseModel):
                     and not isinstance(fn["name"], str):
                 raise ValueError("a tool call's 'function.name' must be a string")
             args = fn.get("arguments") if isinstance(fn, dict) else None
-            if args is not None and not isinstance(args, str):
+            if isinstance(args, (dict, list)):
                 tc = {**tc, "function": {**fn, "arguments": json.dumps(args, ensure_ascii=False)}}
             out.append(tc)
         return out
