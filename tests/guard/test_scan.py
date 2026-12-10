@@ -110,6 +110,7 @@ def test_function_name_is_scanned():
 
 
 def test_malformed_tool_calls_do_not_crash():
-    m = Message(role="assistant", content="hi", tool_calls=["x", 3, None, {}, {"function": "s"},
-                                                            {"function": {"name": 5, "arguments": None}}])
+    # Pydantic rejects non-dict entries, so bypass validation to prove the helper is defensive.
+    m = Message.model_construct(role="assistant", content="hi", tool_calls=["x", 3, None, {}, {"function": "s"},
+                                                                          {"function": {"name": 5, "arguments": None}}])
     assert scan_text([m]) == "hi"
