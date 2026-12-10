@@ -27,7 +27,7 @@ import httpx
 from app.apps.registry import ModelRegistry
 from app.config.schema import Settings
 from app.errors import ContentBlocked, ContentGuardUnavailable
-from app.gateway.backends.base import InferenceBackend
+from app.gateway.backends.base import GuardCallBackend
 from app.models import ExecutionPolicyContext, GuardLayerResult, GuardRecord, Message
 from app.policy.detector_pool import run_detector_for
 from app.policy.feasible import guard_feasibility
@@ -100,7 +100,7 @@ class _Stop(Exception):
 
 class ContentGuard:
     def __init__(self, settings: Settings, registry: ModelRegistry | None,
-                 backend: InferenceBackend, http: httpx.AsyncClient | None = None,
+                 backend: GuardCallBackend, http: httpx.AsyncClient | None = None,
                  observe: Callable[[str, str, str], None] | None = None) -> None:
         self._s = settings
         self._registry = registry

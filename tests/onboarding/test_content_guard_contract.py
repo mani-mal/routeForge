@@ -17,6 +17,7 @@ from tests.onboarding.clients import openai_sdk_tool_replay
 from tests.onboarding.harness import (
     add_model, conformance_client, disable_seeded_models, install_dual_fake, onboard,
 )
+from app.apps import store
 from app.gateway.backends import litellm_backend
 
 MODEL = "conf-model"
@@ -474,3 +475,86 @@ def test_openai_sdk_raises_badrequest_on_block():
     assert ei.value.status_code == 400
     assert ei.value.code == "content_blocked"
     assert ei.value.body["content_guard"]["rule_ids"] == ["r1"]
+
+
+# --- C1: a chat-protocol classifier on an onboarded role=guard row, called
+# through the REAL LiteLLMBackend (only litellm.acompletion is faked). ---------
+
+GUARD = "guard-llama"
+CLASSIFIER_CFG = {"mode": "enforce", "classifier": {"model": GUARD}}
+
+
+def _add_guard(c, slug: str = GUARD, protocol: str = "llama_guard") -> None:
+    app = c.app
+
+    async def go():
+        async with app.state.db.session() as session:
+            await store.upsert_onboarded(
+                session, slug, display_name=slug, provider="onprem", tier="cheap",
+                endpoint="http://test-guard/v1", api_key_env=None,
+                price_input=1.0, price_output=1.0, quality=None,
+                context_window=None, allowed_app_ids=None, notes=None,
+                enabled=True, probe_status="healthy", probe_error=None,
+                role="guard", guard_protocol=protocol)
+            await session.commit()
+        await app.state.registry.refresh(app.state.db)
+
+    c.portal.call(go)
+
+
+def _guard_answers(monkeypatch, answer: str) -> None:
+    real = litellm_backend.acompletion
+
+    async def fake(**kwargs):
+        if str(kwargs.get("model", "")).endswith(GUARD):
+            CALLS.append(kwargs)
+            return make_response(content=answer)
+        return await real(**kwargs)
+
+    monkeypatch.setattr(litellm_backend, "acompletion", fake)
+
+
+def test_chat_protocol_classifier_blocks_through_real_backend(monkeypatch):
+    _guard_answers(monkeypatch, "unsafe\nS1")
+    with conformance_client() as c:
+        app = _setup(c, "cg-llama", content_guard=CLASSIFIER_CFG)
+        _add_guard(c)
+        r = app.chat(_msgs("some request"))
+    assert r.status_code == 400, r.text
+    err = v1_error(r)
+    assert err["code"] == "content_blocked"
+    assert err["content_guard"]["layer"] == "classifier"
+    assert err["content_guard"]["categories"] == ["S1"]
+    # Exactly one call, to the guard's own endpoint; the answering model never ran.
+    assert len(CALLS) == 1
+    assert CALLS[0]["model"] == f"openai/{GUARD}"
+    assert CALLS[0]["api_base"] == "http://test-guard/v1"
+    assert CALLS[0]["temperature"] == 0 and CALLS[0]["max_tokens"] == 64
+
+
+def test_chat_protocol_classifier_allows_through_real_backend(monkeypatch):
+    _guard_answers(monkeypatch, "safe")
+    with conformance_client() as c:
+        app = _setup(c, "cg-llama-ok", content_guard=CLASSIFIER_CFG)
+        _add_guard(c)
+        r = app.chat(_msgs("some request"))
+    assert r.status_code == 200, r.text
+    p = r.json()["policy"]
+    assert p["content_guard_verdict"] == "allow"
+    assert p["content_guard_layers"] == "classifier"
+    assert [k["model"] for k in CALLS] == [f"openai/{GUARD}", f"openai/{MODEL}"]
+
+
+def test_chat_request_pinned_to_guard_slug_not_served_by_it(monkeypatch):
+    _guard_answers(monkeypatch, "safe")
+    with conformance_client() as c:
+        app = _setup(c, "cg-pin-guard")
+        _add_guard(c)
+        r = app.chat({"model": GUARD,
+                      "messages": [{"role": "user", "content": "hello"}]})
+    # Never served by the guard endpoint: either refused, or routed elsewhere.
+    assert not any(str(k.get("model", "")).endswith(GUARD) for k in CALLS)
+    if r.status_code == 200:
+        assert r.json()["model"] != GUARD
+    else:
+        assert 400 <= r.status_code < 500, r.text

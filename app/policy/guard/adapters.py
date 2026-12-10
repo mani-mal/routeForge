@@ -19,7 +19,7 @@ import httpx
 
 from app.apps.registry import GuardModel
 from app.config.schema import PriceCfg
-from app.gateway.backends.base import InferenceBackend
+from app.gateway.backends.base import GuardCallBackend
 from app.models import Message
 from app.policy.guard.config import ClassifierCfg
 
@@ -297,7 +297,7 @@ async def _rest(model: GuardModel, text: str, *, http: httpx.AsyncClient,
 
 
 async def classify(model: GuardModel, text: str, cfg: ClassifierCfg, *,
-                   backend: InferenceBackend, http: httpx.AsyncClient,
+                   backend: GuardCallBackend, http: httpx.AsyncClient,
                    timeout_s: float, api_key: str | None = None
                    ) -> tuple[GuardVerdict, float]:
     """Run one classifier call. Returns ``(verdict, cost_usd)``. Timeouts propagate
@@ -309,9 +309,10 @@ async def classify(model: GuardModel, text: str, cfg: ClassifierCfg, *,
         # (this PriceCfg is never used for routing or tier accounting).
         price = model.price or PriceCfg(input=0.0, output=0.0, tier="cheap",
                                         provider=model.provider)
+        # generate_guard, not generate: a guard row is never routable, so it
+        # resolves only through the backend's guard path.
         res = await asyncio.wait_for(
-            backend.generate(model.slug, _chat_messages(protocol, text), price,
-                             tier="guard", hint={},
+            backend.generate_guard(model.slug, _chat_messages(protocol, text), price,
                              params={"temperature": 0, "max_tokens": 64,
                                      "timeout": timeout_s,
                                      **(GRANITE_PARAMS if protocol == "granite_guardian"

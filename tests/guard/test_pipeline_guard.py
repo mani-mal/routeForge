@@ -61,6 +61,10 @@ class GuardBackend:
         return GenerationResult(model=model, text=self.answer, tokens_in=1,
                                 tokens_out=1, latency_ms=1.0, cost_usd=self.cost)
 
+    async def generate_guard(self, model, messages, price, *, params=None):
+        # The guard-row path of the real backend; same recording as generate.
+        return await self.generate(model, messages, price, "guard", {}, params=params)
+
 
 class CountingBackend(_DeterministicLiteLLM):
     """The gateway's backend, counting answering calls."""

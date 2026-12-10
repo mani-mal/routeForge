@@ -166,3 +166,20 @@ def test_v1_models_excludes_guard(tmp_path):
             assert "g1" not in ids and "local-8b" in ids
     finally:
         restore()
+
+
+def test_backend_guard_path_resolves_only_guard_rows():
+    """C1: the backend's guard path resolves a role=guard row; the routed path
+    never does, and the guard path never resolves a routable chat row."""
+    import pytest
+
+    from app.gateway.backends.litellm_backend import LiteLLMBackend
+
+    reg = _reg_sync({"g1": _GUARD, "c1": _CHAT})
+    b = LiteLLMBackend(S, registry=reg)
+    model, conn = b._map("g1", guard=True)
+    assert model == "openai/g1" and conn["api_base"] == "http://guard/v1"
+    with pytest.raises(KeyError):
+        b._map("g1")
+    with pytest.raises(RuntimeError):
+        b._map("c1", guard=True)

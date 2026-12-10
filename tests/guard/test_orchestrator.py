@@ -89,6 +89,10 @@ class FakeBackend:
                                 tokens_in=1, tokens_out=1, latency_ms=1.0,
                                 cost_usd=self.cost)
 
+    async def generate_guard(self, model, messages, price, *, params=None):
+        # The guard-row path of the real backend; same recording as generate.
+        return await self.generate(model, messages, price, "guard", {}, params=params)
+
 
 ALLOW_J = '{"verdict":"allow","category":"none"}'
 BLOCK_J = '{"verdict":"block","category":"weapons"}'

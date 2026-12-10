@@ -417,7 +417,9 @@ def create_app() -> FastAPI:
     app.state.switchyard_advisor = advisor
     # Content guard (step 2, spec 5.9): ONE per process, built with the
     # registry and the gateway's OWN backend instance (judge calls go through
-    # the same `InferenceBackend.generate`). No I/O here: its HTTP client (for
+    # the same `InferenceBackend.generate`; chat-protocol classifier calls go
+    # through `generate_guard`, which resolves only role=guard rows -- guard
+    # rows are never routable). No I/O here: its HTTP client (for
     # REST classifier protocols) is created lazily on the serving loop and
     # closed by the shutdown handler below. Only called for an app whose
     # compiled `content_guard_mode` is not `off`.

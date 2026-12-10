@@ -227,12 +227,23 @@ class LiteLLMBackend:
         self._reg = registry
         self._t = logprob_temperature if logprob_temperature > 0 else 1.0
 
-    def _map(self, model: str) -> tuple[str, dict]:
-        # Read the registry's effective pool so onboarded on-prem models (not in
-        # the static YAML pool) are resolvable; fall back to the YAML pool.
-        pool = (self._reg.effective_pool() if self._reg
-                else self._s.routing.model_pool)
-        cand = {c.name: c for c in pool}[model]
+    def _map(self, model: str, *, guard: bool = False) -> tuple[str, dict]:
+        if guard:
+            # Content guard classifier: resolved ONLY through the registry's
+            # role=guard rows. A guard row is never in `effective_pool()`, so
+            # the routed path below can never resolve a guard slug, and this
+            # path can never resolve a routable (chat) one.
+            gm = self._reg.guard_model(model) if self._reg else None
+            if gm is None:
+                raise RuntimeError(f"guard model {model!r} is not onboarded")
+            cand = gm.candidate
+        else:
+            # Read the registry's effective pool so onboarded on-prem models
+            # (not in the static YAML pool) are resolvable; fall back to the
+            # YAML pool.
+            pool = (self._reg.effective_pool() if self._reg
+                    else self._s.routing.model_pool)
+            cand = {c.name: c for c in pool}[model]
         pcfg = self._s.serving.providers.get(cand.provider)
         if pcfg is None or not pcfg.enabled or not pcfg.litellm_prefix:
             raise RuntimeError(
@@ -267,7 +278,25 @@ class LiteLLMBackend:
                         tools: list[dict] | None = None,
                         tool_choice: str | dict | None = None,
                         params: dict | None = None) -> GenerationResult:
-        litellm_model, conn = self._map(model)
+        return await self._generate(model, messages, price, tools=tools,
+                                    tool_choice=tool_choice, params=params,
+                                    guard=False)
+
+    async def generate_guard(self, model: str, messages: list[Message],
+                             price: PriceCfg, *,
+                             params: dict | None = None) -> GenerationResult:
+        """One content-guard classifier call (step 2) to the onboarded
+        `role=guard` row `model`. Same call construction and pricing as
+        `generate`, but the slug resolves only among guard rows -- never via
+        `effective_pool()`, which guard rows are deliberately absent from (they
+        never answer user traffic). The guard adapters are the only caller."""
+        return await self._generate(model, messages, price, tools=None,
+                                    tool_choice=None, params=params, guard=True)
+
+    async def _generate(self, model: str, messages: list[Message], price: PriceCfg,
+                        *, tools: list[dict] | None, tool_choice: str | dict | None,
+                        params: dict | None, guard: bool) -> GenerationResult:
+        litellm_model, conn = self._map(model, guard=guard)
         call: dict = {
             "model": litellm_model,
             "messages": [_to_wire(m) for m in messages],

@@ -186,6 +186,10 @@ class FakeBackend:
         return GenerationResult(model=model, text=self.text, tokens_in=1, tokens_out=1,
                                 latency_ms=1.0, cost_usd=0.25)
 
+    async def generate_guard(self, model, messages, price, *, params=None):
+        # The guard-row path of the real backend; same recording as generate.
+        return await self.generate(model, messages, price, "guard", {}, params=params)
+
 
 def _http(handler):
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
