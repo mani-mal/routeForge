@@ -1,4 +1,5 @@
 import type { RequestSummary } from "../api";
+import { savedPct as pctSaved, savedUsd } from "./savings";
 
 export function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -13,8 +14,11 @@ export function costAgg(rs: RequestSummary[]) {
   const compressionSaved = rs.reduce((a, r) => a + r.compression_saved_usd, 0);
   const promptCacheSaved = rs.reduce((a, r) => a + (r.prompt_cache_saved_usd ?? 0), 0);
   const semanticCacheSaved = rs.reduce((a, r) => a + (r.cache_saved_usd ?? 0), 0);
-  const savedPct = baseline > 0 ? ((baseline - total) / baseline) * 100 : 0;
-  return { total, baseline, routingSaved, compressionSaved, promptCacheSaved, semanticCacheSaved, savedPct };
+  // Guard spend is inside `total`; savings never count it as a loss.
+  const guard = rs.reduce((a, r) => a + (r.guard_cost_usd ?? 0), 0);
+  const totalSaved = savedUsd(baseline, total, guard);
+  const savedPct = pctSaved(baseline, total, guard);
+  return { total, baseline, guard, totalSaved, routingSaved, compressionSaved, promptCacheSaved, semanticCacheSaved, savedPct };
 }
 
 // Quality-per-resource density, mirroring the backend formulas in

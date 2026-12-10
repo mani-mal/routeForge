@@ -3,6 +3,7 @@
 // parent; ungrouped rows (no session_id) render flat as before.
 import { useState } from "react";
 import type { RequestSummary } from "../api";
+import type { BlockedRow } from "../console/streamEvents";
 import { Panel, TierDot, formatUsdPrecise, formatMs } from "./common";
 
 type Group = { key: string; session_id: string | null; rows: RequestSummary[] };
@@ -119,12 +120,44 @@ function SessionGroup({
   );
 }
 
+// A content-guard refusal seen live on the decision stream. Content-free: the
+// status, the blocking layer and its categories / rule ids, never any text.
+// Not selectable: a refused request has no served detail to drill into.
+function BlockedRowView({ b }: { b: BlockedRow }) {
+  const g = b.content_guard;
+  const unavailable = b.status === "content_guard_unavailable";
+  const label = unavailable ? "guard unavailable" : "blocked";
+  const detail = [g?.layer, ...(g?.categories ?? []), ...(g?.rule_ids ?? []).map((id) => `rule ${id}`)]
+    .filter(Boolean).join(" · ");
+  return (
+    <div className="rounded-md border border-frontier/50 bg-frontier/5 px-3 py-2 text-sm" data-testid="blocked-row">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="shrink-0 rounded bg-frontier/20 text-frontier text-[10px] font-semibold px-1.5 py-0.5">
+            {label}
+          </span>
+          <span className="font-mono text-xs truncate text-gray-300" title={b.request_id}>{b.request_id}</span>
+        </div>
+        {g && g.cost_usd > 0 && (
+          <span className="shrink-0 text-xs font-mono text-gray-400">{formatUsdPrecise(g.cost_usd)}</span>
+        )}
+      </div>
+      <div className="mt-1 flex items-center justify-between text-xs text-gray-500">
+        <span>{b.status}{detail ? ` · ${detail}` : ""}</span>
+        <span className="font-mono">{g?.mode ?? ""}</span>
+      </div>
+    </div>
+  );
+}
+
 export function RequestList({
   requests,
+  blocked = [],
   selectedId,
   onSelect,
 }: {
   requests: RequestSummary[];
+  blocked?: BlockedRow[];
   selectedId: string | null;
   onSelect: (id: string) => void;
 }) {
@@ -139,11 +172,12 @@ export function RequestList({
     });
 
   return (
-    <Panel title="Requests" right={<span className="text-xs text-gray-500">{requests.length}</span>} className="flex-1 min-h-0">
-      {requests.length === 0 ? (
+    <Panel title="Requests" right={<span className="text-xs text-gray-500">{requests.length + blocked.length}</span>} className="flex-1 min-h-0">
+      {requests.length === 0 && blocked.length === 0 ? (
         <p className="text-sm text-gray-500">No requests yet — they appear here as connected applications call the API.</p>
       ) : (
         <div className="flex flex-col gap-1.5 overflow-y-auto max-h-[420px] pr-1">
+          {blocked.map((b) => <BlockedRowView key={`blocked:${b.request_id}`} b={b} />)}
           {groups.map((g) =>
             g.session_id === null ? (
               <RequestRow key={g.key} r={g.rows[0]} selected={g.rows[0].id === selectedId} onSelect={onSelect} />

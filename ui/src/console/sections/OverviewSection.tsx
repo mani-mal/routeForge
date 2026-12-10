@@ -10,7 +10,7 @@ export function OverviewSection({ requests }: { requests: RequestSummary[] }) {
   const cost = costAgg(requests);
   const privacy = privacyAgg(requests);
   const traffic = trafficAgg(requests);
-  const totalSaved = cost.baseline - cost.total;
+  const totalSaved = cost.totalSaved; // baseline - (total - guard)
 
   return (
     <div className="flex flex-col gap-4">
@@ -29,6 +29,7 @@ export function OverviewSection({ requests }: { requests: RequestSummary[] }) {
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <StatTile label="Total spend" value={formatUsd(cost.total)} />
           <StatTile label="Total saved" value={formatUsd(totalSaved)} />
+          {cost.guard > 0 && <StatTile label="Guard overhead" value={formatUsd(cost.guard)} info="content-guard spend, included in total spend and not netted against savings" />}
           <StatTile label="Requests with PII" value={privacy.pii.toLocaleString()} />
           <StatTile label="Kept off cloud" value={privacy.keptOffCloud.toLocaleString()} />
         </div>

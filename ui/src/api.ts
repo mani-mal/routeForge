@@ -20,6 +20,7 @@ export interface RequestSummary {
   compression_saved_usd: number;
   prompt_cache_saved_usd: number;
   cache_saved_usd?: number; // semantic-cache lever (skipped model); absent on older servers
+  guard_cost_usd?: number; // content-guard spend, INSIDE total_usd; absent on older servers (reads 0)
   latency_ms: number;
   hops: number;
   detected_entities: string[]; // TYPES only, never raw values
@@ -118,6 +119,7 @@ export interface ChatResponse {
     compression_saved_usd: number;
     prompt_cache_saved_usd: number;
     cache_saved_usd?: number;
+    guard_cost_usd?: number; // inside total_usd
   };
   policy: {
     sensitivity: string;
@@ -140,6 +142,11 @@ export interface ChatResponse {
     telemetry_io_mode?: "off" | "redacted" | "full" | string;
     detection_mode?: "off" | "regex" | "presidio" | string;
     stream_mode?: string;
+    // Content guard certificate (spec 5.10): what RAN, not what was configured.
+    content_guard_mode?: GuardMode | string;
+    content_guard_verdict?: "allow" | "block" | "error" | "skipped" | string;
+    content_guard_layers?: string; // comma list of layers that ran, "" when none
+    content_guard_would_block?: boolean; // monitor only
     cross_axis_rules_fired?: string[];
     detected_entity_types?: string[]; // same TYPES-only list as detected_entities
     checks?: {
@@ -174,6 +181,7 @@ export interface Stats {
   compression_saved_usd: number;
   prompt_cache_saved_usd: number;
   cache_saved_usd?: number;
+  guard_cost_usd?: number; // inside total_usd
   onprem_count: number;
   tier_distribution: Record<string, number>;
   latency_p50_ms: number;
@@ -188,6 +196,7 @@ export interface FleetRow {
   app: string;
   count: number;
   total_usd: number;
+  guard_cost_usd?: number; // inside total_usd
   baseline_usd: number;
   onprem_count: number; // = required_onprem_count, kept for compatibility
   served_onprem_count: number; // ok rows served by a local provider
@@ -209,9 +218,30 @@ export interface Controls {
   deferred_controls: string[];
 }
 
+// A content-guard refusal on the decision stream (`_publish_rejection`,
+// app/api/routes.py). Content-free: ids, status and the guard's verdict only.
+export interface RejectedEvent {
+  type: "rejected";
+  request_id: string;
+  application_id: string;
+  status: "content_blocked" | "content_guard_unavailable" | string;
+  ts: string;
+  content_guard: {
+    mode: GuardMode | string;
+    verdict: string;
+    layers: string[];
+    would_block: boolean;
+    layer: string | null;
+    categories: string[];
+    rule_ids: string[];
+    cost_usd: number;
+  } | null;
+}
+
 export type StreamEvent =
   | { type: "request"; summary: RequestSummary }
-  | { type: "step"; request_id: string; record: TraceRecord; index: number };
+  | { type: "step"; request_id: string; record: TraceRecord; index: number }
+  | RejectedEvent;
 
 // Pull the human-facing message out of a non-2xx response. FastAPI answers
 // `{"detail": "..."}` for an HTTPException and `{"detail": [{loc, msg}, …]}`
@@ -345,6 +375,52 @@ export interface AdminPolicy {
   // null = inherit (the deployment mode capped at shadow).
   adaptive_routing?: AdaptiveRoutingMode | null;
   adaptive_routing_sample_rate?: number | null;   // 0..1; null = 1.0
+  // Content guard (spec 5.1). null = no guard configured (off); a null here
+  // goes in `reset` like every other field.
+  content_guard?: ContentGuardCfg | null;
+}
+
+// --- Content guard config (app/policy/guard/config.py is the schema) --------
+export type GuardMode = "off" | "monitor" | "enforce";
+export type GuardRuleKind = "keyword" | "regex";
+
+export interface GuardRuleCfg {
+  id: string;        // slug [a-z0-9_-]{1,64}
+  kind: GuardRuleKind;
+  value: string;     // <= 200 chars
+  category: string;  // slug
+}
+
+export interface ContentGuardCfg {
+  mode: GuardMode;
+  scan?: "all" | "new_turn";            // default all
+  on_oversize?: "block" | "allow";      // default block
+  deterministic?: { rules: GuardRuleCfg[] } | null;
+  classifier?: {
+    model: string;                       // slug of a role=guard model
+    block_categories?: string[];         // empty/absent = any unsafe verdict blocks
+    min_score?: number;                  // 0..1, default 0.5
+  } | null;
+  judge?: {
+    model: string;                       // slug of a role=chat model
+    policy: string;                      // <= 4000 chars
+    categories?: string[];               // slugs, <= 32
+  } | null;
+}
+
+export type GuardLayerName = "deterministic" | "classifier" | "judge" | string;
+
+// One layer's result inside a GuardRecord (app/models.py GuardLayerResult).
+export interface GuardLayerResult {
+  layer: GuardLayerName;
+  model?: string | null;
+  outcome: "allow" | "block" | "error" | "oversize" | string;
+  categories: string[];
+  rule_ids: string[];
+  score?: number | null;
+  error?: string | null;
+  latency_ms: number;
+  cost_usd: number;
 }
 
 export type AdaptiveRoutingMode = "off" | "shadow" | "enforce";
@@ -396,6 +472,9 @@ export interface AdminEffectivePolicy {
   // B108: min(deployment ceiling, app setting) -- what actually applies.
   adaptive_routing?: AdaptiveRoutingMode;
   adaptive_routing_sample_rate?: number;
+  // Content guard, compiled (`_effective_dict`): what ran, not what was asked.
+  content_guard_mode?: GuardMode;
+  content_guard_layers?: string[];
 }
 
 export interface LangfuseSummary {
@@ -429,6 +508,7 @@ export interface UsageSummary {
   // Counted here only -- never in count, spend, tokens or latency.
   error_count: number;
   total_usd: number;
+  guard_cost_usd?: number; // inside total_usd
   baseline_usd: number;
   total_tokens: number;
   prompt_tokens: number;
@@ -456,6 +536,7 @@ export interface UsageByApp {
   rejected_count: number;
   error_count: number; // backend failures; not in count or spend (see UsageSummary)
   total_usd: number;
+  guard_cost_usd?: number; // inside total_usd
   baseline_usd: number;
   total_tokens: number;
   onprem_count: number;
@@ -863,7 +944,17 @@ export type OnboardedModel = {
   // B75: derived from served traffic -- "not_reported" means the endpoint
   // returns no prompt_tokens_details. Listing (GET) only; optional elsewhere.
   cache_reporting?: "reported" | "not_reported" | "unknown";
+  // Content guard: a `guard` row is a classifier endpoint, never routed for
+  // user traffic. Older servers omit both (read as chat / null).
+  role?: ModelRole;
+  guard_protocol?: string | null;
 };
+export type ModelRole = "chat" | "guard";
+// app/policy/guard/adapters.py GUARD_PROTOCOLS.
+export const GUARD_PROTOCOLS = [
+  "llama_guard", "nemoguard_content_safety", "nemoguard_jailbreak_detect",
+  "granite_guardian", "sequence_classifier",
+] as const;
 export type OnboardIn = {
   slug: string; display_name: string; tier: string; endpoint: string;
   api_key_env?: string | null; price_input: number; price_output: number;
@@ -884,6 +975,11 @@ export type OnboardIn = {
   region?: string | null;
   prompt_retention?: string | null;       // "none" | "retained" | null (unknown)
   accepts_raw_sensitive?: boolean | null; // JSON boolean, null = unknown
+  // Content guard. On PUT an OMITTED role / guard_protocol keeps the stored
+  // value, and switching a guard row to chat needs `guard_protocol: null`
+  // sent explicitly -- so the console form always sends BOTH (see toBody).
+  role?: ModelRole;
+  guard_protocol?: string | null;
 };
 export const onboardApi = {
   list: () => fetch("/admin/infra/models", { credentials: CRED }).then(j<OnboardedModel[]>),

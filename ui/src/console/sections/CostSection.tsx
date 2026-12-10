@@ -33,7 +33,7 @@ export function CostSection({ requests }: { requests: RequestSummary[] }) {
     fontSize: 12,
   };
 
-  const { total, baseline, routingSaved, compressionSaved, promptCacheSaved, semanticCacheSaved, savedPct } = costAgg(requests);
+  const { total, baseline, guard, routingSaved, compressionSaved, promptCacheSaved, semanticCacheSaved, savedPct } = costAgg(requests);
   const { tokenIntelligenceDensity, costIntelligenceDensity } = densityAgg(requests);
   const qualityProvenance = provenanceNote(qualitySourceAgg(requests));
   const compressionRan = compressionSaved > 0;
@@ -193,6 +193,13 @@ export function CostSection({ requests }: { requests: RequestSummary[] }) {
         <StatTile label="Compression saved" value={compressionRan ? formatUsd(compressionSaved) : "off / not run"} />
         <StatTile label="Prompt cache saved" value={formatUsd(promptCacheSaved)} />
         <StatTile label="Semantic cache saved" value={formatUsd(semanticCacheSaved)} />
+        {/* Content-guard overhead: a separate line, already inside Total spend,
+            and never netted against the savings levers above. */}
+        <StatTile
+          label="Guard overhead"
+          value={formatUsd(guard)}
+          info="content-guard spend (classifier and judge calls). Included in total spend; not counted as lost savings and not netted against routing or compression savings"
+        />
         <StatTile
           label="Token Intelligence Density"
           value={formatDensity(tokenIntelligenceDensity)}

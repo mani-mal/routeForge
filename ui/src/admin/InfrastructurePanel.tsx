@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { onboardApi, adminApi } from "../api";
-import type { OnboardedModel, OnboardIn, AdminApp } from "../api";
+import { onboardApi, adminApi, GUARD_PROTOCOLS } from "../api";
+import type { OnboardedModel, OnboardIn, AdminApp, ModelRole } from "../api";
 import { Panel, TierDot } from "../components/common";
 
 const TIERS = ["cheap", "mid", "frontier"] as const;
@@ -119,6 +119,10 @@ type ModelFormFields = {
   region: string;               // free token, "" = unset/unknown
   promptRetention: string;      // "unknown" | "none" | "retained"
   acceptsRawSensitive: string;  // "unknown" | "true" | "false"
+  // Content guard: a `guard` row is a classifier endpoint, never routed for
+  // user traffic. `guardProtocol` only means anything when role is guard.
+  role: ModelRole;
+  guardProtocol: string;        // "" = none chosen (only legal for chat)
 };
 
 const EMPTY_FIELDS: ModelFormFields = {
@@ -126,6 +130,7 @@ const EMPTY_FIELDS: ModelFormFields = {
   priceInput: "", priceOutput: "", quality: "", contextWindow: "",
   appIds: [], notes: "",
   region: "", promptRetention: "unknown", acceptsRawSensitive: "unknown",
+  role: "chat", guardProtocol: "",
 };
 
 // Seed the edit form from the row the server already stored.
@@ -150,6 +155,9 @@ function fieldsOf(m: OnboardedModel): ModelFormFields {
     region: m.region ?? "",
     promptRetention: m.prompt_retention ?? "unknown",
     acceptsRawSensitive: m.accepts_raw_sensitive == null ? "unknown" : String(m.accepts_raw_sensitive),
+    // An older server sends neither: read as a chat row.
+    role: m.role === "guard" ? "guard" : "chat",
+    guardProtocol: m.guard_protocol ?? "",
   };
 }
 
@@ -196,6 +204,12 @@ function toBody(f: ModelFormFields, enabled: boolean): OnboardIn {
     region: f.region.trim() ? f.region.trim() : null,
     prompt_retention: f.promptRetention === "unknown" ? null : f.promptRetention,
     accepts_raw_sensitive: f.acceptsRawSensitive === "unknown" ? null : f.acceptsRawSensitive === "true",
+    // Content guard: BOTH are always sent explicitly. On PUT an omitted role or
+    // guard_protocol keeps the stored value, and turning a guard row back into
+    // chat only works with `guard_protocol: null` sent. So a chat row sends
+    // role "chat" + guard_protocol null; a guard row sends its protocol.
+    role: f.role,
+    guard_protocol: f.role === "guard" ? (f.guardProtocol || null) : null,
   };
 }
 
@@ -251,6 +265,39 @@ function ModelFields({
             ))}
           </select>
         </label>
+        <label className="flex flex-col gap-1 text-xs text-gray-500">
+          role
+          <select
+            value={fields.role}
+            onChange={(e) => {
+              const role = e.target.value as ModelRole;
+              set({ role, guardProtocol: role === "guard" ? fields.guardProtocol : "" });
+            }}
+            className={inputCls}
+          >
+            <option value="chat">chat (routed for traffic)</option>
+            <option value="guard">guard (content-guard classifier)</option>
+          </select>
+          {fields.role === "guard" && (
+            <span className="text-[11px] text-gray-500">A guard model is never routed for user traffic; apps pick it as their content-guard classifier.</span>
+          )}
+        </label>
+        {fields.role === "guard" && (
+          <label className="flex flex-col gap-1 text-xs text-gray-500">
+            guard protocol
+            <select
+              required
+              value={fields.guardProtocol}
+              onChange={(e) => set({ guardProtocol: e.target.value })}
+              className={inputCls}
+            >
+              <option value="">select a protocol…</option>
+              {GUARD_PROTOCOLS.map((g) => (
+                <option key={g} value={g}>{g}</option>
+              ))}
+            </select>
+          </label>
+        )}
         <label className="flex flex-col gap-1 text-xs text-gray-500">
           endpoint
           <input required value={fields.endpoint} onChange={(e) => set({ endpoint: e.target.value })} placeholder="http://host:port/v1" className={inputCls} />
@@ -576,7 +623,17 @@ function ModelRow({
         }`}
       >
         <td className="py-2 pr-3 align-top">
-          <div className="text-sm text-gray-100">{model.display_name}</div>
+          <div className="flex items-center gap-1.5 text-sm text-gray-100">
+            {model.display_name}
+            {model.role === "guard" && (
+              <span
+                className="rounded bg-privacy/20 text-privacy px-1.5 py-0.5 text-[10px] font-semibold"
+                title={`content-guard classifier (${model.guard_protocol ?? "no protocol"}); never routed for user traffic`}
+              >
+                guard
+              </span>
+            )}
+          </div>
           <div className="font-mono text-xs text-gray-500">{model.slug}</div>
         </td>
         <td className="py-2 pr-3 align-top">
