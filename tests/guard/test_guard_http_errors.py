@@ -301,6 +301,100 @@ def test_verify_failed_outcome_includes_guard_cost():
     assert [(o.status, o.cost_usd) for o in outcomes] == [("verify_failed", 1.2)]
 
 
+# ---- I1: guard spend on every non-served exit after the guard --------------------
+
+def _allowed_then(exc: Exception, cost: float = 0.2):
+    """A pipeline whose guard allowed (spending `cost`) and which then raised."""
+    async def run(*a, internals=None, **kw):
+        internals["guard_record"] = GuardRecord(
+            mode="enforce", verdict="allow", cost_usd=cost,
+            layers=[GuardLayerResult(layer="judge", outcome="allow", cost_usd=cost)])
+        internals["guard_passed"] = True
+        raise exc
+    return run
+
+
+def _day_spend(c: TestClient, app_id: str = "default") -> float:
+    """`demo-key` belongs to the seeded `default` application."""
+    async def go():
+        async with c.app.state.db.session() as session:
+            return await day_spend_usd(session, app_id)
+    return c.portal.call(go)
+
+
+def _post_guard_exits():
+    from app.errors import ContextWindowExceeded, NoEligibleCandidate
+    from app.pipeline import PipelineRejected
+    return [
+        ("pin_reject", PipelineRejected("requested model 'x' is not allowed"), 403,
+         "rejected"),
+        ("no_eligible", NoEligibleCandidate("none"), 422, "rejected"),
+        ("verify_failed", PipelineRejected("leak"), 422, "rejected"),
+        ("context_overflow", ContextWindowExceeded("m: too long"), 400, "rejected"),
+        ("unmapped", RuntimeError("boom"), 500, "error"),
+    ]
+
+
+@pytest.mark.parametrize("name,exc,code,status",
+                         _post_guard_exits(), ids=[e[0] for e in _post_guard_exits()])
+def test_post_guard_exit_meters_guard_spend_once(name, exc, code, status):
+    """Spec 5.7: a request that paid for the guard and was then not served
+    still meters that spend -- exactly one usage row, counted once in the
+    daily budget."""
+    with _client() as c:
+        c.app.state.pipeline.run = _allowed_then(exc)
+        r = _post(c)
+        assert r.status_code // 100 == code // 100, r.text
+        usage = _usage(c)
+        spent = _day_spend(c)
+    assert [(u.status, u.cost_usd, u.guard_cost_usd) for u in usage] == [
+        (status, 0.2, 0.2)]
+    assert spent == pytest.approx(0.2)
+
+
+def test_post_guard_exit_keepalive_stream_meters_guard_spend_once():
+    """Same on the keepalive stream's error frame (shared recorder)."""
+    from app.errors import NoEligibleCandidate
+    internals: dict = {}
+    with _client() as c:
+        async def go():
+            async def work():
+                await asyncio.sleep(0.15)
+                await _allowed_then(NoEligibleCandidate("none"))(internals=internals)
+            task = asyncio.create_task(work())
+            await asyncio.sleep(0)
+            body = ChatRequest(model="auto", messages=[Message(role="user", content="hi")])
+
+            async def connected() -> bool:
+                return False
+            req = SimpleNamespace(app=c.app, is_disconnected=connected)
+            gen = routes._keepalive_stream(
+                req, task=task, keepalive_s=0.05, request_id="req-ka-ne",
+                body=body, tenant="demo", app_policy=AppPolicyView(),
+                app_langfuse=None, profile=AppPrivacyProfile(recognizers=(), rules=()),
+                session_id=None, s=c.app.state.settings, started=0.0,
+                internals=internals)
+            return [f async for f in gen]
+        frames = c.portal.call(go)
+        rows = [u for u in _usage(c) if u.request_id == "req-ka-ne"]
+        spent = _day_spend(c, "demo")
+    assert any("no_eligible" in f or "error" in f for f in frames)
+    assert [(u.status, u.cost_usd, u.guard_cost_usd) for u in rows] == [
+        ("rejected", 0.2, 0.2)]
+    assert spent == pytest.approx(0.2)
+
+
+def test_post_guard_exit_without_guard_writes_no_usage_row():
+    """Unguarded apps keep today's behaviour: no usage row for a policy exit."""
+    from app.errors import NoEligibleCandidate
+    with _client() as c:
+        async def run(*a, internals=None, **kw):
+            raise NoEligibleCandidate("none")
+        c.app.state.pipeline.run = run
+        assert _post(c).status_code == 422
+        assert _usage(c) == []
+
+
 # ---- decision bus ---------------------------------------------------------------
 
 def test_block_published_on_decision_bus():

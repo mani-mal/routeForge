@@ -735,6 +735,40 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
         guard=_guard_record(internals))
 
 
+async def _record_guard_spend_usage(request: Request, *, tenant: str,
+                                    request_id: str, started: float,
+                                    internals: dict | None, status: str) -> None:
+    """The usage row for a request that paid for the content guard and then
+    ended without being served on a path that writes no usage row of its own
+    (a pinned-model refusal, `no_eligible`, `context_overflow`,
+    `verify_failed`, an unmapped 500). Spec 5.7: guard spend counts toward the
+    usage row and the daily budget, so it gets exactly one row with
+    `cost_usd == guard_cost_usd` -- the same shape `_record_failed` and
+    `_record_cancelled` write. Nothing at all when no guard spend was incurred,
+    so an unguarded app's rows are unchanged. Best effort; never raises."""
+    spend = _guard_spend(internals)
+    if not spend:
+        return
+    outcome_ctx = (internals or {}).get("outcome_ctx") or {}
+    try:
+        async with request.app.state.db.session() as session:
+            await store.record_usage(
+                session, application_id=tenant, request_id=request_id,
+                model="-", provider="-", tier="-", prompt_tokens=0,
+                completion_tokens=0, total_tokens=0, cost_usd=spend,
+                guard_cost_usd=spend, baseline_usd=0.0,
+                compression_saved_usd=0.0, routing_saved_usd=0.0,
+                prompt_cache_saved_usd=0.0, semantic_cache_saved_usd=0.0,
+                latency_ms=(time.monotonic() - started) * 1000,
+                sensitivity=str(outcome_ctx.get("sensitivity") or "-"),
+                onprem_only=bool(outcome_ctx.get("onprem_only", False)),
+                status=status)
+            await session.commit()
+    except Exception:
+        logging.getLogger("serving.obs").exception(
+            "guard-spend usage record failed (swallowed)")
+
+
 def _failed_model(exc: BaseException) -> str:
     """The model an `error` row names for a `BackendUnavailable`: the last
     candidate the gateway attempted, or "-" when it recorded none."""
@@ -954,6 +988,11 @@ async def _record_exception_outcome(request: Request, exc: BaseException, *,
     # path), not a policy rejection -- label it `error` like the plain path.
     label = status or ("rejected" if _error_status_detail(exc) is not None else "error")
     _log_detector_timing(current_timing(), request_id, outcome=label)
+    # None of these exits writes a usage row of its own; guard spend the
+    # request already paid still needs one (spec 5.7). Only when spend > 0.
+    await _record_guard_spend_usage(
+        request, tenant=tenant, request_id=request_id, started=started,
+        internals=internals, status="error" if label == "error" else "rejected")
     if status is None:
         return
     await _record_failure_outcome(
@@ -1371,6 +1410,9 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
                 "unhandled error for %s", request_id, exc_info=scrubbed_exception(e))
             _log_detector_timing(current_timing(), request_id, outcome="error")
             metrics.observe_request("-", "error")
+            await _record_guard_spend_usage(
+                request, tenant=tenant, request_id=request_id, started=started,
+                internals=internals, status="error")
             raise ApiError(500, "internal error", code=CODE_INTERNAL_ERROR)
         if mapped[0] >= 500:
             logging.getLogger("serving.api").warning(
