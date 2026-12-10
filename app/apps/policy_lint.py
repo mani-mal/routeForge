@@ -63,8 +63,46 @@ def region_warnings(settings: Settings, registry, view: AppPolicyView) -> list[s
             "region is declared, or this application's allowed_regions is changed."]
 
 
+def guard_warnings(settings: Settings, registry, view: AppPolicyView) -> list[str]:
+    """Content guard: models the app names that cannot serve it right now.
+    WARNINGS only -- the model may be onboarded or re-enabled later, and an
+    unusable layer fails closed at request time in `enforce` (never serves
+    unguarded). Names the slug only, never rule values or the judge policy.
+
+    Placement is the app's stored residency (`onprem_only` is absolute, rule
+    3); a per-request escalation can only narrow it further, at which point the
+    runtime check (`guard_feasibility`) is what refuses."""
+    eff = compile_policy(view, settings)
+    cfg = eff.protection.content_guard
+    if cfg is None or cfg.mode == "off":
+        return []
+    slugs = [m.model for m in (cfg.classifier, cfg.judge) if m is not None]
+    pool = {c.name: c for c in settings.routing.model_pool}
+    providers = settings.serving.providers
+    onprem_only = eff.placement.residency == "onprem_only"
+    out: list[str] = []
+    for slug in dict.fromkeys(slugs):
+        guard = registry.guard_model(slug)
+        if guard is not None:
+            provider, enabled = guard.provider, guard.enabled
+        elif slug in pool:
+            provider = pool[slug].provider
+            enabled = bool(providers.get(provider) and providers[provider].enabled)
+        elif slug in registry.known_slugs():
+            provider, enabled = "onprem", registry.is_enabled(slug)
+        else:
+            continue   # unknown slug: the write path already refuses it
+        if onprem_only and provider != "onprem":
+            out.append(f"content guard model {slug} is not permitted for this "
+                       "app's placement")
+        if not enabled:
+            out.append(f"content guard model {slug} is disabled")
+    return out
+
+
 def policy_warnings(settings: Settings, registry, app_id: str, view: AppPolicyView) -> list[str]:
     warnings = region_warnings(settings, registry, view)
+    warnings.extend(guard_warnings(settings, registry, view))
     models = requestable_models(settings, registry, app_id, view)
     if not models:
         warnings.append(

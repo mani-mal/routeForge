@@ -75,7 +75,8 @@ def parse_max_model_len(entry: object) -> int | None:
 
 
 async def probe_endpoint(endpoint: str, slug: str, api_key_env: str | None,
-                         api_key: str | None = None) -> ProbeResult:
+                         api_key: str | None = None,
+                         guard_protocol: str | None = None) -> ProbeResult:
     """GET `{endpoint}/models` and confirm `slug` is among the served ids.
     Any failure (network error, non-2xx, missing slug) returns a failed
     `ProbeResult` rather than raising — the caller persists the row disabled
@@ -85,7 +86,13 @@ async def probe_endpoint(endpoint: str, slug: str, api_key_env: str | None,
 
     `api_key` (B68) is a key given at onboarding / stored encrypted; it wins
     over `api_key_env`. It is registered for scrubbing and never appears in
-    the returned `detail`."""
+    the returned `detail`.
+
+    `guard_protocol` is passed only for a `role=guard` row. A NemoGuard
+    jailbreak-detect NIM is not an OpenAI server and may serve no `/models`:
+    when that route answers 404 the probe falls back to
+    `GET {endpoint}/v1/health/ready`, and a 2xx there is healthy (there is no
+    served-model name to confirm, and no context window to learn)."""
     headers = {}
     if api_key:
         register_secret(api_key)
@@ -96,6 +103,13 @@ async def probe_endpoint(endpoint: str, slug: str, api_key_env: str | None,
     try:
         async with httpx.AsyncClient(timeout=5) as c:
             resp = await c.get(url, headers=headers)
+            if (resp.status_code == 404
+                    and guard_protocol == "nemoguard_jailbreak_detect"):
+                resp = await c.get(endpoint.rstrip("/") + "/v1/health/ready",
+                                   headers=headers)
+                if resp.status_code not in (401, 403):
+                    resp.raise_for_status()
+                    return ProbeResult(True, "ok")
             if resp.status_code in (401, 403):
                 return ProbeResult(
                     False,

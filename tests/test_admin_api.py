@@ -384,7 +384,8 @@ def test_admin_app_carries_the_effective_block(client):
                         "allowed_regions", "require_no_retention",
                         "tool_args_min_score",
                         # B108: the effective (ceiling-capped) advisor mode.
-                        "adaptive_routing", "adaptive_routing_sample_rate"}
+                        "adaptive_routing", "adaptive_routing_sample_rate",
+                        "content_guard_mode", "content_guard_layers"}
     # Default app (no policy row, enforced): both data-handling axes redact.
     assert eff["model_input"] == "redact"
     assert eff["client_output"] == "redact"
@@ -1075,10 +1076,7 @@ def test_policy_in_fields_match_the_store_authority(client):
     # contradiction check silently stops covering it.
     from app.api.admin_routes import PolicyIn
     from app.apps.store import POLICY_FIELDS
-    # content_guard is storable (store.POLICY_FIELDS) before the admin API
-    # exposes it: PolicyIn gains it, with write-path validation, in the admin
-    # task. Remove this exemption then.
-    assert set(PolicyIn.model_fields) - {"reset"} == set(POLICY_FIELDS) - {"content_guard"}
+    assert set(PolicyIn.model_fields) - {"reset"} == set(POLICY_FIELDS)
 
 
 def test_policy_put_unrelated_to_capture_never_decrypts_langfuse_creds(client, monkeypatch):

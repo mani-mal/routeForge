@@ -13,7 +13,7 @@ import math
 import os
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
@@ -43,6 +43,8 @@ from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, parse_mode as parse_ad
                                   parse_sample_rate as parse_adaptive_rate,
                                   resolve_adaptive_routing)
 from app.policy.effective import PROTECTED_ENTITIES
+from app.policy.guard.adapters import GUARD_PROTOCOLS
+from app.policy.guard.config import GuardConfigError, parse_guard_config
 from app.policy.enums import (
     PII_MODES,
     POLICY_MODES,
@@ -100,7 +102,8 @@ def _policy_dict(p) -> dict | None:
             "quality_floors": p.quality_floors,
             "quality_floor_mode": p.quality_floor_mode,
             "adaptive_routing": p.adaptive_routing,
-            "adaptive_routing_sample_rate": p.adaptive_routing_sample_rate}
+            "adaptive_routing_sample_rate": p.adaptive_routing_sample_rate,
+            "content_guard": p.content_guard}
 
 
 _INVALID_ENV_MASK = "(invalid: not an env var name \u2014 edit to fix)"
@@ -151,7 +154,9 @@ def _onboarded_dict(m) -> dict:
             # routing; this is what the operator declared for THIS row, so
             # the form can render exactly what was saved.
             "region": m.region, "prompt_retention": m.prompt_retention,
-            "accepts_raw_sensitive": m.accepts_raw_sensitive}
+            "accepts_raw_sensitive": m.accepts_raw_sensitive,
+            "role": getattr(m, "role", None) or "chat",
+            "guard_protocol": getattr(m, "guard_protocol", None)}
 
 
 def _circuit_dict(st, now: float) -> dict:
@@ -215,7 +220,20 @@ def _effective_dict(app, settings) -> dict:
         "require_no_retention": eff.require_no_retention,
         "adaptive_routing": adaptive_mode,
         "adaptive_routing_sample_rate": adaptive_rate,
+        # Content guard: the compiled mode and which layers are configured
+        # (names only, never rule values or the judge policy). An unparseable
+        # stored config compiles to a layerless enforce deny: no layers listed.
+        "content_guard_mode": eff.protection.content_guard_mode,
+        "content_guard_layers": _guard_layers(eff.protection.content_guard),
     }
+
+
+def _guard_layers(cfg) -> list[str]:
+    if cfg is None:
+        return []
+    return [name for name, on in (("deterministic", bool(cfg.rules)),
+                                  ("classifier", cfg.classifier is not None),
+                                  ("judge", cfg.judge is not None)) if on]
 
 
 def _app_dict(app, *, with_children: bool = True, settings=None) -> dict:
@@ -323,6 +341,11 @@ class PolicyIn(BaseModel):
     # under `effective.adaptive_routing`.
     adaptive_routing: Any = None
     adaptive_routing_sample_rate: Any = None
+    # Content guard config object (a whole-object replace, like model_aliases;
+    # clear it with `reset`). Typed loosely so a bad shape is our 422 naming
+    # the reason (`CONTENT_GUARD_INVALID: ...`), validated by the one compiler
+    # path (`validate_effective`) plus `_validate_guard_refs` for model slugs.
+    content_guard: dict | None = None
     # --- the one escape from the merge -------------------------------------
     # This PUT is a MERGE: `null` means "leave the stored value alone", which
     # plenty of callers depend on. That left no way to put a field BACK to NULL
@@ -454,6 +477,12 @@ class OnboardIn(BaseModel):
     # reader who expects the stored string to prove which one happened.
     region: str | None = None
     prompt_retention: str | None = None       # none|retained|unknown, or None (undeclared)
+    # Content guard: a `guard` row is a classifier endpoint, never routed for
+    # user traffic. None reads as chat. `guard_protocol` is required for guard
+    # and refused otherwise (`_static_validate_guard_role`). Full-replace on
+    # PUT, like region: the body is the new stored state.
+    role: Literal["chat", "guard"] | None = None
+    guard_protocol: str | None = None
     # JSON boolean; None (undeclared). UNLIKE every other optional field on
     # this route (including region/prompt_retention above), an OMITTED
     # accepts_raw_sensitive on a PUT/re-POST does NOT full-replace to None --
@@ -966,7 +995,7 @@ async def set_policy(app_id: str, body: PolicyIn, request: Request,
 
         settings = request.app.state.settings
         stored = app.policy
-        await _validate_policy_values(body, settings, session, stored)
+        await _validate_policy_values(body, settings, session, stored, app_id)
 
         def _stored(field: str):
             """The stored value this write will leave behind, BEFORE the body's
@@ -1034,6 +1063,7 @@ async def set_policy(app_id: str, body: PolicyIn, request: Request,
             model_aliases=alias_pairs(_merged("model_aliases")),
             quality_floors=floor_pairs(_merged("quality_floors")),
             quality_floor_mode=_merged("quality_floor_mode"),
+            content_guard=_merged("content_guard"),
         )
         # An app's own provisioned Langfuse project is the one condition the
         # compiler cannot see: it is DB state, not policy. Raw capture requires
@@ -1364,7 +1394,7 @@ def _validate_model_aliases(aliases: dict[str, str], known: set[str]) -> None:
 
 
 async def _validate_policy_values(body: "PolicyIn", settings, session,
-                                  stored=None) -> None:
+                                  stored=None, app_id: str | None = None) -> None:
     """Refuse values that can never route. Empty allowlists are refused because
     the store reads [] as 'no restriction', the opposite of what an operator
     who clears a list means.
@@ -1409,6 +1439,8 @@ async def _validate_policy_values(body: "PolicyIn", settings, session,
         known = ({c.name for c in settings.routing.model_pool}
                  | {m.slug for m in await store.list_onboarded(session)})
         _validate_model_aliases(body.model_aliases, known)
+    if body.content_guard is not None:
+        await _validate_guard_refs(body.content_guard, settings, session, app_id)
     if changed("max_rpm") and body.max_rpm < 1:
         raise HTTPException(
             422, "max_rpm must be >= 1 (0 rejects every request). Omit it, or reset it, "
@@ -1423,6 +1455,61 @@ async def _validate_policy_values(body: "PolicyIn", settings, session,
             "monthly budget (it is display only and never blocks a request).")
 
 
+async def _validate_guard_refs(raw: dict, settings, session, app_id: str | None) -> None:
+    """422 `CONTENT_GUARD_INVALID: <reason>` when the guard names a model that
+    cannot serve its layer. Shape, limits and regexes are NOT judged here: an
+    unparseable config returns quietly and `validate_effective` (the one
+    compiler path every write goes through) refuses it with the parser's
+    reason, so there is a single source of those messages.
+
+    Rows come from the open session, not the registry (whose `ensure_loaded`
+    would nest a second session), so the check reads the DB as it is now.
+    A YAML pool entry is a `chat` model with no app scope."""
+    try:
+        cfg = parse_guard_config(raw)
+    except GuardConfigError:
+        return
+    if cfg is None:
+        return
+    rows = {m.slug: m for m in await store.list_onboarded(session)}
+    yaml_names = {c.name for c in settings.routing.model_pool}
+
+    def refuse(reason: str) -> None:
+        raise HTTPException(422, f"CONTENT_GUARD_INVALID: {reason}")
+
+    if cfg.classifier is not None:
+        row = rows.get(cfg.classifier.model)
+        if row is None and cfg.classifier.model not in yaml_names:
+            refuse("unknown_classifier_model")
+        if row is None or (row.role or "chat") != "guard":
+            refuse("classifier_not_guard_role")
+    if cfg.judge is not None:
+        row = rows.get(cfg.judge.model)
+        if row is None and cfg.judge.model not in yaml_names:
+            refuse("unknown_judge_model")
+        if row is not None:
+            if (row.role or "chat") != "chat":
+                refuse("judge_not_chat_role")
+            if row.allowed_app_ids and app_id not in row.allowed_app_ids:
+                refuse("judge_not_allowed_for_app")
+
+
+def _static_validate_guard_role(body: "OnboardIn") -> None:
+    if body.role == "guard":
+        if not body.guard_protocol:
+            raise HTTPException(
+                422, "GUARD_PROTOCOL_REQUIRED: a guard-role model needs a "
+                f"guard_protocol; one of {list(GUARD_PROTOCOLS)}")
+        if body.guard_protocol not in GUARD_PROTOCOLS:
+            raise HTTPException(
+                422, f"GUARD_PROTOCOL_UNKNOWN: {body.guard_protocol!r}; legal "
+                f"values: {list(GUARD_PROTOCOLS)}")
+    elif body.guard_protocol is not None:
+        raise HTTPException(
+            422, "GUARD_PROTOCOL_WITHOUT_ROLE: guard_protocol is only legal "
+            "with role 'guard'")
+
+
 _ENV_NAME_RE = re.compile(r"^(?=.{1,128}$)[A-Z_][A-Z0-9_]*$")
 
 
@@ -1434,6 +1521,7 @@ def _onboard_warnings(s, body: OnboardIn) -> list[str]:
 
 
 def _static_validate_onboard(body: OnboardIn, s) -> None:
+    _static_validate_guard_role(body)
     tiers = set(s.routing.tiers)
     if body.tier not in tiers:
         raise HTTPException(422, f"bad tier {body.tier!r}")
@@ -1546,6 +1634,12 @@ def _resolved_api_key(body: OnboardIn, existing, *, preserve: bool
             422, "changing the endpoint requires re-entering api_key, or sending "
             "api_key: null to remove it")
     return enc, None, decrypt_or_none(enc)
+
+
+def _probe_guard_kwargs(body: OnboardIn) -> dict:
+    """`guard_protocol=` for `probe_endpoint` only for a guard-role row, so the
+    chat probe call (and stand-ins written against it) is unchanged."""
+    return {"guard_protocol": body.guard_protocol} if body.role == "guard" else {}
 
 
 def _probe_key_kwargs(probe_key: str | None) -> dict:
@@ -1674,7 +1768,8 @@ async def onboard_model(body: OnboardIn, request: Request,
         api_key_enc, api_key_env, probe_key = _resolved_api_key(
             body, existing, preserve=False)
         _probe = await probe_endpoint(body.endpoint, body.slug, api_key_env,
-                                      **_probe_key_kwargs(probe_key))
+                                      **_probe_key_kwargs(probe_key),
+                                      **_probe_guard_kwargs(body))
         ok, detail = _probe.ok, _probe.detail
         # `enabled` is explicit admin intent, ANDed with probe result: an
         # unreachable model can NEVER end up enabled (registry.has_healthy_onprem()
@@ -1709,6 +1804,7 @@ async def onboard_model(body: OnboardIn, request: Request,
             # row re-enables.
             region=_normalized_region(body.region),
             prompt_retention=body.prompt_retention,
+            role=body.role, guard_protocol=body.guard_protocol,
             accepts_raw_sensitive=_resolved_accepts_raw_sensitive(body, existing))
         await session.commit()
     await reg.refresh(request.app.state.db)
@@ -1741,7 +1837,8 @@ async def edit_onboarded_model(slug: str, body: OnboardIn, request: Request,
         api_key_enc, api_key_env, probe_key = _resolved_api_key(
             body, existing, preserve=True)
         _probe = await probe_endpoint(body.endpoint, slug, api_key_env,
-                                      **_probe_key_kwargs(probe_key))
+                                      **_probe_key_kwargs(probe_key),
+                                      **_probe_guard_kwargs(body))
         ok, detail = _probe.ok, _probe.detail
         # Same intent-AND-probe rule as onboard_model — see comment there.
         final_enabled = body.enabled and ok
@@ -1763,6 +1860,7 @@ async def edit_onboarded_model(slug: str, body: OnboardIn, request: Request,
             # exception -- see _resolved_accepts_raw_sensitive.
             region=_normalized_region(body.region),
             prompt_retention=body.prompt_retention,
+            role=body.role, guard_protocol=body.guard_protocol,
             accepts_raw_sensitive=_resolved_accepts_raw_sensitive(body, existing))
         await session.commit()
     await reg.refresh(request.app.state.db)
