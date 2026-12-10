@@ -133,10 +133,16 @@ in `enforce` the request gets 503 `content_guard_unavailable` with reason
 `guard_model_not_permitted:<code>` on the trace; in `monitor` the error is recorded and
 the request continues. The cloud endpoint is never called.
 
-The admin write returns an advisory **warning** (not a 422) when a guard model is not
-usable under the app's stored placement, is disabled, or is not an enabled guard/chat
-model. It is a warning because the model can be onboarded later and a sensitivity rule can
-tighten placement per request anyway; at request time the check above is what decides.
+The admin write returns an advisory **warning** (not a 422) when a guard model exists but
+is not usable right now: it is not permitted under the app's stored placement, or it is
+disabled (for example its onboarding probe failed). It is a warning because the endpoint
+can recover and a sensitivity rule can tighten placement per request anyway; at request
+time the check above is what decides. A model that is **not onboarded at all**, or has
+the wrong role, is a 422 (`unknown_classifier_model`, `classifier_not_guard_role`,
+`unknown_judge_model`, `judge_not_chat_role`; see
+[`per-app-config.md`](per-app-config.md)). To test the fail-closed path, point the
+classifier at an onboarded guard row whose endpoint does not answer, not at a slug that
+was never onboarded.
 
 Guard models never route. A `role=guard` row is excluded from the routable pool, from
 `has_healthy_onprem()` and from the config snapshot, even if an app lists its slug in
@@ -197,6 +203,17 @@ error, never "safe"**.
 | `nemoguard_jailbreak_detect` | `POST {endpoint}/classify` when the endpoint already ends in `/v1`, else `POST {endpoint}/v1/classify` (always `.../v1/classify`); body `{"input": text}` | `{"jailbreak": bool, "score": float}`. The `jailbreak` field decides; `min_score` does not override it. |
 | `granite_guardian` | OpenAI chat with `guardian_config.risk_name = "harm"` | First token `Yes` = unsafe, `No` = safe. |
 | `sequence_classifier` | vLLM `POST` to the server root `/classify`: a trailing `/v1` is stripped from the endpoint first (`http://host:8000/v1` calls `http://host:8000/classify`) (pooling models such as Prompt Guard 2) | The top label: `MALICIOUS` / `INJECTION` / `JAILBREAK` / `LABEL_1` at probability `>= min_score` is unsafe; for a two-class model whose top label is `BENIGN` / `SAFE` / `LABEL_0`, unsafe mass is `1 - p_top`. Any other label is an error. |
+
+**Choosing between the NemoGuard models.** In a lab test (DGX, December 2026),
+`nemoguard_content_safety` (Llama 3.1 NemoGuard 8B ContentSafety NIM 1.10.2) classified
+every probe correctly, safe or unsafe, in 80–200 ms. The probes covered weapons,
+self-harm, malware, an attempt to break out of the prompt template, braces, non-English
+text and a ~16 KB document. `nemoguard_jailbreak_detect` (JailbreakDetect NIM 1.10.1)
+flagged the classic "DAN" prompt but **not** "developer mode" or persona role-play
+prompts, nor plain "ignore all previous instructions" injection. Use content safety as
+the primary classifier. Treat JailbreakDetect as a narrow extra, and cover plain
+injection phrases with `deterministic` rules (an app has one classifier; a second model
+needs a second app or the judge).
 
 ### Categories policy
 
