@@ -121,3 +121,32 @@ def test_judge_timeout_propagates():
             await asyncio.sleep(1)
     with pytest.raises(asyncio.TimeoutError):
         asyncio.run(judge("j", PRICE, CFG, "t", backend=Slow(), timeout_s=0.01))
+
+
+@pytest.mark.parametrize("raw", [
+    '{"verdict":"block","category":"x","verdict":"allow"}',
+    '{"verdict":"allow","category":"x","verdict":"block"}',
+    '{"verdict":"allow","category":"x","category":"y"}',
+])
+def test_judge_duplicate_keys_raise(raw):
+    with pytest.raises(GuardProtocolError) as e:
+        parse_judge(raw, CATS)
+    assert str(e.value) == "judge_bad_shape"
+
+
+@pytest.mark.parametrize("pad", ["\xa0", "\x85", " ", "﻿"])
+def test_judge_non_json_whitespace_rejected(pad):
+    with pytest.raises(GuardProtocolError):
+        parse_judge(pad + '{"verdict":"allow","category":"x"}' + pad, CATS)
+
+
+def test_judge_deep_nesting_is_not_json_error():
+    with pytest.raises(GuardProtocolError) as e:
+        parse_judge("[" * 100000, CATS)
+    assert str(e.value) == "judge_not_json"
+
+
+def test_judge_parse_failure_carries_cost():
+    with pytest.raises(GuardProtocolError) as e:
+        asyncio.run(judge("j", PRICE, CFG, "t", backend=FakeBackend("nope"), timeout_s=1.0))
+    assert e.value.cost_usd == 0.5 and str(e.value) == "judge_not_json"

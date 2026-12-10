@@ -100,7 +100,14 @@ GRANITE_PARAMS = {"extra_body": {"chat_template_kwargs":
 
 
 class GuardProtocolError(Exception):
-    """A classifier answered, but not in its protocol's shape. Fixed reason only."""
+    """A classifier answered, but not in its protocol's shape. Fixed reason only.
+
+    ``cost_usd`` is the spend of the call whose answer failed to parse, so the
+    caller can still meter it."""
+
+    def __init__(self, reason: str = "", *, cost_usd: float = 0.0) -> None:
+        super().__init__(reason)
+        self.cost_usd = cost_usd
 
 
 @dataclass(frozen=True)
@@ -313,7 +320,10 @@ async def classify(model: GuardModel, text: str, cfg: ClassifierCfg, *,
         parse = {"llama_guard": parse_llama_guard,
                  "nemoguard_content_safety": parse_nemoguard_content_safety,
                  "granite_guardian": parse_granite_guardian}[protocol]
-        return parse(res.text), res.cost_usd
+        try:
+            return parse(res.text), res.cost_usd
+        except GuardProtocolError as e:
+            raise GuardProtocolError(str(e), cost_usd=res.cost_usd) from None
     if protocol in _REST_PROTOCOLS:
         data = await _rest(model, text, http=http, timeout_s=timeout_s, api_key=api_key)
         if protocol == "nemoguard_jailbreak_detect":

@@ -48,10 +48,19 @@ def build_judge_messages(policy: str, categories: tuple[str, ...], text: str,
     return [Message(role="system", content=system), Message(role="user", content=user)]
 
 
+def _no_dup_keys(pairs: list[tuple[str, object]]) -> dict:
+    d = dict(pairs)
+    if len(d) != len(pairs):
+        raise GuardProtocolError("judge_bad_shape")
+    return d
+
+
 def parse_judge(raw: str, categories: tuple[str, ...]) -> GuardVerdict:
     try:
-        obj = json.loads(raw.strip())
-    except ValueError:
+        obj = json.loads(raw.strip(" \t\r\n"), object_pairs_hook=_no_dup_keys)
+    except GuardProtocolError:
+        raise
+    except (ValueError, RecursionError):
         raise GuardProtocolError("judge_not_json") from None
     if not isinstance(obj, dict) or set(obj) != {"verdict", "category"}:
         raise GuardProtocolError("judge_bad_shape")

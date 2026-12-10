@@ -350,3 +350,16 @@ def test_rest_empty_api_key_sends_no_auth_header():
                      {"jailbreak": False, "score": 0.1}, api_key="")
     asyncio.run(go())
     assert seen["auth"] is None
+
+
+def test_classify_chat_parse_failure_carries_cost():
+    b = FakeBackend("garbage")
+
+    async def go():
+        async with _http(lambda r: httpx.Response(500)) as h:
+            await A.classify(_model("llama_guard"), "hi", CFG, backend=b, http=h, timeout_s=1.0)
+
+    with pytest.raises(GuardProtocolError) as e:
+        asyncio.run(go())
+    assert e.value.cost_usd == 0.25
+    assert "garbage" not in str(e.value)

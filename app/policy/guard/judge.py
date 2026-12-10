@@ -7,7 +7,7 @@ import secrets
 
 from app.config.schema import PriceCfg
 from app.gateway.backends.base import InferenceBackend
-from app.policy.guard.adapters import GuardVerdict
+from app.policy.guard.adapters import GuardProtocolError, GuardVerdict
 from app.policy.guard.config import JudgeCfg
 from app.policy.guard.judge_prompt import build_judge_messages, parse_judge
 
@@ -19,4 +19,7 @@ async def judge(model_slug: str, price: PriceCfg, cfg: JudgeCfg, text: str, *,
         backend.generate(model_slug, messages, price, tier="guard", hint={},
                          params={"temperature": 0, "max_tokens": 64, "timeout": timeout_s}),
         timeout_s)
-    return parse_judge(res.text, cfg.categories), res.cost_usd
+    try:
+        return parse_judge(res.text, cfg.categories), res.cost_usd
+    except GuardProtocolError as e:
+        raise GuardProtocolError(str(e), cost_usd=res.cost_usd) from None
