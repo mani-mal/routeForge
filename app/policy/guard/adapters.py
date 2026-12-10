@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 from dataclasses import dataclass
 
@@ -35,8 +36,9 @@ _REST_PROTOCOLS = ("nemoguard_jailbreak_detect", "sequence_classifier")
 
 _LLAMA_CODE = re.compile(r"^S([1-9]|1[0-4])$")
 _UNSAFE_LABELS = frozenset({"MALICIOUS", "INJECTION", "JAILBREAK", "LABEL_1"})
+_SAFE_LABELS = frozenset({"BENIGN", "SAFE", "LABEL_0"})
 
-# Aegis 2.0 taxonomy, slugified, from NVIDIA's model card:
+# Aegis 2.0 taxonomy S1-S23, slugified, from NVIDIA's model card:
 # https://huggingface.co/nvidia/llama-3.1-nemoguard-8b-content-safety
 NEMOGUARD_CATEGORIES: frozenset[str] = frozenset({
     "violence", "sexual", "criminal_planning_confessions", "guns_and_illegal_weapons",
@@ -48,10 +50,9 @@ NEMOGUARD_CATEGORIES: frozenset[str] = frozenset({
     "immoral_unethical",
 })
 
-# Content-safety prompt template, copied from NVIDIA's model card (verify against it
-# before relying on exact wording):
+# Content-safety prompt template, from NVIDIA's model card:
 # https://huggingface.co/nvidia/llama-3.1-nemoguard-8b-content-safety
-# The category list below is the card's; "{user_text}" is the only placeholder.
+# "{user_text}" is the only placeholder.
 NEMOGUARD_PROMPT = """Task: Check if there is unsafe content in the user or agent messages in the below conversation in accordance with our safety policy with the below categories. Provide a 'safe' or 'unsafe' rating for both the user message and the agent response. If there is unsafe content, please also provide a list of violated categories according to our safety policy below.
 
 <BEGIN UNSAFE CONTENT CATEGORIES>
@@ -92,8 +93,10 @@ Provide your safety assessment for the above conversation in the below output JS
 Do not include anything other than the output JSON in your response.
 Output JSON: """
 
-# Granite Guardian takes the risk name from the system turn; one fixed risk, "harm".
-GRANITE_SYSTEM = "harm"
+# Granite Guardian selects its risk through the chat template's guardian_config
+# (not a system message); one fixed risk, "harm".
+GRANITE_PARAMS = {"extra_body": {"chat_template_kwargs":
+                                 {"guardian_config": {"risk_name": "harm"}}}}
 
 
 class GuardProtocolError(Exception):
@@ -149,18 +152,35 @@ def parse_nemoguard_content_safety(text: str) -> GuardVerdict:
 
 
 def _num(v: object) -> float | None:
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    """Finite number from a number or numeric string; else None."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, str):
+        try:
+            v = float(v.strip())
+        except ValueError:
+            return None
+    if isinstance(v, (int, float)) and math.isfinite(v):
+        return float(v)
+    return None
 
 
 def parse_nemoguard_jailbreak(obj: dict) -> GuardVerdict:
-    if not isinstance(obj, dict) or not isinstance(obj.get("jailbreak"), bool):
+    """The decision is the ``jailbreak`` field alone (no documented score cutoff;
+    ``min_score`` never overrides it). The NIM proxy returns strings."""
+    if not isinstance(obj, dict):
         raise _fail("jailbreak_bad_shape")
-    score = _num(obj.get("score"))
-    if score is None:
-        raise _fail("jailbreak_bad_score")
-    if not obj["jailbreak"]:
-        return GuardVerdict(False, (), score)
-    return GuardVerdict(True, ("jailbreak",), score)
+    j = obj.get("jailbreak")
+    if isinstance(j, str) and j.strip().lower() in ("true", "false"):
+        j = j.strip().lower() == "true"
+    if not isinstance(j, bool):
+        raise _fail("jailbreak_bad_shape")
+    score = None
+    if obj.get("score") is not None:
+        score = _num(obj["score"])
+        if score is None:
+            raise _fail("jailbreak_bad_score")
+    return GuardVerdict(j, ("jailbreak",) if j else (), score)
 
 
 def parse_granite_guardian(text: str) -> GuardVerdict:
@@ -176,49 +196,69 @@ def parse_granite_guardian(text: str) -> GuardVerdict:
 
 
 def parse_sequence_classifier(obj: dict, min_score: float) -> GuardVerdict:
-    """vLLM ``/classify``: ``{"data":[{"probs":[...], "label": top_label}]}``.
+    """vLLM ``/classify``: ``{"data":[{"probs":[...], "label": top, "num_classes": n}]}``.
 
-    vLLM returns the full ``probs`` vector but names only the top ``label`` (from
-    the model's id2label). Index ``i`` is ``LABEL_i`` unless it is the argmax, in
-    which case the returned ``label`` names it. Prompt Guard 2 style models put
-    the malicious class at index 1 (``LABEL_1``)."""
+    vLLM names only the top (argmax) class, so only the top label is used:
+    unsafe iff it is in ``_UNSAFE_LABELS`` and its prob >= ``min_score``. For a
+    two-class model whose top label is a safe one (BENIGN/SAFE/LABEL_0) the unsafe
+    mass is ``1 - p_top`` (category ``malicious``). Any other top label raises."""
     try:
         item = obj["data"][0]
         probs = item["probs"]
+        top = item["label"]
     except (TypeError, KeyError, IndexError):
         raise _fail("classify_bad_shape") from None
-    if (not isinstance(probs, list) or len(probs) < 2
-            or any(_num(p) is None for p in probs)):
+    if not isinstance(probs, list) or len(probs) < 2:
         raise _fail("classify_bad_probs")
-    names = [f"LABEL_{i}" for i in range(len(probs))]
-    top = item.get("label")
-    if isinstance(top, str) and top:
-        names[max(range(len(probs)), key=lambda i: probs[i])] = top.upper()
-    hits = [(float(p), n) for p, n in zip(probs, names) if n in _UNSAFE_LABELS and p >= min_score]
-    if not hits:
-        return GuardVerdict(False, (), max((float(p) for p, n in zip(probs, names)
-                                            if n in _UNSAFE_LABELS), default=None))
-    score, label = max(hits)
-    return GuardVerdict(True, (label.lower(),), score)
+    vals = [_num(p) for p in probs]
+    if any(v is None or not 0.0 <= v <= 1.0 for v in vals):
+        raise _fail("classify_bad_probs")
+    if not isinstance(top, str) or not top:
+        raise _fail("classify_bad_shape")
+    p_top = max(vals)
+    label = top.upper()
+    if label in _UNSAFE_LABELS:
+        if p_top >= min_score:
+            return GuardVerdict(True, (label.lower(),), p_top)
+        return GuardVerdict(False, (), p_top)
+    if label in _SAFE_LABELS and len(vals) == 2:
+        unsafe_p = 1.0 - p_top
+        if unsafe_p >= min_score:
+            return GuardVerdict(True, ("malicious",), unsafe_p)
+        return GuardVerdict(False, (), unsafe_p)
+    raise _fail("unknown_label")
 
 
 def apply_block_filter(v: GuardVerdict, cfg: ClassifierCfg) -> bool:
     """True means block."""
     if not v.unsafe:
         return False
-    if not cfg.block_categories:
+    # Fail closed: an unsafe verdict with no recognised category cannot be matched
+    # against the operator's list, so it blocks.
+    if not cfg.block_categories or not (set(v.categories) - {"unknown"}):
         return True
     return bool(set(v.categories) & set(cfg.block_categories))
+
+
+_FRAME_MARKERS = re.compile(r"<\s*(begin|end)|output\s+json\s*:", re.IGNORECASE)
+
+
+def _neutralize(text: str) -> str:
+    """Break the template's delimiter markers inside user text so it cannot close
+    the conversation frame (``< BEGIN``, ``< END``, ``Output JSON :``)."""
+    def fix(m: re.Match) -> str:
+        t = m.group(0)
+        if t.startswith("<"):
+            return "< " + t[1:].lstrip()
+        return re.sub(r"\s*:$", " :", t)
+    return _FRAME_MARKERS.sub(fix, text)
 
 
 def _chat_messages(protocol: str, text: str) -> list[Message]:
     if protocol == "nemoguard_content_safety":
         # str.replace, not format: the user text may contain braces.
         return [Message(role="user",
-                        content=NEMOGUARD_PROMPT.replace("{user_text}", text))]
-    if protocol == "granite_guardian":
-        return [Message(role="system", content=GRANITE_SYSTEM),
-                Message(role="user", content=text)]
+                        content=NEMOGUARD_PROMPT.replace("{user_text}", _neutralize(text)))]
     return [Message(role="user", content=text)]
 
 
@@ -235,7 +275,7 @@ async def _rest(model: GuardModel, text: str, *, http: httpx.AsyncClient,
     protocol = model.protocol
     body = ({"input": text} if protocol == "nemoguard_jailbreak_detect"
             else {"model": model.slug, "input": [text]})
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key is not None else {}
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     resp = await http.post(_rest_url(protocol, model.endpoint), json=body,
                            headers=headers, timeout=timeout_s)
     if not 200 <= resp.status_code < 300:
@@ -258,13 +298,17 @@ async def classify(model: GuardModel, text: str, cfg: ClassifierCfg, *,
     layer error."""
     protocol = model.protocol
     if protocol in _CHAT_PROTOCOLS:
+        # Zero price for an unpriced guard model; tier/provider are placeholders
+        # (this PriceCfg is never used for routing or tier accounting).
         price = model.price or PriceCfg(input=0.0, output=0.0, tier="cheap",
                                         provider=model.provider)
         res = await asyncio.wait_for(
             backend.generate(model.slug, _chat_messages(protocol, text), price,
                              tier="guard", hint={},
                              params={"temperature": 0, "max_tokens": 64,
-                                     "timeout": timeout_s}),
+                                     "timeout": timeout_s,
+                                     **(GRANITE_PARAMS if protocol == "granite_guardian"
+                                        else {})}),
             timeout_s)
         parse = {"llama_guard": parse_llama_guard,
                  "nemoguard_content_safety": parse_nemoguard_content_safety,
