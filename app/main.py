@@ -39,6 +39,7 @@ from app.gateway.backends.factory import resolve_backend
 from app.gateway.breaker import CircuitBreaker
 from app.gateway.gateway import Gateway
 from app.memory.store import DeterministicMemoryStore
+from app.obs import metrics
 from app.obs.log_config import configure_logging
 from app.pipeline import Pipeline
 from app.policy.detectors import make_detector
@@ -420,7 +421,10 @@ def create_app() -> FastAPI:
     # REST classifier protocols) is created lazily on the serving loop and
     # closed by the shutdown handler below. Only called for an app whose
     # compiled `content_guard_mode` is not `off`.
-    content_guard = ContentGuard(settings, registry, gateway.backend)
+    # Each layer result feeds `routeforge_content_guard_total` (a no-op
+    # without the observability extra).
+    content_guard = ContentGuard(settings, registry, gateway.backend,
+                                 observe=metrics.observe_content_guard)
     app.state.content_guard = content_guard
     app.state.pipeline = Pipeline(
         settings, gate, detector, gateway,

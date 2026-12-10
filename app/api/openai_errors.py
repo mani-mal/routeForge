@@ -12,7 +12,8 @@ Codes come in two kinds, and the difference is deliberate:
   `invalid_value` -- which clients already branch on.
 * RouteForge's own -- `no_eligible_model`, `response_failed_verification`,
   `streaming_not_supported`, `backend_unavailable`, `policy_unavailable`,
-  `internal_error`, `invalid_request` -- for conditions OpenAI has no
+  `internal_error`, `invalid_request`, `content_blocked`,
+  `content_guard_unavailable` -- for conditions OpenAI has no
   equivalent for.
 
 A code is never invented to impersonate an OpenAI condition that did not
@@ -43,6 +44,10 @@ CODE_POLICY_UNAVAILABLE = "policy_unavailable"
 CODE_INTERNAL_ERROR = "internal_error"
 CODE_INVALID_REQUEST = "invalid_request"
 CODE_UNKNOWN_MODEL_ALIAS = "unknown_model_alias"
+# Content guard (step 2): a block is the client's request (400), an
+# unavailable check is a fail-closed 503.
+CODE_CONTENT_BLOCKED = "content_blocked"
+CODE_CONTENT_GUARD_UNAVAILABLE = "content_guard_unavailable"
 
 
 def error_type_for_status(status: int) -> str:

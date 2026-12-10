@@ -14,7 +14,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -245,13 +245,17 @@ async def load_policy_view(session: AsyncSession, app_id: str) -> AppPolicyView 
 
 
 async def day_spend_usd(session: AsyncSession, app_id: str) -> float:
-    """Sum of today's (UTC) successful spend for an application."""
+    """Sum of today's (UTC) spend for an application: every served request's
+    cost, plus content guard spend on any other row (spec 5.7: a request the
+    guard refused still paid for its judge call, and that counts toward the
+    daily budget). NULL guard spend reads as 0."""
     start = dt.datetime.now(dt.timezone.utc).replace(
         hour=0, minute=0, second=0, microsecond=0)
-    stmt = select(func.coalesce(func.sum(UsageRecord.cost_usd), 0.0)).where(
+    spend = case((UsageRecord.status == "ok", UsageRecord.cost_usd),
+                 else_=func.coalesce(UsageRecord.guard_cost_usd, 0.0))
+    stmt = select(func.coalesce(func.sum(spend), 0.0)).where(
         UsageRecord.application_id == app_id,
         UsageRecord.ts >= start,
-        UsageRecord.status == "ok",
     )
     return float((await session.execute(stmt)).scalar_one())
 

@@ -59,7 +59,10 @@ SIMULATED_STATUSES = frozenset({"ok", "backend_failed", "verify_failed",
 #: row has no routing decision to compare (the client left mid-request), so it
 #: is counted under `unknown_status` and never simulated: replay agreement and
 #: every arm's figures keep their meaning.
-NOT_REPLAYED_STATUSES = frozenset({"cancelled"})
+#: The content guard's two statuses are refused in step 2, before any routing
+#: decision, so there is nothing for an arm to reproduce either.
+NOT_REPLAYED_STATUSES = frozenset({"cancelled", "content_blocked",
+                                   "content_guard_unavailable"})
 
 #: The outcome each status's FIRST routing decision had (B60), which is what an
 #: arm's `outcome` is compared with. `verify_failed` and `backend_failed` were

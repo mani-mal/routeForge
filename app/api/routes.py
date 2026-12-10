@@ -1,4 +1,5 @@
 import asyncio
+import datetime as dt
 import hashlib
 import hmac
 import json
@@ -20,7 +21,8 @@ from pydantic import BaseModel
 from app.api.history import summarize
 from app.policy.trajectory import Trajectory, parse_trajectory_id
 from app.api.openai_errors import (
-    CODE_BACKEND_UNAVAILABLE, CODE_CONTEXT_LENGTH_EXCEEDED, CODE_INSUFFICIENT_QUOTA,
+    CODE_BACKEND_UNAVAILABLE, CODE_CONTENT_BLOCKED, CODE_CONTENT_GUARD_UNAVAILABLE,
+    CODE_CONTEXT_LENGTH_EXCEEDED, CODE_INSUFFICIENT_QUOTA,
     CODE_INTERNAL_ERROR, CODE_INVALID_API_KEY, CODE_INVALID_VALUE, CODE_MODEL_NOT_FOUND,
     CODE_NO_ELIGIBLE_MODEL, CODE_POLICY_UNAVAILABLE, CODE_RATE_LIMIT_EXCEEDED,
     CODE_RESPONSE_FAILED_VERIFICATION, CODE_STREAMING_NOT_SUPPORTED, CODE_UNKNOWN_MODEL_ALIAS, TYPE_INSUFFICIENT_QUOTA,
@@ -43,9 +45,10 @@ from app.apps.outcomes import (
 from app.apps.policy import AppPolicyView, day_spend_usd, policy_view_from
 from app.apps.privacy import AppPrivacyProfile
 from app.errors import (
-    BackendUnavailable, ContextWindowExceeded, NoEligibleCandidate, PolicyGateError,
+    BackendUnavailable, ContentBlocked, ContentGuardUnavailable, ContextWindowExceeded,
+    NoEligibleCandidate, PolicyGateError,
 )
-from app.models import ChatRequest, ExecutionPolicyContext, client_finish_reason
+from app.models import ChatRequest, ExecutionPolicyContext, GuardRecord, client_finish_reason
 from app.routing.router import client_output_cap
 from app.obs import metrics
 from app.obs.export import export_failure_trace, export_trace, resolve_capture_io
@@ -361,6 +364,12 @@ def _error_status_detail(exc: BaseException) -> tuple[int, str, str | None] | No
 
 
 def _raw_error_status_detail(exc: BaseException) -> tuple[int, str, str | None] | None:
+    # Content guard (spec 5.10): fixed messages -- never the matched text,
+    # a pattern or a score.
+    if isinstance(exc, ContentBlocked):
+        return 400, "request blocked by content policy", CODE_CONTENT_BLOCKED
+    if isinstance(exc, ContentGuardUnavailable):
+        return 503, "content policy check unavailable", CODE_CONTENT_GUARD_UNAVAILABLE
     if isinstance(exc, PipelineRejected):
         message = str(exc)
         rejected_model = _is_pinned_model_rejection(exc)
@@ -390,7 +399,13 @@ def _error_extra(exc: BaseException) -> dict | None:
     core gets `conflicting_core` (`ConflictingCore.to_dict()`, content-free).
     Shared by the plain HTTP path and the keepalive stream's error frame, like
     `_error_status_detail`. Never raises: the core explains a rejection, it
-    must never break the response that reports it."""
+    must never break the response that reports it.
+
+    A `ContentBlocked` gets `content_guard`: the FIRST blocking layer's name,
+    categories and rule ids (operator-declared slugs or a protocol's known
+    codes, never text). `ContentGuardUnavailable` gets nothing extra."""
+    if isinstance(exc, ContentBlocked):
+        return _content_guard_extra(exc.record)
     core = getattr(exc, "core", None) if isinstance(exc, NoEligibleCandidate) else None
     if core is None:
         return None
@@ -400,6 +415,38 @@ def _error_extra(exc: BaseException) -> dict | None:
         logging.getLogger("serving.api").warning(
             "conflicting core serialization failed (omitted)", exc_info=True)
         return None
+
+
+def _content_guard_extra(record: GuardRecord) -> dict | None:
+    """`{"content_guard": {layer, categories, rule_ids}}` from the first layer
+    whose outcome is `block` or `oversize`. Never raises."""
+    try:
+        layer = next((l for l in record.layers if l.outcome in ("block", "oversize")),
+                     None)
+        if layer is None:
+            return {"content_guard": {"layer": None, "categories": [], "rule_ids": []}}
+        return {"content_guard": {"layer": layer.layer,
+                                  "categories": list(layer.categories),
+                                  "rule_ids": list(layer.rule_ids)}}
+    except Exception:
+        logging.getLogger("serving.api").warning(
+            "content guard extra failed (omitted)", exc_info=True)
+        return None
+
+
+def _guard_record(internals: dict | None) -> GuardRecord | None:
+    """The request's `GuardRecord`, if the content guard ran (spec 5.9 stashes
+    it in `internals` before any raise)."""
+    rec = (internals or {}).get("guard_record")
+    return rec if isinstance(rec, GuardRecord) else None
+
+
+def _guard_spend(internals: dict | None) -> float | None:
+    """Guard spend already incurred by this request (spec 5.7), or None when
+    no guard ran. Every failure row after the guard meters it: the judge was
+    paid whether or not the request was then served."""
+    rec = _guard_record(internals)
+    return float(rec.cost_usd) if rec is not None else None
 
 
 def _core_record(core) -> dict | None:
@@ -531,12 +578,15 @@ def _export_failure_trace(*, status: str, tenant: str, request_id: str,
                           app_langfuse: object | None, session_id: str | None,
                           started_ns: int | None,
                           request_shape: dict | None = None,
-                          backend_error_kinds: tuple[str, ...] = ()) -> None:
-    """The minimal, content-free Langfuse trace for a `cancelled` or `error`
-    request (B78), carrying the request's detector timings (B119), plus the
+                          backend_error_kinds: tuple[str, ...] = (),
+                          guard: GuardRecord | None = None) -> None:
+    """The minimal, content-free Langfuse trace for a `cancelled`, `error`,
+    `content_blocked` or `content_guard_unavailable` request (B78, content
+    guard spec 5.10), carrying the request's detector timings (B119), plus the
     `detector_timing` log line with the same `outcome`. Best effort:
     swallowed, never changes the response. `backend_error_kinds` (B117) is
-    the closed-enum kind of each failed attempt."""
+    the closed-enum kind of each failed attempt; `guard` the request's
+    `GuardRecord`, when one ran."""
     timing = current_timing()
     try:
         export_failure_trace(
@@ -546,7 +596,8 @@ def _export_failure_trace(*, status: str, tenant: str, request_id: str,
             session_id=session_id, started_ns=started_ns,
             request_shape=request_shape,
             backend_error_kinds=backend_error_kinds,
-            detector_timing=_detector_timing_attributes(timing, request_id))
+            detector_timing=_detector_timing_attributes(timing, request_id),
+            guard=guard)
     except Exception:
         logging.getLogger("serving.obs").warning(
             "failure trace failed request=%s", request_id, exc_info=True)
@@ -575,15 +626,17 @@ async def _record_cancelled(request: Request, *, tenant: str, request_id: str,
     logging.getLogger("serving.api").info(
         "client disconnected; cancelled %s after %.1fs", request_id,
         time.monotonic() - started)
+    guard_spend = _guard_spend(internals)
     try:
         async with request.app.state.db.session() as session:
             await store.record_usage(
                 session, application_id=tenant, request_id=request_id,
                 model="-", provider="-", tier="-", prompt_tokens=0,
-                completion_tokens=0, total_tokens=0, cost_usd=0.0,
+                completion_tokens=0, total_tokens=0, cost_usd=guard_spend or 0.0,
                 baseline_usd=0.0,
                 compression_saved_usd=0.0, routing_saved_usd=0.0,
                 prompt_cache_saved_usd=0.0, semantic_cache_saved_usd=0.0,
+                guard_cost_usd=guard_spend,
                 latency_ms=(time.monotonic() - started) * 1000,
                 sensitivity="-", onprem_only=False, status="cancelled")
             await session.commit()
@@ -599,7 +652,8 @@ async def _record_cancelled(request: Request, *, tenant: str, request_id: str,
     _export_failure_trace(
         status="cancelled", tenant=tenant, request_id=request_id, started=started,
         attempts=attempts, app_langfuse=app_langfuse, session_id=session_id,
-        started_ns=started_ns, request_shape=(internals or {}).get("request_shape"))
+        started_ns=started_ns, request_shape=(internals or {}).get("request_shape"),
+        guard=_guard_record(internals))
 
 
 async def _record_failed(request: Request, *, tenant: str, request_id: str,
@@ -628,15 +682,17 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
     client disconnect is already metered `cancelled`.
 
     `model` is the last candidate attempted (or the streamed candidate); its
-    tier/provider come from the registry. Tokens and cost are zero -- nothing
-    was served -- and every spend/token/latency/budget aggregate filters on
-    `status == "ok"`, so this row moves none of them. `metrics` is untouched:
+    tier/provider come from the registry. Tokens are zero -- nothing was
+    served. Cost is zero too, except for content guard spend the request
+    already paid (spec 5.7): then `cost_usd == guard_cost_usd`, and the
+    aggregates count that spend (and nothing else of this row). `metrics` is untouched:
     the caller's existing `observe_request` already counted the failure.
 
     It also writes the request's `backend_failed` routing outcome (P2b-2),
     naming `attempts` -- the candidates the gateway tried, in order -- and,
     from `routing_trace`, the routing decision behind them (B70 item 2);
     `no_failover` marks a feasible set of one (B70 item 1)."""
+    guard_spend = _guard_spend(internals)
     try:
         cand = next((c for c in request.app.state.registry.effective_pool()
                      if c.name == model), None)
@@ -647,9 +703,10 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
                 provider=cand.provider if cand is not None else "-",
                 tier=cand.tier if cand is not None else "-",
                 prompt_tokens=0, completion_tokens=0, total_tokens=0,
-                cost_usd=0.0, baseline_usd=0.0,
+                cost_usd=guard_spend or 0.0, baseline_usd=0.0,
                 compression_saved_usd=0.0, routing_saved_usd=0.0,
                 prompt_cache_saved_usd=0.0, semantic_cache_saved_usd=0.0,
+                guard_cost_usd=guard_spend,
                 latency_ms=(time.monotonic() - started) * 1000,
                 sensitivity=ctx.sensitivity if ctx is not None else "-",
                 onprem_only=bool(ctx.onprem_only) if ctx is not None else False,
@@ -674,7 +731,8 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
         status="error", tenant=tenant, request_id=request_id, started=started,
         attempts=attempts, app_langfuse=app_langfuse, session_id=session_id,
         started_ns=started_ns, backend_error_kinds=kinds,
-        request_shape=(internals or {}).get("request_shape"))
+        request_shape=(internals or {}).get("request_shape"),
+        guard=_guard_record(internals))
 
 
 def _failed_model(exc: BaseException) -> str:
@@ -779,6 +837,10 @@ def _outcome_failure_status(exc: BaseException) -> str | None:
     backend failure (`_record_failed` writes those), or None when the
     exception is not a routing outcome at all: a pinned-model rejection, a
     policy-gate error, anything unmapped."""
+    if isinstance(exc, ContentBlocked):
+        return "content_blocked"
+    if isinstance(exc, ContentGuardUnavailable):
+        return "content_guard_unavailable"
     if isinstance(exc, ContextWindowExceeded):
         return "context_overflow"
     if isinstance(exc, NoEligibleCandidate):
@@ -834,6 +896,12 @@ async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
             latency_ms=(time.monotonic() - started) * 1000,
             conflicting_core=_core_record(core),
             routing_trace=routing_trace, no_failover=no_failover, **served)
+        # Content guard spend (spec 5.7) is part of what the request cost,
+        # on every failure row after the guard ran -- a served-then-refused
+        # `verify_failed` adds it to the model cost, a refusal is only it.
+        guard_spend = _guard_spend(internals)
+        if guard_spend:
+            row["cost_usd"] = float(row.get("cost_usd") or 0.0) + guard_spend
     except Exception:
         logging.getLogger("serving.obs").warning(
             "outcome record failed request=%s", request_id, exc_info=True)
@@ -853,9 +921,19 @@ async def _record_exception_outcome(request: Request, exc: BaseException, *,
                                     started_ns: int | None = None) -> None:
     """The outcome row for a mapped serving exception, shared by the plain
     HTTP path and the keepalive stream's error frame. A `BackendUnavailable`
-    goes through `_record_failed` (usage row + outcome); the three routing
-    outcomes in `_outcome_failure_status` get an outcome row only; anything
-    else gets nothing."""
+    goes through `_record_failed` (usage row + outcome); a content guard
+    refusal through `_record_guard_rejection` (usage row, outcome, failure
+    trace, decision bus); the other routing outcomes in
+    `_outcome_failure_status` get an outcome row only; anything else gets
+    nothing."""
+    if isinstance(exc, (ContentBlocked, ContentGuardUnavailable)):
+        await _record_guard_rejection(
+            request, exc, tenant=tenant, request_id=request_id, started=started,
+            s=s, internals=internals, workload=workload,
+            workload_source=workload_source, outcome_session=outcome_session,
+            requested_alias=requested_alias, app_langfuse=app_langfuse,
+            session_id=session_id, started_ns=started_ns)
+        return
     if isinstance(exc, BackendUnavailable):
         await _record_failed(request, tenant=tenant, request_id=request_id,
                              started=started, model=_failed_model(exc), s=s,
@@ -896,6 +974,97 @@ async def _record_exception_outcome(request: Request, exc: BaseException, *,
         workload=workload, workload_source=workload_source,
         outcome_session=outcome_session,
         requested_alias=requested_alias)
+
+
+async def _record_guard_rejection(request: Request,
+                                  exc: ContentBlocked | ContentGuardUnavailable, *,
+                                  tenant: str, request_id: str, started: float, s,
+                                  internals: dict | None, workload: str | None,
+                                  workload_source: str,
+                                  outcome_session: str | None = None,
+                                  requested_alias: str | None = None,
+                                  app_langfuse: object | None = None,
+                                  session_id: str | None = None,
+                                  started_ns: int | None = None) -> None:
+    """Meter, record, trace and publish a request the content guard refused
+    (spec 5.7, 5.10). Content-free throughout: the `GuardRecord` carries
+    layer names, operator-declared categories and rule ids, reason codes and
+    numbers -- never text.
+
+    - Usage row: status `rejected`, `cost_usd == guard_cost_usd ==` the
+      guard's spend, so a judge call that blocked is metered and counts
+      toward the daily budget (`day_spend_usd`).
+    - Outcome row: `content_blocked` / `content_guard_unavailable`.
+    - Failure trace with the four `sp.content_guard_*` attributes and the
+      record as a child span (`_export_failure_trace`, which also logs the
+      request's detector timings).
+    - Console decision bus: one `rejected` event (`_publish_rejection`).
+    Each step is best effort and independent of the others."""
+    status = _outcome_failure_status(exc) or "content_blocked"
+    record = exc.record if isinstance(getattr(exc, "record", None), GuardRecord) \
+        else _guard_record(internals)
+    spend = float(record.cost_usd) if record is not None else 0.0
+    outcome_ctx = (internals or {}).get("outcome_ctx") or {}
+    try:
+        async with request.app.state.db.session() as session:
+            await store.record_usage(
+                session, application_id=tenant, request_id=request_id,
+                model="-", provider="-", tier="-", prompt_tokens=0,
+                completion_tokens=0, total_tokens=0, cost_usd=spend,
+                guard_cost_usd=spend, baseline_usd=0.0,
+                compression_saved_usd=0.0, routing_saved_usd=0.0,
+                prompt_cache_saved_usd=0.0, semantic_cache_saved_usd=0.0,
+                latency_ms=(time.monotonic() - started) * 1000,
+                sensitivity=str(outcome_ctx.get("sensitivity") or "-"),
+                onprem_only=bool(outcome_ctx.get("onprem_only", False)),
+                status="rejected")
+            await session.commit()
+    except Exception:
+        logging.getLogger("serving.obs").exception(
+            "guard-rejection usage record failed (swallowed)")
+    await _record_failure_outcome(
+        request, status, tenant=tenant, request_id=request_id, started=started,
+        s=s, internals=internals, workload=workload,
+        workload_source=workload_source, outcome_session=outcome_session,
+        requested_alias=requested_alias)
+    _export_failure_trace(
+        status=status, tenant=tenant, request_id=request_id, started=started,
+        attempts=(), app_langfuse=app_langfuse, session_id=session_id,
+        started_ns=started_ns, request_shape=(internals or {}).get("request_shape"),
+        guard=record)
+    await _publish_rejection(request, status=status, tenant=tenant,
+                             request_id=request_id, record=record)
+
+
+async def _publish_rejection(request: Request, *, status: str, tenant: str,
+                             request_id: str, record: GuardRecord | None) -> None:
+    """One `rejected` event on the console decision stream, so an operator
+    watching sees a content guard refusal live (spec 5.10). Served requests
+    publish `request` + `step` events from `_finalize`; no other rejection
+    is published today, so this is a new, minimal, content-free event type:
+    ids, the status, and the guard's mode, verdict, layers and the first
+    blocking layer's categories / rule ids. In-process only (no cross-replica
+    NOTIFY: that rides the snapshot writer, and a refusal writes no
+    snapshot). Best effort: never raises."""
+    try:
+        guard = None
+        if record is not None:
+            first = (_content_guard_extra(record) or {}).get("content_guard") or {}
+            guard = {"mode": record.mode, "verdict": record.verdict,
+                     "layers": [l.layer for l in record.layers],
+                     "would_block": bool(record.would_block),
+                     "layer": first.get("layer"),
+                     "categories": first.get("categories") or [],
+                     "rule_ids": first.get("rule_ids") or [],
+                     "cost_usd": float(record.cost_usd)}
+        await request.app.state.bus.publish({
+            "type": "rejected", "request_id": request_id,
+            "application_id": tenant, "status": status,
+            "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "content_guard": guard})
+    except Exception:
+        logging.getLogger("serving.obs").exception(
+            "rejection publish failed (swallowed)")
 
 
 def _opt_int(v: object) -> int | None:

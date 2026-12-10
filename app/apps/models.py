@@ -359,7 +359,9 @@ class RoutingOutcome(Base):
         String(64), ForeignKey("applications.id", ondelete="CASCADE"), index=True)
     ts: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    status: Mapped[str] = mapped_column(String(20))
+    # Widened 20 -> 32 for the content guard's `content_guard_unavailable`
+    # (25 chars); a deployed Postgres is widened by migrate_app_policies.py.
+    status: Mapped[str] = mapped_column(String(32))
     app_policy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     endpoint_registry_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     routing_policy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)

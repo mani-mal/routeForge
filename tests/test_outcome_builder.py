@@ -693,7 +693,7 @@ def test_feedback_values_refuses_non_finite_numbers():
 def test_statuses_constant():
     assert set(STATUSES) == {
         "ok", "backend_failed", "verify_failed", "no_eligible", "context_overflow",
-        "cancelled"}
+        "cancelled", "content_blocked", "content_guard_unavailable"}
 
 
 # --- B80: a floor can serve a model that is not the top-scored one ----------

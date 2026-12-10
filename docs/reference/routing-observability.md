@@ -63,7 +63,7 @@ job).
   `observe_*` call is a no-op, and `/metrics` returns **503**
   (`metrics unavailable: install the observability extra`).
 
-### The seven metric families
+### The eight metric families
 
 Source of truth: `app/obs/metrics.py`.
 
@@ -76,9 +76,13 @@ Source of truth: `app/obs/metrics.py`.
 | `routeforge_breaker_transitions_total` | Counter | `to_state` (`open`\|`half_open`\|`closed`) |
 | `routeforge_detector_queue_seconds` | Histogram | `hop`, `outcome` (§8) |
 | `routeforge_detector_run_seconds` | Histogram | `hop`, `outcome` (§8) |
+| `routeforge_content_guard_total` | Counter | `layer` (`deterministic`\|`classifier`\|`judge`), `outcome` (`allow`\|`block`\|`error`\|`oversize`), `mode` (`monitor`\|`enforce`) |
 
 - `status` values you'll see: `ok`, `unauthorized`, `rate_limited`,
   `budget_exceeded`, `unknown_model_alias`, `rejected`, `error`. For pre-routing rejects `model` is `-`.
+- `routeforge_content_guard_total` counts one per content-guard layer result (step 2's
+  per-app input blocker). No `model`, rule or category label: which rule or category
+  fired is on the request's trace and certificate, never in label cardinality.
 - `escalated="true"` marks a routing decision that was a second (or later)
   attempt — i.e. a fallback/escalation, not the first-choice candidate.
 - `routeforge_routing_overhead_seconds` times `Router.select()` only — router
@@ -830,7 +834,7 @@ request.
 ## Quick verification checklist
 
 ```bash
-# ① metrics render with the seven families
+# ① metrics render with the eight families
 curl -s http://<api>/metrics | grep -E '^# TYPE routeforge_'
 
 # ② open any Langfuse trace: root span has sp.routing_policy_version and
