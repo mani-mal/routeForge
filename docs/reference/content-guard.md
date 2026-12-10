@@ -204,6 +204,17 @@ error, never "safe"**.
 | `granite_guardian` | OpenAI chat with `guardian_config.risk_name = "harm"` | First token `Yes` = unsafe, `No` = safe. |
 | `sequence_classifier` | vLLM `POST` to the server root `/classify`: a trailing `/v1` is stripped from the endpoint first (`http://host:8000/v1` calls `http://host:8000/classify`) (pooling models such as Prompt Guard 2) | The top label: `MALICIOUS` / `INJECTION` / `JAILBREAK` / `LABEL_1` at probability `>= min_score` is unsafe; for a two-class model whose top label is `BENIGN` / `SAFE` / `LABEL_0`, unsafe mass is `1 - p_top`. Any other label is an error. |
 
+**Choosing between the NemoGuard models.** In a lab test (DGX, December 2026),
+`nemoguard_content_safety` (Llama 3.1 NemoGuard 8B ContentSafety NIM 1.10.2) classified
+every probe correctly, safe or unsafe, in 80–200 ms. The probes covered weapons,
+self-harm, malware, an attempt to break out of the prompt template, braces, non-English
+text and a ~16 KB document. `nemoguard_jailbreak_detect` (JailbreakDetect NIM 1.10.1)
+flagged the classic "DAN" prompt but **not** "developer mode" or persona role-play
+prompts, nor plain "ignore all previous instructions" injection. Use content safety as
+the primary classifier. Treat JailbreakDetect as a narrow extra, and cover plain
+injection phrases with `deterministic` rules (an app has one classifier; a second model
+needs a second app or the judge).
+
 ### Categories policy
 
 Categories appear in the block response, the trace and the console, so
