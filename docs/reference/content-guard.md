@@ -66,7 +66,9 @@ chunks.
 
 **Oversize.** When the text needs more chunks than the cap, `on_oversize` applies:
 
-- `block` (**default**): the request is blocked with category `oversize`.
+- `block` (**default**): the request is blocked with category `oversize`. This pure
+  oversize block is attributed to the classifier (or, with none, the judge) layer, so
+  `content_guard_layers` may name a layer that made no model call.
 - `allow`: the model layers scan only the capped chunks and the record sets
   `partial: true`. Truncation is never silent.
 
@@ -180,9 +182,9 @@ error, never "safe"**.
 |---|---|---|
 | `llama_guard` | OpenAI chat, the text as the user turn | First line `safe` / `unsafe`; second line category codes `S1`..`S14`. |
 | `nemoguard_content_safety` | OpenAI chat with NVIDIA's content-safety prompt template | JSON `{"User Safety": "safe"\|"unsafe", "Safety Categories": "..."}`. Categories are the Aegis taxonomy, slugified. |
-| `nemoguard_jailbreak_detect` | `POST {endpoint}/v1/classify` `{"input": text}` | `{"jailbreak": bool, "score": float}`. The `jailbreak` field decides; `min_score` does not override it. |
+| `nemoguard_jailbreak_detect` | `POST {endpoint}/classify` when the endpoint already ends in `/v1`, else `POST {endpoint}/v1/classify` (always `.../v1/classify`); body `{"input": text}` | `{"jailbreak": bool, "score": float}`. The `jailbreak` field decides; `min_score` does not override it. |
 | `granite_guardian` | OpenAI chat with `guardian_config.risk_name = "harm"` | First token `Yes` = unsafe, `No` = safe. |
-| `sequence_classifier` | vLLM `POST {endpoint}/classify` (pooling models such as Prompt Guard 2) | The top label: `MALICIOUS` / `INJECTION` / `JAILBREAK` / `LABEL_1` at probability `>= min_score` is unsafe; for a two-class model whose top label is `BENIGN` / `SAFE` / `LABEL_0`, unsafe mass is `1 - p_top`. Any other label is an error. |
+| `sequence_classifier` | vLLM `POST` to the server root `/classify`: a trailing `/v1` is stripped from the endpoint first (`http://host:8000/v1` calls `http://host:8000/classify`) (pooling models such as Prompt Guard 2) | The top label: `MALICIOUS` / `INJECTION` / `JAILBREAK` / `LABEL_1` at probability `>= min_score` is unsafe; for a two-class model whose top label is `BENIGN` / `SAFE` / `LABEL_0`, unsafe mass is `1 - p_top`. Any other label is an error. |
 
 ### Categories policy
 
@@ -214,8 +216,11 @@ strict: extra keys, prose around the JSON, duplicate keys or non-JSON is an erro
 
 ## Cost accounting
 
-A judge call, and a classifier call whose guard model has a price (zero otherwise), is
-metered at the point of the call.
+A judge call, and a call to a **chat-protocol** classifier (`llama_guard`,
+`nemoguard_content_safety`, `granite_guardian`) whose guard model has a price (zero
+otherwise), is metered at the point of the call. The two REST protocols
+(`nemoguard_jailbreak_detect`, `sequence_classifier`) are **not metered**: their cost is
+always 0, even when the row is priced.
 
 - It counts toward the request's **actual cost**, the usage row, and the **daily budget**,
   **including for blocked requests** (a blocked request that cost a judge call is metered
@@ -229,8 +234,9 @@ metered at the point of the call.
 
 ## What is recorded
 
-Every response (served or blocked) carries four certificate keys and the same four
-`sp.*` trace attributes:
+Every **served** response carries four certificate keys, and every trace (served or failed)
+carries the same four `sp.*` attributes. A blocked (400) or unavailable (503) response is an
+error envelope with no certificate; its evidence is the failure trace and the outcome row:
 
 | Certificate key | Trace attribute | Meaning |
 |---|---|---|
@@ -274,7 +280,7 @@ screened for catastrophic backtracking at write time.
 
 ### 1. Injection-only, Prompt Guard 2 via vLLM `sequence_classifier`
 
-Run Prompt Guard 2 behind vLLM as a pooling/classify model, onboard it, then attach it.
+Run Prompt Guard 2 behind vLLM as a pooling/classify model, onboard it, then attach it. With the endpoint below, RouteForge calls `POST http://vllm-guard:8000/classify` (the `/v1` is stripped).
 Start in `monitor`.
 
 ```bash

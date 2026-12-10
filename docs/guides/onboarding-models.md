@@ -390,8 +390,10 @@ What `role=guard` changes:
   unrelated edit cannot turn a guard row into a routable chat row. Send them explicitly to
   change them. To switch a row from guard to chat you must send `"role": "chat"` **and**
   `"guard_protocol": null`; omitting the protocol keeps the stored one, which is refused.
-- A guard model's price is optional: a priced one adds to the request's `guard_cost_usd`,
-  an unpriced one costs zero.
+- A guard model's price is optional: a priced chat-protocol one (`llama_guard`,
+  `nemoguard_content_safety`, `granite_guardian`) adds to the request's `guard_cost_usd`, an
+  unpriced one costs zero. The REST protocols (`nemoguard_jailbreak_detect`,
+  `sequence_classifier`) are **not metered**: their cost is always 0, even when priced.
 - A judge is **not** a guard-role model: it is an ordinary `role=chat` model
   (onboarded or from the YAML pool) named in `content_guard.judge.model`.
 

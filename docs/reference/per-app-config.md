@@ -78,7 +78,7 @@ true in the compiler *and* in `app/policy/context.py`, which calls the same
 | `escalate_residency_on_detection` | `true` (default when `null`) \| `false` | Whether a declared `sensitivity_rules` entry may **raise** this app's residency. It can only ever prevent a tightening; it can never loosen placement, and `false` does not stop the rule from setting `require_verification` or the sensitivity label. |
 | `content_guard` | `null` (off) \| an object (below) | An **input-side request blocker** in step 2: deterministic rules, a safety classifier and/or an LLM judge, in `monitor` or `enforce` mode. `null` = no guard, no cost, no behaviour change. No deployment default and no preset sets it. See [`content_guard`](#content_guard----block-disallowed-requests-and-prompt-injection) and [`content-guard.md`](content-guard.md). |
 
-`policy_mode` is **not a seventh axis.** It is a preset over two of them — see below.
+`policy_mode` is **a preset, not an axis.** It is a preset over two of them — see below.
 
 ### Precedence — how a value is resolved
 

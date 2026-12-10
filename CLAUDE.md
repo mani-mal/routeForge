@@ -92,7 +92,7 @@ guarantees.
    rewriting a span of a deployment-listed noisy type inside tool-call arguments;
    other types always rewritten; rewriting only, never detection).
    `content_guard` (`off | monitor | enforce` — input-side request blocker, step 2; `docs/reference/content-guard.md`).
-   `policy_mode` is a **preset**, not a seventh axis: `enforced`
+   `policy_mode` is a **preset**, not an axis: `enforced`
    resolves to `model_input: redact` + `client_output: redact`, `passthrough` to
    `raw` + `raw` (and, only when the app names no detector, `pii_detection: off`).
 
