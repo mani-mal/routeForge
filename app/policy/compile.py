@@ -138,7 +138,7 @@ _GUARD_UNSET = "default"
 #: What a stored guard that cannot be parsed compiles to: enforce with no
 #: usable layer, so every request for that app is refused (503
 #: content_guard_unavailable at request time), never served unguarded.
-_GUARD_DENY = GuardConfig(mode="enforce", scan="new_turn", on_oversize="block",
+_GUARD_DENY = GuardConfig(mode="enforce", scan="all", on_oversize="block",
                           rules=(), classifier=None, judge=None)
 
 

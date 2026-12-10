@@ -32,16 +32,20 @@ def run_deterministic(rules: tuple[GuardRule, ...], text: str) -> GuardLayerResu
 
     ids: list[str] = []
     cats: list[str] = []
+    timed_out: list[str] = []
     for rule in rules:
         try:
             hit = rule.pattern.search(text, timeout=REGEX_TIMEOUT_S)
         except TimeoutError:
-            return done("error", rule_ids=[rule.id], error="regex_timeout")
+            timed_out.append(rule.id)
+            continue
         if hit:
             if rule.id not in ids:
                 ids.append(rule.id)
             if rule.category not in cats:
                 cats.append(rule.category)
     if ids:
-        return done("block", cats, ids)
+        return done("block", cats, ids, "regex_timeout" if timed_out else None)
+    if timed_out:
+        return done("error", rule_ids=timed_out, error="regex_timeout")
     return done("allow")

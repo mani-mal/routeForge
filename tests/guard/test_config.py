@@ -117,7 +117,7 @@ def test_regex_rule_compiled_as_given():
 
 def test_defaults():
     cfg = parse_guard_config({"mode": "enforce", "classifier": {"model": "m"}})
-    assert cfg.scan == "new_turn" and cfg.on_oversize == "block"
+    assert cfg.scan == "all" and cfg.on_oversize == "block"
     assert cfg.classifier.min_score == 0.5 and cfg.classifier.block_categories == ()
     assert cfg.judge is None and cfg.rules == ()
 

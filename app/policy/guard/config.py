@@ -238,7 +238,7 @@ def _parse_uncached(raw: Any) -> GuardConfig:
     mode = raw.get("mode")
     if mode not in ("off", "monitor", "enforce"):
         raise GuardConfigError("bad_mode")
-    scan = raw.get("scan", "new_turn")
+    scan = raw.get("scan", "all")
     on_oversize = raw.get("on_oversize", "block")
     if scan not in ("new_turn", "all") or on_oversize not in ("block", "allow"):
         raise GuardConfigError("bad_shape")

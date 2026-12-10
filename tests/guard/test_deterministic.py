@@ -37,13 +37,23 @@ def test_no_match_allows():
     assert res.outcome == "allow" and res.rule_ids == [] and res.categories == []
 
 
-def test_regex_timeout_is_error_not_hang():
-    rules = (_rule("ok", "keyword", "a", "c"), _rule("bad", "regex", r"(a|aa)+$", "c"))
+def test_regex_timeout_without_match_is_error():
+    rules = (_rule("miss", "keyword", "zzz", "c"), _rule("bad", "regex", r"(a|aa)+$", "c"))
     t = time.monotonic()
     res = run_deterministic(rules, "a" * 40 + "b")
     assert time.monotonic() - t < 1
     assert res.outcome == "error" and res.error == "regex_timeout"
     assert res.rule_ids == ["bad"] and res.categories == []
+
+
+def test_regex_timeout_does_not_stop_scan_match_blocks():
+    rules = (
+        _rule("bad", "regex", r"(a|aa)+$", "c1"),
+        _rule("ok", "keyword", "a", "c2"),
+    )
+    res = run_deterministic(rules, "a" * 40 + "b")
+    assert res.outcome == "block" and res.error == "regex_timeout"
+    assert res.rule_ids == ["ok"] and res.categories == ["c2"]
 
 
 def test_result_has_no_text():

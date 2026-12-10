@@ -490,6 +490,11 @@ def _scan_text(m: Message) -> str:
     return (m.content or "") + "\n" + args
 
 
+# Public name for other scanners (content guard) that must see exactly the
+# per-message text the gate scans.
+message_scan_text = _scan_text
+
+
 class Gate:
     def __init__(self, settings: Settings, detector: Detector,
                  registry: "ModelRegistry | None" = None) -> None:
