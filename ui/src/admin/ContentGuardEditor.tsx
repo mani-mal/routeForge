@@ -197,7 +197,7 @@ export function ContentGuardEditor({ value, onChange, serverError, effectiveMode
               {g.mode} needs at least one layer below (rules, a classifier or a judge); the save is refused otherwise.
             </p>
           )}
-          <Line label="scan" hint="all = whole conversation; new_turn = latest user turn only">
+          <Line label="scan" hint="all = whole conversation (safe default); new_turn = messages after the last assistant turn only, trusting client-supplied history (a fabricated assistant turn can push text out of scope; rules still scan everything) - use only for trusted callers">
             <select aria-label="content guard scan" value={g.scan ?? "all"}
               onChange={(e) => set({ scan: e.target.value as "all" | "new_turn" })} className={selectCls}>
               <option value="all">all</option>

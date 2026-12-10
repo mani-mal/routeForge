@@ -465,3 +465,49 @@ def test_backstop_record_build_failure_still_unavailable(monkeypatch):
     with pytest.raises(ContentGuardUnavailable) as ei:
         _run(ContentGuard(_settings(), REG, FakeBackend()), _cfg(rules=False))
     assert ei.value.record.verdict == "error" and ei.value.record.layers == []
+
+
+def test_new_turn_empty_selection_records_partial():
+    """M1: a trailing assistant turn leaves new_turn nothing to scan; the model
+    layers are skipped, and the record says so (partial), not a silent allow."""
+    msgs = [Message(role="user", content="hello"),
+            Message(role="assistant", content="hi")]
+    b = FakeBackend()
+    rec = _run(ContentGuard(_settings(), REG, b), _cfg(scan="new_turn"), msgs)
+    assert rec.verdict == "allow" and b.calls == []
+    assert rec.partial is True
+
+
+def test_all_scope_full_selection_not_partial():
+    b = FakeBackend({"lg": "safe", "judge-m": ALLOW_J})
+    rec = _run(ContentGuard(_settings(), REG, b), _cfg())
+    assert rec.partial is False
+
+
+def test_cancelled_evaluate_reports_finished_chunk_spend():
+    """M3: a client disconnect mid-layer still reports the spend of the chunks
+    (and layers) that finished, via `on_cancel`, then re-raises."""
+    class Slow(FakeBackend):
+        async def generate(self, model, *a, **k):
+            self.calls.append(model)
+            if len(self.calls) > 1:
+                await asyncio.sleep(5)
+            return GenerationResult(model=model, text="safe", tokens_in=1,
+                                    tokens_out=1, latency_ms=1.0, cost_usd=0.25)
+
+    seen: list = []
+    s = _settings(timeout_ms=5000, max_chars=1000, max_chunks=8)
+
+    async def go():
+        t = asyncio.ensure_future(ContentGuard(s, REG, Slow()).evaluate(
+            _cfg("enforce", rules=False, judge=None), _ctx(), _msgs(_long_text()),
+            detector=None, on_cancel=seen.append))
+        await asyncio.sleep(0.1)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+
+    asyncio.run(go())
+    assert len(seen) == 1
+    assert seen[0].cost_usd == pytest.approx(0.25)
+    assert seen[0].mode == "enforce"

@@ -268,6 +268,33 @@ guard endpoint fails fast, and surface its health in the console.
 Block some categories and only monitor others, inside one app's guard. v1 has one mode per
 app and `block_categories` narrows only which classifier categories block.
 
+## B134 — Policy simulator: recorded and replayed cost drift by the guard spend  🔴 OPEN
+
+**Found 2026-12-09** in the content guard's final review. A guarded request's outcome row
+records `cost_usd` **including** its content guard spend (spec 5.7), but
+`scripts/policy_simulate.py` replays only the routing decision, so its replayed cost has no
+guard term. Every guarded request therefore shows a recorded-vs-replayed cost delta equal
+to its guard spend, and the scorecard reads that as a routing effect.
+
+**To do:** carry the guard spend as its own field on the outcome row (or derive it), and
+have the simulator compare like with like: subtract it from the recorded cost, or add the
+same guard spend to the replayed cost. Report guard spend as a separate scorecard line.
+
+## B135 — Usage status `rejected` mixes budget, policy and guard refusals  🔴 OPEN
+
+**Found 2026-12-09** in the content guard's final review. A usage row with
+`status="rejected"` is now written for a daily-budget refusal (cost 0), a content guard
+block or unavailable (cost = guard spend), and, since the fix for the final review's I1,
+any other non-served exit after a guard that spent money (pinned-model refusal,
+`no_eligible`, `context_overflow`, `verify_failed`). The usage table cannot tell these
+apart, so a console count of "rejected" requests mixes budget exhaustion with policy and
+content refusals. The outcome row has the precise status; the usage row does not.
+
+**To do:** add a content-free `reason` (closed enum: `budget`, `content_blocked`,
+`content_guard_unavailable`, `pinned_model`, `no_eligible`, `context_overflow`,
+`verify_failed`) to usage rows, nullable for existing rows and added by
+`scripts/migrate_app_policies.py`, or split the statuses, and show it in the console.
+
 ## B125 — Lab "Saved" is −220% because the on-prem mid model is priced above the frontier baseline, and its cached tokens bill at the full input rate  🔴 OPEN (needs owner decision)
 
 **Found 2026-11-26** while filing B124. Over 30 days the DGX lab console shows spend of $15,425

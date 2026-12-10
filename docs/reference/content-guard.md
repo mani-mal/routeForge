@@ -63,7 +63,10 @@ changed.
 `new_turn` is cheaper on long agent histories but **trusts client-supplied history**: a
 client can fabricate an `assistant` turn after injected text to push that text out of
 scope. Use it only for trusted callers. **Deterministic rules always scan every message
-the model receives, whatever the scope**, which closes that bypass for the rules.
+the model receives, whatever the scope**, which closes that bypass for the rules. When
+`new_turn` selects nothing at all (the conversation ends with an `assistant` turn), the
+model layers have nothing to scan and are skipped; the record then sets `partial: true`,
+so the gap is visible rather than a silent allow.
 
 **Chunking.** Text for the model layers is split into chunks of
 `serving.policy.content_guard_max_scan_chars` (default 16000), each starting
@@ -105,7 +108,7 @@ chunks.
 | `verdict` | Meaning |
 |---|---|
 | `skipped` | Compiled mode is `off`. No layer ran. |
-| `allow` | Every configured layer ran and none blocked. With `on_oversize: allow` the record also has `partial: true`. In `monitor`, a would-be block is `allow` with `would_block: true`. |
+| `allow` | Every configured layer ran and none blocked. With `on_oversize: allow` (text past the chunk cap), or when `new_turn` selected nothing for the model layers, the record also has `partial: true`. In `monitor`, a would-be block is `allow` with `would_block: true`. |
 | `block` | A layer blocked (`enforce` only). |
 | `error` | At least one layer produced no verdict, including a guard model refused by placement. `enforce` raises (503); `monitor` serves with verdict `error`. An error is **never** folded into `allow`. |
 

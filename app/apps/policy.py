@@ -228,8 +228,7 @@ def policy_view_from(app: Application) -> AppPolicyView:
         quality_floor_mode=p.quality_floor_mode,
         adaptive_routing=p.adaptive_routing,
         adaptive_routing_sample_rate=p.adaptive_routing_sample_rate,
-        # getattr: the column lands with the migration task; until then every
-        # row reads as None (guard off).
+        # NULL (every pre-guard row) reads as None: guard off.
         content_guard=p.content_guard,
     )
 

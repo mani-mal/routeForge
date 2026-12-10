@@ -635,17 +635,34 @@ class Pipeline:
             return GuardRecord(mode=mode, verdict="error", layers=[
                 GuardLayerResult(layer="deterministic", outcome="error", error=code)])
 
+        if self._content_guard is None or cfg is None:
+            # Not wired. Enforce fails closed (503); monitor never blocks, so
+            # it records the error and the request is served -- like any
+            # monitor layer error.
+            record = failed("content_guard_not_wired")
+            if internals is not None:
+                internals["guard_record"] = record
+            if mode == "enforce":
+                raise ContentGuardUnavailable(record)
+            if internals is not None:
+                internals["guard_passed"] = True
+            return record
         try:
-            if self._content_guard is None or cfg is None:
-                raise ContentGuardUnavailable(failed("content_guard_not_wired"))
             try:
                 defs = (request_definitions_message(
                     request.tools, request.generation_params().get("response_format"))
                     if request is not None else None)
                 guard_messages = (list(model_messages) + [defs] if defs is not None
                                   else model_messages)
+                # A cancellation (client disconnect) mid-guard still leaves
+                # the spend already made in `internals`, for the cancelled
+                # usage row (spec 5.7). CancelledError itself propagates.
+                on_cancel = None
+                if internals is not None:
+                    def on_cancel(rec: GuardRecord) -> None:
+                        internals["guard_record"] = rec
                 record = await self._content_guard.evaluate(
-                    cfg, ctx, guard_messages, detector=det)
+                    cfg, ctx, guard_messages, detector=det, on_cancel=on_cancel)
             except (ContentBlocked, ContentGuardUnavailable):
                 raise
             except Exception as exc:  # noqa: BLE001 -- fail closed, class name only

@@ -486,3 +486,48 @@ def test_judge_receives_tool_definitions_model_view_unchanged():
     # The model's own view is untouched: no definitions block in its messages.
     assert backend.generate_calls == 1
     assert not any(_RULE_VALUE in (m.content or "") for m in backend.last_messages)
+
+
+def test_cancelled_guard_leaves_finished_spend_in_internals():
+    """M3: a disconnect while the judge runs still leaves the spend of what
+    finished in `internals`, so the cancelled usage row meters it."""
+    class Slow(GuardBackend):
+        async def generate(self, *a, **kw):
+            res = await super().generate(*a, **kw)
+            if len(self.calls) > 1:
+                await asyncio.sleep(5)
+            return res
+
+    s = _settings()
+    s = s.model_copy(update={"serving": s.serving.model_copy(update={
+        "content_guard_max_scan_chars": 1000, "content_guard_timeout_ms": 5000})})
+    pipe, backend = _pipeline(s, guard_backend=Slow())
+    internals: dict = {}
+    req = ChatRequest(messages=[Message(role="user", content="word " * 400)])
+
+    async def go():
+        t = asyncio.ensure_future(pipe.run(
+            "req-1", "acme", req, app_policy=AppPolicyView(content_guard=_judge_guard()),
+            internals=internals))
+        await asyncio.sleep(0.2)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+
+    asyncio.run(go())
+    rec = internals["guard_record"]
+    assert rec.cost_usd == pytest.approx(0.25)
+    assert backend.generate_calls == 0
+
+
+def test_monitor_without_guard_object_records_error_and_serves():
+    """M4: monitor never blocks -- a guard that is not wired is an error
+    record and the request is served; enforce still fails closed (above)."""
+    pipe, backend = _pipeline(_settings(), guard=None)
+    internals: dict = {}
+    out = _run(pipe, _BENIGN, AppPolicyView(content_guard=_rules_guard("monitor")),
+               internals)
+    assert out["policy"]["content_guard_mode"] == "monitor"
+    assert out["policy"]["content_guard_verdict"] == "error"
+    assert internals["guard_record"].layers[0].error == "content_guard_not_wired"
+    assert backend.generate_calls == 1

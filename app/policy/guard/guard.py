@@ -94,6 +94,21 @@ async def _reap(tasks: list[asyncio.Future]) -> None:
             t.exception()
 
 
+def _finished_cost(tasks: list[asyncio.Future]) -> float:
+    """Spend of the chunk calls that finished (an answer, or an unparseable
+    one, which was still paid for). Settled tasks only."""
+    cost = 0.0
+    for t in tasks:
+        if not t.done() or t.cancelled():
+            continue
+        exc = t.exception()
+        if exc is None:
+            cost += t.result()[1]
+        elif isinstance(exc, GuardProtocolError):
+            cost += exc.cost_usd
+    return cost
+
+
 class _Stop(Exception):
     """Internal: enforce mode hit a blocking or erroring layer."""
 
@@ -127,13 +142,21 @@ class ContentGuard:
             self._owns_http = False
 
     async def evaluate(self, cfg: GuardConfig, ctx: ExecutionPolicyContext,
-                       model_messages: list[Message], *, detector: object) -> GuardRecord:
+                       model_messages: list[Message], *, detector: object,
+                       on_cancel: Callable[[GuardRecord], None] | None = None
+                       ) -> GuardRecord:
+        """`on_cancel`, if given, receives an `error` record carrying the spend
+        already made (finished layers, plus finished chunks of the layer in
+        progress) when evaluation is cancelled -- e.g. the client disconnected
+        -- so the caller can still meter it. The cancellation is re-raised."""
         if cfg.mode == "off":
             return GuardRecord(mode="off", verdict="skipped")
         start = time.perf_counter()
         enforce = cfg.mode == "enforce"
         layers: list[GuardLayerResult] = []
         partial = False
+        # Spend of a model layer cut short by cancellation (never in `layers`).
+        cut_short_cost = [0.0]
 
         current = "deterministic"  # the layer in progress, for the backstop
 
@@ -183,18 +206,35 @@ class ContentGuard:
                 # monitor + block): they scan the capped chunks, so part of the
                 # text goes unscanned.
                 partial = overflow
+                if not chunks and scan_text(model_messages):
+                    # The scope selected nothing (e.g. `new_turn` with a
+                    # trailing assistant turn) although the request has text:
+                    # the model layers are skipped, and coverage says so.
+                    partial = True
                 if chunks:
                     if cfg.classifier is not None:
                         add(await self._model_layer(
                             "classifier", cfg.classifier.model, chunks,
-                            self._resolve(self._classifier_call, cfg, ctx)))
+                            self._resolve(self._classifier_call, cfg, ctx),
+                            cut_short_cost))
                     if cfg.judge is not None:
                         current = "judge"
                         add(await self._model_layer(
                             "judge", cfg.judge.model, chunks,
-                            self._resolve(self._judge_call, cfg, ctx)))
+                            self._resolve(self._judge_call, cfg, ctx),
+                            cut_short_cost))
         except _Stop:
             pass
+        except asyncio.CancelledError:
+            # Never swallowed: report the spend made so far, then re-raise.
+            if on_cancel is not None:
+                try:
+                    rec = record("error")
+                    on_cancel(rec.model_copy(update={
+                        "cost_usd": rec.cost_usd + cut_short_cost[0]}))
+                except Exception:  # noqa: BLE001 -- metering never blocks cancel
+                    log.warning("content guard cancel hook failed (ignored)")
+            raise
         except Exception as exc:  # noqa: BLE001 -- fail closed, below
             # Backstop: every layer catches its own failures, so this is a bug
             # path. Fail closed, naming the layer in progress (class name only).
@@ -287,7 +327,8 @@ class ContentGuard:
         return call
 
     async def _model_layer(self, layer: str, model: str, chunks: list[str],
-                           call: _ChunkCall | str) -> GuardLayerResult:
+                           call: _ChunkCall | str,
+                           cut_short_cost: list[float] | None = None) -> GuardLayerResult:
         t0 = time.perf_counter()
 
         def done(outcome: str, *, categories=(), score=None, error=None,
@@ -307,6 +348,13 @@ class ContentGuard:
         tasks = [asyncio.ensure_future(call(c)) for c in chunks]
         try:
             done_set, pending = await asyncio.wait(tasks, timeout=self._timeout_s * 2)
+        except asyncio.CancelledError:
+            # Cancelled mid-layer: settle the chunks, then hand the spend of
+            # those that finished to evaluate() before re-raising.
+            await _reap(tasks)
+            if cut_short_cost is not None:
+                cut_short_cost[0] += _finished_cost(tasks)
+            raise
         finally:
             # Also on cancellation of evaluate itself (client disconnect, a
             # deadline wrapper): never leave a guard call running unmetered,

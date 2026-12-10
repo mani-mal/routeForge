@@ -55,9 +55,12 @@ New nullable columns, all added by `scripts/migrate_app_policies.py`:
 - `onboarded_models.role`, `onboarded_models.guard_protocol`
 - `usage_records.guard_cost_usd`
 
-**Run `scripts/migrate_app_policies.py` before rolling a Postgres deployment.** It also
-widens `routing_outcomes.status` from 20 to 32 characters, because
-`content_guard_unavailable` is 25. `/health` `schema_missing` reports missing columns but
-**does not detect a too-narrow column**: skipping the migration silently drops
-`content_guard_unavailable` outcome rows (Postgres enforces VARCHAR length; SQLite does
-not). Existing rows are unchanged.
+**Run `scripts/migrate_app_policies.py` before rolling a Postgres deployment.** Skipping
+it breaks serving, not just reporting: the ORM selects the new columns, so loading any
+application's policy (every authenticated request) and refreshing the model registry fail
+against a database that lacks them. `/health`
+`schema_missing` names the missing columns after a roll. The script also widens
+`routing_outcomes.status` from 20 to 32 characters, because `content_guard_unavailable`
+is 25; `schema_missing` **does not detect a too-narrow column**, so a database that has the
+columns but not the widening silently drops `content_guard_unavailable` outcome rows
+(Postgres enforces VARCHAR length; SQLite does not). Existing rows are unchanged.
