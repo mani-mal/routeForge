@@ -56,30 +56,308 @@ def _fake(monkeypatch):
     install_dual_fake(monkeypatch)
 
 
+# Response bodies of an unguarded app captured on main at de9fa78 (the branch
+# point, before the content guard), through this same harness and fake backend
+# (one plain completion, then the tool-call replay, in a fresh client).
+# Normalised by _norm(): the keys in _VOLATILE are dropped because they differ
+# per run -- id/created (request id, clock), session_id (derived id),
+# latency_ms (wall-clock timing), app_policy_version / endpoint_registry_version
+# (content hashes that legitimately move when policy/registry schema grows).
+# Everything else is deterministic under the fake and compared by value.
+_VOLATILE = {"id", "created", "session_id", "latency_ms",
+             "app_policy_version", "endpoint_registry_version"}
+
+BASELINE_PLAIN = {'choices': [{'finish_reason': 'stop',
+              'index': 0,
+              'message': {'content': 'ROUTEFORGE_OK',
+                          'name': None,
+                          'role': 'assistant',
+                          'tool_call_id': None,
+                          'tool_calls': None}}],
+ 'cost': {'baseline_usd': 9.6e-05,
+          'compression_saved_usd': 0.0,
+          'prompt_cache_saved_usd': 0.0,
+          'routing_saved_usd': 9.6e-05,
+          'total_usd': 0.0},
+ 'display': {'input': None, 'mode': 'off', 'output': None},
+ 'model': 'conf-model',
+ 'model_display': 'conf-model',
+ 'object': 'chat.completion',
+ 'policy': {'allowed_providers': ['onprem'],
+            'checks': {'chosen_in_eligible_set': True,
+                       'fallback_in_eligible_set': None},
+            'client_output_mode': 'redact',
+            'content_integrity_mode': 'transformations_allowed',
+            'cross_axis_rules_fired': [],
+            'detected_entities': [],
+            'detected_entity_types': [],
+            'detection_mode': 'regex',
+            'endpoint_data_handling': {'accepts_raw_sensitive': 'unknown',
+                                       'prompt_retention': 'unknown',
+                                       'region': 'unknown',
+                                       'source': {'accepts_raw_sensitive': 'unknown',
+                                                  'prompt_retention': 'unknown',
+                                                  'region': 'unknown'}},
+            'inherited_entity_types': [],
+            'model_input_mode': 'redact',
+            'onprem_only': False,
+            'placement': 'any',
+            'placement_sources': ['app_policy'],
+            'policy_mode': 'enforced',
+            'quality_floor': None,
+            'scoring': {'availability': {'n': 0, 'src': 'neutral', 'v': 1.0},
+                        'cost': {'cached': 'unpriced', 'est_usd': 0.0, 'norm': 0.0},
+                        'latency': {'ms': 200.0, 'n': 0, 'src': 'tier_default'},
+                        'latency_scale_ms': 1000.0,
+                        'max_latency_norm': 3.0,
+                        'name': 'conf-model',
+                        'quality': {'src': 'tier_default', 'v': 0.5},
+                        'score': 0.64,
+                        'signals_enabled': True,
+                        'weights': {'availability': 0.2,
+                                    'cost': 0.6,
+                                    'latency': 0.3,
+                                    'quality': 1.0}},
+            'sensitivity': 'public',
+            'stream_mode': 'off',
+            'telemetry_io_mode': 'off',
+            'tool_arg_redactions': 0,
+            'tool_arg_skipped': 0,
+            'tool_arg_skipped_types': [],
+            'tool_args_bar_types': ['DATE_TIME',
+                                    'LOCATION',
+                                    'NRP',
+                                    'PERSON',
+                                    'URL',
+                                    'US_DRIVER_LICENSE'],
+            'tool_args_min_score': 0.5,
+            'trajectory_mode': 'off'},
+ 'quality': {'chosen': 0.5, 'source': 'tier_default', 'sum': 0.5},
+ 'trace': [{'actual_cost_usd': 0.0,
+            'attempted': None,
+            'chosen': 'conf-model',
+            'chosen_display_name': 'conf-model',
+            'chosen_provider': 'onprem',
+            'chosen_tier': 'cheap',
+            'circuit_bypass': False,
+            'est_cost_usd': 0.0,
+            'hop_index': 0,
+            'quality_score': 0.5,
+            'quality_source': 'tier_default',
+            'reason': 'tier cheap (target cheap)',
+            'rejected': [],
+            'scoring': {'candidates': [{'availability': {'n': 0,
+                                                         'src': 'neutral',
+                                                         'v': 1.0},
+                                        'cost': {'cached': 'unpriced',
+                                                 'est_usd': 0.0,
+                                                 'norm': 0.0},
+                                        'latency': {'ms': 200.0,
+                                                    'n': 0,
+                                                    'src': 'tier_default'},
+                                        'name': 'conf-model',
+                                        'quality': {'src': 'tier_default', 'v': 0.5},
+                                        'score': 0.64}],
+                        'latency_scale_ms': 1000.0,
+                        'max_latency_norm': 3.0,
+                        'signals_enabled': True,
+                        'weights': {'availability': 0.2,
+                                    'cost': 0.6,
+                                    'latency': 0.3,
+                                    'quality': 1.0}},
+            'step': 'router',
+            'tier_downgrade': None,
+            'tier_target': 'cheap',
+            'tokens_out': 0,
+            'tokens_priced': 0},
+           {'entities_found': [],
+            'escalated': False,
+            'escalations_used': 0,
+            'passed': True,
+            'performed': False,
+            'reason': 'not required',
+            'required': False,
+            'step': 'verify'},
+           {'applied': False,
+            'bypass_reason': 'disabled',
+            'ccr_retrievals': 0,
+            'ccr_retrievals_to_cloud': 0,
+            'ccr_stored': False,
+            'compressor': None,
+            'enabled': False,
+            'reduction_pct': 0.0,
+            'step': 'compression',
+            'tokens_after': 7,
+            'tokens_before': 7}],
+ 'usage': {'cached_prompt_tokens': 0,
+           'completion_tokens': 5,
+           'prompt_tokens': 10,
+           'total_tokens': 15}}
+
+BASELINE_TOOL = {'choices': [{'finish_reason': 'stop',
+              'index': 0,
+              'message': {'content': 'ROUTEFORGE_OK',
+                          'name': None,
+                          'role': 'assistant',
+                          'tool_call_id': None,
+                          'tool_calls': None}}],
+ 'cost': {'baseline_usd': 0.001641,
+          'compression_saved_usd': 0.0,
+          'prompt_cache_saved_usd': 0.0,
+          'routing_saved_usd': 0.001641,
+          'total_usd': 0.0},
+ 'display': {'input': None, 'mode': 'off', 'output': None},
+ 'model': 'conf-model',
+ 'model_display': 'conf-model',
+ 'object': 'chat.completion',
+ 'policy': {'allowed_providers': ['onprem'],
+            'checks': {'chosen_in_eligible_set': True,
+                       'fallback_in_eligible_set': None},
+            'client_output_mode': 'redact',
+            'content_integrity_mode': 'transformations_allowed',
+            'cross_axis_rules_fired': [],
+            'detected_entities': [],
+            'detected_entity_types': [],
+            'detection_mode': 'regex',
+            'endpoint_data_handling': {'accepts_raw_sensitive': 'unknown',
+                                       'prompt_retention': 'unknown',
+                                       'region': 'unknown',
+                                       'source': {'accepts_raw_sensitive': 'unknown',
+                                                  'prompt_retention': 'unknown',
+                                                  'region': 'unknown'}},
+            'inherited_entity_types': [],
+            'model_input_mode': 'redact',
+            'onprem_only': False,
+            'placement': 'any',
+            'placement_sources': ['app_policy'],
+            'policy_mode': 'enforced',
+            'quality_floor': None,
+            'scoring': {'availability': {'n': 1, 'src': 'neutral', 'v': 1.0},
+                        'cost': {'cached': 'unpriced', 'est_usd': 0.0, 'norm': 0.0},
+                        'latency': {'ms': 200.0, 'n': 1, 'src': 'tier_default'},
+                        'latency_scale_ms': 1000.0,
+                        'max_latency_norm': 3.0,
+                        'name': 'conf-model',
+                        'quality': {'src': 'tier_default', 'v': 0.5},
+                        'score': 0.64,
+                        'signals_enabled': True,
+                        'weights': {'availability': 0.2,
+                                    'cost': 0.6,
+                                    'latency': 0.3,
+                                    'quality': 1.0}},
+            'sensitivity': 'public',
+            'stream_mode': 'off',
+            'telemetry_io_mode': 'off',
+            'tool_arg_redactions': 0,
+            'tool_arg_skipped': 0,
+            'tool_arg_skipped_types': [],
+            'tool_args_bar_types': ['DATE_TIME',
+                                    'LOCATION',
+                                    'NRP',
+                                    'PERSON',
+                                    'URL',
+                                    'US_DRIVER_LICENSE'],
+            'tool_args_min_score': 0.5,
+            'trajectory_mode': 'off'},
+ 'quality': {'chosen': 0.5, 'source': 'tier_default', 'sum': 0.5},
+ 'trace': [{'actual_cost_usd': 0.0,
+            'attempted': None,
+            'chosen': 'conf-model',
+            'chosen_display_name': 'conf-model',
+            'chosen_provider': 'onprem',
+            'chosen_tier': 'cheap',
+            'circuit_bypass': False,
+            'est_cost_usd': 0.0,
+            'hop_index': 0,
+            'quality_score': 0.5,
+            'quality_source': 'tier_default',
+            'reason': 'tier cheap (target cheap)',
+            'rejected': [],
+            'scoring': {'candidates': [{'availability': {'n': 1,
+                                                         'src': 'neutral',
+                                                         'v': 1.0},
+                                        'cost': {'cached': 'unpriced',
+                                                 'est_usd': 0.0,
+                                                 'norm': 0.0},
+                                        'latency': {'ms': 200.0,
+                                                    'n': 1,
+                                                    'src': 'tier_default'},
+                                        'name': 'conf-model',
+                                        'quality': {'src': 'tier_default', 'v': 0.5},
+                                        'score': 0.64}],
+                        'latency_scale_ms': 1000.0,
+                        'max_latency_norm': 3.0,
+                        'signals_enabled': True,
+                        'weights': {'availability': 0.2,
+                                    'cost': 0.6,
+                                    'latency': 0.3,
+                                    'quality': 1.0}},
+            'step': 'router',
+            'tier_downgrade': None,
+            'tier_target': 'cheap',
+            'tokens_out': 0,
+            'tokens_priced': 0},
+           {'entities_found': [],
+            'escalated': False,
+            'escalations_used': 0,
+            'passed': True,
+            'performed': False,
+            'reason': 'not required',
+            'required': False,
+            'step': 'verify'},
+           {'applied': False,
+            'bypass_reason': 'tool_calling',
+            'ccr_retrievals': 0,
+            'ccr_retrievals_to_cloud': 0,
+            'ccr_stored': False,
+            'compressor': None,
+            'enabled': False,
+            'reduction_pct': 0.0,
+            'step': 'compression',
+            'tokens_after': 522,
+            'tokens_before': 522}],
+ 'usage': {'cached_prompt_tokens': 0,
+           'completion_tokens': 5,
+           'prompt_tokens': 10,
+           'total_tokens': 15}}
+
+
+def _norm(x):
+    if isinstance(x, dict):
+        return {k: _norm(v) for k, v in x.items() if k not in _VOLATILE}
+    if isinstance(x, list):
+        return [_norm(v) for v in x]
+    return x
+
+
+def _without_guard_keys(body: dict) -> dict:
+    body = json.loads(json.dumps(body))
+    for k in GUARD_KEYS:
+        body["policy"].pop(k)
+    return body
+
+
 def test_unguarded_app_unchanged():
     with conformance_client() as c:
         app = _setup(c, "cg-plain")
-        body = app.chat(_msgs("What is the capital of France?"))
-        assert body.status_code == 200, body.text
-        out = body.json()
-        # Tool calling is untouched: the structured replay reaches the model.
+        plain = app.chat(_msgs("What is the capital of France?"))
+        assert plain.status_code == 200, plain.text
         tool = app.chat(openai_sdk_tool_replay())
         assert tool.status_code == 200, tool.text
-    policy = out["policy"]
-    assert [policy[k] for k in GUARD_KEYS] == ["off", "skipped", "", False]
-    assert out["choices"][0]["message"]["content"] == "ROUTEFORGE_OK"
+    plain, tool = plain.json(), tool.json()
+    # The only addition is the four certificate keys, reading off.
+    for body in (plain, tool):
+        assert [body["policy"][k] for k in GUARD_KEYS] == ["off", "skipped", "", False]
+    # Everything else equals the pre-guard baseline: same top-level, policy,
+    # choice and message keys, and the same values.
+    assert _norm(_without_guard_keys(plain)) == BASELINE_PLAIN
+    assert _norm(_without_guard_keys(tool)) == BASELINE_TOOL
+    # Tool calling is untouched: the structured replay reached the model.
     last = CALLS[-1]["messages"]
     assert any(m.get("role") == "tool" for m in last)
     assert any(m.get("tool_calls") for m in last)
-    # Baseline: a second identical call has the same shape modulo ids/timings.
-    with conformance_client() as c:
-        app = _setup(c, "cg-plain2")
-        again = app.chat(_msgs("What is the capital of France?")).json()
-    assert set(again) == set(out)
-    assert set(again["policy"]) == set(policy)
-    assert set(again["choices"][0]) == set(out["choices"][0])
     openai = pytest.importorskip("openai.types.chat")
-    openai.ChatCompletion.model_validate(out)
+    openai.ChatCompletion.model_validate(plain)
 
 
 def test_guarded_block_envelope_nonstream():
@@ -95,6 +373,7 @@ def test_guarded_block_envelope_nonstream():
     assert err["content_guard"] == {"layer": "deterministic",
                                     "categories": ["banned"], "rule_ids": ["r1"]}
     assert TERM not in r.text
+    assert "choices" not in r.json()
     assert CALLS == []  # no model saw the blocked request
 
 
