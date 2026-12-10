@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections import Counter
 from typing import Literal
 
@@ -104,6 +105,25 @@ class Message(BaseModel):
     tool_calls: list[dict] | None = None
     tool_call_id: str | None = None   # on a role:"tool" result message
     name: str | None = None           # optional function/tool name on a tool message
+
+    @field_validator("tool_calls", mode="before")
+    @classmethod
+    def _stringify_object_arguments(cls, v):
+        # B126: the OpenAI spec makes `function.arguments` a JSON string, but
+        # some clients replay it as an object. Normalise it to the string form
+        # here, at the boundary, so the gate scans and redacts exactly what
+        # the backend is sent and a server that requires a string accepts it.
+        # Works on copies; anything malformed is left for the gate to skip.
+        if not isinstance(v, list):
+            return v
+        out = []
+        for tc in v:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            args = fn.get("arguments") if isinstance(fn, dict) else None
+            if args is not None and not isinstance(args, str):
+                tc = {**tc, "function": {**fn, "arguments": json.dumps(args, ensure_ascii=False)}}
+            out.append(tc)
+        return out
 
 
 class ChatRequest(BaseModel):

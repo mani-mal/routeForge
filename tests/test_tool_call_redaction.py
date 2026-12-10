@@ -251,3 +251,45 @@ def test_ingress_replayed_tool_call_arguments_with_numeric_leaf_stay_valid_json(
     parsed = json.loads(sent_tc["function"]["arguments"])
     assert set(parsed) == {"ts", "ssn"}
     assert SSN not in json.dumps(sent)
+
+
+def _replay(client, call):
+    CALLS.clear()
+    return client.post("/v1/chat/completions", headers=_AUTH, json={
+        "messages": [
+            {"role": "user", "content": "find the ticket"},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ticket 42"},
+        ],
+        "tools": _TOOLS,
+    })
+
+
+def test_object_typed_tool_call_arguments_are_classified_and_redacted(client, monkeypatch):
+    """B126: `arguments` sent as a JSON object rather than a string must be
+    classified (onprem_only) and redacted on the wire, never forwarded raw."""
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_recording_acompletion(make_response(content="found it")))
+    r = _replay(client, {"id": "c1", "type": "function",
+                         "function": {"name": "find_support_ticket", "arguments": {"ssn": SSN}}})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["policy"]["onprem_only"] is True
+    assert "US_SSN" in body["policy"]["detected_entities"]
+    sent = CALLS[-1]["messages"]
+    assert SSN not in json.dumps(sent)
+    args = sent[1]["tool_calls"][0]["function"]["arguments"]
+    assert isinstance(args, str) and json.loads(args) == {"ssn": "REDACTED_US_SSN_1"}
+
+
+def test_pii_in_tool_call_function_name_is_classified_and_redacted(client, monkeypatch):
+    """B126: an SSN in `function.name` must be classified and redacted."""
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_recording_acompletion(make_response(content="found it")))
+    r = _replay(client, {"id": "c1", "type": "function",
+                         "function": {"name": f"lookup-{SSN}", "arguments": "{}"}})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["policy"]["onprem_only"] is True
+    assert "US_SSN" in body["policy"]["detected_entities"]
+    assert SSN not in json.dumps(CALLS[-1]["messages"])

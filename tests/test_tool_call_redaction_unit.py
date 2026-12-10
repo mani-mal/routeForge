@@ -112,10 +112,13 @@ def test_empty_tool_calls_pass_through(tool_calls):
 
 def test_malformed_calls_pass_through_untouched():
     weird = ["not-a-dict", {"id": "c2"}, {"id": "c3", "function": "nope"},
-             {"id": "c4", "function": {"name": "f", "arguments": {"ssn": SSN}}},
              {"id": "c5", "function": {"name": "f"}}]
     out = redact_tool_calls(weird, RegexDetector())
     assert out == weird
+    # B126: an object-typed `arguments` is no longer "malformed" -- it is
+    # scanned and redacted like a string one (it used to pass through raw).
+    obj = [{"id": "c4", "function": {"name": "f", "arguments": {"ssn": SSN}}}]
+    assert SSN not in json.dumps(redact_tool_calls(obj, RegexDetector()))
 
 
 def test_extra_keys_preserved_and_input_not_mutated():
@@ -263,3 +266,76 @@ def test_message_text_keeps_the_angle_bracket_placeholder():
     det = RegexDetector()
     text, _ = det.anonymize(f"ssn {SSN}", det.analyze(f"ssn {SSN}"))
     assert text == "ssn <US_SSN_1>"
+
+
+# --- B126: object-typed `arguments` and PII in `function.name` -------------
+
+def test_object_typed_arguments_are_scanned_and_redacted():
+    # A client that sends `arguments` as a JSON object (not a string) must not
+    # slip the SSN past redaction; the redacted copy is the spec string form.
+    out = redact_tool_calls_with_entities([_call({"ssn": SSN, "n": 1})], RegexDetector())
+    assert "US_SSN" in out.entity_types
+    args = _args(out.tool_calls)
+    assert isinstance(args, str)
+    assert json.loads(args) == {"ssn": "REDACTED_US_SSN_1", "n": 1}
+
+
+def test_function_name_is_scanned_and_redacted():
+    call = {"id": "c1", "type": "function",
+            "function": {"name": f"lookup-{SSN}", "arguments": "{}"}}
+    out = redact_tool_calls_with_entities([call], RegexDetector())
+    assert "US_SSN" in out.entity_types
+    fn = out.tool_calls[0]["function"]
+    assert SSN not in fn["name"]
+    assert fn["name"] == "lookup-REDACTED_US_SSN_1"
+    assert fn["arguments"] == "{}"
+    assert call["function"]["name"] == f"lookup-{SSN}"  # caller's dict untouched
+
+
+def test_clean_function_name_is_preserved_exactly():
+    call = _call(json.dumps({"q": "hello"}))
+    out = redact_tool_calls([call], RegexDetector())
+    assert out[0] == call
+
+
+def test_tool_call_arg_text_includes_names_and_object_arguments():
+    from app.models import Message
+    from app.policy.gate import tool_call_arg_text
+    m = Message.model_construct(role="assistant", content=None, tool_calls=[
+        {"id": "c1", "type": "function", "function": {"name": f"lookup-{SSN}", "arguments": "{}"}},
+        {"id": "c2", "type": "function", "function": {"name": "f", "arguments": {"ssn": "123-45-6789"}}},
+    ], tool_call_id=None, name=None)
+    text = tool_call_arg_text(m)
+    assert SSN in text and "123-45-6789" in text
+
+
+def test_message_normalises_object_arguments_to_a_json_string():
+    from app.models import Message
+    m = Message(role="assistant", content=None, tool_calls=[
+        {"id": "c1", "type": "function", "function": {"name": "f", "arguments": {"a": [1, "é"]}}},
+        {"id": "c2", "type": "function", "function": {"name": "g", "arguments": "{\"b\": 2}"}},
+    ])
+    assert m.tool_calls[0]["function"]["arguments"] == '{"a": [1, "é"]}'
+    assert m.tool_calls[1]["function"]["arguments"] == "{\"b\": 2}"
+
+
+def test_value_found_elsewhere_never_renames_a_tool():
+    # The raw pass rewrites every occurrence of a found value inside argument
+    # values; it must NOT do so inside a function name, or a common word
+    # matched in the arguments would rename the tool and break dispatch.
+    from app.models import Entity
+
+    class FindsFind(RegexDetector):
+        def analyze(self, text):
+            out = list(super().analyze(text))
+            i = text.find('"find')
+            if i != -1:
+                out.append(Entity(type="PERSON", start=i + 1, end=i + 5, value="find"))
+            return out
+
+    call = {"id": "c1", "type": "function",
+            "function": {"name": "find_support_ticket", "arguments": json.dumps({"q": "find"})}}
+    out = redact_tool_calls([call], FindsFind())
+    fn = out[0]["function"]
+    assert fn["name"] == "find_support_ticket"
+    assert json.loads(fn["arguments"]) == {"q": "REDACTED_PERSON_1"}

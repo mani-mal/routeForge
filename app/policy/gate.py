@@ -19,22 +19,37 @@ if TYPE_CHECKING:
     from app.apps.registry import ModelRegistry
 
 
+def _arguments_text(args: Any) -> str | None:
+    """`function.arguments` as the text a model reads. The OpenAI spec makes it
+    a JSON string; a client that sends an object or list instead gets it
+    serialised (B126), so a non-string value can never hide text from the
+    gate. `None`/absent is `None`."""
+    if args is None or isinstance(args, str):
+        return args
+    return json.dumps(args, ensure_ascii=False)
+
+
 def tool_call_arg_text(m: Message) -> str:
-    """Concatenated text of one message's tool-call arguments
-    (`tool_calls[*].function.arguments`), for scanning alongside `content` so
-    an SSN reachable only through a replayed tool call is still classified
-    (CLAUDE.md rule 1/3). Skips a call with a missing `function`/`arguments`
-    or a non-string `arguments` -- a malformed value must never crash the
-    gate. `tool_calls` is `None`/absent on every ordinary (non-tool)
-    message, so this returns "" for them and the flattened scan text is
-    unchanged."""
+    """Concatenated text of one message's tool calls -- each call's
+    `function.name` and `function.arguments` -- for scanning alongside
+    `content` so an SSN reachable only through a replayed tool call is still
+    classified (CLAUDE.md rule 1/3). Object-typed arguments are serialised
+    (`_arguments_text`, B126). Skips a call with a missing `function` and any
+    non-string name -- a malformed value must never crash the gate.
+    `tool_calls` is `None`/absent on every ordinary (non-tool) message, so
+    this returns "" for them and the flattened scan text is unchanged."""
     if not m.tool_calls:
         return ""
     parts: list[str] = []
     for tc in m.tool_calls:
         fn = tc.get("function") if isinstance(tc, dict) else None
-        args = fn.get("arguments") if isinstance(fn, dict) else None
-        if isinstance(args, str):
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        if isinstance(name, str) and name:
+            parts.append(name)
+        args = _arguments_text(fn.get("arguments"))
+        if args is not None:
             parts.append(args)
     return "\n".join(parts)
 
@@ -152,12 +167,24 @@ class _Leaf:
 
 @dataclass
 class _Target:
-    """One tool call whose `function.arguments` is a string."""
+    """One tool call with a string `function.name` and/or arguments.
+    `args` is the arguments' text (`_arguments_text`), `None` when absent.
+    `fn` is a COPY of the call's `function` dict: the name leaf, if any,
+    writes its redaction there, never into the caller's dict."""
     index: int
-    args: str
+    args: str | None
     is_json: bool
+    fn: dict
     root: Any = None
     leaves: list[_Leaf] = field(default_factory=list)
+    name_leaf: _Leaf | None = None
+
+    def scan_text(self) -> str:
+        """The call's text exactly as `tool_call_arg_text` classifies it."""
+        parts = [self.fn["name"]] if self.name_leaf is not None else []
+        if self.args is not None:
+            parts.append(self.args)
+        return "\n".join(parts)
 
 
 def _collect_leaves(value: Any, parent: dict | list | None, key: str | int | None,
@@ -223,11 +250,12 @@ def redact_tool_calls_with_entities(tool_calls: list[dict] | None,
                                     min_score: float = 0.0,
                                     bar_types: Iterable[str] | None = None
                                     ) -> ToolCallRedaction:
-    """Return a COPY of `tool_calls` with each `function.arguments` STRING
-    redacted by `det`, plus the entity types detected. `id`, `type`,
-    `function.name`, and every other key are preserved exactly; a non-dict
-    call, a missing `function`, or a non-string `arguments` passes through
-    untouched. Never mutates the caller's dicts. Shared by ingress
+    """Return a COPY of `tool_calls` with each `function.arguments` and
+    `function.name` redacted by `det`, plus the entity types detected. An
+    object-typed `arguments` is serialised first (`_arguments_text`, B126) and,
+    if redacted, comes back as the spec's JSON string. `id`, `type` and every
+    other key are preserved exactly; a non-dict call or a missing `function`
+    passes through untouched, as does every call nothing was found in. Never mutates the caller's dicts. Shared by ingress
     (`redact_message` below) and egress (output verification) so both
     directions redact tool-call arguments the same way, and egress takes the
     entity types from here instead of running detection again.
@@ -279,23 +307,32 @@ def redact_tool_calls_with_entities(tool_calls: list[dict] | None,
     targets: list[_Target] = []
     for i, tc in enumerate(tool_calls):
         fn = tc.get("function") if isinstance(tc, dict) else None
-        args = fn.get("arguments") if isinstance(fn, dict) else None
-        if not (isinstance(fn, dict) and isinstance(args, str)):
+        if not isinstance(fn, dict):
             continue
-        target = _Target(index=i, args=args, is_json=False)
-        try:
-            target.root = json.loads(args)
-            _collect_leaves(target.root, None, None, "", target.leaves)
-            target.is_json = True
-        except (ValueError, RecursionError):
-            target.leaves = [_Leaf(None, None, args)]
+        name = fn.get("name")
+        args = _arguments_text(fn.get("arguments"))
+        has_name = isinstance(name, str) and bool(name)
+        if not has_name and args is None:
+            continue
+        target = _Target(index=i, args=args, is_json=False, fn=dict(fn))
+        if args is not None:
+            try:
+                target.root = json.loads(args)
+                _collect_leaves(target.root, None, None, "", target.leaves)
+                target.is_json = True
+            except (ValueError, RecursionError):
+                target.leaves = [_Leaf(None, None, args)]
+        if has_name:
+            # B126: a function name is a second place text reaches the model.
+            target.name_leaf = _Leaf(target.fn, "name", name, "name")
         targets.append(target)
 
     if not targets:
         return ToolCallRedaction(list(tool_calls), frozenset())
 
     # Pass 1: context scan over decoded values.
-    all_leaves = [leaf for t in targets for leaf in t.leaves]
+    all_leaves = [leaf for t in targets
+                  for leaf in ([t.name_leaf] if t.name_leaf else []) + t.leaves]
     parts: list[str] = []
     offset = 0
     for leaf in all_leaves:
@@ -317,13 +354,34 @@ def redact_tool_calls_with_entities(tool_calls: list[dict] | None,
                          min_score, types)
 
     # Pass 2: raw scan over the argument strings as the gate classifies them.
-    raw = "\n".join(t.args for t in targets)
+    # A function name is redacted only by an entity found IN it (located by
+    # its offset in `raw`), never by a value-occurrence search: a common word
+    # matched elsewhere must not rename `find_support_ticket` and break the
+    # client's dispatch.
+    raw_parts: list[str] = []
+    name_at: list[tuple[int, _Leaf]] = []
+    offset = 0
+    for t in targets:
+        if t.name_leaf is not None:
+            name_at.append((offset, t.name_leaf))
+        part = t.scan_text()
+        raw_parts.append(part)
+        offset += len(part) + 1
+    raw = "\n".join(raw_parts)
+    arg_leaves = [leaf for t in targets for leaf in t.leaves]
     for e in det.analyze(raw):
         found.add(e.type)
+        for start, leaf in name_at:
+            s, t = max(e.start, start), min(e.end, start + len(leaf.text))
+            if s < t:
+                ls, lt = s - start, t - start
+                leaf.add(e.model_copy(update={"start": ls, "end": lt,
+                                              "value": leaf.text[ls:lt]}),
+                         min_score, types)
         value = raw[e.start:e.end].strip(_JSON_EDGE)
         if not value:
             continue
-        for leaf in all_leaves:
+        for leaf in arg_leaves:
             for s, t in _occurrences(value, leaf.text):
                 leaf.add(e.model_copy(update={"start": s, "end": t, "value": value}),
                          min_score, types)
@@ -335,8 +393,8 @@ def redact_tool_calls_with_entities(tool_calls: list[dict] | None,
         leaf.settle()
         skipped |= {(li, *k) for k in _passed_through(leaf)}
     for target in targets:
-        changed = False
-        for leaf in target.leaves:
+        args_changed = name_changed = False
+        for leaf in ([target.name_leaf] if target.name_leaf else []) + target.leaves:
             if not leaf.spans:
                 continue
             spans = dedupe(leaf.spans)
@@ -345,17 +403,21 @@ def redact_tool_calls_with_entities(tool_calls: list[dict] | None,
                 continue
             redacted = _inert_placeholders(redacted, mapping)
             n_redacted += len(spans)
-            changed = True
+            if leaf is target.name_leaf:
+                name_changed = True
+            else:
+                args_changed = True
             if leaf.parent is None:
                 target.root = redacted
             else:
                 leaf.parent[leaf.key] = redacted  # type: ignore[index]
-        if not changed:
+        if not (args_changed or name_changed):
             continue
-        new_args = (json.dumps(target.root, ensure_ascii=False) if target.is_json
-                    else target.root)
-        tc = tool_calls[target.index]
-        out[target.index] = {**tc, "function": {**tc["function"], "arguments": new_args}}
+        new_fn = target.fn  # carries the redacted name, if it changed
+        if args_changed:
+            new_fn["arguments"] = (json.dumps(target.root, ensure_ascii=False)
+                                   if target.is_json else target.root)
+        out[target.index] = {**tool_calls[target.index], "function": new_fn}
     return ToolCallRedaction(out, frozenset(found), redacted=n_redacted,
                              skipped=len(skipped),
                              skipped_types=frozenset(k[3] for k in skipped))

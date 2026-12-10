@@ -3,6 +3,20 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.45.0).
 
+## Unreleased
+
+### Fixed
+
+- **B126: the privacy gate now sees PII in tool-call function names and in
+  object-typed `arguments`.** A replayed tool call whose `function.arguments` was a JSON
+  object rather than the spec's string, or whose `function.name` carried an identifier,
+  used to reach the model unscanned and unredacted, and could not trigger
+  `escalate_residency_on_detection`. Object-typed `arguments` are now normalised to the
+  spec's JSON string when the request is parsed, so the backend receives exactly what the
+  gate scanned. Function names are classified and redacted in both directions (ingress and
+  egress). A name is rewritten only for an entity found in the name itself, so an ordinary
+  tool name is never renamed.
+
 ## 0.46.0 - Content guard
 
 ### Added

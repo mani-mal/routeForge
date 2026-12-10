@@ -190,7 +190,25 @@ the audit trail in that sweep's task report.
 > **Order:** B101 → B100 → B102 → (B103 ∥ B104 ∥ B107) → B105 → B106 → B109 → B108.
 > B110 starts as soon as B100 lands. B111 is gated on B109's go decision (GO, 2026-11-15). B112 is optional.
 
-## B126 — BUG: the privacy gate misses PII in dict-typed tool-call arguments and in function names  🔴 OPEN
+## B126 — BUG: the privacy gate misses PII in dict-typed tool-call arguments and in function names  ✅ RESOLVED (2026-12-10, fix/b126-tool-call-pii)
+
+**Resolution.**
+- `Message` now normalises a non-string `function.arguments` to its JSON string at the
+  boundary (`app/models.py`), so the gate, the backend and the content guard all see one
+  form, and a backend that requires a string accepts the turn.
+- `tool_call_arg_text` classifies each call's `function.name` along with its arguments.
+  `redact_tool_calls_with_entities` redacts both, on ingress and egress, and serialises
+  any object-typed arguments it is handed directly.
+- A name is rewritten only for an entity located inside the name. The raw pass's
+  value-occurrence search never touches names, so a word matched elsewhere cannot rename
+  a tool.
+- Tests: `tests/test_tool_call_redaction_unit.py`, `tests/test_tool_call_redaction.py`
+  (HTTP boundary: classification and escalation, wire redaction), and
+  `tests/test_openai_compat.py` (consumer contract: an object-typed replay reaches the
+  backend as a JSON string).
+- Still not scanned: the optional `name` on a `role:"tool"` message, which is outside
+  this item.
+
 
 **Found 2026-12-09** while building the content guard. A pre-existing gap on `main`,
 outside that feature.

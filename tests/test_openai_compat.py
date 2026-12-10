@@ -132,6 +132,34 @@ def test_tool_result_roundtrip_parses_and_forwards_structure(client, monkeypatch
     assert wire[1]["tool_calls"][0]["id"] == "call-1"
 
 
+def test_object_typed_tool_call_arguments_reach_backend_as_a_json_string(client, monkeypatch):
+    """B126: some clients replay `function.arguments` as a JSON OBJECT, not the
+    spec's string. The request must still serve, and the backend must receive
+    the spec form -- a string that parses back to the same object -- so an
+    OpenAI-compatible server that requires a string does not reject the turn."""
+    CALLS.clear()
+    monkeypatch.setattr(
+        litellm_backend, "acompletion",
+        make_recording_acompletion(make_response(content="It is sunny in Paris.")))
+    r = client.post("/v1/chat/completions", headers=_AUTH, json={
+        "messages": [
+            {"role": "user", "content": "weather in Paris?"},
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": "call-1", "type": "function",
+                             "function": {"name": "get_weather",
+                                          "arguments": {"city": "Paris"}}}]},
+            {"role": "tool", "tool_call_id": "call-1", "content": "sunny, 21C"},
+        ],
+        "tools": _TOOLS,
+    })
+    assert r.status_code == 200, r.text
+    _validate_openai(r.json())
+    fn = CALLS[-1]["messages"][1]["tool_calls"][0]["function"]
+    assert fn["name"] == "get_weather"
+    assert isinstance(fn["arguments"], str)
+    assert json.loads(fn["arguments"]) == {"city": "Paris"}
+
+
 def test_plain_multiturn_without_tools_still_serves(client):
     """Regression guard for the 100+ non-tool requests: a plain multi-message
     request (no tools) still serves and still carries the OpenAI envelope."""
