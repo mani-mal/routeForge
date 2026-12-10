@@ -1,9 +1,9 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.45.0).
+(the lab was last deployed at 0.46.1).
 
-## Unreleased
+## 0.46.1 - B126 tool-call PII fix
 
 ### Fixed
 
