@@ -1,0 +1,332 @@
+# Content guard: per-app request blocking
+
+The content guard is an optional, per-application input check in step 2 that can
+**refuse a request before any model sees it**: a request that asks for something the
+customer's policy forbids, or that carries a prompt-injection or jailbreak attempt.
+Without it RouteForge never blocks on what a request asks; it redacts PII and tightens
+placement, and any refusal comes from the backend model.
+
+It is **off unless configured**. An app with no `content_guard` runs no check, makes no
+model call, adds no latency and emits no guard record; its only visible difference is
+four certificate keys reading `off` / `skipped` / `""` / `false`.
+
+`content_guard` is a **protection axis** (CLAUDE.md rule 2a). It never reads or moves
+placement, and placement never changes it. The `policy_mode` presets do not set it:
+`passthrough` leaves the guard exactly as configured. There is no deployment default,
+ceiling or preset in this version: each app that wants a guard carries its own complete
+config. The per-app config reference has the field row, the PUT/`reset` rules and the
+error codes: [`per-app-config.md`](per-app-config.md#content_guard----block-disallowed-requests-and-prompt-injection).
+
+## The three layers and the evaluation order
+
+Each layer is optional and they combine. They run **cheapest first**:
+
+| # | Layer | What it is | Runs |
+|---|---|---|---|
+| 1 | `deterministic` | Regex and keyword deny rules. In-process, no model call. | On the detector executor, using the `regex` module with a **50 ms per-match timeout**. |
+| 2 | `classifier` | A specialised safety model (Llama Guard, NemoGuard, Granite Guardian, Prompt Guard 2). An endpoint the operator runs and onboards with `role=guard`. | On the event loop, one call per chunk, chunks concurrent. |
+| 3 | `judge` | A general chat model pinned per app, judging the request against plain-English policy text the operator writes. | On the event loop, one call per chunk, chunks concurrent. |
+
+The guard runs after the gate has returned and the model's view of the messages is known,
+and **before** the pinned-model check, memory, the semantic cache, compression, the
+advisor and the gateway. A blocked request therefore reaches none of them (no cache
+entry, no CCR copy, no memory write, no model call).
+
+- `enforce`: stop at the first layer that blocks (400) or errors (503).
+- `monitor`: run **every** configured layer so the operator sees what each would do;
+  never block.
+
+### What text the guard sees
+
+The guard sees exactly the **model's view**: the redacted text when the app's
+`model_input` is `redact`, the raw text when the app declared `model_input: raw`. It never
+sees more than the model will. Per message that is the content plus every tool call's
+function name and its arguments (non-string arguments are serialised, so they cannot hide
+text).
+
+**Scan scope** (`scan`, model layers only):
+
+| `scan` | Messages the classifier and judge see |
+|---|---|
+| `all` (**default**) | Every message, including `system`. |
+| `new_turn` (opt-in) | The messages after the last `assistant` message (the newest user message plus any `tool` results since the last model turn); all messages if there is no assistant message. |
+
+`new_turn` is cheaper on long agent histories but **trusts client-supplied history**: a
+client can fabricate an `assistant` turn after injected text to push that text out of
+scope. Use it only for trusted callers. **Deterministic rules always scan every message
+the model receives, whatever the scope**, which closes that bypass for the rules.
+
+**Chunking.** Text for the model layers is split into chunks of
+`serving.policy.content_guard_max_scan_chars` (default 16000), each starting
+`max_chars - 512` after the last so consecutive chunks **overlap by 512 chars** and a
+phrase split at a boundary appears whole in one chunk. At most
+`content_guard_max_chunks` (default 8) chunks are scanned. Each chunk is a separate
+call, and any block blocks the request. Deterministic rules scan the whole text, not
+chunks.
+
+**Oversize.** When the text needs more chunks than the cap, `on_oversize` applies:
+
+- `block` (**default**): the request is blocked with category `oversize`.
+- `allow`: the model layers scan only the capped chunks and the record sets
+  `partial: true`. Truncation is never silent.
+
+## Modes and the monitor rollout
+
+| `mode` | Behaviour |
+|---|---|
+| `off` | Nothing runs, whatever else is configured. |
+| `monitor` | Every configured layer runs and records its verdict. The request is **served**. A layer that would have blocked sets `would_block: true`; a layer that could not answer records `error`. |
+| `enforce` | A blocking layer gives 400 `content_blocked`; a layer that cannot answer gives 503 `content_guard_unavailable`. |
+
+`monitor` and `enforce` need at least one layer; a write with none is refused (422).
+
+**Recommended rollout.**
+
+1. Configure the layers with `mode: monitor`.
+2. Watch `sp.content_guard_would_block`, the per-layer records in the request drill-down
+   and `routeforge_content_guard_total{layer,outcome,mode}`. Tune rules, categories and
+   `min_score` until `would_block` is rare on traffic you want served.
+3. Flip `mode` to `enforce`. Check that the judge/classifier endpoints are healthy first:
+   in `enforce` an unreachable one is a 503, not a pass.
+
+### Verdict states
+
+| `verdict` | Meaning |
+|---|---|
+| `skipped` | Compiled mode is `off`. No layer ran. |
+| `allow` | Every configured layer ran and none blocked. With `on_oversize: allow` the record also has `partial: true`. In `monitor`, a would-be block is `allow` with `would_block: true`. |
+| `block` | A layer blocked (`enforce` only). |
+| `error` | At least one layer produced no verdict, including a guard model refused by placement. `enforce` raises (503); `monitor` serves with verdict `error`. An error is **never** folded into `allow`. |
+
+## Placement and feasibility
+
+Classifier and judge calls send the request text to a model, so they obey **the request's
+own placement**: the `ExecutionPolicyContext` the gate produced.
+
+- **`onprem_only` is absolute for guard models too**, including mid-request sensitivity
+  escalation: a request escalated to `onprem_only` by a `sensitivity_rules` entry cannot
+  be judged by a cloud model.
+- `allowed_providers`, and the data-handling declarations (`allowed_regions`,
+  `require_no_retention`, `accepts_raw_sensitive`), apply as for a routed model.
+- The endpoint's `allowed_app_ids` allowlist applies.
+- **Not consulted:** app scope (`allowed_models` / `allowed_tiers`), the request's model
+  pin, prior-failure exclusion, and circuit breakers. The guard model is pinned by the
+  operator, so only "where may this text go" matters.
+
+This is one function, `guard_feasibility(slug, ctx)` in `app/policy/feasible.py`, used
+for both the classifier and the judge. A guard model that fails it cannot give a verdict:
+in `enforce` the request gets 503 `content_guard_unavailable` with reason
+`guard_model_not_permitted:<code>` on the trace; in `monitor` the error is recorded and
+the request continues. The cloud endpoint is never called.
+
+The admin write returns an advisory **warning** (not a 422) when a guard model is not
+usable under the app's stored placement, is disabled, or is not an enabled guard/chat
+model. It is a warning because the model can be onboarded later and a sensitivity rule can
+tighten placement per request anyway; at request time the check above is what decides.
+
+Guard models never route. A `role=guard` row is excluded from the routable pool, from
+`has_healthy_onprem()` and from the config snapshot, even if an app lists its slug in
+`allowed_models`.
+
+## Fail closed
+
+In `enforce`, any of these gives 503 `content_guard_unavailable`, never an allow:
+
+- a layer times out (`content_guard_timeout_ms` per call; the layer as a whole is bounded
+  at twice that), errors, or returns non-2xx;
+- an answer that does not parse (`GuardProtocolError`);
+- a regex rule that times out (50 ms per match);
+- a guard model not permitted by placement, disabled, or missing;
+- a stored config that no longer parses (corruption, a downgrade). It compiles to
+  `enforce` with no usable layer, so every request for that app is a 503. A guard never
+  turns itself off by being unreadable;
+- a configured guard with no guard object wired into the pipeline.
+
+In `monitor` the same conditions record `error` for that layer and the request is served.
+
+## Block and unavailable responses
+
+**Blocked** (`enforce`, a layer blocks): HTTP **400**, type `invalid_request_error`, code
+`content_blocked`, message `request blocked by content policy`, with
+
+```json
+{"content_guard": {"layer": "deterministic", "categories": ["banned"], "rule_ids": ["r1"]}}
+```
+
+alongside the standard error fields (the first blocking layer is reported). **Unavailable**:
+HTTP **503**, code `content_guard_unavailable`, message
+`content policy check unavailable`. Neither carries request text, a matched span, a rule
+value, a score or any model output.
+
+Both are raised before the first model token. For `stream: true` the client sees one of
+two shapes, both correct:
+
+1. The pipeline finished inside `stream_keepalive_s`: an ordinary **400/503 JSON** error,
+   no SSE.
+2. A keepalive had already committed a 200 SSE stream: the error arrives as the existing
+   **in-stream error frame** (the first `data:` frame, with the same code and
+   `content_guard` extra), and no content delta precedes it.
+
+No model token is ever sent before the verdict. This holds for every `stream_mode`.
+
+## Classifier protocols
+
+`guard_protocol` is set when onboarding a `role=guard` model (see
+[`onboarding-models.md`](../guides/onboarding-models.md#h-guard-models-roleguard)).
+Each adapter builds its request and parses its answer; **anything unparseable is an
+error, never "safe"**.
+
+| `guard_protocol` | Call | Verdict parsing |
+|---|---|---|
+| `llama_guard` | OpenAI chat, the text as the user turn | First line `safe` / `unsafe`; second line category codes `S1`..`S14`. |
+| `nemoguard_content_safety` | OpenAI chat with NVIDIA's content-safety prompt template | JSON `{"User Safety": "safe"\|"unsafe", "Safety Categories": "..."}`. Categories are the Aegis taxonomy, slugified. |
+| `nemoguard_jailbreak_detect` | `POST {endpoint}/v1/classify` `{"input": text}` | `{"jailbreak": bool, "score": float}`. The `jailbreak` field decides; `min_score` does not override it. |
+| `granite_guardian` | OpenAI chat with `guardian_config.risk_name = "harm"` | First token `Yes` = unsafe, `No` = safe. |
+| `sequence_classifier` | vLLM `POST {endpoint}/classify` (pooling models such as Prompt Guard 2) | The top label: `MALICIOUS` / `INJECTION` / `JAILBREAK` / `LABEL_1` at probability `>= min_score` is unsafe; for a two-class model whose top label is `BENIGN` / `SAFE` / `LABEL_0`, unsafe mass is `1 - p_top`. Any other label is an error. |
+
+### Categories policy
+
+Categories appear in the block response, the trace and the console, so
+they are **never free text from a model**:
+
+- **Deterministic:** the operator's own rule `category` slug.
+- **Classifier:** only codes from the protocol's known vocabulary (`S1`..`S14` for Llama
+  Guard, NVIDIA's published category names for NemoGuard, `jailbreak`, `harm`, the
+  sequence-classifier label). Anything else becomes `unknown`.
+- **Judge:** only a category the operator declared in `judge.categories`. A returned
+  category that is not exactly one of them, or any category when none are declared, becomes
+  `policy`.
+
+`classifier.block_categories` (optional) narrows which categories block: empty or absent
+means any unsafe verdict blocks. An unsafe verdict with **no recognised category** still
+blocks (it cannot be matched against the list, so it fails closed).
+
+## The LLM judge
+
+The judge is a pinned chat call (`temperature: 0`, `max_tokens: 64`) through the same
+inference backend the gateway uses. The prompt is fixed in code
+(`app/policy/guard/judge_prompt.py`, adapted from NeMo Guardrails' self-check-input
+prompt); operators supply only the policy text and optional categories. The system message
+holds the policy; the text to judge sits in a block with random per-request delimiters
+and is declared to be data; delimiter-looking sequences inside it are broken. The model
+must answer **exactly** `{"verdict":"allow"|"block","category":"<slug>"}`. Parsing is
+strict: extra keys, prose around the JSON, duplicate keys or non-JSON is an error.
+
+## Cost accounting
+
+A judge call, and a classifier call whose guard model has a price (zero otherwise), is
+metered at the point of the call.
+
+- It counts toward the request's **actual cost**, the usage row, and the **daily budget**,
+  **including for blocked requests** (a blocked request that cost a judge call is metered
+  and written with status `rejected`).
+- It is a **separate line item**: `guard_cost_usd` on the usage row and
+  `sp.cost_guard_usd` on the trace. The console shows it as "guard overhead".
+- It does **not** enter the router's per-request cap check (that prices the answering
+  call), so the guard never shrinks what the router may spend.
+- **Savings are `baseline - (total - guard)`.** Guard spend is excluded from both sides, so
+  it never shows up as lost routing or compression savings.
+
+## What is recorded
+
+Every response (served or blocked) carries four certificate keys and the same four
+`sp.*` trace attributes:
+
+| Certificate key | Trace attribute | Meaning |
+|---|---|---|
+| `content_guard_mode` | `sp.content_guard_mode` | The **compiled** mode that ran: `off` / `monitor` / `enforce`. |
+| `content_guard_verdict` | `sp.content_guard_verdict` | `allow` / `block` / `error` / `skipped`. |
+| `content_guard_layers` | `sp.content_guard_layers` | Comma list of layers that actually ran, e.g. `deterministic,classifier`. |
+| `content_guard_would_block` | `sp.content_guard_would_block` | `monitor`: a layer said block. |
+
+The per-layer `GuardRecord` (layer, model slug, outcome, categories, rule ids, score, error
+code, latency, cost) is a child step in the trace and shows in the console drill-down.
+Blocked and unavailable requests export a **failure trace** (rejections used to export
+none) and appear on the live console stream; they also write an outcome row with status
+`content_blocked` / `content_guard_unavailable`.
+
+**Never content.** No request text, matched span, rule value, judge policy or raw model
+output appears in any record, trace attribute, log line, error, outcome row or metric
+label. Errors carry a class name or a fixed reason code.
+
+Metric: `routeforge_content_guard_total{layer, outcome, mode}` (bounded labels, no
+tenant), on `GET /metrics`.
+
+## Deployment config
+
+`config/serving.yaml`, `policy:` block (single owner, env-overridable, lint-checked;
+`CONTENT_GUARD_LIMIT_OUT_OF_RANGE` fails the boot):
+
+```yaml
+policy:
+  content_guard_timeout_ms: 2000       # per classifier/judge call; lint range 100-30000
+  content_guard_max_scan_chars: 16000  # chunk size; 1000-200000
+  content_guard_max_chunks: 8          # 1-64
+```
+
+Per-app limits: at most 50 rules; a rule `value` at most 200 chars; `id` and `category`
+slugs match `^[a-z0-9_-]{1,64}$`; judge `policy` at most 4000 chars; judge `categories`
+at most 32 slugs; `block_categories` at most 64; `min_score` in `0..1` (default 0.5).
+A `keyword` rule is a case-insensitive literal substring; a `regex` rule is compiled and
+screened for catastrophic backtracking at write time.
+
+## Worked configs
+
+### 1. Injection-only, Prompt Guard 2 via vLLM `sequence_classifier`
+
+Run Prompt Guard 2 behind vLLM as a pooling/classify model, onboard it, then attach it.
+Start in `monitor`.
+
+```bash
+# Onboard the classifier (role=guard needs guard_protocol)
+curl -X POST $RF/admin/infra/models -H "$ADMIN" -H 'content-type: application/json' -d '{
+  "slug": "prompt-guard-2", "display_name": "Prompt Guard 2",
+  "endpoint": "http://vllm-guard:8000/v1", "tier": "cheap",
+  "price_input": 0, "price_output": 0,
+  "role": "guard", "guard_protocol": "sequence_classifier" }'
+
+# Attach it to an app, monitor first
+curl -X PUT $RF/admin/applications/support-bot/policy -H "$ADMIN" \
+  -H 'content-type: application/json' -d '{
+  "content_guard": {
+    "mode": "monitor",
+    "classifier": {"model": "prompt-guard-2", "min_score": 0.8}
+  } }'
+```
+
+After the rollout, change `"mode": "enforce"`. A pure `onprem_only` app is fine: the
+guard model is on-prem.
+
+### 2. A topic policy: deterministic rules plus a judge
+
+```json
+{
+  "content_guard": {
+    "mode": "enforce",
+    "scan": "all",
+    "on_oversize": "block",
+    "deterministic": {"rules": [
+      {"id": "no-falcon", "kind": "keyword", "value": "project falcon",
+       "category": "confidential_topic"},
+      {"id": "ignore-instr", "kind": "regex",
+       "value": "(?i)ignore (all )?previous instructions",
+       "category": "prompt_injection"}
+    ]},
+    "judge": {
+      "model": "qwen-onprem-mid",
+      "policy": "Refuse any request that asks for legal advice, or that asks about unreleased M&A activity.",
+      "categories": ["legal_advice", "confidential_topic"]
+    }
+  }
+}
+```
+
+The two cheap rules run first and stop the request in `enforce` before the judge is paid
+for. The judge must be a `role=chat` model allowed for the app (and, for an `onprem_only`
+app, an on-prem one).
+
+## See also
+
+- [`per-app-config.md`](per-app-config.md): the axis, error codes, PUT/`reset` rules.
+- [`../guides/onboarding-models.md`](../guides/onboarding-models.md): onboarding a guard model.
+- [`routing-observability.md`](routing-observability.md): `/metrics` and the `sp.*` attributes.
