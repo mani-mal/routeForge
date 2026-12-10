@@ -133,10 +133,16 @@ in `enforce` the request gets 503 `content_guard_unavailable` with reason
 `guard_model_not_permitted:<code>` on the trace; in `monitor` the error is recorded and
 the request continues. The cloud endpoint is never called.
 
-The admin write returns an advisory **warning** (not a 422) when a guard model is not
-usable under the app's stored placement, is disabled, or is not an enabled guard/chat
-model. It is a warning because the model can be onboarded later and a sensitivity rule can
-tighten placement per request anyway; at request time the check above is what decides.
+The admin write returns an advisory **warning** (not a 422) when a guard model exists but
+is not usable right now: it is not permitted under the app's stored placement, or it is
+disabled (for example its onboarding probe failed). It is a warning because the endpoint
+can recover and a sensitivity rule can tighten placement per request anyway; at request
+time the check above is what decides. A model that is **not onboarded at all**, or has
+the wrong role, is a 422 (`unknown_classifier_model`, `classifier_not_guard_role`,
+`unknown_judge_model`, `judge_not_chat_role`; see
+[`per-app-config.md`](per-app-config.md)). To test the fail-closed path, point the
+classifier at an onboarded guard row whose endpoint does not answer, not at a slug that
+was never onboarded.
 
 Guard models never route. A `role=guard` row is excluded from the routable pool, from
 `has_healthy_onprem()` and from the config snapshot, even if an app lists its slug in
