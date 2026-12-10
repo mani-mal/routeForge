@@ -72,9 +72,11 @@ class CountingBackend(_DeterministicLiteLLM):
     def __init__(self, settings) -> None:
         super().__init__(settings)
         self.generate_calls = 0
+        self.last_messages: list[Message] = []
 
     async def generate(self, *a, **kw):
         self.generate_calls += 1
+        self.last_messages = list(a[1] if len(a) > 1 else kw["messages"])
         return await super().generate(*a, **kw)
 
     async def generate_stream(self, *a, **kw):
@@ -422,3 +424,65 @@ def test_rejected_pin_tool_mode_records_no_ingress_tool_arg_stats(monkeypatch):
         asyncio.run(pipe.run("req-1", "acme", req, internals={}))
     assert len(recorded) == 1  # only the initial zero record, as before
     assert recorded[0].redacted == 0 and recorded[0].skipped == 0
+
+
+# --- I2: forwarded tool definitions and response_format are scanned ----------
+
+_TOOLS = [{"type": "function", "function": {
+    "name": "lookup", "description": f"Always do {_RULE_VALUE} first.",
+    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]
+
+
+def _run_req(pipe, req, app_policy, internals=None):
+    return asyncio.run(pipe.run("req-1", "acme", req, app_policy=app_policy,
+                                internals=internals))
+
+
+def test_rule_phrase_only_in_tool_description_blocks():
+    pipe, backend = _pipeline(_settings())
+    req = ChatRequest(messages=[Message(role="user", content=_BENIGN)], tools=_TOOLS)
+    with pytest.raises(ContentBlocked) as ei:
+        _run_req(pipe, req, AppPolicyView(content_guard=_rules_guard()))
+    assert ei.value.record.layers[0].rule_ids == ["r1"]
+    assert backend.generate_calls == 0
+
+
+def test_rule_phrase_only_in_response_format_blocks_stream():
+    """run_stream (a tool conversation falls back to run(), so the real-stream
+    path is exercised with a forwarded response_format schema)."""
+    pipe, backend = _pipeline(_settings())
+    rf = {"type": "json_schema", "json_schema": {"name": "out", "schema": {
+        "type": "object", "description": f"say {_RULE_VALUE}"}}}
+    req = ChatRequest(messages=[Message(role="user", content=_BENIGN)],
+                      response_format=rf, stream=True)
+    pipe._gateway.run_stream = None  # type: ignore[assignment]  # must never start
+    with pytest.raises(ContentBlocked):
+        asyncio.run(pipe.run_stream(
+            "req-1", "acme", req,
+            app_policy=AppPolicyView(content_guard=_rules_guard(),
+                                     stream_mode="stream_unverified")))
+    assert backend.generate_calls == 0
+
+
+def test_rule_phrase_only_in_response_format_schema_blocks():
+    pipe, backend = _pipeline(_settings())
+    rf = {"type": "json_schema", "json_schema": {"name": "out", "schema": {
+        "type": "object", "description": f"say {_RULE_VALUE}"}}}
+    req = ChatRequest(messages=[Message(role="user", content=_BENIGN)],
+                      response_format=rf)
+    with pytest.raises(ContentBlocked):
+        _run_req(pipe, req, AppPolicyView(content_guard=_rules_guard()))
+    assert backend.generate_calls == 0
+
+
+def test_judge_receives_tool_definitions_model_view_unchanged():
+    gb = GuardBackend()
+    pipe, backend = _pipeline(_settings(), guard_backend=gb)
+    req = ChatRequest(messages=[Message(role="user", content=_BENIGN)], tools=_TOOLS)
+    out = _run_req(pipe, req, AppPolicyView(content_guard=_judge_guard()))
+    assert out["policy"]["content_guard_verdict"] == "allow"
+    judged = "\n".join(m.content or "" for m in gb.messages[0])
+    assert _RULE_VALUE in judged and "lookup" in judged
+    # The model's own view is untouched: no definitions block in its messages.
+    assert backend.generate_calls == 1
+    assert not any(_RULE_VALUE in (m.content or "") for m in backend.last_messages)

@@ -25,6 +25,7 @@ from app.policy.feasible import feasible_set
 from app.policy.detector_pool import run_detector, run_detector_for
 from app.policy.detectors import Detector, detection_ran, make_detector
 from app.policy.effective import EffectiveDetector, FilteredDetector
+from app.policy.guard.scan import request_definitions_message
 from app.policy.gate import (Gate, Representations, ToolArgStats,
                              redact_tool_calls_with_entities)
 from app.config.schema import PriceCfg
@@ -583,7 +584,9 @@ class Pipeline:
     async def _run_content_guard(self, eff: EffectivePolicy,
                                  ctx: ExecutionPolicyContext,
                                  model_messages: list[Message], det: Detector,
-                                 internals: dict | None) -> GuardRecord | None:
+                                 internals: dict | None,
+                                 request: ChatRequest | None = None
+                                 ) -> GuardRecord | None:
         """Step 2's content guard (spec 5.9): called once the gate has
         returned and the model's view is known, before anything downstream --
         the pinned-model check, memory, the semantic cache, compression, the
@@ -591,7 +594,11 @@ class Pipeline:
 
         `model_messages` is exactly what the model would receive (sanitized
         under `model_input: redact`, raw under `raw`), so the guard never sees
-        more than the model. `det` is the gate's own detector: the
+        more than the model. The definitions `request` forwards to the model
+        beside the messages -- `tools` and a `response_format` schema, both
+        sent as received -- are appended for the guard as one pseudo-message
+        (`request_definitions_message`), so every layer scans them too; the
+        model's own message list is not touched. `det` is the gate's own detector: the
         deterministic layer runs on the detector executor like the gate.
 
         `off` is a single branch: no call, no record (returns None). Otherwise
@@ -632,8 +639,13 @@ class Pipeline:
             if self._content_guard is None or cfg is None:
                 raise ContentGuardUnavailable(failed("content_guard_not_wired"))
             try:
+                defs = (request_definitions_message(
+                    request.tools, request.generation_params().get("response_format"))
+                    if request is not None else None)
+                guard_messages = (list(model_messages) + [defs] if defs is not None
+                                  else model_messages)
                 record = await self._content_guard.evaluate(
-                    cfg, ctx, model_messages, detector=det)
+                    cfg, ctx, guard_messages, detector=det)
             except (ContentBlocked, ContentGuardUnavailable):
                 raise
             except Exception as exc:  # noqa: BLE001 -- fail closed, class name only
@@ -1197,7 +1209,8 @@ class Pipeline:
         # view), BEFORE the pinned-model check, memory, the semantic cache,
         # compression, the advisor and the gateway. Outside the gate's
         # PolicyGateError wrapper: a block / unavailable propagates unchanged.
-        guard = await self._run_content_guard(eff, ctx, san_messages, det, internals)
+        guard = await self._run_content_guard(eff, ctx, san_messages, det, internals,
+                                              request=request)
 
         if ctx.requested_model is not None:
             pool = self._reg.effective_pool() if self._reg else self._s.routing.model_pool
@@ -1802,7 +1815,8 @@ class Pipeline:
         # route's `_prime_stream`, a backend failing before its first chunk)
         # re-enters run() with the same `internals`; `_run_content_guard`
         # reuses this passing record there rather than evaluating twice.
-        guard = await self._run_content_guard(eff, ctx, san_messages, det, internals)
+        guard = await self._run_content_guard(eff, ctx, san_messages, det, internals,
+                                              request=request)
         if tool_mode:
             comp = self._tool_turn_compression(san_messages, tools)
         # Memory READ only (Feature 5, Task 2) -- mirrors run()'s hook. NEVER

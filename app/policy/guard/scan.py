@@ -55,6 +55,48 @@ def guard_message_text(m: Message) -> str:
     return "\n".join(parts)
 
 
+def _strings(obj: object) -> list[str]:
+    """Every string a JSON-ish value carries, in a deterministic order: dict
+    keys sorted, each key followed by its value's strings; list items in
+    order; other scalars via `str`. Text is kept verbatim (not JSON-escaped)
+    so a rule matches a phrase exactly as the model would read it."""
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, dict):
+        out: list[str] = []
+        for k in sorted(obj, key=str):
+            out.append(str(k))
+            out.extend(_strings(obj[k]))
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [s for v in obj for s in _strings(v)]
+    if obj is None:
+        return []
+    return [str(obj)]
+
+
+def request_definitions_message(tools: list[dict] | None,
+                                response_format: object | None) -> Message | None:
+    """The client-supplied definitions forwarded to the model beside the
+    messages -- `tools` (each function's name, description and parameter
+    schema) and a `response_format` schema -- as one pseudo-message for the
+    guard to scan, or None when there are none. They reach the model, so they
+    are scanned like message text: by the deterministic rules and, appended
+    after the conversation, by every model layer whatever the scan scope
+    (they are re-sent on every turn). Deterministic for equal input. Guard
+    view only: never sent to the answering model."""
+    parts: list[str] = []
+    if tools:
+        parts.append("tools:")
+        parts.extend(_strings(tools))
+    if response_format is not None:
+        parts.append("response_format:")
+        parts.extend(_strings(response_format))
+    if not parts:
+        return None
+    return Message(role="user", content="\n".join(parts))
+
+
 def scan_text(messages: list[Message]) -> str:
     """Per-message guard text joined with a blank line."""
     return "\n\n".join(guard_message_text(m) for m in messages)

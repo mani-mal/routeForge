@@ -44,6 +44,15 @@ sees more than the model will. Per message that is the content plus every tool c
 function name and its arguments (non-string arguments are serialised, so they cannot hide
 text).
 
+**Request definitions.** What the client forwards to the model beside the messages is
+scanned too: every `tools[]` entry (function name, description and the whole parameter
+schema) and a `response_format` schema. They are appended after the conversation as one
+extra block of text, each string verbatim (dict keys in sorted order), so a phrase hidden
+in a tool description or a schema `description` is seen by the deterministic rules, the
+classifier and the judge alike. The block is in scope for both `scan` values, because it
+is re-sent on every turn. It is the guard's view only: the model's own request is not
+changed.
+
 **Scan scope** (`scan`, model layers only):
 
 | `scan` | Messages the classifier and judge see |

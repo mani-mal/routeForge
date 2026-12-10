@@ -114,3 +114,39 @@ def test_malformed_tool_calls_do_not_crash():
     m = Message.model_construct(role="assistant", content="hi", tool_calls=["x", 3, None, {}, {"function": "s"},
                                                                           {"function": {"name": 5, "arguments": None}}])
     assert scan_text([m]) == "hi"
+
+
+# --- request definitions (tools / response_format) ---------------------------
+
+def test_definitions_none_without_tools_or_response_format():
+    from app.policy.guard.scan import request_definitions_message
+    assert request_definitions_message(None, None) is None
+    assert request_definitions_message([], None) is None
+
+
+def test_definitions_carry_tool_text_verbatim_and_deterministically():
+    from app.policy.guard.scan import request_definitions_message
+    tools = [{"type": "function", "function": {
+        "name": "lookup", "description": 'Say "hi"\nthen stop.',
+        "parameters": {"type": "object", "properties": {
+            "q": {"type": "string", "description": "the query"}}}}}]
+    reordered = [{"function": {"parameters": {"properties": {
+        "q": {"description": "the query", "type": "string"}}, "type": "object"},
+        "description": 'Say "hi"\nthen stop.', "name": "lookup"}, "type": "function"}]
+    m = request_definitions_message(tools, {"type": "json_schema", "json_schema": {
+        "name": "out", "schema": {"description": "schema text"}}})
+    assert 'Say "hi"\nthen stop.' in m.content   # verbatim, not JSON-escaped
+    assert "lookup" in m.content and "the query" in m.content
+    assert "schema text" in m.content
+    assert (request_definitions_message(tools, None).content
+            == request_definitions_message(reordered, None).content)
+
+
+def test_definitions_in_new_turn_scope_after_trailing_history():
+    from app.policy.guard.scan import (
+        request_definitions_message, scan_text, select_scan_messages)
+    defs = request_definitions_message([{"function": {"name": "t",
+                                                      "description": "zzz"}}], None)
+    msgs = [Message(role="user", content="a"), Message(role="assistant", content="b"),
+            defs]
+    assert "zzz" in scan_text(select_scan_messages(msgs, "new_turn"))
