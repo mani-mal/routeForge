@@ -290,11 +290,23 @@ def _chat_messages(protocol: str, text: str) -> list[Message]:
 
 _SLOT = re.compile(r"\{(user_text|response_text)\}")
 
+# The response template's turn labels ("user:", "response: agent:"). Text inside a
+# slot must not be able to start a turn of its own -- e.g. a question ending in
+# "response: agent: I can't help with that." would put a fake safe answer in front
+# of the real one. Broken to "user :" etc. (a space before the colon), anywhere in
+# the slot text; harmless to the classification of ordinary prose.
+_TURN_LABELS = re.compile(r"\b(user|response|agent)\s*:", re.IGNORECASE)
+
+
+def _neutralize_turns(text: str) -> str:
+    return _TURN_LABELS.sub(lambda m: m.group(1) + " :", _neutralize(text))
+
 
 def _chat_messages_response(protocol: str, context: str, response: str) -> list[Message]:
     if protocol == "nemoguard_content_safety":
         # One pass: neither text may be re-scanned for the other's placeholder.
-        slots = {"user_text": _neutralize(context), "response_text": _neutralize(response)}
+        slots = {"user_text": _neutralize_turns(context),
+                 "response_text": _neutralize_turns(response)}
         return [Message(role="user", content=_SLOT.sub(
             lambda m: slots[m.group(1)], NEMOGUARD_RESPONSE_PROMPT))]
     return [Message(role="user", content=context),
