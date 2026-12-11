@@ -497,3 +497,15 @@ def test_blocked_answer_raw_kept_only_for_full_capture(client, monkeypatch):
     provider.force_flush()
     root = _root_span(mem, body["id"])
     assert _RULE_VALUE in (root.attributes.get("output.value") or "")
+
+
+def test_request_summary_carries_output_verdict_only_when_it_ran():
+    from app.api.history import summarize
+    base = {"id": "r1", "cost": {}, "usage": {}, "trace": []}
+    blocked = summarize({**base, "policy": {"content_guard_output_verdict": "block"}},
+                        "t", "cheap")
+    assert blocked.content_guard_output_verdict == "block"
+    skipped = summarize({**base, "policy": {"content_guard_output_verdict": "skipped"}},
+                        "t", "cheap")
+    assert skipped.content_guard_output_verdict is None
+    assert summarize({**base, "policy": {}}, "t", "cheap").content_guard_output_verdict is None
