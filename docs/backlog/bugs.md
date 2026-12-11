@@ -261,7 +261,7 @@ tests**.
 
 **To do:** add Vitest to `ui/`, wire it into CI, and commit tests for those three helpers.
 
-## B130 — FEATURE (content guard v2): output-side guard in step 9  ✅ SHIPPED in code (0.47.0, feat/content-guard-output; lab deploy pending)
+## B130 — FEATURE (content guard v2): output-side guard in step 9  ✅ SHIPPED (0.47.0, PR #215; DGX lab deployed 2026-12-10)
 
 Judge the model's **answer** as well as the request. Deferred because it forces
 non-streaming semantics (`verified_then_stream`) for any app that enables it. The v1 design
