@@ -33,6 +33,7 @@ export function normalizeGuard(g: ContentGuardCfg | null | undefined): ContentGu
   const out: ContentGuardCfg = { mode: g.mode };
   if (g.scan) out.scan = g.scan;
   if (g.on_oversize) out.on_oversize = g.on_oversize;
+  if (g.check_output) out.check_output = true;
   const rules = (g.deterministic?.rules ?? [])
     .map((r) => ({ ...r, id: r.id.trim(), value: r.value, category: r.category.trim() }))
     .filter((r) => r.id || r.value.trim() || r.category);
@@ -210,6 +211,14 @@ export function ContentGuardEditor({ value, onChange, serverError, effectiveMode
               <option value="block">block</option>
               <option value="allow">allow</option>
             </select>
+          </Line>
+
+          <Line label="answer" hint="prompt-only classifiers (NemoGuard jailbreak detect, sequence classifiers) are skipped on output; streaming becomes verified-then-stream; the semantic cache is bypassed for this app">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-gray-300">
+              <input type="checkbox" aria-label="content guard check output" checked={!!g.check_output}
+                onChange={(e) => set({ check_output: e.target.checked ? true : undefined })} />
+              Also check the model's answer
+            </label>
           </Line>
 
           {/* --- deterministic rules -------------------------------------- */}
