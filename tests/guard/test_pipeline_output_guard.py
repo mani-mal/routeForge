@@ -509,3 +509,21 @@ def test_request_summary_carries_output_verdict_only_when_it_ran():
                         "t", "cheap")
     assert skipped.content_guard_output_verdict is None
     assert summarize({**base, "policy": {}}, "t", "cheap").content_guard_output_verdict is None
+
+
+def test_guard_spend_adds_output_check_only_when_asked():
+    # B130 final review: a client that leaves mid-answer-check must still have
+    # the check's spend metered (cancel path), without double counting on the
+    # output-check 503 path, whose stashed outcome_usage already carries it.
+    from app.api.routes import _guard_spend
+    from app.models import GuardRecord
+    internals = {
+        "guard_record": GuardRecord(mode="enforce", verdict="allow", cost_usd=0.25),
+        "output_guard_record": GuardRecord(step="content_guard_output", mode="enforce",
+                                           verdict="error", cost_usd=0.5),
+    }
+    assert _guard_spend(internals) == 0.25
+    assert _guard_spend(internals, include_output=True) == 0.75
+    only_out = {"output_guard_record": internals["output_guard_record"]}
+    assert _guard_spend(only_out, include_output=True) == 0.5
+    assert _guard_spend({}, include_output=True) is None

@@ -441,12 +441,24 @@ def _guard_record(internals: dict | None) -> GuardRecord | None:
     return rec if isinstance(rec, GuardRecord) else None
 
 
-def _guard_spend(internals: dict | None) -> float | None:
+def _guard_spend(internals: dict | None, *,
+                 include_output: bool = False) -> float | None:
     """Guard spend already incurred by this request (spec 5.7), or None when
     no guard ran. Every failure row after the guard meters it: the judge was
-    paid whether or not the request was then served."""
+    paid whether or not the request was then served.
+
+    `include_output` (B130) adds the answer check's spend
+    (`internals["output_guard_record"]`, stashed by `Pipeline` -- also by its
+    `on_cancel` when the client leaves mid-check). Only the cancel path asks
+    for it: an output-check 503 already carries that spend in its stashed
+    `outcome_usage`, and every other failure happens before the check runs."""
     rec = _guard_record(internals)
-    return float(rec.cost_usd) if rec is not None else None
+    spend = float(rec.cost_usd) if rec is not None else None
+    if include_output:
+        out = (internals or {}).get("output_guard_record")
+        if isinstance(out, GuardRecord):
+            spend = (spend or 0.0) + float(out.cost_usd)
+    return spend
 
 
 def _core_record(core) -> dict | None:
@@ -629,7 +641,7 @@ async def _record_cancelled(request: Request, *, tenant: str, request_id: str,
     logging.getLogger("serving.api").info(
         "client disconnected; cancelled %s after %.1fs", request_id,
         time.monotonic() - started)
-    guard_spend = _guard_spend(internals)
+    guard_spend = _guard_spend(internals, include_output=True)
     try:
         async with request.app.state.db.session() as session:
             await store.record_usage(
@@ -942,7 +954,8 @@ async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
         # Content guard spend (spec 5.7) is part of what the request cost,
         # on every failure row after the guard ran -- a served-then-refused
         # `verify_failed` adds it to the model cost, a refusal is only it.
-        guard_spend = _guard_spend(internals)
+        guard_spend = _guard_spend(internals,
+                                   include_output=(status == "cancelled"))
         if guard_spend:
             row["cost_usd"] = float(row.get("cost_usd") or 0.0) + guard_spend
     except Exception:

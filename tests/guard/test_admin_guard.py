@@ -369,3 +369,10 @@ def test_check_output_false_jailbreak_only_ok(adm):
     assert adm.post("/admin/infra/models", json=_JB_ROW).status_code == 200
     g = {"mode": "enforce", "check_output": False, "classifier": {"model": "jb"}}
     assert _put(adm, g).status_code == 200
+
+
+def test_check_output_under_mode_off_is_inert_not_refused(adm):
+    # Spec §3: check_output with mode off is legal and inert, even with no layers.
+    assert adm.post("/admin/infra/models", json=_JB_ROW).status_code == 200
+    g = {"mode": "off", "check_output": True, "classifier": {"model": "jb"}}
+    assert _put(adm, g).status_code == 200

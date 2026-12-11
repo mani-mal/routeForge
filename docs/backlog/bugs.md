@@ -379,6 +379,9 @@ A `verify_failed` row, or an output-check `content_guard_unavailable` row, there
 leaves the model's cost (already spent) out of the daily budget, although `usage_summary`
 shows it. Separately, the output-check 503's usage row records model, provider and tier as
 `-`, because the failure path has no served-model name.
+A client that disconnects **during** the output check leaves the same gap: the input and
+output check spend are metered on the `cancelled` row (fixed in B130's final review), but
+the model's cost for the answer being checked is not.
 
 **To do:** count `cost_usd` on all rows in `day_spend_usd` (check every other caller first;
 every existing non-ok row has `cost_usd == guard_cost_usd` or 0, which needs its own

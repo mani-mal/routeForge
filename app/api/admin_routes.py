@@ -1488,7 +1488,7 @@ async def _validate_guard_refs(raw: dict, settings, session, app_id: str | None)
             refuse("unknown_classifier_model")
         if row is None or (row.role or "chat") != "guard":
             refuse("classifier_not_guard_role")
-    if cfg.check_output and not cfg.rules:
+    if cfg.check_output and cfg.mode != "off" and not cfg.rules:
         crow = rows.get(cfg.classifier.model) if cfg.classifier is not None else None
         if crow is None or crow.guard_protocol not in OUTPUT_CAPABLE_PROTOCOLS:
             refuse("no_output_layers")
