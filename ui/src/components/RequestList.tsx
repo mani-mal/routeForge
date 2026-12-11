@@ -57,6 +57,11 @@ function RequestRow({
               on-prem
             </span>
           )}
+          {r.content_guard_output_verdict === "block" && (
+            <span className="shrink-0 rounded bg-frontier/20 text-frontier text-[10px] font-semibold px-1.5 py-0.5">
+              answer filtered
+            </span>
+          )}
           {r.hops > 1 && (
             <span className="shrink-0 rounded bg-gray-700 text-gray-300 text-[10px] font-semibold px-1.5 py-0.5">
               {r.hops} hops

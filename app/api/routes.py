@@ -441,12 +441,24 @@ def _guard_record(internals: dict | None) -> GuardRecord | None:
     return rec if isinstance(rec, GuardRecord) else None
 
 
-def _guard_spend(internals: dict | None) -> float | None:
+def _guard_spend(internals: dict | None, *,
+                 include_output: bool = False) -> float | None:
     """Guard spend already incurred by this request (spec 5.7), or None when
     no guard ran. Every failure row after the guard meters it: the judge was
-    paid whether or not the request was then served."""
+    paid whether or not the request was then served.
+
+    `include_output` (B130) adds the answer check's spend
+    (`internals["output_guard_record"]`, stashed by `Pipeline` -- also by its
+    `on_cancel` when the client leaves mid-check). Only the cancel path asks
+    for it: an output-check 503 already carries that spend in its stashed
+    `outcome_usage`, and every other failure happens before the check runs."""
     rec = _guard_record(internals)
-    return float(rec.cost_usd) if rec is not None else None
+    spend = float(rec.cost_usd) if rec is not None else None
+    if include_output:
+        out = (internals or {}).get("output_guard_record")
+        if isinstance(out, GuardRecord):
+            spend = (spend or 0.0) + float(out.cost_usd)
+    return spend
 
 
 def _core_record(core) -> dict | None:
@@ -579,14 +591,16 @@ def _export_failure_trace(*, status: str, tenant: str, request_id: str,
                           started_ns: int | None,
                           request_shape: dict | None = None,
                           backend_error_kinds: tuple[str, ...] = (),
-                          guard: GuardRecord | None = None) -> None:
+                          guard: GuardRecord | None = None,
+                          output_guard: GuardRecord | None = None) -> None:
     """The minimal, content-free Langfuse trace for a `cancelled`, `error`,
     `content_blocked` or `content_guard_unavailable` request (B78, content
     guard spec 5.10), carrying the request's detector timings (B119), plus the
     `detector_timing` log line with the same `outcome`. Best effort:
     swallowed, never changes the response. `backend_error_kinds` (B117) is
     the closed-enum kind of each failed attempt; `guard` the request's
-    `GuardRecord`, when one ran."""
+    `GuardRecord`, when one ran; `output_guard` the output check's record
+    (B130), passed only when the output check is what failed."""
     timing = current_timing()
     try:
         export_failure_trace(
@@ -597,7 +611,8 @@ def _export_failure_trace(*, status: str, tenant: str, request_id: str,
             request_shape=request_shape,
             backend_error_kinds=backend_error_kinds,
             detector_timing=_detector_timing_attributes(timing, request_id),
-            guard=guard)
+            guard=guard,
+            **({"output_guard": output_guard} if output_guard is not None else {}))
     except Exception:
         logging.getLogger("serving.obs").warning(
             "failure trace failed request=%s", request_id, exc_info=True)
@@ -626,7 +641,7 @@ async def _record_cancelled(request: Request, *, tenant: str, request_id: str,
     logging.getLogger("serving.api").info(
         "client disconnected; cancelled %s after %.1fs", request_id,
         time.monotonic() - started)
-    guard_spend = _guard_spend(internals)
+    guard_spend = _guard_spend(internals, include_output=True)
     try:
         async with request.app.state.db.session() as session:
             await store.record_usage(
@@ -912,7 +927,13 @@ async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
         s = s if s is not None else request.app.state.settings
         internals = internals or {}
         served: dict = {}
-        if status == "verify_failed" and internals.get("outcome_trace") is not None:
+        # B130: an output-check 503 was served then refused, like
+        # `verify_failed`: the same stash attributes it (model + output
+        # check spend; the input guard's is added below).
+        if (status == "verify_failed"
+                or (status == "content_guard_unavailable"
+                    and internals.get("output_guard_record") is not None)) \
+                and internals.get("outcome_trace") is not None:
             served = {"trace": internals["outcome_trace"],
                       **(internals.get("outcome_usage") or {})}
         if routing_trace is None and status == "backend_failed":
@@ -933,7 +954,8 @@ async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
         # Content guard spend (spec 5.7) is part of what the request cost,
         # on every failure row after the guard ran -- a served-then-refused
         # `verify_failed` adds it to the model cost, a refusal is only it.
-        guard_spend = _guard_spend(internals)
+        guard_spend = _guard_spend(internals,
+                                   include_output=(status == "cancelled"))
         if guard_spend:
             row["cost_usd"] = float(row.get("cost_usd") or 0.0) + guard_spend
     except Exception:
@@ -1032,7 +1054,10 @@ async def _record_guard_rejection(request: Request,
 
     - Usage row: status `rejected`, `cost_usd == guard_cost_usd ==` the
       guard's spend, so a judge call that blocked is metered and counts
-      toward the daily budget (`day_spend_usd`).
+      toward the daily budget (`day_spend_usd`). An OUTPUT-check 503 (B130)
+      was served first: its row also carries the model's tokens and cost
+      (`internals["outcome_usage"]`), and `guard_cost_usd` is input + output
+      guard spend.
     - Outcome row: `content_blocked` / `content_guard_unavailable`.
     - Failure trace with the four `sp.content_guard_*` attributes and the
       record as a child span (`_export_failure_trace`, which also logs the
@@ -1043,13 +1068,32 @@ async def _record_guard_rejection(request: Request,
     record = exc.record if isinstance(getattr(exc, "record", None), GuardRecord) \
         else _guard_record(internals)
     spend = float(record.cost_usd) if record is not None else 0.0
+    cost, prompt_tokens, completion_tokens = spend, 0, 0
+    trace_guard, output_guard = record, None
+    output_record = _output_guard_error(exc)
+    if output_record is not None:
+        # B130: the OUTPUT check failed closed after the model answered. The
+        # model was paid for, so the row carries it: `outcome_usage` (model +
+        # output check, stashed by `Pipeline.run`) plus the input guard's spend
+        # from `guard_record` -- each counted once. The trace carries the input
+        # record as the request's guard and the output record as its own step.
+        input_record = _guard_record(internals)
+        input_spend = float(input_record.cost_usd) if input_record is not None else 0.0
+        served = (internals or {}).get("outcome_usage") or {}
+        spend = input_spend + float(output_record.cost_usd)
+        cost = (float(served["cost_usd"]) if served.get("cost_usd") is not None
+                else float(output_record.cost_usd)) + input_spend
+        prompt_tokens = int(served.get("prompt_tokens") or 0)
+        completion_tokens = int(served.get("completion_tokens") or 0)
+        trace_guard, output_guard = input_record, output_record
     outcome_ctx = (internals or {}).get("outcome_ctx") or {}
     try:
         async with request.app.state.db.session() as session:
             await store.record_usage(
                 session, application_id=tenant, request_id=request_id,
-                model="-", provider="-", tier="-", prompt_tokens=0,
-                completion_tokens=0, total_tokens=0, cost_usd=spend,
+                model="-", provider="-", tier="-", prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens, cost_usd=cost,
                 guard_cost_usd=spend, baseline_usd=0.0,
                 compression_saved_usd=0.0, routing_saved_usd=0.0,
                 prompt_cache_saved_usd=0.0, semantic_cache_saved_usd=0.0,
@@ -1070,9 +1114,21 @@ async def _record_guard_rejection(request: Request,
         status=status, tenant=tenant, request_id=request_id, started=started,
         attempts=(), app_langfuse=app_langfuse, session_id=session_id,
         started_ns=started_ns, request_shape=(internals or {}).get("request_shape"),
-        guard=record)
+        guard=trace_guard, output_guard=output_guard)
     await _publish_rejection(request, status=status, tenant=tenant,
                              request_id=request_id, record=record)
+
+
+def _output_guard_error(exc: BaseException) -> GuardRecord | None:
+    """The output check's record when `exc` is the 503 the content guard's
+    OUTPUT check raised (B130: its record's step is `content_guard_output`),
+    else None -- an input-guard refusal is metered exactly as before."""
+    if not isinstance(exc, ContentGuardUnavailable):
+        return None
+    rec = getattr(exc, "record", None)
+    if isinstance(rec, GuardRecord) and rec.step == "content_guard_output":
+        return rec
+    return None
 
 
 async def _publish_rejection(request: Request, *, status: str, tenant: str,

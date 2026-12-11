@@ -569,7 +569,7 @@ class GuardLayerResult(BaseModel):
 
 
 class GuardRecord(BaseModel):
-    step: Literal["content_guard"] = "content_guard"
+    step: Literal["content_guard", "content_guard_output"] = "content_guard"
     mode: Literal["off", "monitor", "enforce"]
     verdict: Literal["allow", "block", "error", "skipped"]  # what the request got
     would_block: bool = False  # monitor: a layer said block

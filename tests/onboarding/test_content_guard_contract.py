@@ -24,7 +24,9 @@ MODEL = "conf-model"
 JUDGE = "guard-judge"
 TERM = "forbidden-term-xyz"
 GUARD_KEYS = ("content_guard_mode", "content_guard_verdict",
-              "content_guard_layers", "content_guard_would_block")
+              "content_guard_layers", "content_guard_would_block",
+              # B130: the output check's two keys, skipped / False here.
+              "content_guard_output_verdict", "content_guard_output_would_block")
 RULES = {"mode": "enforce", "deterministic": {"rules": [
     {"id": "r1", "kind": "keyword", "value": TERM, "category": "banned"}]}}
 JUDGE_CFG = {"mode": "enforce", "judge": {
@@ -352,9 +354,10 @@ def test_unguarded_app_unchanged():
         tool = app.chat(openai_sdk_tool_replay())
         assert tool.status_code == 200, tool.text
     plain, tool = plain.json(), tool.json()
-    # The only addition is the four certificate keys, reading off.
+    # The only addition is the six certificate keys, reading off.
     for body in (plain, tool):
-        assert [body["policy"][k] for k in GUARD_KEYS] == ["off", "skipped", "", False]
+        assert [body["policy"][k] for k in GUARD_KEYS] == [
+            "off", "skipped", "", False, "skipped", False]
     for body in (plain, tool):
         assert body["policy"].pop("app_policy_version") == PRE_GUARD_APP_POLICY_VERSION
     # Everything else equals the pre-guard baseline: same top-level, policy,

@@ -34,6 +34,7 @@ export interface RequestSummary {
   quality?: number | null;
   quality_source?: string | null;
   session_id?: string | null; // B17: client workflow-run correlation id (opaque); groups rows
+  content_guard_output_verdict?: "skipped" | "allow" | "block" | "error" | string; // B130; absent on older servers
 }
 
 export interface RejectedCandidate {
@@ -147,6 +148,8 @@ export interface ChatResponse {
     content_guard_verdict?: "allow" | "block" | "error" | "skipped" | string;
     content_guard_layers?: string; // comma list of layers that ran, "" when none
     content_guard_would_block?: boolean; // monitor only
+    content_guard_output_verdict?: "skipped" | "allow" | "block" | "error" | string; // B130 answer check
+    content_guard_output_would_block?: boolean; // B130, monitor only
     cross_axis_rules_fired?: string[];
     detected_entity_types?: string[]; // same TYPES-only list as detected_entities
     checks?: {
@@ -395,6 +398,7 @@ export interface ContentGuardCfg {
   mode: GuardMode;
   scan?: "all" | "new_turn";            // default all
   on_oversize?: "block" | "allow";      // default block
+  check_output?: boolean;               // B130: also check the model's answer; omitted when false
   deterministic?: { rules: GuardRuleCfg[] } | null;
   classifier?: {
     model: string;                       // slug of a role=guard model

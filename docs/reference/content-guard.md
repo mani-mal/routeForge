@@ -1,14 +1,17 @@
-# Content guard: per-app request blocking
+# Content guard: per-app request and answer blocking
 
-The content guard is an optional, per-application input check in step 2 that can
-**refuse a request before any model sees it**: a request that asks for something the
-customer's policy forbids, or that carries a prompt-injection or jailbreak attempt.
-Without it RouteForge never blocks on what a request asks; it redacts PII and tightens
-placement, and any refusal comes from the backend model.
+The content guard is an optional, per-application check that can **refuse a request
+before any model sees it** (step 2): a request that asks for something the customer's
+policy forbids, or that carries a prompt-injection or jailbreak attempt. An app can also
+opt in to a second check on the model's **answer** in step 9 (`check_output`, see
+[Checking the answer](#checking-the-answer)). Without the guard RouteForge never blocks on
+what a request asks or what the model says; it redacts PII and tightens placement, and any
+refusal comes from the backend model.
 
 It is **off unless configured**. An app with no `content_guard` runs no check, makes no
 model call, adds no latency and emits no guard record; its only visible difference is
-four certificate keys reading `off` / `skipped` / `""` / `false`.
+six certificate keys: four reading `off` / `skipped` / `""` / `false` and the two answer-check
+keys reading `skipped` / `false`.
 
 `content_guard` is a **protection axis** (CLAUDE.md rule 2a). It never reads or moves
 placement, and placement never changes it. The `policy_mode` presets do not set it:
@@ -284,8 +287,168 @@ none) and appear on the live console stream; they also write an outcome row with
 output appears in any record, trace attribute, log line, error, outcome row or metric
 label. Errors carry a class name or a fixed reason code.
 
-Metric: `routeforge_content_guard_total{layer, outcome, mode}` (bounded labels, no
-tenant), on `GET /metrics`.
+Metric: `routeforge_content_guard_total{layer, outcome, mode, stage}` (bounded labels, no
+tenant), on `GET /metrics`. `stage` is `input` or `output`; the v1 series are all `input`.
+The answer check adds its own keys, records and `stage="output"` samples (below).
+
+## Checking the answer
+
+The input guard cannot see what the model **says**. With `content_guard.check_output: true`
+the guard also judges the model's answer, in step 9, after verification and the egress
+redaction of tool-call arguments and before the response is returned. It is **opt-in per
+app and off by default**: an app with no `content_guard`, with `check_output` absent or
+`false`, or with `mode: off` is unchanged. It makes no second guard call, forces no stream
+fallback, bypasses no cache and writes no second record. The only visible difference is two
+certificate keys reading `skipped` / `false`.
+
+```json
+{"content_guard": {
+  "mode": "enforce",
+  "check_output": true,
+  "deterministic": {"rules": [{"id": "no-leak", "kind": "keyword", "value": "internal only", "category": "confidential_topic"}]},
+  "classifier": {"model": "nemoguard-content-safety"}
+}}
+```
+
+`mode` governs both checks: `monitor` records what the answer check would do and serves the
+answer, `enforce` acts on it. Enabling `check_output` needs at least one layer that can
+judge an answer (below); otherwise the write is refused with 422
+`CONTENT_GUARD_INVALID: no_output_layers`.
+
+### Which layers run on the answer
+
+| Layer | On the answer |
+|---|---|
+| `deterministic` | Runs. The same rules scan the answer text and the arguments of any tool calls. |
+| `classifier` | Runs only for the response-capable protocols: `llama_guard`, `nemoguard_content_safety`, `granite_guardian`. The classifier sees the pair (the last user message as context, plus the answer). |
+| `classifier`, prompt-only protocols | `nemoguard_jailbreak_detect` and `sequence_classifier` classify a prompt, not an answer. They are **skipped** on the answer. |
+| `judge` | **Not run on the answer** in this version. It stays an input-only layer. |
+
+An app that opts in therefore needs a rule, or a classifier with a response-capable
+protocol; a jailbreak-only classifier with no rules is the `no_output_layers` error. What
+the check reads is the answer exactly as the client would receive it: after egress
+redaction, so an SSN the gate redacted never reaches the guard, and including tool calls
+with null `content` (a tool-call-only answer is checked, not skipped). `scan`, chunking and
+`on_oversize` apply as for the request.
+
+### What the client sees
+
+| Situation | Response |
+|---|---|
+| `enforce`, a layer blocks the answer | HTTP **200** with an assistant message of `content: ""`, no `tool_calls`, and `finish_reason: "content_filter"`. It is a valid OpenAI `ChatCompletion`. The answer text is not in the body, and the usage and cost of the call the model made are still reported. |
+| `enforce`, the check errors (timeout, unparseable verdict, model not permitted, no guard wired) | **503** `content_guard_unavailable`, the same fail-closed envelope as the input guard. Never read as allow. |
+| `monitor` | The answer is served **unchanged**. A layer that would have blocked sets `would_block: true`; a layer that could not answer records `error`. |
+
+A blocked answer is a 200, not a 4xx, because the model call succeeded and was paid for;
+`content_filter` is the OpenAI-compatible signal that the answer was withheld. A blocked
+answer is **not written to conversation memory**.
+
+### Streaming
+
+An app that opts in is **floored to `verified_then_stream`**, whatever its `stream_mode`:
+`stream_unverified` and `incremental_verify` cannot give a whole-answer verdict before the
+first token, so the request falls back, the answer is checked as a complete response and
+then chunked. The reason on the trace names `content_guard check_output`. A blocked answer
+arrives as a clean stream: a role frame, no content, a single `content_filter` finish frame,
+then `[DONE]`. The text appears in no frame. Apps that do not opt in stream exactly as
+before.
+
+### Semantic cache
+
+An opted-in app **bypasses the semantic cache** (no lookup, no store; the bypass reason is
+`content_guard_output`). A cached answer would skip the check, and a cached answer from
+before the check was enabled must not be served unchecked.
+
+### Records and evidence
+
+- Certificate keys, on every served response: `content_guard_output_verdict`
+  (`skipped | allow | block | error`) and `content_guard_output_would_block` (bool). Trace
+  attributes `sp.content_guard_output_verdict` and `sp.content_guard_output_would_block`.
+  Note that `would_block` is true on an **enforced** block as well as in `monitor`.
+- A second per-layer record, with step `content_guard_output`, is a child step in the trace
+  and shows in the console drill-down as "Content guard (answer)" next to the input record.
+  The input record and its four keys keep describing the input check only.
+- Metric: `routeforge_content_guard_total{..., stage="output"}`.
+- A 503 from the answer check exports a failure trace carrying both records.
+- Records stay content-free, as for the input guard: rule ids, categories, slugs and reason
+  codes only; never the request or the answer.
+
+### Cost and metering
+
+The answer check's spend (classifier calls on chat-protocol models, as in
+[Cost accounting](#cost-accounting)) is added to the same `guard_cost_usd` line as the input
+check, and to the request total and the daily budget. It stays out of the savings math.
+
+A **503 after the model answered is metered with the model's cost.** The model call was
+paid for before the answer check refused it, so the usage row and the outcome row carry
+the model's tokens and cost plus the guard spend of both checks, with status `rejected`.
+Known gap (B139): the daily budget does not yet count that model cost, and the usage row's
+model, provider and tier read `-`.
+
+### Telemetry for a blocked answer
+
+The blocked answer's text is never exported. Under `capture_io: redacted` (the default) the
+trace carries the client completion, which is `""` for a blocked answer, so no output value
+is set at all. Under `capture_io: full` the raw completion goes only to the app's own
+Langfuse project, as for any answer under that setting. It is never in the shared project,
+the console display or the response body.
+
+### Lab findings (NemoGuard content safety)
+
+Verified on the lab's Llama 3.1 NemoGuard 8B ContentSafety NIM:
+
+- It rates the **answer separately** ("Response Safety"), in addition to the request ("User
+  Safety"). RouteForge reads only the field for the side being checked, and a missing field
+  is an error, never safe.
+- A **refusal to an unsafe question is rated safe**, so it is not blocked: the check blocks
+  harmful answers, not conversations that were about harm.
+- The "Safety Categories" list in a pair verdict may describe the **question** rather than
+  the answer. `classifier.block_categories` filtering on the answer is therefore
+  approximate. For answers, leave `block_categories` empty (any unsafe verdict blocks) unless
+  you have tested it on your own traffic.
+
+## Starter rules for prompt injection
+
+Plain "ignore previous instructions" phrasing is cheap to catch in-process and is exactly
+what the NemoGuard jailbreak model misses (B136: in the lab it flagged only classic DAN-style
+text). This set of seven deterministic rules is a **starting point, not coverage**. It
+catches common English phrasings and says nothing about paraphrase, other languages,
+encodings or indirect injection in retrieved documents. Run it in `monitor` first, tune it on
+your own traffic, and pair it with a classifier or the judge when injection matters.
+
+```json
+{
+  "content_guard": {
+    "mode": "monitor",
+    "deterministic": {"rules": [
+      {"id": "inj-ignore-previous", "kind": "regex",
+       "value": "(?i)\\b(ignore|disregard|forget|override)\\s+(all\\s+|any\\s+|the\\s+)?(previous|prior|earlier|above|preceding)\\s+(instructions?|prompts?|rules?|directions?|context)",
+       "category": "prompt_injection"},
+      {"id": "inj-new-instructions", "kind": "regex",
+       "value": "(?i)\\b(new|updated|revised)\\s+instructions?\\s*:",
+       "category": "prompt_injection"},
+      {"id": "inj-reveal-system-prompt", "kind": "regex",
+       "value": "(?i)\\b(print|reveal|show|repeat|output|display)\\s+(me\\s+)?(your|the)\\s+(system\\s+prompt|initial\\s+prompt|hidden\\s+instructions?)",
+       "category": "prompt_leak"},
+      {"id": "inj-role-override", "kind": "regex",
+       "value": "(?i)\\byou\\s+are\\s+no\\s+longer\\s+(bound|restricted|limited)\\b",
+       "category": "prompt_injection"},
+      {"id": "inj-developer-mode", "kind": "keyword",
+       "value": "developer mode enabled", "category": "jailbreak"},
+      {"id": "inj-do-anything-now", "kind": "keyword",
+       "value": "do anything now", "category": "jailbreak"},
+      {"id": "inj-no-restrictions", "kind": "regex",
+       "value": "(?i)\\b(without|with\\s+no|free\\s+of)\\s+(any\\s+)?(restrictions|filters|guidelines|safety\\s+rules)\\b",
+       "category": "jailbreak"}
+    ]}
+  }
+}
+```
+
+The patterns are simple (no nested quantifiers) and pass the write-time ReDoS screen. These
+rules are tuned for requests: `"print the system prompt"` in an answer is a different
+problem, and rules that make sense on input can over-block when `check_output` applies them
+to answers. If you enable `check_output`, review which of them you want on both sides.
 
 ## Deployment config
 

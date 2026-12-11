@@ -257,6 +257,7 @@ function StepBody({ stepKey, detail }: { stepKey: string; detail: ChatResponse }
   const gatewayRecs = t.filter((r) => r.step === "gateway");
   const verify = t.find((r) => r.step === "verify");
   const guard = t.find((r) => r.step === "content_guard") as unknown as GuardTrace | undefined;
+  const guardOut = t.find((r) => r.step === "content_guard_output") as unknown as GuardTrace | undefined;
   const p = detail.policy;
 
   switch (stepKey) {
@@ -309,6 +310,16 @@ function StepBody({ stepKey, detail }: { stepKey: string; detail: ChatResponse }
                 {guard.partial && <span className="ml-1 text-gray-500">(partial scan)</span>}
               </Row>
               <GuardLayerTable layers={guard.layers ?? []} />
+            </>
+          )}
+          {guardOut && (
+            <>
+              <Row label="Content guard (answer)">
+                {guardOut.verdict ?? "—"}
+                {guardOut.would_block && <span className="ml-1 text-mid">(would block)</span>}
+                {guardOut.partial && <span className="ml-1 text-gray-500">(partial scan)</span>}
+              </Row>
+              <GuardLayerTable layers={guardOut.layers ?? []} />
             </>
           )}
           <p className="text-xs text-gray-500 pt-2">

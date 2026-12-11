@@ -50,6 +50,8 @@ _CERT_KEYS = (
     # Content guard (spec 5.10): off by default -> off/skipped/""/False.
     "content_guard_mode", "content_guard_verdict", "content_guard_layers",
     "content_guard_would_block",
+    # B130: the output check -- skipped / False unless the app opted in.
+    "content_guard_output_verdict", "content_guard_output_would_block",
 )
 
 # P1b Task 6 (design §6): the registry version and the served endpoint's

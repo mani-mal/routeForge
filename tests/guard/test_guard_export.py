@@ -200,3 +200,81 @@ def test_monitor_served_trace_content_free(monkeypatch):
     guard_span = next(s for s in spans if s.name == "serving.content_guard")
     assert _RULE_VALUE not in "\n".join(
         f"{k}={v}" for k, v in guard_span.attributes.items())
+
+
+# ---- B130: the output check ----------------------------------------------------
+
+def test_failure_trace_output_check_503_carries_both_records(monkeypatch):
+    mem = _mem(monkeypatch)
+    inp = GuardRecord(mode="enforce", verdict="allow", cost_usd=0.2, layers=[
+        GuardLayerResult(layer="deterministic", outcome="allow", cost_usd=0.2)])
+    out = GuardRecord(step="content_guard_output", mode="enforce", verdict="error",
+                      cost_usd=0.25, latency_ms=5.0, layers=[
+                          GuardLayerResult(layer="classifier", model="lg-guard",
+                                           outcome="error", error="ConnectionError",
+                                           cost_usd=0.25)])
+    export_mod.export_failure_trace(
+        request_id="req-o", application_id="demo",
+        status="content_guard_unavailable", latency_ms=4.0, guard=inp,
+        output_guard=out)
+    spans = mem.get_finished_spans()
+    a = dict(next(s for s in spans if s.name == "serving.request").attributes)
+    # The input guard's own attrs describe the input check, which allowed.
+    assert a["sp.content_guard_verdict"] == "allow"
+    assert a["sp.content_guard_output_verdict"] == "error"
+    assert a["sp.content_guard_output_would_block"] is False
+    assert a["sp.cost_guard_usd"] == pytest.approx(0.45)
+    assert a["langfuse.observation.level"] == "ERROR"
+    steps = {dict(s.attributes).get("sp.step"): s for s in spans
+             if s.name.startswith("serving.content_guard")}
+    assert set(steps) == {"content_guard", "content_guard_output"}
+    layers = json.loads(dict(steps["content_guard_output"].attributes)[
+        "sp.content_guard_record"])
+    assert [(l["layer"], l["outcome"], l["error"]) for l in layers] == [
+        ("classifier", "error", "ConnectionError")]
+
+
+def test_failure_trace_input_only_has_no_output_attrs(monkeypatch):
+    mem = _mem(monkeypatch)
+    export_mod.export_failure_trace(
+        request_id="req-i", application_id="demo", status="content_blocked",
+        latency_ms=4.0, guard=_block_record(0.25))
+    spans = mem.get_finished_spans()
+    a = dict(next(s for s in spans if s.name == "serving.request").attributes)
+    assert not any(k.startswith("sp.content_guard_output") for k in a)
+    assert [s.name for s in spans if s.name.startswith("serving.content_guard")] == [
+        "serving.content_guard"]
+
+
+def test_served_trace_output_attrs_opted_in(monkeypatch):
+    """Served through the real pipeline: an opted-in app's answer passes the
+    output check; the root carries `allow` and a second guard step span."""
+    with TestClient(create_app()) as c:
+        mem = _mem(monkeypatch)
+        _with_guard(c, {**_rules_guard(), "check_output": True})
+        r = c.post("/v1/chat/completions", headers=DEMO,
+                   json={"messages": [{"role": "user", "content": "What is 2+2?"}]})
+        assert r.status_code == 200, r.text
+    spans = mem.get_finished_spans()
+    a = dict(next(s for s in spans if s.name == "serving.request").attributes)
+    assert a["sp.content_guard_output_verdict"] == "allow"
+    assert a["sp.content_guard_output_would_block"] is False
+    assert any(dict(s.attributes).get("sp.step") == "content_guard_output"
+               for s in spans)
+
+
+@pytest.mark.parametrize("guard", [None, _rules_guard()], ids=["no_guard", "input_only"])
+def test_served_trace_output_attrs_skipped_when_not_opted(monkeypatch, guard):
+    with TestClient(create_app()) as c:
+        mem = _mem(monkeypatch)
+        if guard is not None:
+            _with_guard(c, guard)
+        r = c.post("/v1/chat/completions", headers=DEMO,
+                   json={"messages": [{"role": "user", "content": "What is 2+2?"}]})
+        assert r.status_code == 200, r.text
+    spans = mem.get_finished_spans()
+    a = dict(next(s for s in spans if s.name == "serving.request").attributes)
+    assert a["sp.content_guard_output_verdict"] == "skipped"
+    assert a["sp.content_guard_output_would_block"] is False
+    assert not any(dict(s.attributes).get("sp.step") == "content_guard_output"
+                   for s in spans)

@@ -55,6 +55,8 @@ class RequestSummary(BaseModel):
     session_id: str | None = None       # B17: client-supplied (x-routeforge-session) or
                                          # server-derived (server.derive_session_id) workflow/
                                          # conversation correlation id (opaque)
+    content_guard_output_verdict: str | None = None  # B130: the answer check's verdict,
+                                         # set only when it ran (opted-in app); None otherwise
 
 
 def summarize(resp: dict, tenant_id: str, tier: str, provider: str = "?") -> RequestSummary:
@@ -104,6 +106,10 @@ def summarize(resp: dict, tenant_id: str, tier: str, provider: str = "?") -> Req
         quality=quality.get("chosen"),
         quality_source=quality.get("source"),
         session_id=resp.get("session_id"),
+        content_guard_output_verdict=(
+            policy.get("content_guard_output_verdict")
+            if policy.get("content_guard_output_verdict") not in (None, "skipped")
+            else None),
     )
 
 

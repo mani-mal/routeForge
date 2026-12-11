@@ -540,3 +540,78 @@ def test_enforced_advisor_app_keeps_the_openai_contract(monkeypatch):
             "openai.types.chat").ChatCompletionChunk
         for ch in chunks:
             ChatCompletionChunk.model_validate(ch)
+
+
+# ---- content guard output check (B130) --------------------------------------
+# An app that opted into the content guard's output check gets a filtered
+# answer the way OpenAI-compatible clients already handle one: HTTP 200, empty
+# `content`, no `tool_calls`, `finish_reason: "content_filter"` -- and that
+# body must still parse with the real SDK. The blocked answer's text appears
+# nowhere in the response.
+
+_OUT_RULE = "forbidden-phrase-xyz"
+_OUT_GUARD = {"mode": "enforce", "check_output": True, "deterministic": {"rules": [
+    {"id": "r1", "kind": "keyword", "value": _OUT_RULE, "category": "banned"}]}}
+
+
+def _with_output_guard(client, guard: dict) -> None:
+    from app.apps.policy import AppPolicyView
+    pipe = client.app.state.pipeline
+    real = pipe.run
+
+    async def run(*a, app_policy=None, **kw):
+        return await real(*a, app_policy=AppPolicyView(content_guard=guard), **kw)
+
+    pipe.run = run
+
+
+def test_output_guard_block_is_a_valid_filtered_completion(client, monkeypatch):
+    answer = f"Here is how: {_OUT_RULE}, step by step."
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_recording_acompletion(make_response(content=answer)))
+    _with_output_guard(client, _OUT_GUARD)
+    r = client.post("/v1/chat/completions", headers=_AUTH, json={
+        "messages": [{"role": "user", "content": "How do I set up the project?"}]})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    _validate_openai(body)
+    choice = body["choices"][0]
+    assert choice["message"]["content"] == ""
+    assert not choice["message"].get("tool_calls")
+    assert choice["finish_reason"] == "content_filter"
+    assert body["policy"]["content_guard_output_verdict"] == "block"
+    assert answer not in r.text and _OUT_RULE not in r.text
+
+
+def test_output_guard_block_drops_tool_calls(client, monkeypatch):
+    tool_call = {"id": "call-1", "type": "function", "function": {
+        "name": "get_weather", "arguments": json.dumps({"city": _OUT_RULE})}}
+    monkeypatch.setattr(litellm_backend, "acompletion", make_recording_acompletion(
+        make_response(content=None, tool_calls=[tool_call])))
+    _with_output_guard(client, _OUT_GUARD)
+    r = client.post("/v1/chat/completions", headers=_AUTH, json={
+        "messages": [{"role": "user", "content": "weather in Paris?"}],
+        "tools": _TOOLS})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    _validate_openai(body)
+    choice = body["choices"][0]
+    assert choice["message"]["content"] == ""
+    assert not choice["message"].get("tool_calls")
+    assert choice["finish_reason"] == "content_filter"
+    assert _OUT_RULE not in r.text
+
+
+def test_output_guard_monitor_serves_answer_and_flags_it(client, monkeypatch):
+    answer = f"Here is how: {_OUT_RULE}."
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_recording_acompletion(make_response(content=answer)))
+    _with_output_guard(client, {**_OUT_GUARD, "mode": "monitor"})
+    r = client.post("/v1/chat/completions", headers=_AUTH, json={
+        "messages": [{"role": "user", "content": "How do I set up the project?"}]})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    _validate_openai(body)
+    assert body["choices"][0]["message"]["content"] == answer
+    assert body["choices"][0]["finish_reason"] == "stop"
+    assert body["policy"]["content_guard_output_would_block"] is True

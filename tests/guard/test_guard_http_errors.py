@@ -501,3 +501,129 @@ def test_snapshot_stats_include_guard_cost():
     assert stats_over([s1, s2])["guard_cost_usd"] == pytest.approx(0.25)
     assert stats_over([])["guard_cost_usd"] == 0.0
     assert fleet_over([s1, s2])[0]["guard_cost_usd"] == pytest.approx(0.25)
+
+
+# ---- B130: a 503 from the OUTPUT check (the model was served and paid for) -------
+
+def _input_allow(cost: float = 0.2) -> GuardRecord:
+    return GuardRecord(mode="enforce", verdict="allow", cost_usd=cost,
+                       layers=[GuardLayerResult(layer="judge", outcome="allow",
+                                                cost_usd=cost)])
+
+
+def _output_error(cost: float = 0.25) -> GuardRecord:
+    return GuardRecord(step="content_guard_output", mode="enforce", verdict="error",
+                       cost_usd=cost, layers=[
+                           GuardLayerResult(layer="classifier", model="lg-guard",
+                                            outcome="error", error="ConnectionError",
+                                            cost_usd=cost)])
+
+
+def _output_check_failed(model_cost: float = 1.0, input_cost: float = 0.2,
+                         output_cost: float = 0.25, delay_s: float = 0.0):
+    """A pipeline that served the model, then the output check errored in
+    enforce: exactly what `Pipeline.run` stashes before raising."""
+    async def run(*a, internals=None, **kw):
+        if delay_s:
+            await asyncio.sleep(delay_s)
+        out = _output_error(output_cost)
+        internals["guard_record"] = _input_allow(input_cost)
+        internals["guard_passed"] = True
+        internals["output_guard_record"] = out
+        internals["outcome_trace"] = []
+        internals["outcome_usage"] = {"prompt_tokens": 3, "completion_tokens": 4,
+                                      "cost_usd": model_cost + output_cost}
+        raise ContentGuardUnavailable(out)
+    return run
+
+
+def test_output_check_503_meters_model_and_both_guards():
+    """Usage row = model + input guard + output guard, counted once; tokens
+    from the stash; outcome `content_guard_unavailable` with the same cost."""
+    with _client() as c:
+        c.app.state.pipeline.run = _output_check_failed()
+        r = _post(c)
+        assert r.status_code == 503, r.text
+        assert r.json()["error"]["code"] == "content_guard_unavailable"
+        usage, outcomes = _usage(c), _outcomes(c)
+    assert len(usage) == 1
+    u = usage[0]
+    assert u.status == "rejected"
+    assert u.cost_usd == pytest.approx(1.45)
+    assert u.guard_cost_usd == pytest.approx(0.45)
+    assert (u.prompt_tokens, u.completion_tokens, u.total_tokens) == (3, 4, 7)
+    assert [o.status for o in outcomes] == ["content_guard_unavailable"]
+    o = outcomes[0]
+    assert o.cost_usd == pytest.approx(1.45)
+    assert (o.prompt_tokens, o.completion_tokens) == (3, 4)
+
+
+def test_output_check_503_keepalive_stream_meters_the_same():
+    internals: dict = {}
+    with _client() as c:
+        async def go():
+            async def work():
+                await asyncio.sleep(0.15)
+                await _output_check_failed()(internals=internals)
+            task = asyncio.create_task(work())
+            await asyncio.sleep(0)
+            body = ChatRequest(model="auto", messages=[Message(role="user", content="hi")])
+
+            async def connected() -> bool:
+                return False
+            req = SimpleNamespace(app=c.app, is_disconnected=connected)
+            gen = routes._keepalive_stream(
+                req, task=task, keepalive_s=0.05, request_id="req-ka-out",
+                body=body, tenant="demo", app_policy=AppPolicyView(),
+                app_langfuse=None, profile=AppPrivacyProfile(recognizers=(), rules=()),
+                session_id=None, s=c.app.state.settings, started=0.0,
+                internals=internals)
+            return [f async for f in gen]
+        frames = c.portal.call(go)
+        rows = [u for u in _usage(c) if u.request_id == "req-ka-out"]
+        outs = [o for o in _outcomes(c) if o.request_id == "req-ka-out"]
+    data = [json.loads(f[len("data: "):]) for f in frames
+            if f.startswith("data: ") and "[DONE]" not in f]
+    assert data[-1]["error"]["code"] == "content_guard_unavailable"
+    assert [(u.status, round(u.cost_usd, 6), round(u.guard_cost_usd, 6))
+            for u in rows] == [("rejected", 1.45, 0.45)]
+    assert [(o.status, round(o.cost_usd, 6)) for o in outs] == [
+        ("content_guard_unavailable", 1.45)]
+
+
+def test_output_check_503_failure_trace_carries_both_records(monkeypatch):
+    traced = []
+    monkeypatch.setattr(routes, "export_failure_trace", lambda **kw: traced.append(kw))
+    with _client() as c:
+        c.app.state.pipeline.run = _output_check_failed()
+        assert _post(c).status_code == 503
+    assert len(traced) == 1
+    kw = traced[0]
+    assert kw["status"] == "content_guard_unavailable"
+    assert kw["guard"].step == "content_guard" and kw["guard"].verdict == "allow"
+    assert kw["output_guard"].step == "content_guard_output"
+    assert kw["output_guard"].verdict == "error"
+    assert not {"prompt", "completion", "input", "output"} & set(kw)
+
+
+def test_output_check_503_real_pipeline_meters_model_cost(monkeypatch):
+    """End to end through the real pipeline: the output check crashes in
+    enforce (fail closed -> 503) after the model answered; the usage row
+    carries the model's tokens and cost, not only the guard's."""
+    from app.policy.guard.guard import ContentGuard
+
+    async def boom(self, *a, **kw):
+        raise RuntimeError("down")
+    monkeypatch.setattr(ContentGuard, "evaluate_output", boom)
+    with _client() as c:
+        _with_guard(c, {**_rules_guard(), "check_output": True})
+        r = c.post("/v1/chat/completions", headers=DEMO,
+                   json={"messages": [{"role": "user", "content": "What is 2+2?"}]})
+        assert r.status_code == 503, r.text
+        usage, outcomes = _usage(c), _outcomes(c)
+    assert len(usage) == 1
+    u = usage[0]
+    assert u.prompt_tokens > 0 and u.completion_tokens > 0
+    assert [o.status for o in outcomes] == ["content_guard_unavailable"]
+    assert outcomes[0].completion_tokens == u.completion_tokens
+    assert outcomes[0].cost_usd == pytest.approx(u.cost_usd)

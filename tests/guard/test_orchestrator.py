@@ -368,9 +368,9 @@ def test_observe_called_per_layer():
     b = FakeBackend({"lg": "safe", "judge-m": ALLOW_J})
     _run(ContentGuard(_settings(), REG, b, observe=lambda *a: seen.append(a)),
          _cfg("monitor"))
-    assert seen == [("deterministic", "allow", "monitor"),
-                    ("classifier", "allow", "monitor"),
-                    ("judge", "allow", "monitor")]
+    assert seen == [("deterministic", "allow", "monitor", "input"),
+                    ("classifier", "allow", "monitor", "input"),
+                    ("judge", "allow", "monitor", "input")]
 
 
 def test_record_contains_no_text():

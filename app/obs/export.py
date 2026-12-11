@@ -339,7 +339,8 @@ def export_failure_trace(*, request_id: str, application_id: str, status: str,
                          request_shape: dict | None = None,
                          backend_error_kinds: tuple[str, ...] = (),
                          detector_timing: dict | None = None,
-                         guard: "GuardRecord | None" = None) -> None:
+                         guard: "GuardRecord | None" = None,
+                         output_guard: "GuardRecord | None" = None) -> None:
     """Export one minimal root span for a request that ended `cancelled` or
     `error` (B78), or that the content guard refused (`content_blocked` /
     `content_guard_unavailable`) -- none reaches `export_trace`, so without
@@ -359,7 +360,12 @@ def export_failure_trace(*, request_id: str, application_id: str, status: str,
     one ran: the root gets the four `sp.content_guard_*` attributes and
     `sp.cost_guard_usd`, and the record becomes an `sp.step` child span.
     `content_blocked` is a WARNING (the policy worked; nothing broke);
-    `content_guard_unavailable` is an ERROR. Best effort: never raises."""
+    `content_guard_unavailable` is an ERROR. `output_guard` (B130) is the
+    output check's record when that check is what failed (the 503 after the
+    model answered): the root gets `sp.content_guard_output_verdict` /
+    `sp.content_guard_output_would_block`, its spend joins `sp.cost_guard_usd`,
+    and it becomes a second `sp.step` child span, `content_guard_output`.
+    Best effort: never raises."""
     try:
         per_app = _app_tracer(app_langfuse, full=False) if app_langfuse is not None else None
         tracer = per_app if per_app is not None else get_tracer()
@@ -397,6 +403,19 @@ def export_failure_trace(*, request_id: str, application_id: str, status: str,
                     sp.set_attribute("sp.step", "content_guard")
                     sp.set_attribute("sp.latency_ms", float(guard.latency_ms))
                     _set_guard_step(sp, rec)
+            if output_guard is not None:
+                root.set_attribute("sp.content_guard_output_verdict",
+                                   str(output_guard.verdict))
+                root.set_attribute("sp.content_guard_output_would_block",
+                                   bool(output_guard.would_block))
+                root.set_attribute(
+                    "sp.cost_guard_usd",
+                    (float(guard.cost_usd) if guard is not None else 0.0)
+                    + float(output_guard.cost_usd))
+                with tracer.start_as_current_span("serving.content_guard_output") as sp:
+                    sp.set_attribute("sp.step", "content_guard_output")
+                    sp.set_attribute("sp.latency_ms", float(output_guard.latency_ms))
+                    _set_guard_step(sp, output_guard.model_dump())
     except Exception:  # telemetry must never break serving
         log.exception("failure trace export failed for %s (swallowed)", request_id)
 
@@ -641,6 +660,13 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                     verdict=policy.get("content_guard_verdict", ""),
                     layers=policy.get("content_guard_layers", ""),
                     would_block=bool(policy.get("content_guard_would_block")))
+            if "content_guard_output_verdict" in policy:
+                # B130: the output check's two certificate keys, same source.
+                root.set_attribute("sp.content_guard_output_verdict",
+                                   str(policy["content_guard_output_verdict"]))
+                root.set_attribute(
+                    "sp.content_guard_output_would_block",
+                    bool(policy.get("content_guard_output_would_block")))
             if cost.get("guard_cost_usd") is not None:
                 # Guard spend: inside `sp.cost_total_usd`, also its own line.
                 root.set_attribute("sp.cost_guard_usd", float(cost["guard_cost_usd"]))
@@ -727,7 +753,7 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                             sp.set_attribute("sp.backend_error", json.dumps(
                                 {k: rec["backend_error"].get(k)
                                  for k in ("type", "http_status", "kind")}))
-                        if step == "content_guard":
+                        if step in ("content_guard", "content_guard_output"):
                             _set_guard_step(sp, rec)
                         for k in ("hop_index", "actual_cost_usd", "est_cost_usd", "latency_ms"):
                             if rec.get(k) is not None:
