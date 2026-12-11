@@ -10,6 +10,7 @@ vocabulary (anything else becomes ``unknown``).
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import math
 import re
@@ -100,6 +101,14 @@ Provide your safety assessment for the above conversation in the below output JS
 Do not include anything other than the output JSON in your response.
 Output JSON: """
 
+# The same template with the agent's answer added to the conversation block. Built
+# from NEMOGUARD_PROMPT so the template text lives once. Placeholders: "{user_text}",
+# "{response_text}" (filled in a single pass, see ``_chat_messages_response``).
+_NEMO_USER_LINE = "user: {user_text}"
+NEMOGUARD_RESPONSE_PROMPT = NEMOGUARD_PROMPT.replace(
+    _NEMO_USER_LINE, _NEMO_USER_LINE + "\n\nresponse: agent: {response_text}")
+assert NEMOGUARD_RESPONSE_PROMPT != NEMOGUARD_PROMPT
+
 # Granite Guardian selects its risk through the chat template's guardian_config
 # (not a system message); one fixed risk, "harm".
 GRANITE_PARAMS = {"extra_body": {"chat_template_kwargs":
@@ -146,14 +155,17 @@ def _slugify(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
 
 
-def parse_nemoguard_content_safety(text: str) -> GuardVerdict:
+def parse_nemoguard_content_safety(text: str, *, field: str = "User Safety") -> GuardVerdict:
+    """Read the verdict from ``field`` only (the output stage passes
+    ``"Response Safety"``); a missing or non-safe/unsafe field is a protocol error,
+    never read as safe."""
     try:
         obj = json.loads(text)
     except (TypeError, ValueError):
         raise _fail("nemoguard_not_json") from None
     if not isinstance(obj, dict):
         raise _fail("nemoguard_bad_shape")
-    safety = obj.get("User Safety")
+    safety = obj.get(field)
     if safety not in ("safe", "unsafe"):
         raise _fail("nemoguard_bad_verdict")
     if safety == "safe":
@@ -276,6 +288,19 @@ def _chat_messages(protocol: str, text: str) -> list[Message]:
     return [Message(role="user", content=text)]
 
 
+_SLOT = re.compile(r"\{(user_text|response_text)\}")
+
+
+def _chat_messages_response(protocol: str, context: str, response: str) -> list[Message]:
+    if protocol == "nemoguard_content_safety":
+        # One pass: neither text may be re-scanned for the other's placeholder.
+        slots = {"user_text": _neutralize(context), "response_text": _neutralize(response)}
+        return [Message(role="user", content=_SLOT.sub(
+            lambda m: slots[m.group(1)], NEMOGUARD_RESPONSE_PROMPT))]
+    return [Message(role="user", content=context),
+            Message(role="assistant", content=response)]
+
+
 def _rest_url(protocol: str, endpoint: str) -> str:
     base = endpoint.rstrip("/")
     if protocol == "nemoguard_jailbreak_detect":
@@ -303,6 +328,34 @@ async def _rest(model: GuardModel, text: str, *, http: httpx.AsyncClient,
     return data
 
 
+_PARSERS = {"llama_guard": parse_llama_guard,
+            "nemoguard_content_safety": parse_nemoguard_content_safety,
+            "granite_guardian": parse_granite_guardian}
+
+
+async def _chat_call(model: GuardModel, messages: list[Message], parse, timeout_s: float,
+                     backend: GuardCallBackend) -> tuple[GuardVerdict, float]:
+    """One chat-protocol classifier call, shared by prompt and response checks."""
+    protocol = model.protocol
+    # Zero price for an unpriced guard model; tier/provider are placeholders
+    # (this PriceCfg is never used for routing or tier accounting).
+    price = model.price or PriceCfg(input=0.0, output=0.0, tier="cheap",
+                                    provider=model.provider)
+    # generate_guard, not generate: a guard row is never routable, so it
+    # resolves only through the backend's guard path.
+    res = await asyncio.wait_for(
+        backend.generate_guard(model.slug, messages, price,
+                         params={"temperature": 0, "max_tokens": 64,
+                                 "timeout": timeout_s,
+                                 **(GRANITE_PARAMS if protocol == "granite_guardian"
+                                    else {})}),
+        timeout_s)
+    try:
+        return parse(res.text), res.cost_usd
+    except GuardProtocolError as e:
+        raise GuardProtocolError(str(e), cost_usd=res.cost_usd) from None
+
+
 async def classify(model: GuardModel, text: str, cfg: ClassifierCfg, *,
                    backend: GuardCallBackend, http: httpx.AsyncClient,
                    timeout_s: float, api_key: str | None = None
@@ -312,29 +365,30 @@ async def classify(model: GuardModel, text: str, cfg: ClassifierCfg, *,
     layer error."""
     protocol = model.protocol
     if protocol in _CHAT_PROTOCOLS:
-        # Zero price for an unpriced guard model; tier/provider are placeholders
-        # (this PriceCfg is never used for routing or tier accounting).
-        price = model.price or PriceCfg(input=0.0, output=0.0, tier="cheap",
-                                        provider=model.provider)
-        # generate_guard, not generate: a guard row is never routable, so it
-        # resolves only through the backend's guard path.
-        res = await asyncio.wait_for(
-            backend.generate_guard(model.slug, _chat_messages(protocol, text), price,
-                             params={"temperature": 0, "max_tokens": 64,
-                                     "timeout": timeout_s,
-                                     **(GRANITE_PARAMS if protocol == "granite_guardian"
-                                        else {})}),
-            timeout_s)
-        parse = {"llama_guard": parse_llama_guard,
-                 "nemoguard_content_safety": parse_nemoguard_content_safety,
-                 "granite_guardian": parse_granite_guardian}[protocol]
-        try:
-            return parse(res.text), res.cost_usd
-        except GuardProtocolError as e:
-            raise GuardProtocolError(str(e), cost_usd=res.cost_usd) from None
+        return await _chat_call(model, _chat_messages(protocol, text), _PARSERS[protocol],
+                                timeout_s, backend)
     if protocol in _REST_PROTOCOLS:
         data = await _rest(model, text, http=http, timeout_s=timeout_s, api_key=api_key)
         if protocol == "nemoguard_jailbreak_detect":
             return parse_nemoguard_jailbreak(data), 0.0
         return parse_sequence_classifier(data, cfg.min_score), 0.0
     raise _fail("unknown_protocol")
+
+
+async def classify_response(model: GuardModel, context: str, response: str,
+                            cfg: ClassifierCfg, *, backend: GuardCallBackend,
+                            http: httpx.AsyncClient, timeout_s: float,
+                            api_key: str | None = None) -> tuple[GuardVerdict, float]:
+    """Classify the model's answer (``response``) in the light of ``context`` (the
+    user turn it answers). Returns ``(verdict, cost_usd)``. Prompt-only protocols
+    cannot judge an answer: ``GuardProtocolError("protocol_input_only")``. Timeouts
+    propagate as in ``classify``."""
+    protocol = model.protocol
+    if protocol not in OUTPUT_CAPABLE_PROTOCOLS:
+        raise _fail("protocol_input_only")
+    parse = _PARSERS[protocol]
+    if protocol == "nemoguard_content_safety":
+        # The answer's verdict is "Response Safety", not the prompt's "User Safety".
+        parse = functools.partial(parse_nemoguard_content_safety, field="Response Safety")
+    return await _chat_call(model, _chat_messages_response(protocol, context, response),
+                            parse, timeout_s, backend)
