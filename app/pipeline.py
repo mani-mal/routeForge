@@ -1835,8 +1835,9 @@ class Pipeline:
 
         Why a coroutine returning a pair (not a bare async generator): the gate
         and the runtime floor MUST run BEFORE any token is emitted, so that a
-        `StreamFallback` (onprem_only / require_verification, or a client-
-        driven tool conversation) is raised eagerly -- before the caller has
+        `StreamFallback` (onprem_only / require_verification, a content guard
+        `check_output` app, or a client-driven tool conversation) is raised
+        eagerly -- before the caller has
         committed to a StreamingResponse -- letting the route fall back to
         `verified_then_stream` cleanly. A bare async generator would defer
         those checks to first-iteration, after the response has started.
@@ -1900,6 +1901,18 @@ class Pipeline:
         sanitized = (reps.text_redacted if reps.text_redacted is not None
                      else reps.text_raw)
         model_text = reps.text_raw if eff.protection.model_input == "raw" else sanitized
+
+        # Content guard output floor (B130, spec §6). An app that opted into
+        # the output check (`_output_guard_cfg`, the one predicate) gets a
+        # verdict on its COMPLETE answer before egress; neither live token
+        # streaming nor incremental_verify can hold one. Floored first -- before
+        # the live tool-turn decision below could stream a turn live -- and
+        # pure (nothing external), so the input guard runs once, in run().
+        # An app that did not opt in never reaches this raise.
+        if self._output_guard_cfg(eff) is not None:
+            raise StreamFallback(
+                "content_guard check_output: the answer is checked as a complete "
+                "response before egress")
 
         # A client-driven tool conversation streams LIVE only when the app may
         # receive raw output: `stream_unverified`, compiled `client_output ==
