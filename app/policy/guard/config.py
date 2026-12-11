@@ -29,7 +29,8 @@ DEFAULT_MIN_SCORE = 0.5
 REGEX_TIMEOUT_S = 0.05
 
 _SLUG = regex.compile(r"^[a-z0-9_-]{1,64}$")
-_TOP_KEYS = {"mode", "scan", "on_oversize", "deterministic", "classifier", "judge"}
+_TOP_KEYS = {"mode", "scan", "on_oversize", "deterministic", "classifier", "judge",
+             "check_output"}
 
 
 class GuardConfigError(ValueError):
@@ -71,6 +72,7 @@ class GuardConfig:
     rules: tuple[GuardRule, ...]
     classifier: ClassifierCfg | None
     judge: JudgeCfg | None
+    check_output: bool = False
 
     @property
     def has_layers(self) -> bool:
@@ -245,7 +247,10 @@ def _parse_uncached(raw: Any) -> GuardConfig:
     rules = _parse_rules(raw["deterministic"]) if raw.get("deterministic") is not None else ()
     classifier = _parse_classifier(raw["classifier"]) if raw.get("classifier") is not None else None
     judge = _parse_judge(raw["judge"]) if raw.get("judge") is not None else None
-    cfg = GuardConfig(mode, scan, on_oversize, rules, classifier, judge)
+    check_output = raw.get("check_output", False)
+    if not isinstance(check_output, bool):
+        raise GuardConfigError("bad_shape")
+    cfg = GuardConfig(mode, scan, on_oversize, rules, classifier, judge, check_output)
     if mode != "off" and not cfg.has_layers:
         raise GuardConfigError("no_layers")
     return cfg

@@ -116,7 +116,7 @@ class _Stop(Exception):
 class ContentGuard:
     def __init__(self, settings: Settings, registry: ModelRegistry | None,
                  backend: GuardCallBackend, http: httpx.AsyncClient | None = None,
-                 observe: Callable[[str, str, str], None] | None = None) -> None:
+                 observe: Callable[[str, str, str, str], None] | None = None) -> None:
         self._s = settings
         self._registry = registry
         self._backend = backend
@@ -176,7 +176,7 @@ class ContentGuard:
             layers.append(res)
             if self._observe is not None:
                 try:
-                    self._observe(res.layer, res.outcome, cfg.mode)
+                    self._observe(res.layer, res.outcome, cfg.mode, "input")
                 except Exception:  # noqa: BLE001 -- metrics never decide a request
                     log.warning("content guard observe hook failed (ignored)")
             if enforce and res.outcome != "allow":

@@ -44,7 +44,7 @@ from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, parse_mode as parse_ad
                                   parse_sample_rate as parse_adaptive_rate,
                                   resolve_adaptive_routing)
 from app.policy.effective import PROTECTED_ENTITIES
-from app.policy.guard.adapters import GUARD_PROTOCOLS
+from app.policy.guard.adapters import GUARD_PROTOCOLS, OUTPUT_CAPABLE_PROTOCOLS
 from app.policy.guard.config import GuardConfigError, parse_guard_config
 from app.policy.enums import (
     PII_MODES,
@@ -1488,6 +1488,10 @@ async def _validate_guard_refs(raw: dict, settings, session, app_id: str | None)
             refuse("unknown_classifier_model")
         if row is None or (row.role or "chat") != "guard":
             refuse("classifier_not_guard_role")
+    if cfg.check_output and not cfg.rules:
+        crow = rows.get(cfg.classifier.model) if cfg.classifier is not None else None
+        if crow is None or crow.guard_protocol not in OUTPUT_CAPABLE_PROTOCOLS:
+            refuse("no_output_layers")
     if cfg.judge is not None:
         row = rows.get(cfg.judge.model)
         if row is None and cfg.judge.model not in yaml_names:

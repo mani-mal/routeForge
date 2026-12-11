@@ -215,3 +215,31 @@ def test_parse_cache_is_bounded():
 def test_canonical_json_total_never_raises():
     assert isinstance(canonical_json({"a": {1, 2}}, total=True), str)
     assert isinstance(canonical_json({1: "a", "b": 2}, total=True), str)
+
+
+def test_check_output_defaults_false():
+    assert parse_guard_config(_cfg()).check_output is False
+
+
+@pytest.mark.parametrize("val", [True, False])
+def test_check_output_bool_parses(val):
+    assert parse_guard_config(_cfg(check_output=val)).check_output is val
+
+
+@pytest.mark.parametrize("val", ["yes", 1, None, "true", []])
+def test_check_output_non_bool_bad_shape(val):
+    assert _reason(_cfg(check_output=val)) == "bad_shape"
+
+
+def test_guard_record_step_literal():
+    assert GuardRecord(mode="monitor", verdict="allow").step == "content_guard"
+    r = GuardRecord(step="content_guard_output", mode="monitor", verdict="allow")
+    assert r.step == "content_guard_output"
+    with pytest.raises(Exception):
+        GuardRecord(step="other", mode="monitor", verdict="allow")
+
+
+def test_output_capable_protocols_constant():
+    from app.policy.guard.adapters import OUTPUT_CAPABLE_PROTOCOLS
+    assert OUTPUT_CAPABLE_PROTOCOLS == ("llama_guard", "nemoguard_content_safety",
+                                        "granite_guardian")

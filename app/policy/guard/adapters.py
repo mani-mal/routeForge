@@ -31,6 +31,13 @@ GUARD_PROTOCOLS: tuple[str, ...] = (
     "sequence_classifier",
 )
 
+#: Protocols whose classifier can judge a model's answer (not only a prompt).
+OUTPUT_CAPABLE_PROTOCOLS: tuple[str, ...] = (
+    "llama_guard",
+    "nemoguard_content_safety",
+    "granite_guardian",
+)
+
 _CHAT_PROTOCOLS = ("llama_guard", "nemoguard_content_safety", "granite_guardian")
 _REST_PROTOCOLS = ("nemoguard_jailbreak_detect", "sequence_classifier")
 

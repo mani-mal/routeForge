@@ -26,11 +26,12 @@ def test_metrics_family_labels_bounded():
     samples = _samples()
     assert samples, "family not registered"
     for labels in samples:
-        assert {k for k, _ in labels} == {"layer", "outcome", "mode"}
+        assert {k for k, _ in labels} == {"layer", "outcome", "mode", "stage"}
 
 
 def test_observe_increments_by_one():
-    key = (("layer", "deterministic"), ("mode", "monitor"), ("outcome", "allow"))
+    key = (("layer", "deterministic"), ("mode", "monitor"), ("outcome", "allow"),
+           ("stage", "input"))
     before = _samples().get(key, 0.0)
     metrics.observe_content_guard("deterministic", "allow", "monitor")
     assert _samples()[key] == before + 1
@@ -47,3 +48,11 @@ def test_content_guard_wired_with_metrics_observe():
     from app.main import create_app
     with TestClient(create_app()) as c:
         assert c.app.state.content_guard._observe is metrics.observe_content_guard
+
+
+def test_stage_label_output():
+    key = (("layer", "classifier"), ("mode", "enforce"), ("outcome", "block"),
+           ("stage", "output"))
+    before = _samples().get(key, 0.0)
+    metrics.observe_content_guard("classifier", "block", "enforce", "output")
+    assert _samples()[key] == before + 1

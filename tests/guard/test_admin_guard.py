@@ -335,3 +335,37 @@ def test_refused_guard_write_leaves_policy_unchanged(adm):
                 json={"max_rpm": 9, "content_guard": _det(rules=(_RULE, _RULE))})
     assert _reason(r) == "duplicate_rule_id"
     assert adm.get("/admin/applications/g1").text == before
+
+
+_JB_ROW = {"slug": "jb", "display_name": "JB", "tier": "cheap", "role": "guard",
+           "guard_protocol": "nemoguard_jailbreak_detect", "endpoint": "http://jb/v1",
+           "price_input": 0.0, "price_output": 0.0}
+
+
+def test_check_output_jailbreak_only_422(adm):
+    assert adm.post("/admin/infra/models", json=_JB_ROW).status_code == 200
+    g = {"mode": "enforce", "check_output": True, "classifier": {"model": "jb"}}
+    assert _reason(_put(adm, g)) == "no_output_layers"
+
+
+def test_check_output_jailbreak_plus_rule_ok(adm):
+    assert adm.post("/admin/infra/models", json=_JB_ROW).status_code == 200
+    g = {"mode": "enforce", "check_output": True, "classifier": {"model": "jb"},
+         "deterministic": {"rules": [_RULE]}}
+    assert _put(adm, g).status_code == 200
+
+
+def test_check_output_response_capable_classifier_ok(adm):
+    assert adm.post("/admin/infra/models", json=_GUARD_ROW).status_code == 200
+    g = {"mode": "enforce", "check_output": True, "classifier": {"model": "lg"}}
+    assert _put(adm, g).status_code == 200
+
+
+def test_check_output_rules_only_ok(adm):
+    assert _put(adm, {**_det(), "check_output": True}).status_code == 200
+
+
+def test_check_output_false_jailbreak_only_ok(adm):
+    assert adm.post("/admin/infra/models", json=_JB_ROW).status_code == 200
+    g = {"mode": "enforce", "check_output": False, "classifier": {"model": "jb"}}
+    assert _put(adm, g).status_code == 200
