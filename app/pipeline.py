@@ -41,6 +41,7 @@ from app.memory.store import MemoryStore
 
 if TYPE_CHECKING:
     from app.apps.registry import ModelRegistry
+    from app.policy.guard.config import GuardConfig
     from app.policy.guard.guard import ContentGuard
     from app.routing.switchyard import SwitchyardAdvisor
 
@@ -471,7 +472,8 @@ class Pipeline:
                      endpoint_data_handling: dict,
                      chosen_scoring: dict | None = None,
                      tool_args: ToolArgStats | None = None,
-                     guard: GuardRecord | None = None) -> dict:
+                     guard: GuardRecord | None = None,
+                     output_guard: GuardRecord | None = None) -> dict:
         """The per-axis fields of the decision certificate (design P1a §6)
         common to every response shape. Reads straight off the already-
         compiled `eff` (placement + protection + the cross-axis rules that
@@ -537,7 +539,13 @@ class Pipeline:
         `guard` (content guard spec 5.10) is the request's `GuardRecord`, or
         None when the compiled `content_guard_mode` is `off` (no guard ran):
         then the four `content_guard_*` keys read off / skipped / "" / False.
-        Layer names and a verdict only -- never text, a rule value or a span."""
+        Layer names and a verdict only -- never text, a rule value or a span.
+
+        `output_guard` (B130) is the check of the model's answer, or None when
+        the app did not opt in (`check_output`) or the guard is off: then the
+        two `content_guard_output_*` keys read skipped / False. They are on
+        every certificate, every response shape, so an auditor reads one
+        shape whether or not the answer was checked."""
         ran = detection_ran(det)
         tool_args = tool_args or ToolArgStats()
         return {
@@ -579,6 +587,11 @@ class Pipeline:
                                      if guard is not None else ""),
             "content_guard_would_block": (bool(guard.would_block)
                                           if guard is not None else False),
+            # B130: the check of the model's answer (opt-in, `check_output`).
+            "content_guard_output_verdict": (output_guard.verdict
+                                             if output_guard is not None else "skipped"),
+            "content_guard_output_would_block": (bool(output_guard.would_block)
+                                                 if output_guard is not None else False),
         }
 
     async def _run_content_guard(self, eff: EffectivePolicy,
@@ -684,16 +697,97 @@ class Pipeline:
         return record
 
     @staticmethod
-    def _add_guard_cost(cost: dict, guard: GuardRecord | None) -> None:
+    def _output_guard_cfg(eff: EffectivePolicy) -> GuardConfig | None:
+        """The guard config when this app opted into the output check (B130):
+        effective guard mode not `off` AND `check_output` true. None otherwise
+        -- the single predicate the output check, the cache bypass and the
+        stream floor all read, so an app that did not opt in is untouched."""
+        cfg = eff.protection.content_guard
+        if (eff.protection.content_guard_mode == "off" or cfg is None
+                or not cfg.check_output):
+            return None
+        return cfg
+
+    @staticmethod
+    def _last_user_text(messages: list[Message]) -> str:
+        """Text of the last `user` message of the model's view: the context
+        the output check's classifier judges the answer against (spec §4)."""
+        for m in reversed(messages):
+            if m.role == "user":
+                return m.content or ""
+        return ""
+
+    async def _run_output_guard(self, eff: EffectivePolicy,
+                                ctx: ExecutionPolicyContext,
+                                model_messages: list[Message], answer: Message,
+                                det: Detector, internals: dict | None
+                                ) -> GuardRecord | None:
+        """Step 9's content guard output check (B130, spec §4): the client-
+        bound answer (post-verify, post-egress-redaction) through the guard's
+        deterministic rules and response-capable classifier. None -- no call,
+        no record -- unless the app opted in (`_output_guard_cfg`).
+
+        Never raises `ContentBlocked`: an enforce block comes back as a record
+        with verdict `block` and the caller blanks the answer. An enforce
+        error raises `ContentGuardUnavailable` (503). The record is stashed in
+        `internals["output_guard_record"]` before any raise -- never over the
+        input guard's `guard_record`, whose spend is metered on its own.
+        Fail closed like `_run_content_guard`: no `ContentGuard` wired or an
+        unexpected crash is an error record, never allow."""
+        cfg = self._output_guard_cfg(eff)
+        if cfg is None:
+            return None
+        mode = cfg.mode
+
+        def stash(rec: GuardRecord) -> None:
+            if internals is not None:
+                internals["output_guard_record"] = rec
+
+        def failed(code: str) -> GuardRecord:
+            return GuardRecord(step="content_guard_output", mode=mode, verdict="error",
+                               layers=[GuardLayerResult(layer="deterministic",
+                                                        outcome="error", error=code)])
+
+        if self._content_guard is None:
+            record = failed("content_guard_not_wired")
+            stash(record)
+            if mode == "enforce":
+                raise ContentGuardUnavailable(record)
+            return record
+        try:
+            record = await self._content_guard.evaluate_output(
+                cfg, ctx, context=self._last_user_text(model_messages),
+                answer=answer, detector=det,
+                on_cancel=stash if internals is not None else None)
+        except ContentGuardUnavailable as e:
+            stash(e.record)
+            raise
+        except Exception as exc:  # noqa: BLE001 -- fail closed, class name only
+            _obs_log.warning("content guard output check failed unexpectedly (%s)",
+                             type(exc).__name__)
+            record = failed(type(exc).__name__)
+            stash(record)
+            if mode == "enforce":
+                raise ContentGuardUnavailable(record) from None
+            return record
+        stash(record)
+        return record
+
+    @staticmethod
+    def _add_guard_cost(cost: dict, guard: GuardRecord | None,
+                        output_guard: GuardRecord | None = None) -> None:
         """Fold the guard's spend into the request's actual cost (spec 5.7)
         as a separate `guard_cost_usd` line item. Called AFTER the per-lever
         savings are computed on the answering call, so routing / compression
         / prompt-cache savings are unchanged by guard spend. A request with
-        the guard off gets no new key (byte-identical cost dict)."""
-        if guard is None:
+        the guard off gets no new key (byte-identical cost dict). The output
+        check's spend (B130), when it ran, is part of the same one line."""
+        if guard is None and output_guard is None:
             return
-        cost["total_usd"] = cost["total_usd"] + guard.cost_usd
-        cost["guard_cost_usd"] = guard.cost_usd
+        spend = ((guard.cost_usd if guard is not None else 0.0)
+                 + (output_guard.cost_usd if output_guard is not None else 0.0))
+        cost["total_usd"] = cost["total_usd"] + spend
+        cost["guard_cost_usd"] = spend
 
     def _endpoint_registry_version(self) -> str:
         """`ModelRegistry.registry_version()`, or `""` with no registry (the
@@ -1288,8 +1382,14 @@ class Pipeline:
         # `not tool_mode`: a tool-calling conversation is never cached (the cache
         # keys on a single flattened query and would drop the tool structure).
         cache_active = self._cache is not None and sc_cfg.enabled and not tool_mode
+        # B130: an app whose answers the content guard checks bypasses the
+        # cache, lookup and store (spec §6) -- a cached answer would skip the
+        # check. Only opted-in apps; every other app's reason is unchanged.
+        output_guard_cfg = self._output_guard_cfg(eff)
         cache_bypass_reason = (
-            self._cache_bypass_reason(sc_cfg, ctx) if cache_active else None)
+            ("content_guard_output" if output_guard_cfg is not None
+             else self._cache_bypass_reason(sc_cfg, ctx))
+            if cache_active else None)
         cache_record: CacheRecord | None = None
         if cache_active:
             if cache_bypass_reason is not None:
@@ -1446,13 +1546,54 @@ class Pipeline:
                 "entities_found": tuple(sorted(
                     set(vrec.entities_found) | tc_redaction.entity_types))})
 
+        # Content guard output check (B130, spec §4): on exactly what the
+        # client is about to receive -- the post-verify `text` plus the
+        # egress-redacted tool calls -- judged against the last user turn of
+        # the model's view. None (no call, no record) unless the app opted in.
+        # An enforce block blanks the answer below (200, `content_filter`);
+        # an enforce error is a 503, metered from the same stash the
+        # `verify_failed` branch writes: the model was paid for.
+        output_guard: GuardRecord | None = None
+        if output_guard_cfg is not None:
+            try:
+                output_guard = await self._run_output_guard(
+                    eff, ctx, san_messages,
+                    Message(role="assistant", content=text,
+                            tool_calls=redacted_tool_calls or None),
+                    det, internals)
+            except ContentGuardUnavailable as e:
+                if internals is not None:
+                    try:
+                        internals["outcome_trace"] = outcome_trace(records, vrec)
+                        internals["outcome_usage"] = {
+                            "prompt_tokens": result.tokens_in,
+                            "completion_tokens": result.tokens_out,
+                            # Model spend plus the output check's own; the
+                            # input guard's spend stays on `guard_record`.
+                            "cost_usd": (sum(r.actual_cost_usd or 0.0 for r in records)
+                                         + float(e.record.cost_usd)),
+                        }
+                    except Exception:
+                        _obs_log.warning(
+                            "outcome trace stash failed on output guard error "
+                            "request=%s", ctx.request_id, exc_info=True)
+                raise
+        output_blocked = (output_guard is not None and output_guard.verdict == "block")
+        if output_blocked:
+            # Nothing of the answer reaches the client: no text, no tool call.
+            text = ""
+            redacted_tool_calls = None
+            if internals is not None:
+                internals["outcome_ctx"]["finish_reason"] = "content_filter"
+
         # Memory WRITE (Feature 5, Task 2): success path ONLY (a rejected/
         # failed request writes nothing -- unreachable above since a failed
         # verify already raised). R1 sanitized-only: built from `sanitized`
         # (the gate's redacted input) and `text` (the post-verify output)
         # ONLY -- never `result.text` (pre-verify raw), `raw_completion`, or
         # the raw request. See write_memory()'s docstring for the contract.
-        if not tool_mode:  # tool conversations are not summarized into memory
+        # B130: a blocked answer is never remembered (nothing was answered).
+        if not tool_mode and not output_blocked:  # tool turns: never summarized
             write_memory(self._memory, mem_cfg, ctx, sanitized, text,
                         tenant_id=tenant_id, application_id=tenant_id,
                         session_id=session_id or "")
@@ -1519,6 +1660,9 @@ class Pipeline:
             trace.append(cache_record.model_dump())
         if guard is not None:
             trace.append(guard.model_dump())
+        if output_guard is not None:
+            # B130: the answer's check, after the verification record.
+            trace.append(output_guard.model_dump())
 
         # Only the SERVED attempt's quality counts here, not every attempt's.
         # Gateway.run appends one step="router" DecisionRecord PER ATTEMPT, so
@@ -1545,7 +1689,7 @@ class Pipeline:
             # unchanged serving behavior).
             cost["cache_saved_usd"] = 0.0
         # After `sv` above: guard spend is actual cost, never lost savings.
-        self._add_guard_cost(cost, guard)
+        self._add_guard_cost(cost, guard, output_guard)
 
         # Tool-calling turn: the model asked to call tools, so the assistant
         # message carries `tool_calls` with `content: null` and the choice's
@@ -1564,6 +1708,10 @@ class Pipeline:
         finish_reason = client_finish_reason(
             result.finish_reason, bool(tool_calls),
             completion_tokens=result.tokens_out, max_tokens=output_cap)
+        if output_blocked:
+            # B130 (spec §5): what OpenAI-compatible clients already handle for
+            # a filtered completion -- 200, empty content, `content_filter`.
+            finish_reason = "content_filter"
         return {
             "id": request_id,
             "model": result.model,
@@ -1599,7 +1747,8 @@ class Pipeline:
                            eff, ctx, det, self._endpoint_registry_version(),
                            self._endpoint_declaration(
                                self._candidate_by_name(result.model)),
-                           self._served_scoring(records), tool_args, guard),
+                           self._served_scoring(records), tool_args, guard,
+                           output_guard),
                        # B80: the served router hop's quality-floor record.
                        "quality_floor": self._served_quality_floor(records),
                        **self._adaptive_stamp(ctx),

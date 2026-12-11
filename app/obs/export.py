@@ -641,6 +641,13 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                     verdict=policy.get("content_guard_verdict", ""),
                     layers=policy.get("content_guard_layers", ""),
                     would_block=bool(policy.get("content_guard_would_block")))
+            if "content_guard_output_verdict" in policy:
+                # B130: the output check's two certificate keys, same source.
+                root.set_attribute("sp.content_guard_output_verdict",
+                                   str(policy["content_guard_output_verdict"]))
+                root.set_attribute(
+                    "sp.content_guard_output_would_block",
+                    bool(policy.get("content_guard_output_would_block")))
             if cost.get("guard_cost_usd") is not None:
                 # Guard spend: inside `sp.cost_total_usd`, also its own line.
                 root.set_attribute("sp.cost_guard_usd", float(cost["guard_cost_usd"]))
@@ -727,7 +734,7 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                             sp.set_attribute("sp.backend_error", json.dumps(
                                 {k: rec["backend_error"].get(k)
                                  for k in ("type", "http_status", "kind")}))
-                        if step == "content_guard":
+                        if step in ("content_guard", "content_guard_output"):
                             _set_guard_step(sp, rec)
                         for k in ("hop_index", "actual_cost_usd", "est_cost_usd", "latency_ms"):
                             if rec.get(k) is not None:
