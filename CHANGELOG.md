@@ -1,7 +1,7 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.46.1).
+(the lab was last deployed at 0.47.0).
 
 ## 0.47.0 - content guard output check (B130)
 
