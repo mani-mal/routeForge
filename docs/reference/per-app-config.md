@@ -76,7 +76,7 @@ true in the compiler *and* in `app/policy/context.py`, which calls the same
 | `stream_mode` | `off` \| `verified_then_stream` \| `stream_unverified` \| `incremental_verify` | How `stream: true` is served. No deployment-wide default — `null` means the app never opted in. See [`stream_mode`](#stream_mode) below. |
 | `tool_args_min_score` | float in `[0.0, 1.0]` (deployment default `0.5`) | The **tool-argument bar**: inside tool-call `function.arguments` only, a detected span of a type in the deployment's `tool_args_bar_types` list is rewritten only if its detector score is at least this; every other type is always rewritten. Rewriting only — detection, classification and message text are unchanged. See [`tool_args_min_score`](#tool_args_min_score--the-tool-argument-bar) below. |
 | `escalate_residency_on_detection` | `true` (default when `null`) \| `false` | Whether a declared `sensitivity_rules` entry may **raise** this app's residency. It can only ever prevent a tightening; it can never loosen placement, and `false` does not stop the rule from setting `require_verification` or the sensitivity label. |
-| `content_guard` | `null` (off) \| an object (below) | An **input-side request blocker** in step 2: deterministic rules, a safety classifier and/or an LLM judge, in `monitor` or `enforce` mode. `null` = no guard, no cost, no behaviour change. No deployment default and no preset sets it. See [`content_guard`](#content_guard----block-disallowed-requests-and-prompt-injection) and [`content-guard.md`](content-guard.md). |
+| `content_guard` | `null` (off) \| an object (below) | A **request blocker** in step 2 (and, with `check_output`, an answer blocker in step 9): deterministic rules, a safety classifier and/or an LLM judge, in `monitor` or `enforce` mode. `null` = no guard, no cost, no behaviour change. No deployment default and no preset sets it. See [`content_guard`](#content_guard----block-disallowed-requests-and-prompt-injection) and [`content-guard.md`](content-guard.md). |
 
 `policy_mode` is **a preset, not an axis.** It is a preset over two of them — see below.
 
@@ -918,7 +918,8 @@ section is the field reference.
     {"id": "no-merger", "kind": "keyword" | "regex", "value": "...", "category": "confidential_topic"}
   ]},
   "classifier": {"model": "<role=guard slug>", "block_categories": ["S1"], "min_score": 0.5},
-  "judge": {"model": "<role=chat slug>", "policy": "plain English", "categories": ["slug", ...]}
+  "judge": {"model": "<role=chat slug>", "policy": "plain English", "categories": ["slug", ...]},
+  "check_output": false                    // default false; also check the model's answer
 }
 ```
 
@@ -937,6 +938,14 @@ section is the field reference.
   `^[a-z0-9_-]{1,64}$`; judge `policy` at most 4000 chars; judge `categories` at most 32;
   `block_categories` at most 64; `min_score` in `0..1` (default 0.5). `keyword` is a
   case-insensitive literal; a `regex` is compiled and ReDoS-screened at write time.
+- **`check_output`** (bool, default `false`) also judges the model's **answer** in step 9.
+  Needs at least one layer that can judge an answer: a rule, or a classifier whose
+  protocol is `llama_guard`, `nemoguard_content_safety` or `granite_guardian` (the judge
+  and the prompt-only protocols do not run on answers). A block is a 200 with empty
+  `content` and `finish_reason: "content_filter"`; an error in `enforce` is a 503. It floors
+  streaming to `verified_then_stream` and bypasses the semantic cache. A non-boolean value is
+  `bad_shape`; opting in with no answer-capable layer is `no_output_layers`. See
+  [`content-guard.md`](content-guard.md#checking-the-answer).
 - **Placement:** classifier and judge calls obey the request's placement (`onprem_only`,
   including mid-request escalation, `allowed_providers`, data-handling declarations, the
   endpoint's `allowed_app_ids`); scope, pin, exclusions and breakers are not consulted. A
@@ -948,6 +957,7 @@ section is the field reference.
 key). `null` does not clear it; use `"reset": ["content_guard"]`. An invalid config is a
 422 `CONTENT_GUARD_INVALID: <reason>` where the reason is a code, never the offending value:
 `bad_mode`, `bad_shape`, `bad_slug`, `bad_regex`, `regex_too_slow`, `no_layers`,
+`no_output_layers`,
 `too_many_rules`, `rule_value_too_long`, `duplicate_rule_id`, `policy_too_long`,
 `too_many_categories`, `bad_min_score`, `unknown_classifier_model`,
 `classifier_not_guard_role`, `unknown_judge_model`, `judge_not_chat_role`,
@@ -958,7 +968,9 @@ never an unguarded pass.
 
 **Evidence.** The response certificate and the trace carry `content_guard_mode` (the
 *compiled* mode that ran), `content_guard_verdict` (`allow | block | error | skipped`),
-`content_guard_layers` and `content_guard_would_block`. The non-null config is folded into
+`content_guard_layers` and `content_guard_would_block`, plus `content_guard_output_verdict`
+(`allow | block | error | skipped`) and `content_guard_output_would_block` for the answer
+check (`skipped` / `false` unless `check_output` ran). The non-null config is folded into
 `app_policy_version`, so a guarded app's version moves when the guard changes; an unguarded
 app's version is unchanged from before the feature.
 

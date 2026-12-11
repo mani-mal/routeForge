@@ -3,6 +3,41 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.46.1).
 
+## 0.47.0 - content guard output check (B130)
+
+### Added
+
+- **Content guard checks the model's answer (B130).** Opt in per app with
+  `content_guard.check_output: true`. The guard then judges the answer in step 9, after
+  verification and egress redaction, using the deterministic rules and a classifier whose
+  protocol can read an answer (`llama_guard`, `nemoguard_content_safety`,
+  `granite_guardian`). The prompt-only classifiers and the judge do not run on answers. In
+  `enforce`, a blocked answer is a 200 with empty `content` and `finish_reason:
+  "content_filter"`, an error is a 503 `content_guard_unavailable`, and `monitor` serves
+  the answer unchanged. See [`docs/reference/content-guard.md`](docs/reference/content-guard.md#checking-the-answer).
+- New certificate keys `content_guard_output_verdict` and `content_guard_output_would_block`
+  (trace `sp.content_guard_output_*`), a `content_guard_output` per-layer record, and a
+  `stage` label (`input | output`) on `routeforge_content_guard_total`.
+- New 422 reasons: `CONTENT_GUARD_INVALID: no_output_layers` (opting in with no layer that
+  can judge an answer) and `bad_shape` for a non-boolean `check_output`.
+- Console: an "Also check the model's answer" option in the content-guard editor and an
+  answer-guard step in the request drill-down.
+- A starter set of seven prompt-injection rules in the content-guard reference (B136).
+
+### Changed
+
+- An opted-in app is floored to `verified_then_stream` and bypasses the semantic cache.
+- The answer check's spend joins `guard_cost_usd`, the request total and the daily budget.
+  An answer-check 503 is metered with the model's cost, because the model had already
+  answered.
+
+### Notes
+
+- Apps without `check_output` are unchanged, apart from two new certificate keys reading
+  `skipped` / `false` and the new `stage` label on `routeforge_content_guard_total`.
+- No database migration.
+- Known gaps: the daily budget omits the model cost of a paid-then-refused request (B139).
+
 ## 0.46.1 - B126 tool-call PII fix
 
 ### Fixed
