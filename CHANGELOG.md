@@ -32,7 +32,11 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 - **Scoped tokens and service credentials (B143).** `POST /admin/applications/{app_id}/tokens`
   and `.../service-credentials` accept `workload` (a fixed workload tag) and `allowed_aliases`
   (the model aliases the credential may request). `/v1` refuses a mismatch with 403
-  `workload_mismatch` or `model_not_allowed`; `GET /v1/models` lists only the allowed aliases.
+  `workload_mismatch` or `model_not_allowed`; `GET /v1/models` lists only the allowed aliases that are still live. An alias removed from
+  the app's policy after minting is refused with 403 `model_not_allowed`, never routed to a
+  same-named slug. `POST /v1/feedback` with a scoped token is accepted only for an outcome in
+  its scope (403 `workload_mismatch` or `model_not_allowed` otherwise; a bare `trace_id` that
+  cannot be tied to an in-scope outcome is refused and posts no Langfuse score).
   A token minted by a scoped service credential inherits its scope and cannot widen it
   (403 `scope_widening`); an unknown alias is 422 `unknown_alias`. Requests record
   `workload_source: token`. Tokens and credentials without the fields behave as before. See

@@ -1097,7 +1097,16 @@ POST /admin/applications/{app_id}/tokens
   client that sends a different tag in `x-routeforge-workload` or `metadata`, or an invalid
   one, is refused.
 - A token with `allowed_aliases` may request only those names. `GET /v1/models` lists only
-  those aliases (no raw model slugs).
+  those aliases (no raw model slugs). The alias must also still be **live** in the
+  application's `model_aliases`: an alias removed after the token was minted is refused
+  with 403 `model_not_allowed` and never falls through to a model slug of the same name.
+  `GET /v1/models` likewise lists only allowed aliases that are still live.
+- `POST /v1/feedback` with a scoped token is accepted only for an outcome inside its scope.
+  A workload-scoped token needs the outcome's workload to match, else 403
+  `workload_mismatch`; an alias-scoped token needs the outcome's requested alias to be in
+  `allowed_aliases`, else 403 `model_not_allowed`. Feedback identified only by a `trace_id`
+  that cannot be tied to an in-scope outcome is refused, and no Langfuse score is posted.
+  Unscoped tokens are unchanged.
 
 | Status | Code | When |
 |---|---|---|
