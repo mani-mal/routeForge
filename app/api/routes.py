@@ -227,14 +227,18 @@ async def _authenticate(request: Request
     return app_id, policy, app_langfuse, scope
 
 
-def _enforce_token_scope(scope: TokenScope, body: ChatRequest,
+def _enforce_token_scope(scope: TokenScope, app_policy: AppPolicyView, body: ChatRequest,
                          workload_header: str | None) -> tuple[str | None, str] | None:
     """B143 enforcement, on headers and the model name only (runs before the
     gate). Raises 403 for a model outside `allowed_aliases` or a workload other
     than the token's (an invalid one included: a scoped token never falls back
     to `invalid`). Returns `(workload, "token")` for a workload-scoped token,
     else None (the caller parses the client's tag as before)."""
-    if scope.allowed_aliases is not None and body.model not in scope.allowed_aliases:
+    # Allowed AND still a live alias of the app: an alias removed from the policy
+    # must not fall through to a same-named slug (silent scope widening).
+    if scope.allowed_aliases is not None and (
+            body.model not in scope.allowed_aliases
+            or app_policy.alias_target(body.model) is None):
         raise ApiError(403, "this token may only request its allowed model aliases",
                        code=CODE_MODEL_NOT_ALLOWED)
     if scope.workload is None:
@@ -336,6 +340,7 @@ async def list_models(request: Request) -> dict:
     aliases = [(alias, by_name[slug]) for alias, slug in app_policy.model_aliases or ()
                if slug in by_name
                and (scope.allowed_aliases is None or alias in scope.allowed_aliases)]
+    # (an allowed alias no longer in the policy is simply absent from the list)
     alias_names = {alias for alias, _ in aliases}
     data = [_model_entry(c.name, c, c.provider) for c in models
             if c.name not in alias_names and scope.allowed_aliases is None]
@@ -1293,7 +1298,7 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
     tenant, app_policy, app_langfuse, scope = auth
     try:
         token_workload = _enforce_token_scope(
-            scope, body, request.headers.get("x-routeforge-workload"))
+            scope, app_policy, body, request.headers.get("x-routeforge-workload"))
     except ApiError:
         metrics.observe_request("-", "forbidden")
         raise
@@ -2649,7 +2654,7 @@ async def feedback(body: FeedbackIn, request: Request) -> dict:
     auth = await _authenticate(request)
     if auth is None:
         raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
-    tenant, app_policy, app_langfuse, _ = auth
+    tenant, app_policy, app_langfuse, scope = auth
     if body.trace_id is None and body.request_id is None:
         raise ApiError(422, "one of trace_id or request_id is required",
                        code=CODE_INVALID_VALUE)
@@ -2670,6 +2675,17 @@ async def feedback(body: FeedbackIn, request: Request) -> dict:
     # trace_id (None if telemetry never exported one, or if the lookup
     # itself failed) for the Langfuse post.
     trace_id = body.trace_id or (outcome.trace_id if outcome is not None else None)
+
+    # B143: a scoped token may give feedback only on outcomes inside its scope.
+    # An outcome that cannot be found (a bare trace_id included) cannot be tied
+    # to the scope, so it is refused and nothing is posted to Langfuse.
+    if scope.workload is not None and (outcome is None or outcome.workload != scope.workload):
+        raise ApiError(403, "this token is scoped to a different workload",
+                       code=CODE_WORKLOAD_MISMATCH)
+    if scope.allowed_aliases is not None and (
+            outcome is None or outcome.requested_alias not in scope.allowed_aliases):
+        raise ApiError(403, "this token may only give feedback on its allowed model aliases",
+                       code=CODE_MODEL_NOT_ALLOWED)
 
     recorded = False
     if outcome is not None:

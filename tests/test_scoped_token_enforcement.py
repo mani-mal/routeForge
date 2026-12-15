@@ -132,3 +132,45 @@ def test_unscoped_token_unchanged(c):
     assert r.status_code == 200
     sources = {o.workload_source for o in _outcomes(c)}
     assert sources == {"none", "client"}
+
+
+def test_removed_alias_does_not_fall_through_to_a_same_named_slug(c):
+    add_model(c, MEMORY)  # a raw slug with the alias's own name
+    _login(c)
+    r = c.put(f"/admin/applications/{APP}/policy", json={"reset": ["model_aliases"]})
+    assert r.status_code == 200, r.text
+    c.cookies.clear()
+    CALLS.clear()
+    r = _chat(c, {**HELLO, "model": MEMORY})
+    assert r.status_code == 403 and v1_error(r)["code"] == "model_not_allowed"
+    assert CALLS == []
+    assert c.get("/v1/models", headers=c.scoped).json()["data"] == []
+
+
+def _fb(c, headers, **body):
+    return c.post("/v1/feedback", headers=headers,
+                  json={"score_name": "route_correct", "value": 1, **body})
+
+
+def test_feedback_scope(c):
+    assert _chat(c, {**HELLO, "model": MEMORY}).status_code == 200
+    mine = _only(c).request_id
+    _login(c)
+    plain = _bearer(c.post(f"/admin/applications/{APP}/tokens",
+                           json={"name": "plain"}).json()["token"])
+    c.cookies.clear()
+    assert c.post("/v1/chat/completions", headers={**plain, WL: "planner"},
+                  json={**HELLO, "model": PLANNER}).status_code == 200
+    other = next(o.request_id for o in _outcomes(c) if o.workload == "planner")
+    # in scope: accepted
+    r = _fb(c, c.scoped, request_id=mine)
+    assert r.status_code == 200 and r.json()["recorded"] is True
+    # another workload's outcome: refused, nothing recorded for it
+    r = _fb(c, c.scoped, request_id=other)
+    assert r.status_code == 403 and v1_error(r)["code"] == "workload_mismatch"
+    # a bare trace_id cannot be tied to an in-scope outcome
+    r = _fb(c, c.scoped, trace_id="a" * 32)
+    assert r.status_code == 403 and v1_error(r)["code"] == "workload_mismatch"
+    # unscoped token unchanged
+    assert _fb(c, plain, request_id=other).json()["recorded"] is True
+    assert _fb(c, plain, trace_id="a" * 32).status_code == 200
