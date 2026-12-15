@@ -591,6 +591,7 @@ def _export_failure_trace(*, status: str, tenant: str, request_id: str,
                           started_ns: int | None,
                           request_shape: dict | None = None,
                           backend_error_kinds: tuple[str, ...] = (),
+                          session_forwarded: bool = False,
                           guard: GuardRecord | None = None,
                           output_guard: GuardRecord | None = None) -> None:
     """The minimal, content-free Langfuse trace for a `cancelled`, `error`,
@@ -610,6 +611,7 @@ def _export_failure_trace(*, status: str, tenant: str, request_id: str,
             session_id=session_id, started_ns=started_ns,
             request_shape=request_shape,
             backend_error_kinds=backend_error_kinds,
+            session_forwarded=session_forwarded,
             detector_timing=_detector_timing_attributes(timing, request_id),
             guard=guard,
             **({"output_guard": output_guard} if output_guard is not None else {}))
@@ -742,10 +744,17 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
             routing_trace or (internals or {}).get("routing_trace") or []) or ())
     except Exception:
         kinds = ()
+    try:   # B140: did any failed on-prem attempt carry the client session?
+        forwarded = any(isinstance(r, dict) and r.get("session_forwarded")
+                        for r in (routing_trace
+                                  or (internals or {}).get("routing_trace") or []))
+    except Exception:
+        forwarded = False
     _export_failure_trace(
         status="error", tenant=tenant, request_id=request_id, started=started,
         attempts=attempts, app_langfuse=app_langfuse, session_id=session_id,
         started_ns=started_ns, backend_error_kinds=kinds,
+        session_forwarded=forwarded,
         request_shape=(internals or {}).get("request_shape"),
         guard=_guard_record(internals))
 

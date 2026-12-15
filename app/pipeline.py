@@ -11,6 +11,7 @@ from app.config.schema import ContextOptimizationCfg, PoolCandidate, Settings
 from app.errors import ContentBlocked, ContentGuardUnavailable, PolicyGateError
 from app.gateway.backends.base import count_tokens
 from app.gateway.gateway import Gateway
+from app.gateway.session_forward import session_affinity_key
 from app.models import (
     CacheRecord, ChatRequest, Choice, CompressionRecord, DecisionRecord,
     ExecutionPolicyContext, GenerationResult, GuardLayerResult, GuardRecord,
@@ -1471,9 +1472,10 @@ class Pipeline:
         hint = {k: getattr(request, k) for k in ("mock_confidence", "mock_fail")
                 if hasattr(request, k)}
         if session_id:
-            # B140: the CLIENT-supplied session only (never the derived id);
-            # the on-prem backend turns it into affinity headers.
-            hint["session"] = session_id
+            # B140: the CLIENT-supplied session only (never the derived id),
+            # as an application-scoped opaque key; the on-prem backend turns
+            # it into affinity headers.
+            hint["session"] = session_affinity_key(tenant_id, session_id)
         # B105/B108: once per request, after compression, before the gateway
         # -- reused across failover/escalation. `advisor_tier` is None unless
         # this app's effective mode is `enforce` (see `_advise`).
@@ -2036,9 +2038,10 @@ class Pipeline:
         hint = {k: getattr(request, k) for k in ("mock_confidence", "mock_fail")
                 if hasattr(request, k)}
         if session_id:
-            # B140: the CLIENT-supplied session only (never the derived id);
-            # the on-prem backend turns it into affinity headers.
-            hint["session"] = session_id
+            # B140: the CLIENT-supplied session only (never the derived id),
+            # as an application-scoped opaque key; the on-prem backend turns
+            # it into affinity headers.
+            hint["session"] = session_affinity_key(tenant_id, session_id)
         # B105/B108: same seam as run() -- once, after compression.
         advice, advisor_tier = await self._advise(request_id, ctx, comp.messages,
                                                   internals)

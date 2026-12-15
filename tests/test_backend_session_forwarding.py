@@ -25,8 +25,18 @@ from tests.onboarding.harness import disable_seeded_models, install_dual_fake, o
 from tests.test_outcome_hooks import DEMO, HELLO
 
 SID = "s-123"
-DEFAULT_HEADERS = {"x-routeforge-session": SID, "X-SMG-Routing-Key": SID,
-                   "X-Dynamo-Session-ID": SID}
+NAMES = ["x-routeforge-session", "X-SMG-Routing-Key", "X-Dynamo-Session-ID"]
+
+
+def _key_of(call, names=NAMES):
+    """The one opaque key every configured header carries (never the raw id)."""
+    vals = {call["extra_headers"][n] for n in names}
+    assert set(call["extra_headers"]) == set(names)
+    assert len(vals) == 1
+    key = vals.pop()
+    assert key != SID and SID not in json.dumps(call, default=str)
+    assert len(key) == 32
+    return key
 
 
 def _settings_patch(monkeypatch, *, azure: bool = False, **onprem):
@@ -59,7 +69,7 @@ def test_onprem_call_carries_the_three_default_headers(monkeypatch):
     CALLS.clear()
     with _client() as c:
         assert _post(c).status_code == 200
-    assert CALLS[-1]["extra_headers"] == DEFAULT_HEADERS
+    _key_of(CALLS[-1])
     assert "user" not in CALLS[-1]
 
 
@@ -96,8 +106,7 @@ def test_user_field_when_enabled(monkeypatch):
     CALLS.clear()
     with _client() as c:
         assert _post(c).status_code == 200
-    assert CALLS[-1]["user"] == SID
-    assert CALLS[-1]["extra_headers"] == DEFAULT_HEADERS
+    assert CALLS[-1]["user"] == _key_of(CALLS[-1])
 
 
 def test_empty_header_list_forwards_no_headers(monkeypatch):
@@ -116,7 +125,7 @@ def test_custom_header_names(monkeypatch):
     CALLS.clear()
     with _client() as c:
         assert _post(c).status_code == 200
-    assert CALLS[-1]["extra_headers"] == {"X-My-Affinity": SID}
+    assert _key_of(CALLS[-1], ["X-My-Affinity"])
 
 
 def test_cloud_failover_after_onprem_failure_never_gets_the_session(monkeypatch):
@@ -141,7 +150,7 @@ def test_cloud_failover_after_onprem_failure_never_gets_the_session(monkeypatch)
     onprem = [call for _, call in seen if call.get("api_base")]
     cloud = [call for _, call in seen if not call.get("api_base")]
     assert onprem and cloud
-    assert all(c["extra_headers"] == DEFAULT_HEADERS for c in onprem)
+    assert all(_key_of(c) for c in onprem)
     for c_ in cloud:
         assert "extra_headers" not in c_ and "user" not in c_
 
@@ -158,7 +167,7 @@ def test_streaming_onprem_call_carries_the_headers(monkeypatch, mode):
             assert r.status_code == 200
             "".join(r.iter_text())
     assert CALLS[-1]["stream"] is True
-    assert CALLS[-1]["extra_headers"] == DEFAULT_HEADERS
+    _key_of(CALLS[-1])
 
 
 def _mem(monkeypatch):
@@ -219,3 +228,47 @@ def test_defaults_are_exactly_the_documented_ones():
     assert p.session_headers == ["x-routeforge-session", "X-SMG-Routing-Key",
                                  "X-Dynamo-Session-ID"]
     assert p.session_user_field is False
+
+
+def test_key_is_application_scoped_and_stable(monkeypatch):
+    from app.gateway.session_forward import session_affinity_key
+    install_dual_fake(monkeypatch)
+    CALLS.clear()
+    keys = {}
+    with _client() as c:
+        a = onboard(c, "b140-app-a")
+        b = onboard(c, "b140-app-b")
+        for name, app in (("a", a), ("a2", a), ("b", b)):
+            r = c.post("/v1/chat/completions",
+                       headers={**app.headers, "x-routeforge-session": SID}, json=HELLO)
+            assert r.status_code == 200
+            keys[name] = _key_of(CALLS[-1])
+    assert keys["a"] == keys["a2"]            # same app + session: stable
+    assert keys["a"] != keys["b"]             # other app, same session: distinct
+    assert keys["a"] == session_affinity_key("b140-app-a", SID)
+
+
+def test_fully_failed_request_trace_carries_the_flag(monkeypatch):
+    mem = _mem(monkeypatch)
+
+    async def _down(model, call):
+        raise ConnectionRefusedError("down")
+
+    monkeypatch.setattr(litellm_backend, "_acompletion", _down)
+    with _client() as c:
+        assert _post(c).status_code == 502
+    attrs = _root_attrs(mem)
+    assert attrs["sp.status"] == "error"
+    assert attrs["sp.backend_session_forwarded"] is True
+
+
+def test_fully_failed_request_without_session_has_no_flag(monkeypatch):
+    mem = _mem(monkeypatch)
+
+    async def _down(model, call):
+        raise ConnectionRefusedError("down")
+
+    monkeypatch.setattr(litellm_backend, "_acompletion", _down)
+    with _client() as c:
+        assert _post(c, session=None).status_code == 502
+    assert not _root_attrs(mem).get("sp.backend_session_forwarded")

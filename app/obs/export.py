@@ -338,6 +338,7 @@ def export_failure_trace(*, request_id: str, application_id: str, status: str,
                          started_ns: int | None = None,
                          request_shape: dict | None = None,
                          backend_error_kinds: tuple[str, ...] = (),
+                         session_forwarded: bool = False,
                          detector_timing: dict | None = None,
                          guard: "GuardRecord | None" = None,
                          output_guard: "GuardRecord | None" = None) -> None:
@@ -379,6 +380,9 @@ def export_failure_trace(*, request_id: str, application_id: str, status: str,
             root.set_attribute("sp.attempts", json.dumps(redact_tree(list(attempts))))
             root.set_attribute("sp.capture_io", "off")
             _set_request_shape(root, request_shape)  # B123: counts only
+            if session_forwarded:
+                # B140: an on-prem attempt carried the client session (flag only).
+                root.set_attribute("sp.backend_session_forwarded", True)
             if backend_error_kinds:
                 # B117: one kind per failed attempt, from a closed enum.
                 root.set_attribute("sp.backend_error_kinds",
