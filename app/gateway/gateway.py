@@ -13,6 +13,7 @@ from app.apps.secret_box import scrub_secrets, scrubbed_exception
 from app.config.schema import Settings
 from app.errors import BackendUnavailable, ContextWindowExceeded, NoEligibleCandidate
 from app.gateway.backends.base import InferenceBackend, StreamChunk
+from app.gateway.session_forward import session_forward_params
 from app.models import DecisionRecord, ExecutionPolicyContext, GenerationResult, Message
 from app.obs import metrics
 from app.obs.redact import redact_value
@@ -366,7 +367,8 @@ class Gateway:
                     scoring=decision.scoring_record(),
                     attempted=cand.name,
                     # B117: the content-free error class (type/status/kind).
-                    backend_error=backend_error))
+                    backend_error=backend_error,
+                    session_forwarded=self._session_forwarded(cand, hint)))
                 failed_models.add(cand.name)
                 failover_attempts += 1
                 if failover_attempts > max_failover:
@@ -391,6 +393,7 @@ class Gateway:
                 rejected=decision.rejected, est_cost_usd=decision.est_cost_usd,
                 actual_cost_usd=result.cost_usd, latency_ms=result.latency_ms,
                 hop_index=len(records),
+                session_forwarded=self._session_forwarded(cand, hint),
                 quality_score=decision.quality_score,
                 quality_source=decision.quality_source,
                 scoring=decision.scoring_record(),
@@ -410,6 +413,14 @@ class Gateway:
             break
 
         return result, records
+
+    def _session_forwarded(self, cand, hint: dict) -> bool:
+        """B140: would this candidate's call carry the client session?
+        Mirrors the backend's decision (same helper) for the trace flag."""
+        headers, user = session_forward_params(
+            self._s.serving.providers.get(cand.provider), cand.provider,
+            hint.get("session"))
+        return bool(headers or user)
 
     async def run_stream(self, ctx: ExecutionPolicyContext, messages: list[Message],
                          tokens_after: int, complexity: float, hint: dict,
@@ -461,6 +472,7 @@ class Gateway:
             reason=decision.reason,
             rejected=decision.rejected, est_cost_usd=decision.est_cost_usd,
             actual_cost_usd=None, latency_ms=0.0, hop_index=0,
+            session_forwarded=self._session_forwarded(cand, hint),
             quality_score=decision.quality_score,
             quality_source=decision.quality_source,
             scoring=decision.scoring_record(),

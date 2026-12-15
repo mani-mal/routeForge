@@ -532,6 +532,11 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
             root.set_attribute("sp.application_id", application_id or tenant_id)
             root.set_attribute("sp.model", model)
             _set_detector_timing(root, detector_timing)
+            # B140: at least one on-prem attempt carried the client session as
+            # headers. A flag only; the id is never written to the trace.
+            root.set_attribute("sp.backend_session_forwarded",
+                               any(bool(r.get("session_forwarded")) for r in trace
+                                   if isinstance(r, dict)))
             root.set_attribute("sp.cost_total_usd", float(cost.get("total_usd", 0.0)))
             root.set_attribute("sp.cost_baseline_usd", float(cost.get("baseline_usd", 0.0)))
             root.set_attribute("sp.cost_prompt_cache_saved_usd",

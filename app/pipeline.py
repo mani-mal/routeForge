@@ -1470,6 +1470,10 @@ class Pipeline:
 
         hint = {k: getattr(request, k) for k in ("mock_confidence", "mock_fail")
                 if hasattr(request, k)}
+        if session_id:
+            # B140: the CLIENT-supplied session only (never the derived id);
+            # the on-prem backend turns it into affinity headers.
+            hint["session"] = session_id
         # B105/B108: once per request, after compression, before the gateway
         # -- reused across failover/escalation. `advisor_tier` is None unless
         # this app's effective mode is `enforce` (see `_advise`).
@@ -2031,6 +2035,10 @@ class Pipeline:
             internals["outcome_ctx"]["routing_tokens"] = comp.tokens_after
         hint = {k: getattr(request, k) for k in ("mock_confidence", "mock_fail")
                 if hasattr(request, k)}
+        if session_id:
+            # B140: the CLIENT-supplied session only (never the derived id);
+            # the on-prem backend turns it into affinity headers.
+            hint["session"] = session_id
         # B105/B108: same seam as run() -- once, after compression.
         advice, advisor_tier = await self._advise(request_id, ctx, comp.messages,
                                                   internals)
