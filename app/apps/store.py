@@ -122,13 +122,15 @@ async def resolve_service_credential(session: AsyncSession, raw: str | None
 
 
 async def add_service_credential(session: AsyncSession, *, application_id: str,
-                                 raw: str, name: str = "default"
+                                 raw: str, name: str = "default",
+                                 workload: str | None = None,
+                                 allowed_aliases: list[str] | None = None
                                  ) -> ServiceCredential:
     """Store the hash of a new service credential (caller commits)."""
     cred = ServiceCredential(
         id=uuid.uuid4().hex, application_id=application_id,
         token_hash=hash_token(raw), prefix=token_prefix(raw), name=name,
-        status="active")
+        status="active", workload=workload, allowed_aliases=allowed_aliases)
     session.add(cred)
     return cred
 
@@ -540,7 +542,9 @@ async def create_application(
 async def add_token(session: AsyncSession, *, application_id: str, raw_token: str,
                     name: str = "default", expires_at: dt.datetime | None = None,
                     session_binding: str | None = None,
-                    issued_by: str | None = None) -> AppToken:
+                    issued_by: str | None = None,
+                    workload: str | None = None,
+                    allowed_aliases: list[str] | None = None) -> AppToken:
     """Store the hash of `raw_token` for an application (caller commits).
     The plaintext is the caller's to hand to the app owner — never persisted.
     `expires_at` / `session_binding` are optional limits (see
@@ -555,6 +559,8 @@ async def add_token(session: AsyncSession, *, application_id: str, raw_token: st
         expires_at=expires_at,
         session_binding=session_binding,
         issued_by=issued_by,
+        workload=workload,
+        allowed_aliases=allowed_aliases,
     )
     session.add(token)
     return token

@@ -93,6 +93,10 @@ class AppToken(Base):
         DateTime(timezone=True), nullable=True)
     session_binding: Mapped[str | None] = mapped_column(String(128), nullable=True)
     issued_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # B143 scope (null = unscoped): a fixed workload tag, and the model aliases
+    # the token may request.
+    workload: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    allowed_aliases: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
     application: Mapped[Application] = relationship(back_populates="tokens")
 
@@ -118,6 +122,9 @@ class ServiceCredential(Base):
         DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[dt.datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True)
+    # B143 scope (null = unscoped); tokens it mints cannot be wider.
+    workload: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    allowed_aliases: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
 
 class AppPolicy(Base):

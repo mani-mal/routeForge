@@ -208,6 +208,17 @@ TOKENS_COLUMNS: list[tuple[str, str, str]] = [
     ("expires_at", "TIMESTAMP WITH TIME ZONE", "DATETIME"),
     ("session_binding", "VARCHAR(128)", "VARCHAR(128)"),
     ("issued_by", "VARCHAR(64)", "VARCHAR(64)"),
+    # 2026-12-15 B143 -- workload / alias scope; NULL = unscoped.
+    ("workload", "VARCHAR(64)", "VARCHAR(64)"),
+    ("allowed_aliases", "JSON", "JSON"),
+]
+
+SERVICE_CREDENTIALS_TABLE = "service_credentials"
+
+SERVICE_CREDENTIALS_COLUMNS: list[tuple[str, str, str]] = [
+    # 2026-12-15 B143 -- workload / alias scope; NULL = unscoped.
+    ("workload", "VARCHAR(64)", "VARCHAR(64)"),
+    ("allowed_aliases", "JSON", "JSON"),
 ]
 
 EXTERNAL_SNAPSHOTS_TABLE = "external_snapshots"
@@ -239,6 +250,7 @@ INDEXES: list[tuple[str, str, str]] = [
 ALL_TABLES: list[tuple[str, list[tuple[str, str, str]]]] = [
     (APPLICATIONS_TABLE, APPLICATIONS_COLUMNS),
     (TOKENS_TABLE, TOKENS_COLUMNS),
+    (SERVICE_CREDENTIALS_TABLE, SERVICE_CREDENTIALS_COLUMNS),
     (TABLE, COLUMNS),
     (MODELS_TABLE, MODEL_COLUMNS),
     (USAGE_TABLE, USAGE_COLUMNS),

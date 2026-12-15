@@ -64,7 +64,7 @@ ORIGINAL_COLUMNS: dict[str, frozenset[str]] = {
 # Tables created whole by create_all on a deployed DB (no ALTER needed): they
 # gained no column after their introducing commit, so nothing to migrate.
 CREATED_WHOLE = frozenset({
-    "service_credentials", "app_recognizers", "app_sensitivity_rules", "outcome_feedback", "trajectory_envelopes", "request_snapshots", "admin_users", "model_quality", "model_quality_bounds", "external_model_metrics", "external_model_map",
+    "app_recognizers", "app_sensitivity_rules", "outcome_feedback", "trajectory_envelopes", "request_snapshots", "admin_users", "model_quality", "model_quality_bounds", "external_model_metrics", "external_model_map",
 })
 
 # Indexes added to an existing table after its first release.
