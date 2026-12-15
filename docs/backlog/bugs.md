@@ -371,7 +371,7 @@ against the real lab registry (B129: the UI has no test runner). **To do:** afte
 B130 deploy, configure a guard through the console on a new test app, send a blocked and
 an allowed request, and check the editor, the warnings and the drill-down.
 
-## B143 — FEATURE: workload- and alias-scoped tokens and service credentials  ✅ SHIPPED (0.48.0)
+## B143 — FEATURE: workload- and alias-scoped tokens and service credentials  ✅ SHIPPED (0.48.0; DGX lab deployed 2026-12-15)
 
 Requested by an agent-platform client that runs several workloads under one application.
 App tokens and service credentials gain nullable `workload` and `allowed_aliases`. A token
@@ -381,7 +381,7 @@ is filtered). A scoped service credential mints tokens that inherit its scope an
 widen it (403 `scope_widening`); unknown aliases are 422 `unknown_alias`. Refusals count as
 `forbidden` in metrics and write no usage row. Columns are in `scripts/migrate_app_policies.py`.
 
-## B142 — Semantic cache bypass for client sessions  ✅ SHIPPED (0.48.0)
+## B142 — Semantic cache bypass for client sessions  ✅ SHIPPED (0.48.0; DGX lab deployed 2026-12-15)
 
 A request carrying `x-routeforge-session` wants per-session backend state (prefix-cache
 affinity), so a shared cached answer must neither be served to it nor stored from it. The
@@ -389,7 +389,7 @@ cache now bypasses with reason `client_session`, checked after the existing reas
 client-supplied header counts, never the server-derived session id. The streaming path never
 consulted the cache. Behaviour change for deployments with the cache on.
 
-## B141 — `cached_prompt_tokens` on routing outcomes  ✅ SHIPPED (0.48.0)
+## B141 — `cached_prompt_tokens` on routing outcomes  ✅ SHIPPED (0.48.0; DGX lab deployed 2026-12-15)
 
 Routing outcomes did not record how much of the prompt the provider served from its prefix
 cache, so session affinity could not be judged from the outcome data. Added a nullable
@@ -397,7 +397,7 @@ cache, so session affinity could not be judged from the outcome data. Added a nu
 `0`) and put it in the outcomes export. Requires `scripts/migrate_app_policies.py` before the
 image rolls.
 
-## B140 — Forward the client session to on-prem backends  ✅ SHIPPED (0.48.0)
+## B140 — Forward the client session to on-prem backends  ✅ SHIPPED (0.48.0; DGX lab deployed 2026-12-15)
 
 A serving router can only keep a session on one replica if it sees a session key. RouteForge
 now forwards an application-scoped opaque key (`sha256(application_id + NUL + session)`,

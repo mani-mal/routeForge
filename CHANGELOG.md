@@ -1,7 +1,7 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.47.0).
+(the lab was last deployed at 0.48.0).
 
 ## 0.48.0 - DevFoundry requests: session forwarding, cached tokens in outcomes, session cache bypass, scoped credentials (B140–B143)
 
