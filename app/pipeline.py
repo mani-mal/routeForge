@@ -1028,7 +1028,8 @@ class Pipeline:
         provider."""
         return self._reg.effective_pool() if self._reg else self._s.routing.model_pool
 
-    def _cache_bypass_reason(self, cfg, ctx: ExecutionPolicyContext) -> str | None:
+    def _cache_bypass_reason(self, cfg, ctx: ExecutionPolicyContext,
+                             session_id: str | None = None) -> str | None:
         """Semantic-cache bypass posture (design brief §5). `bypass_on
         .user_prompt` is deliberately IGNORED -- it only means something for
         per-message compression treatment; a cache check/store is a
@@ -1042,6 +1043,12 @@ class Pipeline:
             # The client pinned a specific model -- a cached response from a
             # DIFFERENT model would silently violate that pin.
             return "requested_model"
+        if session_id:
+            # B142: `session_id` is the CLIENT-supplied x-routeforge-session
+            # only (never the server-derived id). A session means the caller
+            # wants per-session backend state (e.g. prefix-cache affinity), so
+            # a shared answer must neither be served nor stored. Checked last.
+            return "client_session"
         return None
 
     async def _serve_from_cache(self, request_id: str, ctx: ExecutionPolicyContext,
@@ -1388,7 +1395,7 @@ class Pipeline:
         output_guard_cfg = self._output_guard_cfg(eff)
         cache_bypass_reason = (
             ("content_guard_output" if output_guard_cfg is not None
-             else self._cache_bypass_reason(sc_cfg, ctx))
+             else self._cache_bypass_reason(sc_cfg, ctx, session_id))
             if cache_active else None)
         cache_record: CacheRecord | None = None
         if cache_active:
