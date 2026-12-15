@@ -371,6 +371,41 @@ against the real lab registry (B129: the UI has no test runner). **To do:** afte
 B130 deploy, configure a guard through the console on a new test app, send a blocked and
 an allowed request, and check the editor, the warnings and the drill-down.
 
+## B143 — FEATURE: workload- and alias-scoped tokens and service credentials  ✅ SHIPPED (0.48.0)
+
+Requested by an agent-platform client that runs several workloads under one application.
+App tokens and service credentials gain nullable `workload` and `allowed_aliases`. A token
+with a workload cannot claim another one (403 `workload_mismatch`), and a token with an
+alias list can request and see only those aliases (403 `model_not_allowed`; `/v1/models`
+is filtered). A scoped service credential mints tokens that inherit its scope and cannot
+widen it (403 `scope_widening`); unknown aliases are 422 `unknown_alias`. Refusals count as
+`forbidden` in metrics and write no usage row. Columns are in `scripts/migrate_app_policies.py`.
+
+## B142 — Semantic cache bypass for client sessions  ✅ SHIPPED (0.48.0)
+
+A request carrying `x-routeforge-session` wants per-session backend state (prefix-cache
+affinity), so a shared cached answer must neither be served to it nor stored from it. The
+cache now bypasses with reason `client_session`, checked after the existing reasons. Only the
+client-supplied header counts, never the server-derived session id. The streaming path never
+consulted the cache. Behaviour change for deployments with the cache on.
+
+## B141 — `cached_prompt_tokens` on routing outcomes  ✅ SHIPPED (0.48.0)
+
+Routing outcomes did not record how much of the prompt the provider served from its prefix
+cache, so session affinity could not be judged from the outcome data. Added a nullable
+`routing_outcomes.cached_prompt_tokens` (`NULL` = provider reported nothing, distinct from
+`0`) and put it in the outcomes export. Requires `scripts/migrate_app_policies.py` before the
+image rolls.
+
+## B140 — Forward the client session to on-prem backends  ✅ SHIPPED (0.48.0)
+
+A serving router can only keep a session on one replica if it sees a session key. RouteForge
+now forwards an application-scoped opaque key (`sha256(application_id + NUL + session)`,
+32 hex chars) under the headers in `providers.onprem.session_headers`, and optionally as
+`user`, to on-prem candidates only, and only when the client sent `x-routeforge-session`.
+Never to cloud or guard calls. Traces carry `sp.backend_session_forwarded`, failed traces
+included. RouteForge still selects no replica.
+
 ## B139 — Daily budget omits the model cost of a paid-then-refused request  🔴 OPEN
 
 **Found 2026-12-10** while building the B130 output check. `day_spend_usd` counts
