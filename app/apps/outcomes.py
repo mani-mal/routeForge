@@ -405,6 +405,8 @@ def build_ok_outcome(resp: dict, *, request_id: str, application_id: str,
         "latency_ms": sum(e.get("latency_ms", 0.0) for e in trace),
         "prompt_tokens": prompt_tokens,
         "completion_tokens": usage.get("completion_tokens", 0),
+        # B141: None (unreported) stays None; never coerced to 0.
+        "cached_prompt_tokens": usage.get("cached_prompt_tokens"),
         # P3b: only a `no_eligible` row has a conflicting core.
         "conflicting_core": None,
     }

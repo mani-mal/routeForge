@@ -192,6 +192,8 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     ("backend_errors", "JSON", "JSON"),
     # 2026-11-18 B123 — the client request's content-free shape.
     ("request_shape", "JSON", "JSON"),
+    # 2026-12-15 B141 -- provider-reported prompt-cache hits; NULL = not reported.
+    ("cached_prompt_tokens", "INTEGER", "INTEGER"),
 ]
 
 APPLICATIONS_TABLE = "applications"

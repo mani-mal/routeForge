@@ -432,6 +432,11 @@ class RoutingOutcome(Base):
     # after the table shipped: a deployed DB needs the ALTER in
     # docs/reference/routing-outcomes.md.
     routing_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # B141: prompt tokens the serving provider reported as prompt-cache hits.
+    # None = not reported (or no provider call: a semantic-cache hit, a
+    # failure) -- distinct from a reported 0, as in `usage_records`. Added
+    # after the table shipped: scripts/migrate_app_policies.py adds it.
+    cached_prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # B72: the hashed trajectory id (None = no envelope in use or no id sent)
     # and the entity TYPES this request inherited from its envelope. Both are
     # content-free. `detected_entity_types` above already includes the
