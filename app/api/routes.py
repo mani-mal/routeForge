@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import time
+from dataclasses import dataclass
 import uuid
 from collections.abc import AsyncIterator, Callable
 
@@ -26,6 +27,7 @@ from app.api.openai_errors import (
     CODE_INTERNAL_ERROR, CODE_INVALID_API_KEY, CODE_INVALID_VALUE, CODE_MODEL_NOT_FOUND,
     CODE_NO_ELIGIBLE_MODEL, CODE_POLICY_UNAVAILABLE, CODE_RATE_LIMIT_EXCEEDED,
     CODE_RESPONSE_FAILED_VERIFICATION, CODE_STREAMING_NOT_SUPPORTED, CODE_UNKNOWN_MODEL_ALIAS, TYPE_INSUFFICIENT_QUOTA,
+    CODE_MODEL_NOT_ALLOWED, CODE_WORKLOAD_MISMATCH,
     ApiError,
 )
 from app.api.streaming import (
@@ -153,8 +155,15 @@ def _derive_session_id(body: ChatRequest, tenant: str) -> str | None:
     return f"auto-{digest}"
 
 
+@dataclass(frozen=True)
+class TokenScope:
+    """B143: what a scoped token may do. `None` fields = unscoped."""
+    workload: str | None = None
+    allowed_aliases: tuple[str, ...] | None = None
+
+
 async def _authenticate(request: Request
-                        ) -> tuple[str, AppPolicyView, object | None] | None:
+                        ) -> tuple[str, AppPolicyView, object | None, TokenScope] | None:
     """Resolve the bearer token to (application id, policy view, per-app Langfuse
     or None), or None (fail closed). Unknown/missing/revoked/expired token, a
     token bound to a different `x-routeforge-session`, or a disabled
@@ -189,7 +198,8 @@ async def _authenticate(request: Request
             return None
         if _stamp_due(cache, entry.token_id):
             await _stamp_last_used(request, entry.token_id)
-        return entry.app_id, entry.policy, entry.app_langfuse
+        return (entry.app_id, entry.policy, entry.app_langfuse,
+                TokenScope(entry.workload, entry.allowed_aliases))
     async with request.app.state.db.session() as session:
         token = await store.resolve_token(session, raw, session_id=session_id)
         if token is None:
@@ -199,6 +209,8 @@ async def _authenticate(request: Request
         policy = policy_view_from(app)  # app.policy eager-loaded in the query
         app_langfuse = load_app_langfuse(app)  # None if no project provisioned
         token_id, expires_at, binding = token.id, token.expires_at, token.session_binding
+        scope = TokenScope(token.workload, tuple(token.allowed_aliases)
+                           if token.allowed_aliases is not None else None)
         if _stamp_due(cache, token_id):
             token.last_used_at = store.utcnow()
             await session.commit()  # persist last_used_at
@@ -207,11 +219,31 @@ async def _authenticate(request: Request
             cache.put(key, AuthEntry(
                 app_id=app_id, policy=policy, app_langfuse=app_langfuse,
                 token_id=token_id, expires_at=expires_at,
-                session_binding=binding), generation)
+                session_binding=binding, workload=scope.workload,
+                allowed_aliases=scope.allowed_aliases), generation)
         except Exception:
             logging.getLogger("serving.api").warning(
                 "auth cache write failed (swallowed)", exc_info=True)
-    return app_id, policy, app_langfuse
+    return app_id, policy, app_langfuse, scope
+
+
+def _enforce_token_scope(scope: TokenScope, body: ChatRequest,
+                         workload_header: str | None) -> tuple[str | None, str] | None:
+    """B143 enforcement, on headers and the model name only (runs before the
+    gate). Raises 403 for a model outside `allowed_aliases` or a workload other
+    than the token's (an invalid one included: a scoped token never falls back
+    to `invalid`). Returns `(workload, "token")` for a workload-scoped token,
+    else None (the caller parses the client's tag as before)."""
+    if scope.allowed_aliases is not None and body.model not in scope.allowed_aliases:
+        raise ApiError(403, "this token may only request its allowed model aliases",
+                       code=CODE_MODEL_NOT_ALLOWED)
+    if scope.workload is None:
+        return None
+    tag, source = parse_workload(workload_header, (body.model_extra or {}).get("metadata"))
+    if source == "invalid" or (source == "client" and tag != scope.workload):
+        raise ApiError(403, "this token is scoped to a different workload",
+                       code=CODE_WORKLOAD_MISMATCH)
+    return scope.workload, "token"
 
 
 def _stamp_due(cache: "AuthCache | None", token_id: str) -> bool:
@@ -291,7 +323,7 @@ async def list_models(request: Request) -> dict:
     auth = await _authenticate(request)
     if auth is None:
         raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
-    tenant, app_policy, _ = auth
+    tenant, app_policy, _, scope = auth
     registry = request.app.state.registry
     await registry.ensure_loaded(request.app.state.db)
     models = requestable_models(request.app.state.settings, registry, tenant, app_policy)
@@ -302,10 +334,11 @@ async def list_models(request: Request) -> dict:
     # ignore; it names what the alias resolves to now. An alias wins over a
     # same-named slug at request time, so it does here too: one entry per id.
     aliases = [(alias, by_name[slug]) for alias, slug in app_policy.model_aliases or ()
-               if slug in by_name]
+               if slug in by_name
+               and (scope.allowed_aliases is None or alias in scope.allowed_aliases)]
     alias_names = {alias for alias, _ in aliases}
     data = [_model_entry(c.name, c, c.provider) for c in models
-            if c.name not in alias_names]
+            if c.name not in alias_names and scope.allowed_aliases is None]
     for alias, target in aliases:
         entry = _model_entry(alias, target, "alias")
         entry["alias_of"] = target.name
@@ -1257,7 +1290,13 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
         # returns 401, so this reveals nothing new).
         metrics.observe_request("-", "unauthorized")
         raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
-    tenant, app_policy, app_langfuse = auth
+    tenant, app_policy, app_langfuse, scope = auth
+    try:
+        token_workload = _enforce_token_scope(
+            scope, body, request.headers.get("x-routeforge-workload"))
+    except ApiError:
+        metrics.observe_request("-", "forbidden")
+        raise
     stream_mode = _resolve_stream_mode(body, app_policy, s)
     # P2b-2: the client's optional workload tag, for the routing outcome row
     # only. The header wins over `metadata.workload`; an invalid tag is
@@ -1266,6 +1305,8 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
     workload, workload_source = parse_workload(
         request.headers.get("x-routeforge-workload"),
         (body.model_extra or {}).get("metadata"))
+    if token_workload is not None:
+        workload, workload_source = token_workload
     outcome_kw = {"workload": workload, "workload_source": workload_source}
     # B72: the client's optional trajectory id. Only a handle is built here;
     # whether an envelope applies is the app's compiled `trajectory_mode`,
@@ -2608,7 +2649,7 @@ async def feedback(body: FeedbackIn, request: Request) -> dict:
     auth = await _authenticate(request)
     if auth is None:
         raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
-    tenant, app_policy, app_langfuse = auth
+    tenant, app_policy, app_langfuse, _ = auth
     if body.trace_id is None and body.request_id is None:
         raise ApiError(422, "one of trace_id or request_id is required",
                        code=CODE_INVALID_VALUE)

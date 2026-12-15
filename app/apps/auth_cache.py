@@ -47,6 +47,9 @@ class AuthEntry:
     token_id: str
     expires_at: dt.datetime | None
     session_binding: str | None
+    # B143: the token's scope, so a cache hit enforces what the database row does.
+    workload: str | None = None
+    allowed_aliases: tuple[str, ...] | None = None
 
 
 class AuthCache:
