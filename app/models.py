@@ -532,7 +532,7 @@ class DecisionRecord(BaseModel):
     # HTTP status it carried and a closed kind enum. Never a message, URL or
     # host. None (and dropped from the dump) on every other record.
     backend_error: dict | None = None
-    # B140: True when this hop's backend call carried the client's session id
+    # B140: True when this hop's backend call carried the application-scoped opaque session key (derived from the client's x-routeforge-session)
     # as headers / `user` (on-prem only). A flag, never the id. Dropped from
     # the dump when False so records serialize as before.
     session_forwarded: bool = False

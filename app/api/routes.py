@@ -2686,6 +2686,14 @@ async def feedback(body: FeedbackIn, request: Request) -> dict:
             outcome is None or outcome.requested_alias not in scope.allowed_aliases):
         raise ApiError(403, "this token may only give feedback on its allowed model aliases",
                        code=CODE_MODEL_NOT_ALLOWED)
+    if scope.workload is not None or scope.allowed_aliases is not None:
+        # The scope check above verified THIS outcome only, so a scoped token's
+        # Langfuse target is that outcome's own trace -- never a caller-named
+        # one (it could belong to another workload or alias).
+        if body.trace_id is not None and body.trace_id != outcome.trace_id:
+            raise ApiError(403, "trace_id does not belong to the in-scope request",
+                           code=CODE_WORKLOAD_MISMATCH)
+        trace_id = outcome.trace_id
 
     recorded = False
     if outcome is not None:

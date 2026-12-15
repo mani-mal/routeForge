@@ -1106,7 +1106,11 @@ POST /admin/applications/{app_id}/tokens
   `workload_mismatch`; an alias-scoped token needs the outcome's requested alias to be in
   `allowed_aliases`, else 403 `model_not_allowed`. Feedback identified only by a `trace_id`
   that cannot be tied to an in-scope outcome is refused, and no Langfuse score is posted.
-  Unscoped tokens are unchanged.
+  For a scoped token the Langfuse target is the verified outcome's own trace: a `trace_id`
+  that differs from it is refused with 403 `workload_mismatch` before anything is written or
+  posted. If routing outcomes are disabled on the deployment, a scoped token's feedback is
+  always refused (403), since no in-scope outcome can be verified. Unscoped tokens are
+  unchanged.
 
 | Status | Code | When |
 |---|---|---|
@@ -1123,7 +1127,9 @@ The two `/v1` refusals are checked before the gate. They count in metrics with s
 A request that carries `x-routeforge-session` bypasses the semantic cache with reason
 `client_session`: it is neither served from nor stored in the cache, since the caller wants
 per-session backend state. Only the client's header counts, not the server-derived session
-id. Streaming requests never used the cache. See
+id. `verified_then_stream` runs the full pipeline, so it uses the cache and gets this bypass
+like any other request; only the real-token streaming modes (`stream_unverified`,
+`incremental_verify`) never consult the cache. See
 [`docs/guides/onboarding-models.md`](../guides/onboarding-models.md#session-affinity-for-serving-routers)
 for what RouteForge forwards to the backend.
 

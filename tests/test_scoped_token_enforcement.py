@@ -174,3 +174,85 @@ def test_feedback_scope(c):
     # unscoped token unchanged
     assert _fb(c, plain, request_id=other).json()["recorded"] is True
     assert _fb(c, plain, trace_id="a" * 32).status_code == 200
+
+
+# --- final review: the Langfuse target of a scoped token's feedback ----------
+
+def _spy_scores(monkeypatch):
+    import app.api.routes as routes
+    posted: list[tuple] = []
+
+    async def _post(lf, trace_id, name, value, comment=None):
+        posted.append((trace_id, name))
+        return True
+
+    async def _cfg(*a, **k):
+        return None
+
+    monkeypatch.setattr(routes, "post_score", _post)
+    monkeypatch.setattr(routes, "ensure_score_config", _cfg)
+    return posted
+
+
+def _with_trace(monkeypatch, trace_id):
+    """Give every found outcome a Langfuse trace id (none is exported in tests)."""
+    import types
+
+    import app.api.routes as routes
+    orig = routes._find_outcome_safe
+
+    async def _find(*a, **k):
+        o = await orig(*a, **k)
+        if o is None:
+            return None
+        d = {k: getattr(o, k) for k in ("request_id", "workload", "requested_alias")}
+        return types.SimpleNamespace(**d, trace_id=trace_id)
+
+    monkeypatch.setattr(routes, "_find_outcome_safe", _find)
+
+
+def test_scoped_feedback_cannot_redirect_to_another_trace(c, monkeypatch):
+    assert _chat(c, {**HELLO, "model": MEMORY}).status_code == 200
+    mine = _only(c).request_id
+    posted = _spy_scores(monkeypatch)
+    _with_trace(monkeypatch, "b" * 32)
+    # in-scope request_id + someone else's trace_id: refused before any write/post
+    r = _fb(c, c.scoped, request_id=mine, trace_id="a" * 32, corrected_output="x")
+    assert r.status_code == 403 and v1_error(r)["code"] == "workload_mismatch"
+    assert posted == []
+    # the verified outcome's own trace_id is accepted, and is the only target
+    r = _fb(c, c.scoped, request_id=mine, trace_id="b" * 32, corrected_output="x")
+    assert r.status_code == 200 and r.json()["stored"] is True
+    assert {t for t, _ in posted} == {"b" * 32}
+    # omitted trace_id also resolves to the outcome's own
+    posted.clear()
+    assert _fb(c, c.scoped, request_id=mine).status_code == 200
+    assert {t for t, _ in posted} == {"b" * 32}
+
+
+def test_unscoped_feedback_may_still_name_any_trace(c, monkeypatch):
+    _login(c)
+    plain = _bearer(c.post(f"/admin/applications/{APP}/tokens",
+                           json={"name": "plain"}).json()["token"])
+    c.cookies.clear()
+    posted = _spy_scores(monkeypatch)
+    assert _fb(c, plain, trace_id="a" * 32).status_code == 200
+    assert {t for t, _ in posted} == {"a" * 32}
+
+
+def test_alias_only_scoped_feedback(c):
+    _login(c)
+    alias_only = _bearer(c.post(f"/admin/applications/{APP}/tokens", json={
+        "name": "aliasonly", "allowed_aliases": [MEMORY]}).json()["token"])
+    plain = _bearer(c.post(f"/admin/applications/{APP}/tokens",
+                           json={"name": "plain"}).json()["token"])
+    c.cookies.clear()
+    assert c.post("/v1/chat/completions", headers=alias_only,
+                  json={**HELLO, "model": MEMORY}).status_code == 200
+    assert c.post("/v1/chat/completions", headers=plain,
+                  json={**HELLO, "model": PLANNER}).status_code == 200
+    rows = {o.requested_alias: o.request_id for o in _outcomes(c)}
+    r = _fb(c, alias_only, request_id=rows[MEMORY])
+    assert r.status_code == 200 and r.json()["recorded"] is True
+    r = _fb(c, alias_only, request_id=rows[PLANNER])
+    assert r.status_code == 403 and v1_error(r)["code"] == "model_not_allowed"

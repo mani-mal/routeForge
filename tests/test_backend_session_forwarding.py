@@ -272,3 +272,22 @@ def test_fully_failed_request_without_session_has_no_flag(monkeypatch):
     with _client() as c:
         assert _post(c, session=None).status_code == 502
     assert not _root_attrs(mem).get("sp.backend_session_forwarded")
+
+
+@pytest.mark.parametrize("bad", ["Authorization", "HOST", "content-length", "Content-Type",
+                                 "transfer-encoding", "Connection", "Cookie", "api-key",
+                                 "X-API-Key", "proxy-authorization"])
+def test_config_lint_refuses_reserved_session_headers(bad):
+    import copy
+    from app.config.lint import lint_settings
+    s = copy.deepcopy(load_settings())
+    s.serving.providers["onprem"].session_headers = ["x-routeforge-session", bad]
+    assert any("SESSION_HEADER_RESERVED" in e for e in lint_settings(s))
+
+
+def test_config_lint_refuses_duplicate_session_headers_case_insensitively():
+    import copy
+    from app.config.lint import lint_settings
+    s = copy.deepcopy(load_settings())
+    s.serving.providers["onprem"].session_headers = ["X-Key", "x-key"]
+    assert any("SESSION_HEADER_DUPLICATE" in e for e in lint_settings(s))

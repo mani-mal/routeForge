@@ -376,7 +376,13 @@ providers:
 ```
 
 The key goes under every header name listed; `[]` turns header forwarding off. A name that
-is not a valid HTTP header fails the boot with `SESSION_HEADER_INVALID`. What each router
+is not a valid HTTP header fails the boot with `SESSION_HEADER_INVALID`; a reserved
+hop/auth header (`authorization`, `proxy-authorization`, `host`, `content-length`,
+`content-type`, `transfer-encoding`, `connection`, `cookie`, `api-key`, `x-api-key`) fails
+with `SESSION_HEADER_RESERVED`, and a repeated name (case-insensitive) with
+`SESSION_HEADER_DUPLICATE`. In the Helm and HPE charts set
+`servingPlane.providers.onprem.sessionHeaders` (a list; `[]` turns it off) and
+`sessionUserField` (bool); the chart defaults match `config/serving.yaml`. What each router
 needs:
 
 | Router | Setting |

@@ -154,3 +154,21 @@ def test_unscoped_credential_takes_body_as_given(c):
     assert r.status_code == 200, r.text
     assert r.json()["workload"] == "planner"
     assert r.json()["allowed_aliases"] == [PLANNER]
+
+
+def test_service_credential_row_missing_fails_closed(c, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.apps.models import ServiceCredential
+    svc = _scoped_cred(c)
+    orig = AsyncSession.get
+
+    async def _get(self, entity, *a, **k):
+        if entity is ServiceCredential:
+            return None
+        return await orig(self, entity, *a, **k)
+
+    monkeypatch.setattr(AsyncSession, "get", _get)
+    r = c.post(f"/admin/applications/{APP}/tokens", headers=_bearer(svc),
+               json={"allowed_aliases": [MEMORY, PLANNER]})
+    assert r.status_code == 403, r.text

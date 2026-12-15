@@ -274,7 +274,8 @@ class LiteLLMBackend:
         if pcfg.api_version_env and os.environ.get(pcfg.api_version_env):
             kwargs["api_version"] = os.environ.get(pcfg.api_version_env)
         if not guard:
-            # B140: the CLIENT's session id, on-prem candidates only.
+            # B140: the application-scoped opaque session key (derived from the
+            # client's x-routeforge-session), on-prem candidates only.
             headers, user = session_forward_params(pcfg, cand.provider, session)
             if headers:
                 kwargs["extra_headers"] = headers

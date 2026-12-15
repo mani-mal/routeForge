@@ -138,14 +138,15 @@ observability:
 #   azure: {enabled: false, litellm_prefix: azure, region: us, prompt_retention: none,
 #           accepts_raw_sensitive: "false"}
 providers:
-  # B140: the CLIENT's x-routeforge-session is forwarded to on-prem calls (never
+  # B140: an application-scoped opaque session key (derived from the client's x-routeforge-session)
+  # is forwarded to on-prem calls (never
   # cloud, never guard calls) under each `session_headers` name, so the
   # operator's serving router keeps a session on one replica. Defaults:
   #   x-routeforge-session -- vLLM production-stack router (--routing-logic session
   #                           --session-key x-routeforge-session), Istio consistentHash
   #   X-SMG-Routing-Key    -- SGLang Model Gateway / vLLM Router consistent hashing
   #   X-Dynamo-Session-ID  -- Dynamo session affinity (set a TTL on the Dynamo side)
-  # [] turns header forwarding off. session_user_field also sets the OpenAI `user`.
+  # [] turns header forwarding off. session_user_field also sets the OpenAI `user` to that key.
   onprem:
     enabled: true
     litellm_prefix: openai

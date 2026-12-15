@@ -1238,15 +1238,17 @@ async def create_token(app_id: str, body: TokenIn, request: Request,
         workload, aliases = body.workload, body.allowed_aliases
         if caller.service_id is not None:
             cred = await session.get(ServiceCredential, caller.service_id)
+            if cred is None:  # fail closed: scope cannot be verified
+                raise HTTPException(403, "service credential not found")
             # A scoped credential never mints a wider token: omitted fields
             # inherit (never unscoped), a subset of aliases narrows, anything
             # else is scope_widening.
-            if cred is not None and cred.workload is not None:
+            if cred.workload is not None:
                 if workload is None:
                     workload = cred.workload
                 elif workload != cred.workload:
                     raise HTTPException(403, "scope_widening")
-            if cred is not None and cred.allowed_aliases:
+            if cred.allowed_aliases:
                 if aliases is None:
                     aliases = list(cred.allowed_aliases)
                 elif not set(aliases) <= set(cred.allowed_aliases):

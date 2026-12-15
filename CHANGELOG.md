@@ -42,12 +42,24 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   `workload_source: token`. Tokens and credentials without the fields behave as before. See
   [`docs/reference/per-app-config.md`](docs/reference/per-app-config.md#scoped-tokens-and-service-credentials).
 
+### Fixed
+
+- **Scoped-token feedback cannot be redirected (B143).** For a scoped token `/v1/feedback`
+  now posts only to the verified outcome's own trace; a different `trace_id` is 403
+  `workload_mismatch`. Creating a token with a service credential whose row cannot be
+  loaded now fails closed (403) instead of using the body as given.
+- **Session header lint (B140).** `providers.onprem.session_headers` also rejects reserved
+  hop/auth headers (`SESSION_HEADER_RESERVED`) and case-insensitive duplicates
+  (`SESSION_HEADER_DUPLICATE`). The Helm and HPE charts render `sessionHeaders` and
+  `sessionUserField` under each entry of `servingPlane.providers` (defaults match
+  `config/serving.yaml`).
+
 ### Changed
 
 - **Behaviour change for deployments with the semantic cache on (B142).** A request that
   carries `x-routeforge-session` now bypasses the semantic cache (reason `client_session`):
-  it is neither served from nor stored in the cache. Streaming requests never consulted the
-  cache and still do not. Requests without the header are unchanged, so the cache hit rate
+  it is neither served from nor stored in the cache. `verified_then_stream` runs the full pipeline and gets the bypass; the real-token
+  streaming modes (`stream_unverified`, `incremental_verify`) never consulted the cache. Requests without the header are unchanged, so the cache hit rate
   drops only for clients that send a session id.
 
 ## 0.47.0 - content guard output check (B130)
