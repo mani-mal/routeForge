@@ -58,6 +58,12 @@ data:
         {{- with $p.apiVersionEnv }}
         api_version_env: {{ . | quote }}
         {{- end }}
+        {{- if kindIs "slice" $p.sessionHeaders }}
+        session_headers: {{ $p.sessionHeaders | toJson }}
+        {{- end }}
+        {{- if hasKey $p "sessionUserField" }}
+        session_user_field: {{ $p.sessionUserField }}
+        {{- end }}
 {{- end }}
 
     server:

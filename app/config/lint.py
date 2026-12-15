@@ -1,4 +1,5 @@
 import logging
+import re
 import math
 import sys
 
@@ -28,6 +29,14 @@ def _data_handling_token(v) -> str | None:
 
 
 log = logging.getLogger(__name__)
+
+# RFC 7230 tchar+
+_HTTP_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# Hop-by-hop / credential headers a session key must never overwrite.
+_RESERVED_SESSION_HEADERS = frozenset({
+    "authorization", "proxy-authorization", "host", "content-length",
+    "content-type", "transfer-encoding", "connection", "cookie", "api-key",
+    "x-api-key"})
 
 # One owner per concern (CLAUDE.md "Configuration"): the top-level keys each
 # file owns, computed from the schema models so the table cannot drift from
@@ -307,6 +316,26 @@ def lint_settings(s: Settings) -> list[str]:
                 f"PROVIDER_RAW_SENSITIVE_UNKNOWN providers.{pname} "
                 f"accepts_raw_sensitive={pcfg.accepts_raw_sensitive!r} not in "
                 f"{sorted(RAW_SENSITIVE_VALUES)}")
+    # B140: each forwarded session header name must be a valid HTTP token
+    # (RFC 7230 tchar), or the on-prem call would fail at the wire.
+    for pname, pcfg in s.serving.providers.items():
+        seen: set[str] = set()
+        for hname in pcfg.session_headers:
+            if not _HTTP_TOKEN.fullmatch(hname or ""):
+                errs.append(f"SESSION_HEADER_INVALID providers.{pname} "
+                            f"session_headers entry {hname!r} is not a valid "
+                            f"HTTP header name (RFC 7230 token)")
+                continue
+            low = hname.lower()
+            if low in _RESERVED_SESSION_HEADERS:
+                errs.append(f"SESSION_HEADER_RESERVED providers.{pname} "
+                            f"session_headers entry {hname!r} is a reserved "
+                            f"hop/auth header and may not carry a session key")
+            if low in seen:
+                errs.append(f"SESSION_HEADER_DUPLICATE providers.{pname} "
+                            f"session_headers entry {hname!r} repeats a name "
+                            f"(header names are case-insensitive)")
+            seen.add(low)
     # P2b-2 routing outcome records (serving.yaml `outcomes`). retention_days
     # <= 0 would make prune_outcomes's cutoff useless (deletes everything, or
     # nothing ever ages out depending on sign) -- a named boot failure, not a

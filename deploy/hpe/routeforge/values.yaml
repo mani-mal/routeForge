@@ -151,7 +151,11 @@ servingPlane:
   # the NAMES of env vars holding the endpoint/key -- set the values themselves
   # via extraEnv (valueFrom.secretKeyRef), never here.
   providers:
-    onprem:  {enabled: true,  litellmPrefix: openai, apiKeyEnv: SP_ONPREM_API_KEY}
+    # B140 session affinity (on-prem only): header names that carry the application-scoped
+    # opaque session key; [] turns forwarding off. sessionUserField also sets the OpenAI `user`.
+    onprem:  {enabled: true,  litellmPrefix: openai, apiKeyEnv: SP_ONPREM_API_KEY,
+              sessionHeaders: [x-routeforge-session, X-SMG-Routing-Key, X-Dynamo-Session-ID],
+              sessionUserField: false}
     azure:   {enabled: false, litellmPrefix: azure, apiBaseEnv: AZURE_API_BASE, apiKeyEnv: AZURE_API_KEY, apiVersionEnv: AZURE_API_VERSION}
     bedrock: {enabled: false, litellmPrefix: bedrock}
 

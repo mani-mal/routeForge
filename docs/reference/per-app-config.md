@@ -1065,6 +1065,74 @@ sensitivity, risk class, verification — is inherited.
 Only type names and a hash are stored (table `trajectory_envelopes`, in the deployment's
 own database). No request text is kept.
 
+## Scoped tokens and service credentials
+
+An app token or a service credential can be limited to one workload and to a set of model
+aliases (B143, 0.48.0). Both fields are optional; without them a token or credential
+behaves as before. The limits are fixed when the credential is created and are checked on
+every `/v1` request, including one served from the auth cache.
+
+Create a scoped service credential (admin):
+
+```
+POST /admin/applications/{app_id}/service-credentials
+{"name": "memory-writer", "workload": "memory", "allowed_aliases": ["memory-small"]}
+```
+
+Mint a token (admin, or a service credential for that application):
+
+```
+POST /admin/applications/{app_id}/tokens
+{"name": "memory-1", "workload": "memory", "allowed_aliases": ["memory-small"]}
+```
+
+- `workload` is a workload tag (same rules as `x-routeforge-workload`). `allowed_aliases`
+  holds 1 to 32 distinct names; each must be a current key of the
+  application's `model_aliases`.
+- A token minted by a **scoped service credential** inherits the credential's `workload`
+  and `allowed_aliases` when the body omits them. It may narrow the alias list to a subset
+  but never widen: a different workload, or aliases outside the credential's list, is
+  `403 scope_widening`.
+- A token with a `workload` stamps it on every request with `workload_source: token`. A
+  client that sends a different tag in `x-routeforge-workload` or `metadata`, or an invalid
+  one, is refused.
+- A token with `allowed_aliases` may request only those names. `GET /v1/models` lists only
+  those aliases (no raw model slugs). The alias must also still be **live** in the
+  application's `model_aliases`: an alias removed after the token was minted is refused
+  with 403 `model_not_allowed` and never falls through to a model slug of the same name.
+  `GET /v1/models` likewise lists only allowed aliases that are still live.
+- `POST /v1/feedback` with a scoped token is accepted only for an outcome inside its scope.
+  A workload-scoped token needs the outcome's workload to match, else 403
+  `workload_mismatch`; an alias-scoped token needs the outcome's requested alias to be in
+  `allowed_aliases`, else 403 `model_not_allowed`. Feedback identified only by a `trace_id`
+  that cannot be tied to an in-scope outcome is refused, and no Langfuse score is posted.
+  For a scoped token the Langfuse target is the verified outcome's own trace: a `trace_id`
+  that differs from it is refused with 403 `workload_mismatch` before anything is written or
+  posted. If routing outcomes are disabled on the deployment, a scoped token's feedback is
+  always refused (403), since no in-scope outcome can be verified. Unscoped tokens are
+  unchanged.
+
+| Status | Code | When |
+|---|---|---|
+| 403 | `workload_mismatch` | `/v1`: the request names a workload other than the token's |
+| 403 | `model_not_allowed` | `/v1`: `model` is not in the token's `allowed_aliases` |
+| 403 | `scope_widening` | admin token mint: the body is wider than the minting service credential |
+| 422 | `unknown_alias` | admin create: an alias is not in the application's `model_aliases` |
+
+The two `/v1` refusals are checked before the gate. They count in metrics with status
+`forbidden` and write no usage row.
+
+### Client sessions bypass the semantic cache
+
+A request that carries `x-routeforge-session` bypasses the semantic cache with reason
+`client_session`: it is neither served from nor stored in the cache, since the caller wants
+per-session backend state. Only the client's header counts, not the server-derived session
+id. `verified_then_stream` runs the full pipeline, so it uses the cache and gets this bypass
+like any other request; only the real-token streaming modes (`stream_unverified`,
+`incremental_verify`) never consult the cache. See
+[`docs/guides/onboarding-models.md`](../guides/onboarding-models.md#session-affinity-for-serving-routers)
+for what RouteForge forwards to the backend.
+
 ## `model_aliases` -- stable names for pinned models
 
 `model_aliases` is a per-application map `{alias -> model slug}`. A client sends the alias

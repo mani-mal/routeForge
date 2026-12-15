@@ -44,6 +44,9 @@ CODE_POLICY_UNAVAILABLE = "policy_unavailable"
 CODE_INTERNAL_ERROR = "internal_error"
 CODE_INVALID_REQUEST = "invalid_request"
 CODE_UNKNOWN_MODEL_ALIAS = "unknown_model_alias"
+# B143: a scoped token asked for a workload or model outside its scope (403).
+CODE_WORKLOAD_MISMATCH = "workload_mismatch"
+CODE_MODEL_NOT_ALLOWED = "model_not_allowed"
 # Content guard (step 2): a block is the client's request (400), an
 # unavailable check is a fail-closed 503.
 CODE_CONTENT_BLOCKED = "content_blocked"

@@ -79,7 +79,8 @@ Source of truth: `app/obs/metrics.py`.
 | `routeforge_content_guard_total` | Counter | `layer` (`deterministic`\|`classifier`\|`judge`), `outcome` (`allow`\|`block`\|`error`\|`oversize`), `mode` (`monitor`\|`enforce`) |
 
 - `status` values you'll see: `ok`, `unauthorized`, `rate_limited`,
-  `budget_exceeded`, `unknown_model_alias`, `rejected`, `error`. For pre-routing rejects `model` is `-`.
+  `budget_exceeded`, `unknown_model_alias`, `rejected`, `forbidden`, `error`. For pre-routing rejects `model` is `-`.
+  `forbidden` means a scoped token's workload or alias scope refused the request (B143).
 - `routeforge_content_guard_total` counts one per content-guard layer result (step 2's
   per-app input blocker). No `model`, rule or category label: which rule or category
   fired is on the request's trace and certificate, never in label cardinality.

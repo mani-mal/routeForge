@@ -93,6 +93,10 @@ class AppToken(Base):
         DateTime(timezone=True), nullable=True)
     session_binding: Mapped[str | None] = mapped_column(String(128), nullable=True)
     issued_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # B143 scope (null = unscoped): a fixed workload tag, and the model aliases
+    # the token may request.
+    workload: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    allowed_aliases: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
     application: Mapped[Application] = relationship(back_populates="tokens")
 
@@ -118,6 +122,9 @@ class ServiceCredential(Base):
         DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[dt.datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True)
+    # B143 scope (null = unscoped); tokens it mints cannot be wider.
+    workload: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    allowed_aliases: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 
 
 class AppPolicy(Base):
@@ -432,6 +439,11 @@ class RoutingOutcome(Base):
     # after the table shipped: a deployed DB needs the ALTER in
     # docs/reference/routing-outcomes.md.
     routing_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # B141: prompt tokens the serving provider reported as prompt-cache hits.
+    # None = not reported (or no provider call: a semantic-cache hit, a
+    # failure) -- distinct from a reported 0, as in `usage_records`. Added
+    # after the table shipped: scripts/migrate_app_policies.py adds it.
+    cached_prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # B72: the hashed trajectory id (None = no envelope in use or no id sent)
     # and the entity TYPES this request inherited from its envelope. Both are
     # content-free. `detected_entity_types` above already includes the

@@ -338,6 +338,7 @@ def export_failure_trace(*, request_id: str, application_id: str, status: str,
                          started_ns: int | None = None,
                          request_shape: dict | None = None,
                          backend_error_kinds: tuple[str, ...] = (),
+                         session_forwarded: bool = False,
                          detector_timing: dict | None = None,
                          guard: "GuardRecord | None" = None,
                          output_guard: "GuardRecord | None" = None) -> None:
@@ -379,6 +380,9 @@ def export_failure_trace(*, request_id: str, application_id: str, status: str,
             root.set_attribute("sp.attempts", json.dumps(redact_tree(list(attempts))))
             root.set_attribute("sp.capture_io", "off")
             _set_request_shape(root, request_shape)  # B123: counts only
+            if session_forwarded:
+                # B140: an on-prem attempt carried the client session (flag only).
+                root.set_attribute("sp.backend_session_forwarded", True)
             if backend_error_kinds:
                 # B117: one kind per failed attempt, from a closed enum.
                 root.set_attribute("sp.backend_error_kinds",
@@ -532,6 +536,11 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
             root.set_attribute("sp.application_id", application_id or tenant_id)
             root.set_attribute("sp.model", model)
             _set_detector_timing(root, detector_timing)
+            # B140: at least one on-prem attempt carried the client session as
+            # headers. A flag only; the id is never written to the trace.
+            root.set_attribute("sp.backend_session_forwarded",
+                               any(bool(r.get("session_forwarded")) for r in trace
+                                   if isinstance(r, dict)))
             root.set_attribute("sp.cost_total_usd", float(cost.get("total_usd", 0.0)))
             root.set_attribute("sp.cost_baseline_usd", float(cost.get("baseline_usd", 0.0)))
             root.set_attribute("sp.cost_prompt_cache_saved_usd",

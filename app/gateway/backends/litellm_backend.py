@@ -18,6 +18,7 @@ from app.apps.secret_box import scrub_secrets, scrubbed_exception
 from app.config.schema import PriceCfg, Settings
 from app.errors import ContextWindowExceeded
 from app.gateway.backends.base import BackendHealth, StreamChunk
+from app.gateway.session_forward import session_forward_params
 from app.models import GenerationResult, Message
 from app.routing.pricing import price_call
 
@@ -227,7 +228,8 @@ class LiteLLMBackend:
         self._reg = registry
         self._t = logprob_temperature if logprob_temperature > 0 else 1.0
 
-    def _map(self, model: str, *, guard: bool = False) -> tuple[str, dict]:
+    def _map(self, model: str, *, guard: bool = False,
+             session: str | None = None) -> tuple[str, dict]:
         if guard:
             # Content guard classifier: resolved ONLY through the registry's
             # role=guard rows. A guard row is never in `effective_pool()`, so
@@ -271,6 +273,14 @@ class LiteLLMBackend:
             kwargs["api_key"] = os.environ.get(pcfg.api_key_env, "sk-noauth")
         if pcfg.api_version_env and os.environ.get(pcfg.api_version_env):
             kwargs["api_version"] = os.environ.get(pcfg.api_version_env)
+        if not guard:
+            # B140: the application-scoped opaque session key (derived from the
+            # client's x-routeforge-session), on-prem candidates only.
+            headers, user = session_forward_params(pcfg, cand.provider, session)
+            if headers:
+                kwargs["extra_headers"] = headers
+            if user:
+                kwargs["user"] = user
         return litellm_model, kwargs
 
     async def generate(self, model: str, messages: list[Message], price: PriceCfg,
@@ -280,7 +290,7 @@ class LiteLLMBackend:
                         params: dict | None = None) -> GenerationResult:
         return await self._generate(model, messages, price, tools=tools,
                                     tool_choice=tool_choice, params=params,
-                                    guard=False)
+                                    guard=False, session=(hint or {}).get("session"))
 
     async def generate_guard(self, model: str, messages: list[Message],
                              price: PriceCfg, *,
@@ -295,8 +305,9 @@ class LiteLLMBackend:
 
     async def _generate(self, model: str, messages: list[Message], price: PriceCfg,
                         *, tools: list[dict] | None, tool_choice: str | dict | None,
-                        params: dict | None, guard: bool) -> GenerationResult:
-        litellm_model, conn = self._map(model, guard=guard)
+                        params: dict | None, guard: bool,
+                        session: str | None = None) -> GenerationResult:
+        litellm_model, conn = self._map(model, guard=guard, session=session)
         call: dict = {
             "model": litellm_model,
             "messages": [_to_wire(m) for m in messages],
@@ -356,7 +367,7 @@ class LiteLLMBackend:
         order, then exactly one terminal `StreamChunk(final=GenerationResult)`
         whose cost is priced from `pricing.yaml` (the `price` arg), never
         litellm.completion_cost -- identical cost basis to `generate()`."""
-        litellm_model, conn = self._map(model)
+        litellm_model, conn = self._map(model, session=(hint or {}).get("session"))
         call: dict = {
             "model": litellm_model,
             "messages": [_to_wire(m) for m in messages],

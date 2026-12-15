@@ -355,6 +355,47 @@ On a database from **before** this pivot: `create_all` will add
 `infra_settings` tables it replaces. The operator must drop those two
 orphaned tables manually — routeForge no longer reads or writes them.
 
+## Session affinity for serving routers
+
+If you run several replicas behind an onboarded on-prem endpoint, a serving router in front
+of them can keep one session on one replica so its prefix (KV) cache stays warm. RouteForge
+never picks a replica; it only passes the session key along. When a client sends
+`x-routeforge-session`, RouteForge forwards an **opaque per-application key** to on-prem
+calls: `sha256(application_id + "\0" + session)`, first 32 hex characters. It is not the
+client's id. It is the same for every request in the session, across API replicas, and
+differs between applications that happen to use the same session value. Nothing is sent
+without the client header, and nothing is sent to cloud providers or guard calls.
+
+In `config/serving.yaml`:
+
+```yaml
+providers:
+  onprem:
+    session_headers: [x-routeforge-session, X-SMG-Routing-Key, X-Dynamo-Session-ID]  # default
+    session_user_field: false   # true also sets the OpenAI `user` field to the same key
+```
+
+The key goes under every header name listed; `[]` turns header forwarding off. A name that
+is not a valid HTTP header fails the boot with `SESSION_HEADER_INVALID`; a reserved
+hop/auth header (`authorization`, `proxy-authorization`, `host`, `content-length`,
+`content-type`, `transfer-encoding`, `connection`, `cookie`, `api-key`, `x-api-key`) fails
+with `SESSION_HEADER_RESERVED`, and a repeated name (case-insensitive) with
+`SESSION_HEADER_DUPLICATE`. In the Helm and HPE charts set
+`servingPlane.providers.onprem.sessionHeaders` (a list; `[]` turns it off) and
+`sessionUserField` (bool); the chart defaults match `config/serving.yaml`. What each router
+needs:
+
+| Router | Setting |
+|---|---|
+| vLLM production-stack router | `--routing-logic session --session-key x-routeforge-session` |
+| SGLang Model Gateway / vLLM Router (consistent-hashing policy) | reads `X-SMG-Routing-Key`; select the consistent-hashing policy |
+| NVIDIA Dynamo | reads `X-Dynamo-Session-ID`; enable session affinity and set a TTL on the Dynamo side |
+| Istio | `DestinationRule` with `trafficPolicy.loadBalancer.consistentHash.httpHeaderName: x-routeforge-session` |
+
+Each trace carries `sp.backend_session_forwarded`, and routing outcomes record
+`cached_prompt_tokens` when the provider reports it, so you can check that affinity is
+paying off. A request with `x-routeforge-session` also bypasses the semantic cache.
+
 ## (h) Guard models (`role=guard`)
 
 A **guard model** is a safety classifier (Llama Guard, NemoGuard, Granite Guardian, Prompt

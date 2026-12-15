@@ -3,6 +3,65 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.47.0).
 
+## 0.48.0 - DevFoundry requests: session forwarding, cached tokens in outcomes, session cache bypass, scoped credentials (B140–B143)
+
+> **Migration — run before rolling the image.** Four of these changes add nullable columns,
+> and the ORM names them on every write, so an unmigrated database fails outcome writes and
+> token/credential lookups. Run
+> `DATABASE_URL=... python scripts/migrate_app_policies.py`. It adds
+> `routing_outcomes.cached_prompt_tokens`, `app_tokens.workload`, `app_tokens.allowed_aliases`,
+> `service_credentials.workload` and `service_credentials.allowed_aliases`.
+
+### Added
+
+- **Session affinity for serving routers (B140).** When a client sends `x-routeforge-session`,
+  RouteForge forwards an application-scoped opaque key to **on-prem** backends so the
+  operator's serving router can keep a session on one replica. The key is
+  `sha256(application_id + "\0" + session)`, first 32 hex characters: stable across API
+  replicas, never the client's raw id, and different for two applications that send the same
+  value. It goes out under every name in `providers.onprem.session_headers` (default
+  `x-routeforge-session`, `X-SMG-Routing-Key`, `X-Dynamo-Session-ID`) and, with
+  `session_user_field: true`, as the OpenAI `user` field. Never sent to cloud candidates
+  (including a cloud failover) or to guard calls; a request without the header is unchanged.
+  Traces carry `sp.backend_session_forwarded`, including fully failed (502) traces. A bad
+  header name fails the boot with `SESSION_HEADER_INVALID`. RouteForge still picks no replica.
+  See [`docs/guides/onboarding-models.md`](docs/guides/onboarding-models.md#session-affinity-for-serving-routers).
+- **`cached_prompt_tokens` on routing outcomes (B141).** A nullable integer: the prompt
+  tokens the provider reported as served from its prefix cache. `NULL` means not reported,
+  which is different from `0`. It is in `GET /admin/outcomes/export`.
+- **Scoped tokens and service credentials (B143).** `POST /admin/applications/{app_id}/tokens`
+  and `.../service-credentials` accept `workload` (a fixed workload tag) and `allowed_aliases`
+  (the model aliases the credential may request). `/v1` refuses a mismatch with 403
+  `workload_mismatch` or `model_not_allowed`; `GET /v1/models` lists only the allowed aliases that are still live. An alias removed from
+  the app's policy after minting is refused with 403 `model_not_allowed`, never routed to a
+  same-named slug. `POST /v1/feedback` with a scoped token is accepted only for an outcome in
+  its scope (403 `workload_mismatch` or `model_not_allowed` otherwise; a bare `trace_id` that
+  cannot be tied to an in-scope outcome is refused and posts no Langfuse score).
+  A token minted by a scoped service credential inherits its scope and cannot widen it
+  (403 `scope_widening`); an unknown alias is 422 `unknown_alias`. Requests record
+  `workload_source: token`. Tokens and credentials without the fields behave as before. See
+  [`docs/reference/per-app-config.md`](docs/reference/per-app-config.md#scoped-tokens-and-service-credentials).
+
+### Fixed
+
+- **Scoped-token feedback cannot be redirected (B143).** For a scoped token `/v1/feedback`
+  now posts only to the verified outcome's own trace; a different `trace_id` is 403
+  `workload_mismatch`. Creating a token with a service credential whose row cannot be
+  loaded now fails closed (403) instead of using the body as given.
+- **Session header lint (B140).** `providers.onprem.session_headers` also rejects reserved
+  hop/auth headers (`SESSION_HEADER_RESERVED`) and case-insensitive duplicates
+  (`SESSION_HEADER_DUPLICATE`). The Helm and HPE charts render `sessionHeaders` and
+  `sessionUserField` under each entry of `servingPlane.providers` (defaults match
+  `config/serving.yaml`).
+
+### Changed
+
+- **Behaviour change for deployments with the semantic cache on (B142).** A request that
+  carries `x-routeforge-session` now bypasses the semantic cache (reason `client_session`):
+  it is neither served from nor stored in the cache. `verified_then_stream` runs the full pipeline and gets the bypass; the real-token
+  streaming modes (`stream_unverified`, `incremental_verify`) never consulted the cache. Requests without the header are unchanged, so the cache hit rate
+  drops only for clients that send a session id.
+
 ## 0.47.0 - content guard output check (B130)
 
 ### Added

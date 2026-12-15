@@ -532,6 +532,10 @@ class DecisionRecord(BaseModel):
     # HTTP status it carried and a closed kind enum. Never a message, URL or
     # host. None (and dropped from the dump) on every other record.
     backend_error: dict | None = None
+    # B140: True when this hop's backend call carried the application-scoped opaque session key (derived from the client's x-routeforge-session)
+    # as headers / `user` (on-prem only). A flag, never the id. Dropped from
+    # the dump when False so records serialize as before.
+    session_forwarded: bool = False
 
     @model_serializer(mode="wrap")
     def _drop_absent_advisor(self, handler):
@@ -541,6 +545,8 @@ class DecisionRecord(BaseModel):
                 data.pop("advisor", None)
             if data.get("backend_error", ...) is None:
                 data.pop("backend_error", None)
+            if not data.get("session_forwarded"):
+                data.pop("session_forwarded", None)
         return data
 
 

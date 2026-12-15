@@ -317,6 +317,19 @@ class ProviderCfg(BaseModel):
     region: str | None = None                  # lowercase token, e.g. us/eu/de/onprem
     prompt_retention: str | None = None         # none | retained | unknown
     accepts_raw_sensitive: str | None = None    # "true" | "false" | "unknown"
+    # --- B140 session forwarding (meaningful for `onprem` only; ignored for
+    # cloud providers, which never receive a session id). The application-scoped opaque session key (derived from the client's x-routeforge-session)
+    # is sent on every on-prem call under each of these
+    # header names, so the operator's serving router (vLLM production-stack
+    # router, SGLang Model Gateway, vLLM Router, Dynamo, Istio consistent-hash)
+    # can keep one session on one replica. Empty list = no headers. Each name
+    # must be a valid HTTP token, not a reserved hop/auth header, and unique
+    # case-insensitively (config lint SESSION_HEADER_INVALID / _RESERVED / _DUPLICATE).
+    session_headers: list[str] = Field(default_factory=lambda: [
+        "x-routeforge-session", "X-SMG-Routing-Key", "X-Dynamo-Session-ID"])
+    # Also set the OpenAI `user` body field to that session key (default off:
+    # some servers log or meter `user`).
+    session_user_field: bool = False
 
 
 class LangfuseCfg(BaseModel):

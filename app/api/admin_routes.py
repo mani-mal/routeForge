@@ -27,8 +27,9 @@ from app.apps.calibration_sets import (
     CalibrationError, validate_bounds, validate_recommendation,
 )
 from app.apps.langfuse_provision import LangfuseProvisioner, encrypt_secret
-from app.apps.models import AppToken, OutcomeFeedback, RoutingOutcome
-from app.apps.outcomes import _WORKLOAD_RE
+from app.apps.models import (AppToken, OutcomeFeedback, RoutingOutcome,
+                             ServiceCredential)
+from app.apps.outcomes import _WORKLOAD_RE, _validate_tag
 from app.apps.policy_lint import price_warnings
 from app.apps.probe import probe_endpoint
 from app.apps.secret_box import (decrypt_or_none, encrypt_required,
@@ -74,13 +75,15 @@ def _token_dict(t) -> dict:
     return {"id": t.id, "prefix": t.prefix, "name": t.name, "status": status,
             "created_at": _iso(t.created_at), "last_used_at": _iso(t.last_used_at),
             "revoked_at": _iso(t.revoked_at), "expires_at": _iso(t.expires_at and store._to_utc(t.expires_at)),
-            "session": t.session_binding, "issued_by": t.issued_by}
+            "session": t.session_binding, "issued_by": t.issued_by,
+            "workload": t.workload, "allowed_aliases": t.allowed_aliases}
 
 
 def _service_credential_dict(c) -> dict:
     return {"id": c.id, "application_id": c.application_id, "prefix": c.prefix,
             "name": c.name, "status": c.status, "created_at": _iso(c.created_at),
-            "last_used_at": _iso(c.last_used_at), "revoked_at": _iso(c.revoked_at)}
+            "last_used_at": _iso(c.last_used_at), "revoked_at": _iso(c.revoked_at),
+            "workload": c.workload, "allowed_aliases": c.allowed_aliases}
 
 
 def _policy_dict(p) -> dict | None:
@@ -410,7 +413,53 @@ class LangfuseCredsIn(BaseModel):
 MAX_TOKEN_EXPIRES_IN_S = 30 * 24 * 3600
 
 
-class TokenIn(BaseModel):
+MAX_SCOPE_ALIASES = 32
+
+
+class _ScopeIn(BaseModel):
+    """B143 scope fields shared by token and service-credential creation."""
+    # Fixed workload tag (same rule as the `x-routeforge-workload` header).
+    workload: str | None = None
+    # 1-32 unique alias names; checked against the app's policy on create.
+    allowed_aliases: list[str] | None = None
+
+    @field_validator("workload")
+    @classmethod
+    def _workload_is_a_valid_tag(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        tag = _validate_tag(v)
+        if tag is None:
+            raise ValueError("workload must be a valid workload tag")
+        return tag
+
+    @field_validator("allowed_aliases")
+    @classmethod
+    def _aliases_shape(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        if not 1 <= len(v) <= MAX_SCOPE_ALIASES:
+            raise ValueError(
+                f"allowed_aliases must hold 1-{MAX_SCOPE_ALIASES} names "
+                "(omit it for an unscoped credential)")
+        if len(set(v)) != len(v):
+            raise ValueError("allowed_aliases must not repeat a name")
+        return v
+
+
+async def _check_aliases_exist(session, app_id: str, aliases: list[str] | None) -> None:
+    """422 `unknown_alias` unless every name is a current key of the
+    application's policy `model_aliases`."""
+    if not aliases:
+        return
+    app = await store.get_application_with_policy(session, app_id)
+    known = set((app.policy.model_aliases or {}) if app and app.policy else {})
+    unknown = sorted(a for a in aliases if a not in known)
+    if unknown:
+        raise HTTPException(422, f"unknown_alias: {', '.join(unknown)}")
+
+
+class TokenIn(_ScopeIn):
     name: str = "default"
     # Optional: refused (like a revoked token) this many seconds after creation.
     expires_in_s: int | None = Field(default=None, ge=1, le=MAX_TOKEN_EXPIRES_IN_S)
@@ -427,7 +476,7 @@ class TokenIn(BaseModel):
         return v
 
 
-class ServiceCredentialIn(BaseModel):
+class ServiceCredentialIn(_ScopeIn):
     name: str = "default"
 
 
@@ -1186,16 +1235,38 @@ async def create_token(app_id: str, body: TokenIn, request: Request,
     async with request.app.state.db.session() as session:
         if await store.get_application(session, app_id) is None:
             raise HTTPException(404, "application not found")
+        workload, aliases = body.workload, body.allowed_aliases
+        if caller.service_id is not None:
+            cred = await session.get(ServiceCredential, caller.service_id)
+            if cred is None:  # fail closed: scope cannot be verified
+                raise HTTPException(403, "service credential not found")
+            # A scoped credential never mints a wider token: omitted fields
+            # inherit (never unscoped), a subset of aliases narrows, anything
+            # else is scope_widening.
+            if cred.workload is not None:
+                if workload is None:
+                    workload = cred.workload
+                elif workload != cred.workload:
+                    raise HTTPException(403, "scope_widening")
+            if cred.allowed_aliases:
+                if aliases is None:
+                    aliases = list(cred.allowed_aliases)
+                elif not set(aliases) <= set(cred.allowed_aliases):
+                    raise HTTPException(403, "scope_widening")
+        await _check_aliases_exist(session, app_id, aliases)
         raw = new_token()
         token = await store.add_token(session, application_id=app_id,
                                       raw_token=raw, name=body.name,
                                       expires_at=expires_at,
                                       session_binding=body.session,
-                                      issued_by=caller.service_id)
+                                      issued_by=caller.service_id,
+                                      workload=workload,
+                                      allowed_aliases=aliases)
         await session.commit()
         # Plaintext returned ONCE — never retrievable again.
         return {"token": raw, "id": token.id, "prefix": token.prefix,
-                "expires_at": _iso(expires_at), "session": body.session}
+                "expires_at": _iso(expires_at), "session": body.session,
+                "workload": workload, "allowed_aliases": aliases}
 
 
 @admin_router.post("/tokens/{token_id}/revoke")
@@ -1224,13 +1295,16 @@ async def create_service_credential(app_id: str, body: ServiceCredentialIn,
     async with request.app.state.db.session() as session:
         if await store.get_application(session, app_id) is None:
             raise HTTPException(404, "application not found")
+        await _check_aliases_exist(session, app_id, body.allowed_aliases)
         raw = new_service_credential()
         cred = await store.add_service_credential(
-            session, application_id=app_id, raw=raw, name=body.name)
+            session, application_id=app_id, raw=raw, name=body.name,
+            workload=body.workload, allowed_aliases=body.allowed_aliases)
         await session.commit()
         # Plaintext returned ONCE — never retrievable again.
         return {"credential": raw, "id": cred.id, "prefix": cred.prefix,
-                "application_id": app_id}
+                "application_id": app_id, "workload": cred.workload,
+                "allowed_aliases": cred.allowed_aliases}
 
 
 @admin_router.get("/applications/{app_id}/service-credentials")
