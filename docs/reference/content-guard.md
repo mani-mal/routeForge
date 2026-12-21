@@ -226,7 +226,9 @@ jailbreak (+0.57) to not jailbreak (−0.55), so the prompt was served in `enfor
 earlier "flagged the classic DAN prompt" result above was a direct call to the model, not
 a request through RouteForge. For an app that redacts input, do not rely on JailbreakDetect
 for persona prompts: add the [starter rules](#starter-rules-for-prompt-injection), which
-match phrases such as `do anything now` that redaction leaves intact.
+match phrases such as `do anything now` that redaction leaves intact. The policy write
+now returns an advisory warning (not a refusal) when a prompt-only classifier is paired
+with `model_input: redact`.
 
 ### Categories policy
 

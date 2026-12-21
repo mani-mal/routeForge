@@ -20,6 +20,9 @@ from app.policy.context import requestable_models
 AGENT_PROMPT_TOKENS = 25_000
 AGENT_OUTPUT_TOKENS = 8_192
 
+# Guard protocols that score the request prompt only (no answer check).
+_PROMPT_ONLY_GUARD_PROTOCOLS = frozenset({"nemoguard_jailbreak_detect", "sequence_classifier"})
+
 
 def _agent_turn_cost(price_input: float, price_output: float) -> float:
     return (AGENT_PROMPT_TOKENS * price_input + AGENT_OUTPUT_TOKENS * price_output) / 1_000_000
@@ -95,6 +98,13 @@ def guard_warnings(settings: Settings, registry, view: AppPolicyView) -> list[st
                        "guard-role model; enforce mode will return 503")
         else:
             check(slug, guard.provider, guard.enabled)
+            if guard.protocol in _PROMPT_ONLY_GUARD_PROTOCOLS \
+                    and eff.protection.model_input == "redact":
+                out.append(f"content guard classifier {slug} ({guard.protocol}) reads the "
+                           "redacted request because model_input is redact; redaction can "
+                           "hide jailbreak cues (a persona name such as DAN becomes a "
+                           "placeholder), so pair it with deterministic rules for injection "
+                           "phrases (see docs/reference/content-guard.md, B144)")
     if cfg.judge is not None:
         slug = cfg.judge.model
         cand = pool.get(slug)

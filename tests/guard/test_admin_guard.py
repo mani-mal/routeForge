@@ -253,6 +253,56 @@ def test_guard_warnings_silent_when_off_or_fine(adm):
     assert not [w for w in r.json()["warnings"] if w.startswith("content guard")]
 
 
+_WARN = ("content guard classifier {slug} ({protocol}) reads the redacted request because "
+         "model_input is redact; redaction can hide jailbreak cues (a persona name such as "
+         "DAN becomes a placeholder), so pair it with deterministic rules for injection "
+         "phrases (see docs/reference/content-guard.md, B144)")
+
+
+def _onboard_guard(c, slug, protocol):
+    row = {**_GUARD_ROW, "slug": slug, "guard_protocol": protocol}
+    assert c.post("/admin/infra/models", json=row).status_code == 200
+
+
+def _redaction_warnings(r):
+    assert r.status_code == 200, r.text
+    return [w for w in r.json()["warnings"] if "reads the redacted request" in w]
+
+
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+def test_jailbreak_classifier_on_redacted_input_warns(adm, mode):
+    _onboard_guard(adm, "jb", "nemoguard_jailbreak_detect")
+    r = _put(adm, {"mode": mode, "classifier": {"model": "jb"}})
+    assert _redaction_warnings(r) == [
+        _WARN.format(slug="jb", protocol="nemoguard_jailbreak_detect")]
+
+
+def test_sequence_classifier_on_redacted_input_warns(adm):
+    _onboard_guard(adm, "sc", "sequence_classifier")
+    r = _put(adm, {"mode": "enforce", "classifier": {"model": "sc"}})
+    assert _redaction_warnings(r) == [_WARN.format(slug="sc", protocol="sequence_classifier")]
+
+
+def test_prompt_only_classifier_with_raw_model_input_silent(adm):
+    _onboard_guard(adm, "jb", "nemoguard_jailbreak_detect")
+    # model_input is its own axis; onprem_only is not required for raw here.
+    r = _put(adm, {"mode": "enforce", "classifier": {"model": "jb"}},
+             model_input="raw", client_output="raw")
+    assert _redaction_warnings(r) == []
+
+
+def test_response_capable_classifier_on_redacted_input_silent(adm):
+    _onboard_guard(adm, "cs", "nemoguard_content_safety")
+    r = _put(adm, {"mode": "enforce", "classifier": {"model": "cs"}})
+    assert _redaction_warnings(r) == []
+
+
+def test_jailbreak_classifier_mode_off_silent(adm):
+    _onboard_guard(adm, "jb", "nemoguard_jailbreak_detect")
+    r = _put(adm, {"mode": "off", "classifier": {"model": "jb"}})
+    assert _redaction_warnings(r) == []
+
+
 # --- probe fallback --------------------------------------------------------------
 
 def _mock_routes(monkeypatch, routes):

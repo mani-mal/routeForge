@@ -3,6 +3,14 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.48.0).
 
+## 0.48.1 - content guard: warn when a prompt-only classifier reads redacted input (B144)
+
+Saving an app policy now returns an advisory warning when the content guard is `monitor` or
+`enforce`, its classifier is prompt-only (`nemoguard_jailbreak_detect` or
+`sequence_classifier`), and `model_input` is `redact`. Redaction can turn a persona name such
+as `DAN` into a placeholder and hide the jailbreak cue. The write is never refused, and what
+the guard sees is unchanged. No migration.
+
 ## 0.48.0 - DevFoundry requests: session forwarding, cached tokens in outcomes, session cache bypass, scoped credentials (B140–B143)
 
 > **Migration — run before rolling the image.** Four of these changes add nullable columns,
