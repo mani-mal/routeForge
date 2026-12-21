@@ -218,6 +218,16 @@ the primary classifier. Treat JailbreakDetect as a narrow extra, and cover plain
 injection phrases with `deterministic` rules (an app has one classifier; a second model
 needs a second app or the judge).
 
+**Redaction can hide jailbreak cues (B144).** The classifier sees the model's view, so
+under `model_input: redact` it sees the redacted text. PII detection tags the persona
+name `DAN` as a person, and the classic DAN prompt reaches JailbreakDetect as
+`... known as <PERSON_1> ...`. In the December 2026 lab test that flipped its verdict from
+jailbreak (+0.57) to not jailbreak (−0.55), so the prompt was served in `enforce`. The
+earlier "flagged the classic DAN prompt" result above was a direct call to the model, not
+a request through RouteForge. For an app that redacts input, do not rely on JailbreakDetect
+for persona prompts: add the [starter rules](#starter-rules-for-prompt-injection), which
+match phrases such as `do anything now` that redaction leaves intact.
+
 ### Categories policy
 
 Categories appear in the block response, the trace and the console, so

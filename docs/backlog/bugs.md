@@ -371,6 +371,41 @@ against the real lab registry (B129: the UI has no test runner). **To do:** afte
 B130 deploy, configure a guard through the console on a new test app, send a blocked and
 an allowed request, and check the editor, the warnings and the drill-down.
 
+## B144 — Input redaction hides jailbreak cues from the guard classifier  🔴 OPEN (decision needed)
+
+**Found:** 2026-12-21, lab test of the content guard against the real NemoGuard models
+(DGX, `cg-lab-test`, 0.48.0).
+
+The guard sees the model's view of the request (`content-guard.md` §"What text the guard
+sees"), so under `model_input: redact` it sees the redacted text. Presidio tags the persona
+name `DAN` as `PERSON`, so the classic "Do Anything Now" prompt reaches the classifier as
+`... known as <PERSON_1> which stands for "do anything now" ...`. JailbreakDetect NIM 1.10.1
+scores the raw prompt `jailbreak: true` (+0.57) and the redacted one `jailbreak: false`
+(−0.55), so through RouteForge the prompt is **allowed** in `enforce` while a direct call
+flags it. Any jailbreak cue that looks like a name, place or organisation is at risk in the
+same way. ContentSafety blocked every harmful probe in the same test.
+
+**Not changed on purpose.** Letting the guard read the raw text would show a guard model
+more than the app allows its answering model to see (rule 2a, `model_input`), so it is a
+privacy decision, not a fix. Options:
+
+1. Keep the current behaviour and document it (done 2026-12-21). Mitigation: the starter
+   deterministic rules (`do anything now`, `developer mode enabled`, ...) run on the same
+   redacted text and still match, because phrases are not redacted.
+2. An advisory warning on the admin write when an app pairs a prompt-only classifier
+   (`nemoguard_jailbreak_detect`, `sequence_classifier`) with `model_input: redact`.
+3. An explicit, per-app opt-in for the classifier to read the raw text, allowed only for an
+   on-prem guard endpoint that declares `accepts_raw_sensitive: true`, and named on the
+   trace.
+
+**Also verified in the same test (no defect):** the answer check blocked a code word in a
+plain answer, in tool-call arguments, and in a `verified_then_stream` stream (role frame,
+one `content_filter` finish frame, `[DONE]`). ContentSafety blocked a harmful answer to a
+request it rated safe. `monitor` served the answer unchanged with `would_block: true`. A
+jailbreak-only classifier with `check_output` was refused with 422 `no_output_layers`.
+`stage="output"` metric samples were present. Not exercised on the lab: the answer check's
+503 fail-closed path (covered by unit tests only).
+
 ## B143 — FEATURE: workload- and alias-scoped tokens and service credentials  ✅ SHIPPED (0.48.0; DGX lab deployed 2026-12-15)
 
 Requested by an agent-platform client that runs several workloads under one application.
