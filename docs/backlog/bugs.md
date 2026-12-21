@@ -371,7 +371,12 @@ against the real lab registry (B129: the UI has no test runner). **To do:** afte
 B130 deploy, configure a guard through the console on a new test app, send a blocked and
 an allowed request, and check the editor, the warnings and the drill-down.
 
-## B144 — Input redaction hides jailbreak cues from the guard classifier  🔴 OPEN (decision needed)
+## B144 — Input redaction hides jailbreak cues from the guard classifier  ✅ RESOLVED (option 2, 0.48.1)
+
+**Resolved.** `PUT /admin/applications/{app_id}/policy` now returns an advisory warning (never a
+422) when a prompt-only classifier is paired with `model_input: redact`
+(`policy_lint.guard_warnings`; tests in `tests/guard/test_admin_guard.py`). What the guard
+sees is unchanged.
 
 **Found:** 2026-12-21, lab test of the content guard against the real NemoGuard models
 (DGX, `cg-lab-test`, 0.48.0).
