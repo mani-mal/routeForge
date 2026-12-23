@@ -1,7 +1,7 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.48.0).
+(the lab was last deployed at 0.48.1).
 
 ## 0.48.1 - content guard: warn when a prompt-only classifier reads redacted input (B144)
 
