@@ -34,7 +34,7 @@ from app.api.ui_routes import router as ui_router
 from app.cache.store import DeterministicSemanticCache
 from app.compression.ccr import CCRStore
 from app.config.lint import enforce
-from app.policy.guard.config import missing_preset_refs
+from app.policy.guard.config import missing_preset_refs, reserved_category_refs
 from app.config.loader import load_settings
 from app.gateway.backends.factory import resolve_backend
 from app.gateway.breaker import CircuitBreaker
@@ -533,6 +533,14 @@ def create_app() -> FastAPI:
                 rows = await apps_store.list_content_guard_configs(session)
             missing = missing_preset_refs(rows, settings.serving.content_guard_presets)
             app.state.content_guard_presets_missing = sorted(missing)
+            reserved = reserved_category_refs(rows)
+            if reserved:
+                plog.error(
+                    "CONTENT_GUARD_RESERVED_CATEGORY app(s) %s declare the reserved "
+                    "judge category 'policy' or 'unknown' (legal before 0.50.0). They "
+                    "still serve -- such an answer reads as 'unknown' -- but the next "
+                    "write of their content_guard is refused until it is removed",
+                    ", ".join(reserved))
             for name, app_ids in missing.items():
                 plog.error(
                     "CONTENT_GUARD_PRESET_MISSING content_guard preset %r is "

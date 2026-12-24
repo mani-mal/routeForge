@@ -89,8 +89,8 @@ def _content_guard_v2_errors(serving) -> list[str]:
     _default_preset. Presets go through the app guard's own parser and ReDoS
     screen, so one validator decides both; messages carry the parser's reason
     code and the preset NAME only, never a rule value."""
-    from app.policy.guard.config import (CONTENT_GUARD_MODES_ALL, GuardConfigError,
-                                         _SLUG, parse_guard_config,
+    from app.policy.guard.config import (CONTENT_GUARD_MODES_ALL, MODE_RANK,
+                                         GuardConfigError, _SLUG, parse_guard_config,
                                          screen_guard_regexes)
     errs: list[str] = []
     ceiling = serving.content_guard_required
@@ -102,6 +102,7 @@ def _content_guard_v2_errors(serving) -> list[str]:
                     f"{list(CONTENT_GUARD_MODES_ALL)}; got {ceiling!r}{hint}")
     presets = serving.content_guard_presets
     names: set[str] = set()
+    parsed: dict = {}
     if not isinstance(presets, dict):
         errs.append("CONTENT_GUARD_PRESET_INVALID serving.yaml "
                     "policy.content_guard_presets must be a mapping of preset name "
@@ -117,12 +118,16 @@ def _content_guard_v2_errors(serving) -> list[str]:
                 if not isinstance(body, dict):
                     raise GuardConfigError("bad_shape")
                 cfg = parse_guard_config(body)
+                if cfg.reserved_dropped:
+                    # Tolerated on a stored app row (upgrade); never in YAML.
+                    raise GuardConfigError("reserved_category")
                 screen_guard_regexes(cfg)
             except GuardConfigError as exc:
                 errs.append(f"CONTENT_GUARD_PRESET_INVALID serving.yaml "
                             f"policy.content_guard_presets.{name}: {exc.reason}")
                 continue
             names.add(name)
+            parsed[name] = cfg
     default = serving.content_guard_default_preset
     if default is not None and default not in names:
         errs.append("CONTENT_GUARD_DEFAULT_PRESET_UNKNOWN serving.yaml "
@@ -134,6 +139,19 @@ def _content_guard_v2_errors(serving) -> list[str]:
                     f"policy.content_guard_required={ceiling!r} needs "
                     "policy.content_guard_default_preset: apps with no guard config "
                     "run that preset (without one, every such app would be refused)")
+    if (isinstance(ceiling, str) and ceiling in ("monitor", "enforce")
+            and default in parsed):
+        # The default preset is what an unguarded app runs under the ceiling,
+        # so it must itself satisfy the ceiling (final review M3).
+        dcfg = parsed[default]
+        if not dcfg.has_layers:
+            errs.append("CONTENT_GUARD_DEFAULT_PRESET_NO_LAYERS serving.yaml "
+                        f"policy.content_guard_default_preset={default!r} has no layer "
+                        "to run; under a ceiling every unguarded app would be refused")
+        if MODE_RANK[dcfg.mode] < MODE_RANK[ceiling]:
+            errs.append("CONTENT_GUARD_DEFAULT_PRESET_BELOW_CEILING serving.yaml "
+                        f"policy.content_guard_default_preset={default!r} has mode "
+                        f"{dcfg.mode!r}, below policy.content_guard_required={ceiling!r}")
     return errs
 
 

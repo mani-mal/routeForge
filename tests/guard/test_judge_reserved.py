@@ -20,9 +20,19 @@ def _judge(categories):
 
 @pytest.mark.parametrize("reserved", ["policy", "unknown"])
 def test_declaring_reserved_judge_category_refused(reserved):
-    with pytest.raises(GuardConfigError) as e:
-        parse_guard_config(_judge(["weapons", reserved]))
-    assert e.value.reason == "reserved_category"
+    # Read stays tolerant (a stored v1 row runs, see test_v1_reserved_upgrade);
+    # the compiled policy carries the refusal, so any WRITE is a 422.
+    from app.apps.policy import AppPolicyView
+    from app.policy.compile import PolicyViolation, compile_policy, validate_effective
+    from tests.guard.test_orchestrator import S
+    cfg = parse_guard_config(_judge(["weapons", reserved]))
+    assert cfg.reserved_dropped and cfg.judge.categories == ("weapons",)
+    eff = compile_policy(AppPolicyView(residency="any",
+                                       content_guard=_judge(["weapons", reserved])), S)
+    assert ("content_guard", "reserved_category") in eff.rejected
+    with pytest.raises(PolicyViolation) as e:
+        validate_effective(eff, S, has_own_langfuse_project=False)
+    assert "reserved_category" in e.value.message
 
 
 def test_undeclared_answer_with_declared_categories_is_unknown():

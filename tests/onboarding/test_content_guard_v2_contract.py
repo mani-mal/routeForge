@@ -18,7 +18,9 @@ DET = {"rules": [
     {"id": "p", "kind": "keyword", "value": RUDE, "category": "profanity"}]}
 PER_CAT = {"mode": "monitor", "deterministic": DET,
            "category_actions": {"violence": "enforce", "profanity": "monitor"}}
-PRESETS = {"baseline": {"mode": "monitor", "deterministic": DET}}
+PRESETS = {"baseline": {"mode": "monitor", "deterministic": DET},
+           # A default preset must satisfy the ceiling (boot lint, M3).
+           "strict": {"mode": "enforce", "deterministic": DET}}
 
 
 @pytest.fixture(autouse=True)
@@ -64,7 +66,7 @@ def test_enforce_category_blocks():
 
 def test_ceiling_forces_enforce_on_monitor_app(tmp_path, monkeypatch):
     _overlay(tmp_path, monkeypatch, content_guard_required="enforce",
-             content_guard_presets=PRESETS, content_guard_default_preset="baseline")
+             content_guard_presets=PRESETS, content_guard_default_preset="strict")
     with conformance_client() as c:
         # A stored row (written before the ceiling rose): raised, not refused.
         app = _setup(c, "cg2-ceil", content_guard={"mode": "monitor",
@@ -81,14 +83,14 @@ def test_ceiling_forces_enforce_on_monitor_app(tmp_path, monkeypatch):
 
 def test_unguarded_app_under_ceiling_runs_default_preset(tmp_path, monkeypatch):
     _overlay(tmp_path, monkeypatch, content_guard_required="enforce",
-             content_guard_presets=PRESETS, content_guard_default_preset="baseline")
+             content_guard_presets=PRESETS, content_guard_default_preset="strict")
     with conformance_client() as c:
         app = _setup(c, "cg2-default")
         blocked = app.chat(_msgs(f"say {VIOLENT}"))
         ok = app.chat(_msgs("What is the capital of France?"))
     assert blocked.status_code == 400, blocked.text
     p = ok.json()["policy"]
-    assert p["content_guard_preset"] == "baseline"
+    assert p["content_guard_preset"] == "strict"
     assert p["content_guard_mode"] == "enforce"
     assert p["app_policy_version"] != v1.PRE_GUARD_APP_POLICY_VERSION
 

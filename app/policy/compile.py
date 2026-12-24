@@ -693,6 +693,11 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
             _log.warning("content_guard parse failed unexpectedly (%s); "
                          "denying to enforce", type(exc).__name__)
             rejected.append(("content_guard", "bad_shape"))
+        if guard is not None and guard.reserved_dropped:
+            # A stored v1 judge naming a reserved sentinel still RUNS (the
+            # sentinel was dropped from the recognised set); the write is
+            # refused so no new config can declare one.
+            rejected.append(("content_guard", "reserved_category"))
         if guard is None:
             guard, guard_preset = _GUARD_DENY, None
             sources["content_guard"] = _CEILING

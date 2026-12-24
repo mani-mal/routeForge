@@ -98,3 +98,26 @@ def test_new_keys_flattened(tmp_path, caplog, key):
     assert errs == []
     assert any("UNKNOWN_CONFIG_KEY" in r.message and key in r.message
                for r in caplog.records)
+
+
+def test_default_preset_below_ceiling_fails_boot(tmp_path):
+    errs = _errs(tmp_path, content_guard_required="enforce",
+                 content_guard_presets={"mon": {"mode": "monitor", "deterministic": RULES}},
+                 content_guard_default_preset="mon")
+    assert any(e.startswith("CONTENT_GUARD_DEFAULT_PRESET_BELOW_CEILING") for e in errs), errs
+
+
+def test_default_preset_without_layers_fails_boot(tmp_path):
+    errs = _errs(tmp_path, content_guard_required="monitor",
+                 content_guard_presets={"none": {"mode": "off"}},
+                 content_guard_default_preset="none")
+    assert any(e.startswith("CONTENT_GUARD_DEFAULT_PRESET_NO_LAYERS") for e in errs), errs
+    assert any(e.startswith("CONTENT_GUARD_DEFAULT_PRESET_BELOW_CEILING") for e in errs)
+
+
+def test_preset_declaring_reserved_judge_category_fails_boot(tmp_path):
+    errs = _errs(tmp_path, content_guard_presets={"j": {
+        "mode": "enforce", "judge": {"model": "m", "policy": "p",
+                                     "categories": ["policy"]}}})
+    assert any(e.startswith("CONTENT_GUARD_PRESET_INVALID") and "reserved_category" in e
+               for e in errs), errs

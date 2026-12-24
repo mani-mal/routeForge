@@ -73,7 +73,17 @@ class ClassifierCfg:
 class JudgeCfg:
     model: str
     policy: str
+    #: The RECOGNISED declared categories: never a reserved sentinel.
     categories: tuple[str, ...]
+    #: What the prompt lists: the stored declaration as written (a stored v1
+    #: row may still name a reserved sentinel; the prompt stays as v1 sent it).
+    #: Empty = same as `categories`.
+    prompt_categories: tuple[str, ...] = ()
+
+    @property
+    def declared(self) -> bool:
+        """Did the operator declare categories at all (reserved ones count)?"""
+        return bool(self.categories or self.prompt_categories)
 
 
 @dataclass(frozen=True)
@@ -88,6 +98,11 @@ class GuardConfig:
     #: B133: sorted `(category, action)` pairs. Empty = v1 (every category
     #: uses `mode`).
     category_actions: tuple[tuple[str, CategoryAction], ...] = ()
+    #: Upgrade safety: a STORED judge declared a reserved sentinel (`policy`,
+    #: `unknown`; legal at v1). It was dropped from the recognised set, so the
+    #: config still runs; `compile_policy` records `reserved_category` so a
+    #: new WRITE of it is refused.
+    reserved_dropped: bool = False
 
     @property
     def has_layers(self) -> bool:
@@ -214,9 +229,13 @@ def _parse_judge(block: Any) -> JudgeCfg:
     cats = tuple(_slug(c) for c in cats)
     # The judge's fallback sentinels: `policy` (anything, when none declared)
     # and `unknown` (an undeclared answer). A declared one would make the
-    # fallback indistinguishable from a real category (B133 review).
+    # fallback indistinguishable from a real category (B133 review). On READ
+    # they are dropped from the recognised set -- an answer naming one then
+    # reads as `unknown` (closed: stricter, never laxer) -- so a stored v1 row
+    # keeps serving; the WRITE is refused via `reserved_dropped`.
     if set(cats) & RESERVED_JUDGE_CATEGORIES:
-        raise GuardConfigError("reserved_category")
+        kept = tuple(c for c in cats if c not in RESERVED_JUDGE_CATEGORIES)
+        return JudgeCfg(model, policy, kept, prompt_categories=cats)
     return JudgeCfg(model, policy, cats)
 
 
@@ -275,6 +294,21 @@ def missing_preset_refs(rows, presets: Any) -> dict[str, list[str]]:
             continue
         out.setdefault(str(name), []).append(str(app_id))
     return {k: sorted(v) for k, v in sorted(out.items())}
+
+
+def reserved_category_refs(rows) -> list[str]:
+    """Upgrade check: app ids whose stored guard's judge declares a reserved
+    sentinel (`policy` / `unknown`, legal at v1). They still serve -- the
+    sentinel is dropped from the recognised set -- but the next write of the
+    guard is refused, so the operator should fix them."""
+    out = []
+    for app_id, raw in rows:
+        judge = raw.get("judge") if isinstance(raw, dict) else None
+        cats = judge.get("categories") if isinstance(judge, dict) else None
+        if isinstance(cats, list) and any(c in RESERVED_JUDGE_CATEGORIES for c in cats
+                                          if isinstance(c, str)):
+            out.append(str(app_id))
+    return sorted(out)
 
 
 def raise_guard_to(cfg: GuardConfig, floor: str) -> GuardConfig:
@@ -361,7 +395,8 @@ def _parse_uncached(raw: Any) -> GuardConfig:
     category_actions = (_parse_category_actions(raw["category_actions"])
                         if raw.get("category_actions") is not None else ())
     cfg = GuardConfig(mode, scan, on_oversize, rules, classifier, judge, check_output,
-                      category_actions)
+                      category_actions,
+                      reserved_dropped=bool(judge is not None and judge.prompt_categories))
     if mode != "off" and not cfg.has_layers:
         raise GuardConfigError("no_layers")
     return cfg

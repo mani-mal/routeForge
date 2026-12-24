@@ -1620,6 +1620,11 @@ async def _validate_guard_refs(raw: dict, settings, session, app_id: str | None)
     def refuse(reason: str) -> None:
         raise HTTPException(422, f"CONTENT_GUARD_INVALID: {reason}")
 
+    if cfg.reserved_dropped:
+        # `policy` / `unknown` are the judge's fallback sentinels; a stored v1
+        # row still runs, but no write may declare one.
+        refuse("reserved_category")
+
     if cfg.classifier is not None:
         row = rows.get(cfg.classifier.model)
         if row is None and cfg.classifier.model not in yaml_names:

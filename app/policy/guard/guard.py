@@ -214,7 +214,7 @@ def _category_action(cfg: GuardConfig, cat: str, res: GuardLayerResult) -> str:
         return _closed(cfg)
     if res.layer == "judge":
         declared = cfg.judge.categories if cfg.judge is not None else ()
-        if declared:
+        if cfg.judge is not None and cfg.judge.declared:
             if cat not in declared:
                 return _closed(cfg)
         else:

@@ -542,10 +542,14 @@ ever raises.
   refused with 422 `CONTENT_GUARD_BELOW_CEILING`. This is the same precedent as
   `allow_app_passthrough`.
 - A **stored** row written before the ceiling rose is raised and served guarded, never
-  refused. A preset's own mode below the ceiling is also raised, not refused.
+  refused. A preset's own mode below the ceiling is also raised, not refused. Until that
+  app's guard is raised, **every write to it is refused**, including an unrelated edit such
+  as `max_rpm`: the write is judged on the whole post-write policy.
 - An app with **no guard config** runs `policy.content_guard_default_preset`. A ceiling
   other than `off` without a default preset fails the boot
-  (`CONTENT_GUARD_CEILING_NEEDS_DEFAULT_PRESET`).
+  (`CONTENT_GUARD_CEILING_NEEDS_DEFAULT_PRESET`). The default preset must itself satisfy
+  the ceiling. It needs at least one layer (`CONTENT_GUARD_DEFAULT_PRESET_NO_LAYERS`) and
+  a mode at least the ceiling (`CONTENT_GUARD_DEFAULT_PRESET_BELOW_CEILING`).
 - Quote `"off"`: YAML reads a bare `off` as `false`. Any value that is not one of the
   three strings fails the boot (`CONTENT_GUARD_REQUIRED_INVALID`). If the lint is bypassed,
   such a value compiles as `enforce`. Env override: `SP_CONTENT_GUARD_REQUIRED`.
@@ -588,7 +592,9 @@ only, never rule values or a judge policy.
 
 `category_actions` is `{<category>: "monitor" | "enforce"}`, at most 64 entries. The keys
 are exact, case-sensitive category codes: rule categories, classifier codes (`S1`) or judge
-categories. A key with leading or trailing whitespace is refused (`bad_category_action`).
+categories. **All layers share one namespace.** An entry `violence` applies to a rule with
+category `violence`, a classifier code `violence` and a judge category `violence` alike, so
+pick distinct names when the layers should be treated differently. A key with leading or trailing whitespace is refused (`bad_category_action`).
 There is no per-category `off`: to ignore a category, use the classifier's
 `block_categories` or remove the rule.
 
@@ -604,7 +610,9 @@ There is no per-category `off`: to ignore a category, use the classifier's
   - an error;
   - a block that also carries an error (some classifier chunks failed, or a deterministic
     regex timed out);
-  - oversize input, unless the map has an explicit `oversize` entry;
+  - oversize input, unless the map has an explicit `oversize` entry. An explicit entry is
+    the only way oversize relaxes. It does the same as v1's `on_oversize: allow`, except
+    that the layer is still recorded. A ceiling still raises it;
   - a flag with no category;
   - the classifier's `unknown` category.
   - a judge answer outside its declared `categories`. That answer is recorded as `unknown`.
@@ -612,10 +620,13 @@ There is no per-category `off`: to ignore a category, use the classifier's
     categories, the judge's single `policy` category relaxes only through an explicit
     `policy` entry.
 
-  The same applies on the input check and the output check.
+  The same applies on the input check and the output check. In practice, a `monitor`
+  app with even one `enforce` category returns a **503** when its guard endpoint is down
+  or errors. A pure `monitor` app still serves, with verdict `error`.
 - `mode: off` runs nothing, whatever the map says.
-- With no `category_actions`, every rule above reduces to `mode`, so v1 configs behave
-  exactly as before.
+- With no `category_actions`, every rule above reduces to `mode`, so v1 configs reach
+  the same verdicts and HTTP outcomes as before. Three record details changed; see the
+  CHANGELOG upgrade note.
 
 ### Evidence
 
