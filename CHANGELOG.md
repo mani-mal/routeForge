@@ -5,6 +5,20 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 
 ## Unreleased - backlog fixes (B127, B135, B139)
 
+> **Migration — run before rolling the image.** B135 adds the nullable column
+> `usage_records.reason`. The ORM names it on every usage write, so an unmigrated database
+> fails usage writes. Run `DATABASE_URL=... python scripts/migrate_app_policies.py`.
+> Existing rows read NULL.
+
+### Added
+
+- **Usage rows say why a request was rejected (B135).** `usage_records.reason` is a
+  content-free closed enum set on every `rejected` row: `budget`, `content_blocked`,
+  `content_guard_unavailable`, `pinned_model`, `no_eligible`, `context_overflow`,
+  `verify_failed`. NULL on other statuses and on older rows. `GET /admin/usage` and
+  `GET /admin/usage/by-application` add `rejected_by_reason`, where NULL counts as
+  `unknown`. The `rejected_count` total is unchanged.
+
 ### Fixed
 
 - **The daily budget counts the model cost of a request that was served and then refused
@@ -16,7 +30,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   `verify_failed` refusal now writes a `rejected` usage row even when no content guard ran.
   The console's spend figures (`/admin/usage`, `/admin/usage/by-application`, the fleet
   overview) count the same total, so a cap the console shows as unspent can no longer refuse
-  requests. No migration for this fix.
+  requests.
 
 ## 0.48.1 - content guard: warn when a prompt-only classifier reads redacted input (B144)
 

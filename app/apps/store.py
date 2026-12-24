@@ -20,7 +20,7 @@ from app.apps.db import AUTH_STAMP_OPTION
 from app.apps.models import (
     Application, AppPolicy, AppRecognizer, AppSensitivityRule, AppToken,
     EndpointObservation, ModelQuality, ModelQualityBound, OnboardedModel, OutcomeFeedback,
-    RequestSnapshot, RoutingOutcome, ServiceCredential, UsageRecord, utcnow,
+    RequestSnapshot, RoutingOutcome, ServiceCredential, USAGE_REASONS, UsageRecord, utcnow,
 )
 from app.api.history import _LOCAL_PROVIDERS
 from app.apps.privacy import AppPrivacyProfile, SensitivityRuleView
@@ -186,8 +186,16 @@ async def record_usage(
     prompt_cache_saved_usd: float | None = None,
     semantic_cache_saved_usd: float | None = None,
     guard_cost_usd: float | None = None,
+    reason: str | None = None,
 ) -> UsageRecord:
-    """Persist one usage row (caller commits)."""
+    """Persist one usage row (caller commits). `reason` (B135) is a closed
+    enum (`USAGE_REASONS`); anything else is stored as NULL and logged by
+    name only -- the row itself is still written, because metering must
+    never fail on a label, and a free-text value must never reach the table."""
+    if reason is not None and reason not in USAGE_REASONS:
+        logging.getLogger("serving.obs").warning(
+            "usage reason outside the closed enum dropped request=%s", request_id)
+        reason = None
     row = UsageRecord(
         id=uuid.uuid4().hex,
         application_id=application_id,
@@ -212,6 +220,7 @@ async def record_usage(
         prompt_cache_saved_usd=prompt_cache_saved_usd,
         semantic_cache_saved_usd=semantic_cache_saved_usd,
         guard_cost_usd=guard_cost_usd,
+        reason=reason,
     )
     session.add(row)
     return row
@@ -649,6 +658,14 @@ def _pctile(sorted_vals: list[float], pct: float) -> float:
     return sorted_vals[idx]
 
 
+def _count_reason(dist: dict[str, int], r: UsageRecord) -> None:
+    """B135: tally one `rejected` row under its `reason`; NULL (a row written
+    before the column existed, or an exit with no enum value) is `unknown`."""
+    if r.status == "rejected":
+        key = r.reason or "unknown"
+        dist[key] = dist.get(key, 0) + 1
+
+
 def _guard_usd(r: UsageRecord) -> float:
     """A usage row's content guard spend; NULL (no guard ran, or a row older
     than the column) reads as 0."""
@@ -690,6 +707,9 @@ async def usage_summary(session: AsyncSession, *, application_id: str | None = N
     # (see app/routing/quality.py's customer > calibrated > published >
     # tier_default ladder), never presented as measured accuracy.
     quality_source_dist: dict[str, int] = {}
+    rejected_by_reason: dict[str, int] = {}
+    for r in rows:
+        _count_reason(rejected_by_reason, r)
     for r in ok:
         tier_dist[r.tier] = tier_dist.get(r.tier, 0) + 1
         model_dist[r.model] = model_dist.get(r.model, 0) + 1
@@ -707,6 +727,8 @@ async def usage_summary(session: AsyncSession, *, application_id: str | None = N
     return {
         "count": len(ok),
         "rejected_count": sum(1 for r in rows if r.status == "rejected"),
+        # B135: `rejected_count` split by the row's content-free reason.
+        "rejected_by_reason": rejected_by_reason,
         "error_count": sum(1 for r in rows if r.status == "error"),
         "total_usd": total_usd,
         "guard_cost_usd": guard_usd,
@@ -772,6 +794,7 @@ async def usage_by_application(session: AsyncSession, *,
     for r in rows:
         a = agg.setdefault(r.application_id, {
             "application_id": r.application_id, "count": 0, "rejected_count": 0,
+            "rejected_by_reason": {},
             "error_count": 0, "total_usd": 0.0, "guard_cost_usd": 0.0,
             "baseline_usd": 0.0, "total_tokens": 0, "onprem_count": 0,
             "tier_distribution": {}, "model_distribution": {}, "sensitivity_distribution": {},
@@ -779,6 +802,7 @@ async def usage_by_application(session: AsyncSession, *,
         })
         if r.status == "rejected":
             a["rejected_count"] += 1
+            _count_reason(a["rejected_by_reason"], r)
         if r.status == "error":
             a["error_count"] += 1
         a["guard_cost_usd"] += _guard_usd(r)

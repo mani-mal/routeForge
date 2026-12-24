@@ -288,6 +288,20 @@ class AppSensitivityRule(Base):
     require_verification: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
+# B135: why a `rejected` usage row was rejected -- a closed, content-free
+# enum (never an exception message). NULL on every other status and on rows
+# written before the column existed.
+USAGE_REASONS: frozenset[str] = frozenset({
+    "budget",                     # daily spend cap reached (429)
+    "content_blocked",            # content guard blocked the request (400)
+    "content_guard_unavailable",  # content guard errored in enforce (503)
+    "pinned_model",               # client-pinned model the app may not use
+    "no_eligible",                # no candidate satisfied the policy (422)
+    "context_overflow",           # request exceeds the context window (400)
+    "verify_failed",              # step 9 refused a served answer (422)
+})
+
+
 class UsageRecord(Base):
     """One row per served (or rejected) request. Durable replacement for the
     in-memory HistoryStore; feeds per-app dashboards and budget enforcement."""
@@ -332,6 +346,10 @@ class UsageRecord(Base):
     sensitivity: Mapped[str] = mapped_column(String(20), default="?")
     onprem_only: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(16), default="ok")  # ok|rejected|error
+    # B135: one of USAGE_REASONS on a `rejected` row, else NULL. Nullable with
+    # no default (added by scripts/migrate_app_policies.py); older rows read
+    # NULL ("not recorded").
+    reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class EndpointObservation(Base):

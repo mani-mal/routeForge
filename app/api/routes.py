@@ -832,7 +832,8 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
 
 async def _record_guard_spend_usage(request: Request, *, tenant: str,
                                     request_id: str, started: float,
-                                    internals: dict | None, status: str) -> None:
+                                    internals: dict | None, status: str,
+                                    reason: str | None = None) -> None:
     """The usage row for a request that ended without being served, on a path
     that writes no usage row of its own (a pinned-model refusal,
     `no_eligible`, `context_overflow`, `verify_failed`, an unmapped 500), when
@@ -845,7 +846,8 @@ async def _record_guard_spend_usage(request: Request, *, tenant: str,
       names the served model and carries its tokens.
 
     `cost_usd` is the sum of both, `guard_cost_usd` the guard's share, so
-    `day_spend_usd` (which sums `cost_usd`) counts each once. Nothing at all
+    `day_spend_usd` (which sums `cost_usd`) counts each once. `reason` is the
+    B135 enum value for a `rejected` row (`_usage_reject_reason`). Nothing at all
     when neither happened, so a request refused before any spend writes no
     row, as before. Best effort; never raises."""
     spend = _guard_spend(internals)
@@ -869,7 +871,7 @@ async def _record_guard_spend_usage(request: Request, *, tenant: str,
                 latency_ms=(time.monotonic() - started) * 1000,
                 sensitivity=str(outcome_ctx.get("sensitivity") or "-"),
                 onprem_only=bool(outcome_ctx.get("onprem_only", False)),
-                status=status)
+                status=status, reason=reason if status == "rejected" else None)
             await session.commit()
     except Exception:
         logging.getLogger("serving.obs").exception(
@@ -991,6 +993,17 @@ def _outcome_failure_status(exc: BaseException) -> str | None:
     return None
 
 
+def _usage_reject_reason(exc: BaseException) -> str | None:
+    """The `reason` (B135, `USAGE_REASONS`) of the `rejected` usage row a
+    serving exception writes: the routing-outcome status for the exits that
+    have one, `pinned_model` for a pinned-model refusal, else None (a
+    policy-gate error, anything unmapped). Derived from the exception's TYPE
+    only -- never its message."""
+    if _is_pinned_model_rejection(exc):
+        return "pinned_model"
+    return _outcome_failure_status(exc)
+
+
 async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
                                   request_id: str, started: float, s=None,
                                   internals: dict | None = None,
@@ -1106,7 +1119,8 @@ async def _record_exception_outcome(request: Request, exc: BaseException, *,
     # request already paid still needs one (spec 5.7). Only when spend > 0.
     await _record_guard_spend_usage(
         request, tenant=tenant, request_id=request_id, started=started,
-        internals=internals, status="error" if label == "error" else "rejected")
+        internals=internals, status="error" if label == "error" else "rejected",
+        reason=_usage_reject_reason(exc))
     if status is None:
         return
     await _record_failure_outcome(
@@ -1196,7 +1210,7 @@ async def _record_guard_rejection(request: Request,
                 latency_ms=(time.monotonic() - started) * 1000,
                 sensitivity=str(outcome_ctx.get("sensitivity") or "-"),
                 onprem_only=bool(outcome_ctx.get("onprem_only", False)),
-                status="rejected")
+                status="rejected", reason=status)
             await session.commit()
     except Exception:
         logging.getLogger("serving.obs").exception(
@@ -1396,7 +1410,7 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
                         routing_saved_usd=0.0, prompt_cache_saved_usd=0.0,
                         semantic_cache_saved_usd=0.0, latency_ms=0.0,
                         sensitivity="-",
-                        onprem_only=False, status="rejected")
+                        onprem_only=False, status="rejected", reason="budget")
                     await session.commit()
             except Exception:
                 logging.getLogger("serving.obs").exception(

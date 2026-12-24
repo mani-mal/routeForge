@@ -313,7 +313,19 @@ to its guard spend, and the scorecard reads that as a routing effect.
 have the simulator compare like with like: subtract it from the recorded cost, or add the
 same guard spend to the replayed cost. Report guard spend as a separate scorecard line.
 
-## B135 — Usage status `rejected` mixes budget, policy and guard refusals  🔴 OPEN
+## B135 — Usage status `rejected` mixes budget, policy and guard refusals  ✅ RESOLVED (2026-12-24, fix/backlog-b127-b135-b139)
+
+**Resolved.** Usage rows have a nullable, content-free `reason` column (`VARCHAR(32)`, added by
+`scripts/migrate_app_policies.py`). It holds one of a closed enum (`USAGE_REASONS` in
+`app/apps/models.py`): `budget`, `content_blocked`, `content_guard_unavailable`,
+`pinned_model`, `no_eligible`, `context_overflow`, `verify_failed`. Every `rejected` row writer
+sets it. Every other status, and every row written before the column existed, reads NULL.
+`record_usage` drops a value outside the enum to NULL and still writes the row. `GET
+/admin/usage` and `GET /admin/usage/by-application` return `rejected_by_reason`, with NULL
+counted as `unknown`. There is no console change: no console view renders `rejected_count`
+today, so there was no usage view to extend. `ui/src/api.ts` types the new field. Tests:
+`tests/test_usage_reject_reason.py`.
+
 
 **Found 2026-12-09** in the content guard's final review. A usage row with
 `status="rejected"` is now written for a daily-budget refusal (cost 0), a content guard
