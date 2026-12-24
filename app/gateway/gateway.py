@@ -120,9 +120,11 @@ def counts_as_endpoint_unhealth(exc: Exception) -> bool:
 
 def _chunk_tokens(chunk: StreamChunk) -> int:
     """B146: the completion tokens one streamed chunk carries, by the same
-    `count_tokens` estimate the pipeline uses elsewhere -- its text delta and
-    any tool-call fragment's name/arguments. 0 for a chunk with neither."""
-    n = 0
+    `count_tokens` estimate the pipeline uses elsewhere -- its text delta, any
+    tool-call fragment's name/arguments, and the backend's reasoning-token
+    count (a thinking model bills reasoning as output). 0 for a progress
+    chunk with none of them (it still seeds the prompt estimate)."""
+    n = int(getattr(chunk, "reasoning_tokens", 0) or 0)
     if chunk.delta:
         n += count_tokens(chunk.delta)
     for frag in chunk.tool_calls_delta or ():
@@ -508,10 +510,12 @@ class Gateway:
 
         `spend` (B146), when given, carries the stream's model cost while it
         runs, so a stream that fails or is abandoned before its final usage
-        chunk is still metered. On the first backend chunk it is set to the
+        chunk is still metered. On the first backend chunk of ANY kind
+        (role-only and reasoning-only progress chunks included) it is set to the
         chosen candidate's pool slug, the post-compression prompt count the
         router priced (`tokens_after`), the completion tokens counted so far
-        (`count_tokens` per emitted text / tool-call fragment) and their cost
+        (`count_tokens` per emitted text / tool-call fragment, plus reasoning
+        tokens) and their cost
         at the registry price, with `cost_estimated: True`. The terminal chunk
         replaces it with the backend's exact figures (`cost_estimated: False`).
         Content-free: a name and numbers.

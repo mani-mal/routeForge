@@ -402,6 +402,18 @@ against the real lab registry (B129: the UI has no test runner). **To do:** afte
 B130 deploy, configure a guard through the console on a new test app, send a blocked and
 an allowed request, and check the editor, the warnings and the drill-down.
 
+## B147 — Stream failing before any provider chunk: prompt not metered (incremental_verify has no fallback)  🔴 OPEN
+
+**Found 2026-12-24** in the B146 review. The B146 estimate starts on the provider's first
+raw chunk. A real-token stream whose backend fails after the request was sent but before
+any chunk arrives (a read timeout, a reset) has no estimate. `stream_unverified` then falls
+back to the buffered `run()`, which meters its own calls only. `incremental_verify` has no
+fallback and writes an `error` row with `cost_usd = 0`. If the provider bills a prompt it
+never answered, that prompt is not metered. A client cannot trigger this on its own; it
+needs a backend failure. **To do:** decide whether a sent-but-unanswered prompt is metered
+(as an estimate), and if so seed the estimate when the request is sent rather than on the
+first chunk.
+
 ## B145 — Step-7 breaker does not count a litellm timeout (status 408)  ✅ RESOLVED (0.49.0)
 
 **Fix.** `counts_as_endpoint_unhealth` now counts any failure `classify_backend_error`
@@ -500,6 +512,11 @@ its `error` row from it. `_finalize_stream` now also catches `CancelledError` du
 drain-on-disconnect, writes the shielded `cancelled` row, and re-raises. The B47/B88 shielding
 is unchanged. The new nullable `usage_records.cost_estimated` marks estimated rows, and
 `GET /admin/usage` adds `estimated_usd`. A stream that completes writes one exact `ok` row.
+Fix round 1 (security review): the estimate starts on the provider's first raw chunk of any
+kind, including role-only and reasoning-only chunks, and counts streamed reasoning tokens.
+`StreamChunk.reasoning_tokens` is a count; reasoning text is never forwarded. A live stream
+that falls back to the buffered path before its first item carries its estimate into that
+request's row, once. Follow-up: B147.
 **Migration:** `scripts/migrate_app_policies.py` adds the column. Tests:
 `tests/test_budget_paid_then_refused.py` (`*_b146`), which replace the pin.
 

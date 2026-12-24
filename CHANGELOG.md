@@ -26,7 +26,10 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   the registry price. It is flagged `cost_estimated = true` and counted by `day_spend_usd`. A
   drain-on-disconnect that is itself cancelled now writes its shielded `cancelled` row. A
   stream that completes still writes one exact `ok` row. `GET /admin/usage` adds
-  `estimated_usd`, the estimated share of `total_usd`.
+  `estimated_usd`, the estimated share of `total_usd`. The estimate starts on the
+  provider's first chunk of any kind, including role-only chunks and a thinking model's
+  reasoning phase, and counts streamed reasoning tokens. A client that disconnects
+  mid-reasoning is metered. Reasoning text is still never forwarded.
 
 ## Unreleased - backlog fixes (B127, B135, B139)
 

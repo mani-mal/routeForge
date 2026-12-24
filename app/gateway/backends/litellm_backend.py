@@ -17,7 +17,7 @@ from litellm import ContextWindowExceededError, acompletion
 from app.apps.secret_box import scrub_secrets, scrubbed_exception
 from app.config.schema import PriceCfg, Settings
 from app.errors import ContextWindowExceeded
-from app.gateway.backends.base import BackendHealth, StreamChunk
+from app.gateway.backends.base import BackendHealth, StreamChunk, count_tokens
 from app.gateway.session_forward import session_forward_params
 from app.models import GenerationResult, Message
 from app.routing.pricing import price_call
@@ -73,6 +73,20 @@ def _finish_reason(value) -> str | None:
     if value is None:
         return None
     return value if value in _FINISH_REASONS else "other"
+
+
+def _reasoning_delta_tokens(delta) -> int:
+    """B146: the estimated token COUNT of one streamed reasoning delta
+    (`reasoning_content`, or `reasoning` on some providers), by the same
+    `count_tokens` estimate used elsewhere; 0 when there is none. Only the
+    count leaves this function -- reasoning text is never forwarded."""
+    if delta is None:
+        return 0
+    for attr in ("reasoning_content", "reasoning"):
+        text = getattr(delta, attr, None)
+        if isinstance(text, str) and text:
+            return count_tokens(text)
+    return 0
 
 
 def _reasoning_tokens(u) -> int | None:
@@ -388,28 +402,41 @@ class LiteLLMBackend:
         usage: dict = {}
         finish = None
         assembler = _ToolCallAssembler()
+        first_raw = True
         async for chunk in _scrubbed_stream(await _acompletion(model, call)):
             choices = getattr(chunk, "choices", None)
             content = None
+            reasoning = 0     # B146: a count only; the reasoning text is dropped
+            yielded = False
             if choices:
                 finish = getattr(choices[0], "finish_reason", None) or finish
                 delta = getattr(choices[0], "delta", None)
                 content = getattr(delta, "content", None) if delta is not None else None
+                reasoning = _reasoning_delta_tokens(delta)
                 raw_calls = getattr(delta, "tool_calls", None) if delta is not None else None
                 raw_frags = [f for f in (_fragment_dict(c) for c in raw_calls or []) if f]
                 if content:   # keep arrival order: text before this chunk's calls
                     parts.append(content)
-                    yield StreamChunk(delta=content)
-                    content = None
+                    yield StreamChunk(delta=content, reasoning_tokens=reasoning)
+                    content, reasoning, yielded = None, 0, True
                 fragments = assembler.feed(raw_frags) if raw_frags else []
                 if fragments:
-                    yield StreamChunk(tool_calls_delta=fragments)
+                    yield StreamChunk(tool_calls_delta=fragments,
+                                      reasoning_tokens=reasoning)
+                    reasoning, yielded = 0, True
             u = getattr(chunk, "usage", None)
             if u is not None:
                 usage = _usage_dict(u)
             if content:  # skip None/empty deltas (e.g. the terminal usage chunk)
                 parts.append(content)
-                yield StreamChunk(delta=content)
+                yield StreamChunk(delta=content, reasoning_tokens=reasoning)
+                reasoning, yielded = 0, True
+            if not yielded and (first_raw or reasoning):
+                # B146: billable but invisible -- the stream's first raw chunk
+                # of any kind (the provider has the prompt), or reasoning
+                # before/between text. A content-free progress chunk.
+                yield StreamChunk(reasoning_tokens=reasoning)
+            first_raw = False
         latency_ms = (time.monotonic() - start) * 1000
         text = "".join(parts)
         tokens_in = usage.get("prompt_tokens", 0)

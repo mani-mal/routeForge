@@ -1489,7 +1489,10 @@ class Pipeline:
         # `internals["served_usage"]`: the last paid model's name (for the
         # usage row's model/provider/tier), token and cost totals.
         # Content-free -- a name and numbers. Empty until a call is paid.
-        served_usage: dict = {}
+        # B146: seeded with a live stream's estimate when that stream was
+        # billed and then fell back here (the route's `_carry_stream_estimate`),
+        # so a row metered from this accumulator counts both calls, once each.
+        served_usage: dict = dict((internals or {}).get("stream_fallback_usage") or {})
         if internals is not None:
             internals["served_usage"] = served_usage
         result, records = await self._gateway.run(

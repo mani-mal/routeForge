@@ -514,6 +514,20 @@ def _served_usage(internals: dict | None) -> dict | None:
     return served if isinstance(served, dict) and served.get("model") else None
 
 
+def _carry_stream_estimate(internals: dict | None) -> None:
+    """B146: when a live stream falls back to the buffered `run()` after the
+    provider already sent something (the estimate exists), stash that
+    estimate as `internals["stream_fallback_usage"]`. Both calls were made,
+    so both are metered, each ONCE: `Pipeline.run` seeds its fresh
+    accumulator with it (a refused/failed/cancelled row then carries it), and
+    `_finalize` adds its cost to the `ok` row (which never reads that
+    accumulator) and flags the row estimated. A stream that failed before any
+    provider chunk leaves no estimate and nothing is carried."""
+    served = _served_usage(internals)
+    if internals is not None and served is not None:
+        internals["stream_fallback_usage"] = {**served, "cost_estimated": True}
+
+
 def _served_cost_estimated(served: dict | None) -> bool | None:
     """B146: `True` when the served usage is RouteForge's estimate of a
     real-token stream that ended before its final usage chunk; `False` when it
@@ -1561,7 +1575,11 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
                 if stream_mode == "stream_unverified":
                     deltas = await _prime_stream(deltas)
             except StreamFallback:
-                pass  # fall through: run the FULL verified pipeline, then chunk it
+                # fall through: run the FULL verified pipeline, then chunk it.
+                # B146: a live stream that failed before its first item may
+                # already have been billed (a role-only or reasoning chunk
+                # arrived); carry its estimate into the buffered request.
+                _carry_stream_estimate(internals)
             else:
                 if stream_mode == "stream_unverified":
                     return _stream_unverified_response(
@@ -2032,6 +2050,14 @@ async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
             quality=(resp.get("quality") or {}).get("chosen") or 0.0,
             quality_source=(resp.get("quality") or {}).get("source") or "?",
         )
+        # B146: a live stream that was billed and then fell back to this
+        # buffered answer (`_carry_stream_estimate`). Its cost is added here
+        # -- like an escalation's replaced call, in `cost_usd` but not in the
+        # answer's token counts -- and the row is flagged estimated.
+        carried = (internals or {}).get("stream_fallback_usage")
+        if carried:
+            usage_row["cost_usd"] += float(carried.get("cost_usd") or 0.0)
+            usage_row["cost_estimated"] = True
     except Exception:  # usage metering must never break serving
         logging.getLogger("serving.obs").exception(
             "usage record failed (swallowed)")

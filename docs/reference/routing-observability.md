@@ -538,7 +538,9 @@ half_open --first reported failure-------------------------------> open       (c
 - **What counts as a failure:** only what `counts_as_endpoint_unhealth` counts — transport
   errors with no status, 5xx and 429, and any timeout or connection error whatever status it
   carries (B145: litellm's `Timeout` reports 408, and used to read as a request error, so a
-  dead endpoint whose inner litellm timeout surfaced never opened its circuit). A 4xx
+  dead endpoint whose inner litellm timeout surfaced never opened its circuit). So
+  `failure_threshold` consecutive requests large enough to hit litellm's own timeout can
+  open the shared circuit, the same exposure plain timeouts already had. A 4xx
   (including a context-window overflow, and a plain 408 an endpoint returns) is the
   request's fault and never trips a circuit. Nor does a local programming error raised on
   RouteForge's side of the wire (`TypeError`, `AttributeError`, `NameError`, `KeyError`,
