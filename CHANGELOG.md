@@ -21,6 +21,11 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 
 ### Fixed
 
+- **`/health` reports a column that is too narrow (B127).** A new `schema_too_narrow` field
+  lists widened columns whose live `VARCHAR` is narrower than the code writes. For example,
+  `routing_outcomes.status` left at `VARCHAR(20)` silently drops `content_guard_unavailable`
+  outcome rows. This is checked on Postgres only, at boot, with one error log line. An empty
+  list means clean, and `null` means the check did not run.
 - **The daily budget counts the model cost of a request that was served and then refused
   (B139).** `day_spend_usd` used to count `cost_usd` only on `ok` rows, and only guard spend
   on every other row. So the model cost of a `verify_failed` refusal, an output-check 503, or

@@ -231,7 +231,16 @@ guard sees what the gate does not.
 function names, with the redaction applied on the forwarded copy. Add a consumer-contract
 test for an OpenAI-shaped replay with an object-typed `arguments`.
 
-## B127 — `/health` does not detect a too-narrow `routing_outcomes.status` column  🔴 OPEN
+## B127 — `/health` does not detect a too-narrow `routing_outcomes.status` column  ✅ RESOLVED (2026-12-24, fix/backlog-b127-b135-b139)
+
+**Resolved.** The boot-time schema check now compares live `VARCHAR` widths for the
+widened columns (`WIDENED_COLUMNS` in `app/apps/db.py`, which mirrors the migration script's
+`WIDEN` list) against the ORM's declared width. It reports them in `/health` as
+`schema_too_narrow`, with one error log line at boot. It runs only on Postgres; SQLite does
+not enforce lengths and the script never widens there. A test keeps the two lists, and each
+`WIDEN` target width, equal to the ORM. Tests: `tests/test_schema_check.py`. The comparison
+is tested directly, and the reflection against a SQLite DB whose `status` is `VARCHAR(20)`.
+
 
 `/health` `schema_missing` reports missing columns and tables. It cannot see that a
 column is too narrow. `routing_outcomes.status` was `VARCHAR(20)`; the content guard adds

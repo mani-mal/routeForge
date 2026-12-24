@@ -300,9 +300,13 @@ def health(request: Request) -> dict:
     # None = the boot-time check did not run (it errored); [] = ran, clean.
     sm = getattr(request.app.state, "schema_missing", [])
     schema_missing = None if sm is None else list(sm)
+    # B127: same None / [] convention for columns that exist but are too narrow.
+    tn = getattr(request.app.state, "schema_too_narrow", [])
+    schema_too_narrow = None if tn is None else list(tn)
     return {"status": "ok", "backend": "litellm",
             "models": models, "unavailable": unavailable,
-            "schema_missing": schema_missing}
+            "schema_missing": schema_missing,
+            "schema_too_narrow": schema_too_narrow}
 
 
 @router.get("/metrics")

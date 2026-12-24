@@ -264,6 +264,69 @@ class Database:
         await self.engine.dispose()
 
 
+# B127: string columns widened after their table's first release -- the
+# `(table, column)` pairs of `scripts/migrate_app_policies.py`'s `WIDEN` list
+# (the script imports nothing from `app`, so the list is mirrored here;
+# tests/test_schema_check.py fails if the two drift, or if a WIDEN target
+# differs from the ORM's declared width). A deployment that skipped the
+# migration keeps the old, narrower VARCHAR, which Postgres enforces: a value
+# that outgrew it fails the write (and the write is swallowed as a per-request
+# record failure), so only a width comparison can see it.
+WIDENED_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("routing_outcomes", "status"),
+)
+
+
+def too_narrow_columns(declared: dict[tuple[str, str], int | None],
+                       live: dict[tuple[str, str], int | None]) -> list[str]:
+    """`table.column` for each column whose live VARCHAR width is below the
+    ORM's declared width. A live column that is unbounded (None), or absent
+    (that is `schema_missing`'s job), is never too narrow. Sorted, names
+    only."""
+    out = []
+    for key, want in declared.items():
+        if want is None or key not in live:
+            continue
+        have = live[key]
+        if have is not None and have < want:
+            out.append(f"{key[0]}.{key[1]}")
+    return sorted(out)
+
+
+def _enforces_varchar_length(dialect: str) -> bool:
+    """Only an enforcing database can be hurt by a narrow column. SQLite
+    ignores VARCHAR lengths, and the migration script never widens there, so
+    reporting it would be a permanent false alarm."""
+    return dialect == "postgresql"
+
+
+def _too_narrow_sync(sync_conn, *, enforced_only: bool = True) -> list[str]:
+    from sqlalchemy import inspect
+    if enforced_only and not _enforces_varchar_length(sync_conn.dialect.name):
+        return []
+    insp = inspect(sync_conn)
+    existing_tables = set(insp.get_table_names())
+    declared: dict[tuple[str, str], int | None] = {}
+    live: dict[tuple[str, str], int | None] = {}
+    for table, column in WIDENED_COLUMNS:
+        orm = Base.metadata.tables.get(table)
+        if orm is None or column not in orm.c or table not in existing_tables:
+            continue
+        declared[(table, column)] = getattr(orm.c[column].type, "length", None)
+        for c in insp.get_columns(table):
+            if c["name"] == column:
+                live[(table, column)] = getattr(c["type"], "length", None)
+    return too_narrow_columns(declared, live)
+
+
+async def too_narrow_schema_columns(engine) -> list[str]:
+    """B127: every widened `table.column` (`WIDENED_COLUMNS`) whose live
+    VARCHAR is narrower than the ORM declares, on a database that enforces
+    VARCHAR lengths (Postgres); always empty on SQLite. Names only."""
+    async with engine.connect() as conn:
+        return await conn.run_sync(_too_narrow_sync)
+
+
 def _missing_columns_sync(sync_conn) -> list[str]:
     from sqlalchemy import inspect
     insp = inspect(sync_conn)

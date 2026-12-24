@@ -26,7 +26,7 @@ from app.apps.admin_auth import SessionStore
 from app.apps.auth_cache import AuthCache
 from app.apps.snapshot_writer import SnapshotWriter
 from app.apps.bootstrap import seed_all
-from app.apps.db import Database, missing_schema_columns
+from app.apps.db import Database, missing_schema_columns, too_narrow_schema_columns
 from app.apps.policy import RateLimiter
 from app.apps import store as apps_store
 from app.api.routes import router
@@ -483,6 +483,7 @@ def create_app() -> FastAPI:
                 "content guard close failed", exc_info=True)
 
     app.state.schema_missing = []
+    app.state.schema_too_narrow = []
 
     @app.on_event("startup")
     async def _check_schema() -> None:
@@ -502,6 +503,19 @@ def create_app() -> FastAPI:
         except Exception:
             app.state.schema_missing = None  # check did not run
             slog.warning("schema check failed; continuing to boot", exc_info=True)
+        # B127: a column that exists but is narrower than the code writes.
+        try:
+            narrow = await too_narrow_schema_columns(app.state.db.engine)
+            app.state.schema_too_narrow = narrow
+            if narrow:
+                slog.error(
+                    "database schema has %d column(s) narrower than the code "
+                    "writes: %s -- writes that need the width fail; run "
+                    "scripts/migrate_app_policies.py", len(narrow), ", ".join(narrow))
+        except Exception:
+            app.state.schema_too_narrow = None  # check did not run
+            slog.warning("schema width check failed; continuing to boot",
+                         exc_info=True)
 
     @app.on_event("startup")
     async def _seed_signals() -> None:
