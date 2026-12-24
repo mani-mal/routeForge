@@ -53,6 +53,7 @@ from app.policy.guard.adapters import (
 from app.policy.guard.config import GuardConfig
 from app.policy.guard.deterministic import run_deterministic
 from app.policy.guard.judge import judge
+from app.policy.guard.judge_prompt import POLICY_CATEGORY
 from app.policy.guard.scan import (
     chunk,
     deterministic_text,
@@ -193,31 +194,50 @@ def _closed(cfg: GuardConfig) -> str:
 
 def _category_action(cfg: GuardConfig, cat: str, res: GuardLayerResult) -> str:
     """One flagged category's action. A per-category entry applies only to a
-    CLEAN verdict for a named category: an error-carrying result, `unknown`,
-    and `oversize` (unless the operator listed `oversize` explicitly) take the
-    fail-closed action."""
-    if res.error:
+    CLEAN verdict for a RECOGNISED category; anything else takes the
+    fail-closed action (`_closed`):
+      * an error-carrying result, and `unknown` (never relaxed);
+      * `oversize`: only an explicit `oversize` entry, on an oversize result;
+        a model layer reporting `oversize` as a verdict category is closed;
+      * the judge: with declared categories, only a declared one is
+        recognised -- the parser maps anything else (undeclared, null, wrong
+        case) to `POLICY_CATEGORY`, which is then closed. With none declared,
+        `POLICY_CATEGORY` is the only category, honoured only through an
+        explicit entry (default closed).
+    A deterministic rule category is operator vocabulary: always recognised."""
+    if res.error or cat in _NEVER_RELAXED:
         return _closed(cfg)
-    if cat in _NEVER_RELAXED:
+    explicit = dict(cfg.category_actions)
+    if res.outcome == "oversize":
+        return explicit.get("oversize", _closed(cfg))
+    if res.layer == "classifier" and cat == "oversize":
         return _closed(cfg)
-    if cat == "oversize" or res.outcome == "oversize":
-        explicit = dict(cfg.category_actions).get("oversize")
-        return explicit if explicit is not None else _closed(cfg)
+    if res.layer == "judge":
+        declared = cfg.judge.categories if cfg.judge is not None else ()
+        if declared:
+            if cat not in declared:
+                return _closed(cfg)
+        else:
+            return explicit.get(cat, _closed(cfg)) if cat == POLICY_CATEGORY \
+                else _closed(cfg)
     return cfg.action_for([cat])
 
 
 def layer_action(cfg: GuardConfig, res: GuardLayerResult) -> str | None:
     """The action one layer result takes (B133, design D9/D10). None for
     `allow`. The rule: per-category actions may relax a decision ONLY when the
-    layer gave a clean verdict for exactly the categories named. Anything
-    else -- an error, a block that also carries an error (a partial chunk
-    failure, a deterministic regex timeout), oversize input without an
-    explicit `oversize` entry, no categories at all, or `unknown` -- takes
+    layer gave a clean verdict for exactly the recognised categories named.
+    Anything else -- an error, a block that also carries an error (a partial
+    chunk failure, a deterministic regex timeout), `unknown` anywhere in the
+    UNFILTERED verdict, oversize input without an explicit `oversize` entry,
+    no categories, or a category the layer does not recognise -- takes
     `enforce` whenever the guard has any enforce obligation
     (`cfg.fails_closed`). For a v1 config every path reduces to `cfg.mode`."""
     if res.outcome == "allow":
         return None
     if res.outcome == "error" or res.error:
+        return _closed(cfg)
+    if any(c in _NEVER_RELAXED for c in res.categories):   # before any filtering
         return _closed(cfg)
     cats = _action_categories(cfg, res)
     if res.outcome == "oversize" and not cats:
@@ -671,7 +691,10 @@ class ContentGuard:
                 scores.append(v.score)
             if v.unsafe:
                 blocked = True
-                for cat in v.categories:
+                # A bare unsafe verdict (no category) must survive the merge
+                # with a categorised chunk: it is recorded as `unknown`, which
+                # no per-category action relaxes (B133, security review).
+                for cat in (v.categories or ("unknown",)):
                     if cat not in categories:
                         categories.append(cat)
         score = max(scores) if scores else None
