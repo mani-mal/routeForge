@@ -402,6 +402,8 @@ def build_ok_outcome(resp: dict, *, request_id: str, application_id: str,
         **_policy_features(outcome_ctx),
         **_switchyard_features(outcome_ctx),
         "cost_usd": cost.get("total_usd", 0.0),
+        # B134: guard spend inside `cost_usd`; 0.0 (known) when no guard ran.
+        "guard_cost_usd": cost.get("guard_cost_usd") or 0.0,
         "latency_ms": sum(e.get("latency_ms", 0.0) for e in trace),
         "prompt_tokens": prompt_tokens,
         "completion_tokens": usage.get("completion_tokens", 0),
@@ -648,6 +650,9 @@ def build_failure_outcome(*, status: str, request_id: str, application_id: str,
         "circuit_bypass": False,
         "cache_hit": False,
         "cost_usd": 0.0,
+        # B134: the caller (`routes._record_failure_outcome`) adds guard spend
+        # to `cost_usd` after the build and sets this to the same share.
+        "guard_cost_usd": 0.0,
         "latency_ms": latency_ms,
         "prompt_tokens": 0,
         "completion_tokens": 0,

@@ -1122,6 +1122,15 @@ async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
                                    include_output=(status == "cancelled"))
         if guard_spend:
             row["cost_usd"] = float(row.get("cost_usd") or 0.0) + guard_spend
+        # B134: the guard share of `cost_usd`, so the simulator can separate
+        # it; 0.0 (known) when no guard ran, as on an `ok` row.
+        # An output-check 503's cost already carries the output check's spend
+        # (in the stashed served usage), so only the guard share adds it.
+        out_rec = internals.get("output_guard_record")
+        extra_out = (float(out_rec.cost_usd)
+                     if status == "content_guard_unavailable"
+                     and isinstance(out_rec, GuardRecord) else 0.0)
+        row["guard_cost_usd"] = float(guard_spend or 0.0) + extra_out
     except Exception:
         logging.getLogger("serving.obs").warning(
             "outcome record failed request=%s", request_id, exc_info=True)

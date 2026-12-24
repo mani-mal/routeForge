@@ -327,17 +327,15 @@ Tests: `tests/guard/`, `tests/onboarding/test_content_guard_contract.py`. Docs:
 Block some categories and only monitor others, inside one app's guard. v1 has one mode per
 app and `block_categories` narrows only which classifier categories block.
 
-## B134 — Policy simulator: recorded and replayed cost drift by the guard spend  🔴 OPEN
+## B134 — Policy simulator: recorded and replayed cost drift by the guard spend  ✅ RESOLVED (0.50.0)
 
-**Found 2026-12-09** in the content guard's final review. A guarded request's outcome row
-records `cost_usd` **including** its content guard spend (spec 5.7), but
-`scripts/policy_simulate.py` replays only the routing decision, so its replayed cost has no
-guard term. Every guarded request therefore shows a recorded-vs-replayed cost delta equal
-to its guard spend, and the scorecard reads that as a routing effect.
-
-**To do:** carry the guard spend as its own field on the outcome row (or derive it), and
-have the simulator compare like with like: subtract it from the recorded cost, or add the
-same guard spend to the replayed cost. Report guard spend as a separate scorecard line.
+**Resolved.** `routing_outcomes` has a nullable `guard_cost_usd` column (the content guard
+spend inside `cost_usd`; added by `scripts/migrate_app_policies.py`, exported by
+`GET /admin/outcomes/export`). The simulator subtracts it from the recorded cost, so
+`baseline.cost_usd.recorded` is routing-only and a guarded row with identical routing shows
+no delta. Guard spend is its own scorecard line (`guard`, overall and in `cost_by_app`).
+A row or export without the field is reported as unknown (`guard_unknown_rows`), never
+assumed 0. Refusal and failure rows record it too (the guard share of their `cost_usd`); only rows from before the column read unknown.
 
 ## B135 — Usage status `rejected` mixes budget, policy and guard refusals  ✅ RESOLVED (2026-12-24, fix/backlog-b127-b135-b139)
 
