@@ -37,6 +37,12 @@ if AVAILABLE:
         "routeforge_breaker_transitions_total",
         "Circuit-breaker state transitions, by the state entered.",
         ["to_state"])
+    # B132: the content guard's own circuit breaker (a separate instance from
+    # the step-7 one above). `to_state` only -- never the guard slug or tenant.
+    _guard_breaker = Counter(
+        "routeforge_content_guard_circuit_transitions_total",
+        "Content guard endpoint circuit-breaker state transitions, by the state entered.",
+        ["to_state"])
     # B119 step 1: detector-executor jobs (Presidio work), by call-site hop.
     # Buckets reach past a minute: a queued 56k-token pass waits ~16 s per job
     # ahead of it, and the default buckets stop at 10 s.
@@ -91,6 +97,13 @@ def time_routing():
 def observe_breaker_transition(to_state: str) -> None:
     if AVAILABLE:
         _breaker.labels(to_state=to_state).inc()
+
+
+def observe_content_guard_circuit_transition(to_state: str) -> None:
+    """One content guard circuit transition (B132). `to_state` is
+    `open | half_open | closed`."""
+    if AVAILABLE:
+        _guard_breaker.labels(to_state=to_state).inc()
 
 
 def observe_detector_job(hop: str, outcome: str, queue_s: float,

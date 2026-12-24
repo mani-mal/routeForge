@@ -63,11 +63,18 @@ otherwise it bypasses the breaker within that tier (`circuit_bypass`).
 Per-process and in-memory, like `SignalStore`: each API replica trips on its
 own failures, and a restart starts every circuit closed. Every method takes
 an injectable monotonic `now` so tests never sleep.
+
+B132 reuses this state machine for content guard endpoints, as a SEPARATE
+instance owned by `ContentGuard` (app/policy/guard/guard.py): `on_transition`
+replaces the step-7 transition metric with the guard's own, and `log_prefix`
+makes its log lines read `guard circuit transition ...`. Both default to the
+step-7 behaviour, so the gateway's instance is unchanged.
 """
 from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from app.config.schema import BreakerCfg
@@ -97,9 +104,16 @@ class _Entry:
 
 
 class CircuitBreaker:
-    def __init__(self, cfg: BreakerCfg) -> None:
+    def __init__(self, cfg: BreakerCfg,
+                 on_transition: Callable[[str], None] | None = None, *,
+                 log_prefix: str = "") -> None:
+        """`on_transition(to_state)` is called once per transition; None means
+        the step-7 metric (`metrics.observe_breaker_transition`, looked up at
+        call time). `log_prefix` is prepended to each transition log line."""
         self._cfg = cfg
         self._m: dict[str, _Entry] = {}
+        self._on_transition = on_transition
+        self._log_prefix = log_prefix
 
     @staticmethod
     def _now(now: float | None) -> float:
@@ -110,9 +124,15 @@ class CircuitBreaker:
         """One metric increment and ONE structured log line per transition
         (spec §6): model, from-state, to-state and the cooldown just set
         (`-` when the transition sets none)."""
-        metrics.observe_breaker_transition(to_state)
-        log.info("circuit transition model=%s from=%s to=%s cooldown_s=%s",
-                 model, from_state, to_state,
+        try:
+            if self._on_transition is None:
+                metrics.observe_breaker_transition(to_state)
+            else:
+                self._on_transition(to_state)
+        except Exception:  # noqa: BLE001 -- a metric never changes circuit state
+            log.warning("%scircuit transition metric failed (ignored)", self._log_prefix)
+        log.info("%scircuit transition model=%s from=%s to=%s cooldown_s=%s",
+                 self._log_prefix, model, from_state, to_state,
                  f"{cooldown:.0f}" if cooldown else "-")
 
     def _open(self, model: str, e: _Entry, t: float, cooldown: float,

@@ -426,3 +426,54 @@ def test_check_output_under_mode_off_is_inert_not_refused(adm):
     assert adm.post("/admin/infra/models", json=_JB_ROW).status_code == 200
     g = {"mode": "off", "check_output": True, "classifier": {"model": "jb"}}
     assert _put(adm, g).status_code == 200
+
+
+# --- B132: guard circuit in the console list --------------------------------
+
+def _row(c, slug):
+    return next(m for m in c.get("/admin/infra/models").json() if m["slug"] == slug)
+
+
+def _trip(breaker, slug, n=3):
+    for _ in range(n):
+        breaker.record_failure(slug)
+
+
+def test_list_guard_row_shows_guard_circuit(adm):
+    assert adm.post("/admin/infra/models", json=_GUARD_ROW).status_code == 200
+    _trip(adm.app.state.content_guard._breaker, "lg")
+    assert adm.app.state.breaker.state("lg").state == "closed"
+    row = _row(adm, "lg")
+    assert row["circuit"]["state"] == "open"
+    assert row["circuit"]["open_until_s"] > 0
+    assert row["circuit_scope"] == "guard"
+
+
+def test_list_guard_row_ignores_routing_circuit(adm):
+    assert adm.post("/admin/infra/models", json=_GUARD_ROW).status_code == 200
+    _trip(adm.app.state.breaker, "lg")
+    assert adm.app.state.breaker.state("lg").state == "open"
+    row = _row(adm, "lg")
+    assert row["circuit"]["state"] == "closed"
+    assert row["circuit_scope"] == "guard"
+
+
+def test_list_chat_row_keeps_routing_circuit(adm):
+    assert adm.post("/admin/infra/models", json=_CHAT_ROW).status_code == 200
+    _trip(adm.app.state.content_guard._breaker, "chat1")   # judge-style: guard circuit not shown
+    row = _row(adm, "chat1")
+    assert row["circuit"]["state"] == "closed"
+    assert row["circuit_scope"] == "routing"
+    _trip(adm.app.state.breaker, "chat1")
+    row = _row(adm, "chat1")
+    assert row["circuit"]["state"] == "open"
+    assert row["circuit_scope"] == "routing"
+
+
+def test_list_guard_row_without_content_guard_reads_closed(adm):
+    assert adm.post("/admin/infra/models", json=_GUARD_ROW).status_code == 200
+    adm.app.state.content_guard = None
+    row = _row(adm, "lg")
+    assert row["circuit"] == {"state": "closed", "consecutive_failures": 0,
+                              "open_until_s": None}
+    assert row["circuit_scope"] == "guard"

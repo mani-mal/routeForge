@@ -119,11 +119,15 @@ class GuardProtocolError(Exception):
     """A classifier answered, but not in its protocol's shape. Fixed reason only.
 
     ``cost_usd`` is the spend of the call whose answer failed to parse, so the
-    caller can still meter it."""
+    caller can still meter it. ``status_code`` is set only for a REST
+    classifier's non-2xx answer, so the guard breaker (B132) can tell endpoint
+    unhealth (5xx, 429) from a request the endpoint refused (other 4xx)."""
 
-    def __init__(self, reason: str = "", *, cost_usd: float = 0.0) -> None:
+    def __init__(self, reason: str = "", *, cost_usd: float = 0.0,
+                 status_code: int | None = None) -> None:
         super().__init__(reason)
         self.cost_usd = cost_usd
+        self.status_code = status_code
 
 
 @dataclass(frozen=True)
@@ -330,7 +334,9 @@ async def _rest(model: GuardModel, text: str, *, http: httpx.AsyncClient,
     resp = await http.post(_rest_url(protocol, model.endpoint), json=body,
                            headers=headers, timeout=timeout_s)
     if not 200 <= resp.status_code < 300:
-        raise _fail("classifier_http_status")
+        exc = _fail("classifier_http_status")
+        exc.status_code = resp.status_code
+        raise exc
     try:
         data = resp.json()
     except ValueError:

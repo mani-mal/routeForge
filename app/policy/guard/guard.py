@@ -10,6 +10,14 @@ a content-free `GuardRecord`.
 * `monitor` runs every layer and never raises; the verdict is `allow` (with
   `would_block` when a layer blocked) unless some layer errored -> `error`.
 
+Guard endpoint circuit breaker (B132): each classifier / judge slug has a
+circuit in this guard's OWN `CircuitBreaker` (never the step-7 instance).
+One observation per model-layer evaluation: `error` from the endpoint is a
+failure, a verdict (`allow` / `block`) a success; not-permitted, the output
+skip and cancellation are not observed. While a slug's circuit is open the
+layer is `error` / `circuit_open` with no call made -- an error outcome like
+any other, so `enforce` still fails closed and `monitor` records `error`.
+
 Content-free: records carry rule ids, operator-declared or protocol
 vocabulary categories, slugs and reason codes only -- never request text,
 matched spans, rule values or raw model output.
@@ -25,10 +33,13 @@ from collections.abc import Awaitable, Callable
 import httpx
 
 from app.apps.registry import ModelRegistry
-from app.config.schema import Settings
+from app.config.schema import BreakerCfg, Settings
 from app.errors import ContentBlocked, ContentGuardUnavailable
 from app.gateway.backends.base import GuardCallBackend
+from app.gateway.breaker import CircuitBreaker, CircuitState
+from app.gateway.gateway import classify_backend_error, counts_as_endpoint_unhealth
 from app.models import ExecutionPolicyContext, GuardLayerResult, GuardRecord, Message
+from app.obs import metrics
 from app.policy.detector_pool import run_detector_for
 from app.policy.feasible import guard_feasibility
 from app.policy.guard.adapters import (
@@ -53,6 +64,8 @@ from app.policy.guard.scan import (
 _ChunkCall = Callable[[str], Awaitable[tuple[GuardVerdict, float]]]
 _REST_PROTOCOLS = ("nemoguard_jailbreak_detect", "sequence_classifier")
 NOT_PERMITTED = "guard_model_not_permitted:"
+#: Layer error code while a guard endpoint's circuit is open (B132).
+CIRCUIT_OPEN = "circuit_open"
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +80,47 @@ def _error_code(exc: BaseException) -> str:
     if isinstance(exc, httpx.HTTPError):
         return "http_error"
     return type(exc).__name__
+
+
+def _counts_as_guard_unhealth(exc: BaseException) -> bool:
+    """Does this guard-call failure say the ENDPOINT is unhealthy (B132)?
+
+    The guard circuit is shared by every app, so only endpoint unhealth may
+    count -- never something a request can provoke. Defers to the gateway's
+    `counts_as_endpoint_unhealth` (timeouts, transport errors, 5xx, 429 count;
+    other 4xx and local programming errors do not), after two guard-side
+    translations it cannot see:
+      * `GuardProtocolError` never counts (a crafted text can provoke an
+        unparseable answer), unless it carries a REST status, which is then
+        classified like any other status;
+      * `httpx.HTTPStatusError` keeps its status on `.response`, not
+        `.status_code`;
+      * a timeout / connect class counts even with a 4xx status (litellm's
+        `Timeout` carries 408) -- see below.
+    """
+    if isinstance(exc, asyncio.CancelledError):
+        return False
+    if isinstance(exc, GuardProtocolError):
+        if exc.status_code is None:
+            return False
+        return _status_is_unhealth(exc.status_code)
+    if isinstance(exc, httpx.HTTPStatusError):
+        return _status_is_unhealth(exc.response.status_code)
+    if not isinstance(exc, Exception):
+        return False
+    # A timeout or connect failure is unhealth whatever status it carries:
+    # litellm's `Timeout` reports 408 and would otherwise read as a request
+    # error, so a dead endpoint whose inner timeout wins the race against the
+    # outer wait_for would never open its circuit. The gateway's classifier
+    # decides the kind (timeout before connect before status). A bare 408
+    # that is not a timeout class stays a 4xx and does not count.
+    if classify_backend_error(exc).get("kind") in ("timeout", "connect"):
+        return True
+    return counts_as_endpoint_unhealth(exc)
+
+
+def _status_is_unhealth(code: int) -> bool:
+    return code == 429 or not 400 <= code < 500
 
 
 def _minimal_record(mode: str, verdict: str,
@@ -135,13 +189,31 @@ class _Run:
 class ContentGuard:
     def __init__(self, settings: Settings, registry: ModelRegistry | None,
                  backend: GuardCallBackend, http: httpx.AsyncClient | None = None,
-                 observe: Callable[[str, str, str, str], None] | None = None) -> None:
+                 observe: Callable[[str, str, str, str], None] | None = None,
+                 clock: Callable[[], float] | None = None) -> None:
+        """`clock` is the monotonic time source of the guard breaker (tests
+        inject one; default `time.monotonic`)."""
         self._s = settings
         self._registry = registry
         self._backend = backend
         self._http = http
         self._owns_http = False
         self._observe = observe
+        self._clock = clock or time.monotonic
+        bcfg = getattr(settings.serving, "content_guard_breaker", None)
+        if not isinstance(bcfg, BreakerCfg):
+            # Malformed config is a boot failure (config lint); if the lint was
+            # bypassed, run with the defaults -- an enabled breaker only ever
+            # turns calls into errors sooner, never into allow.
+            log.warning("content_guard_breaker invalid; using defaults")
+            bcfg = BreakerCfg()
+        self._breaker = CircuitBreaker(
+            bcfg, on_transition=metrics.observe_content_guard_circuit_transition,
+            log_prefix="guard ")
+
+    def breaker_state(self, slug: str, *, now: float | None = None) -> CircuitState:
+        """Read-only circuit state of guard endpoint `slug` (console, B132)."""
+        return self._breaker.state(slug, now=self._clock() if now is None else now)
 
     @property
     def _timeout_s(self) -> float:
@@ -440,8 +512,37 @@ class ContentGuard:
                 latency_ms=(time.perf_counter() - t0) * 1000.0)
 
         if isinstance(call, str):
+            # Not permitted (placement, disabled) is policy, not endpoint
+            # health: the breaker never sees it.
             return done("error", error=call)
+        if model in self._breaker.open_set(now=self._clock()):
+            # Open circuit: fail closed now, no call (and no observation).
+            return done("error", error=CIRCUIT_OPEN)
 
+        res, unhealthy = await self._call_chunks(model, chunks, call,
+                                                 cut_short_cost, done)
+        # One breaker observation per layer evaluation (spec decision 3). A
+        # verdict is a success; an error is a failure only if at least one
+        # chunk error was endpoint unhealth -- a request-caused error records
+        # nothing (neither resets nor advances the count), though the layer is
+        # still `error` and the request still fails closed. Cancellation
+        # raised out of _call_chunks above, so it is never observed.
+        try:
+            if res.outcome != "error":
+                self._breaker.record_success(model, now=self._clock())
+            elif unhealthy:
+                self._breaker.record_failure(model, now=self._clock())
+        except Exception:  # noqa: BLE001 -- breaker bookkeeping never decides a request
+            log.warning("content guard breaker update failed (ignored)")
+        return res
+
+    async def _call_chunks(self, model: str, chunks: list[str], call: _ChunkCall,
+                           cut_short_cost: list[float] | None,
+                           done: Callable[..., GuardLayerResult]
+                           ) -> tuple[GuardLayerResult, bool]:
+        """Run the chunk calls and fold them into one layer result, plus
+        whether any chunk failed with endpoint unhealth (backstop timeout
+        included) -- read from the real exceptions, not the reason codes."""
         # Chunks run concurrently. Each call has its own timeout; the layer as a
         # whole is bounded at twice that as a backstop. asyncio.wait (not
         # wait_for(gather)) so chunks that finished before the backstop still
@@ -468,6 +569,7 @@ class ContentGuard:
         categories: list[str] = []
         scores: list[float] = []
         errors: list[str] = ["timeout"] if pending else []
+        unhealthy = bool(pending)   # the layer backstop timed out
         for t in tasks:
             if t not in done_set:
                 continue
@@ -476,6 +578,7 @@ class ContentGuard:
                 if isinstance(exc, GuardProtocolError):
                     cost += exc.cost_usd
                 errors.append(_error_code(exc))
+                unhealthy = unhealthy or _counts_as_guard_unhealth(exc)
                 continue
             v, c = t.result()
             cost += c
@@ -489,7 +592,7 @@ class ContentGuard:
         score = max(scores) if scores else None
         # Block wins over error: a definite block is a verdict.
         if blocked:
-            return done("block", categories=categories, score=score, cost=cost)
+            return done("block", categories=categories, score=score, cost=cost), unhealthy
         if errors:
-            return done("error", score=score, error=errors[0], cost=cost)
-        return done("allow", score=score, cost=cost)
+            return done("error", score=score, error=errors[0], cost=cost), unhealthy
+        return done("allow", score=score, cost=cost), unhealthy

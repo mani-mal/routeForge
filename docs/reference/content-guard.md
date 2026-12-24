@@ -163,9 +163,60 @@ In `enforce`, any of these gives 503 `content_guard_unavailable`, never an allow
 - a stored config that no longer parses (corruption, a downgrade). It compiles to
   `enforce` with no usable layer, so every request for that app is a 503. A guard never
   turns itself off by being unreadable;
-- a configured guard with no guard object wired into the pipeline.
+- a configured guard with no guard object wired into the pipeline;
+- an open guard circuit (`circuit_open`, see below).
 
 In `monitor` the same conditions record `error` for that layer and the request is served.
+
+## Guard endpoint circuit breaker
+
+A dead or overloaded guard endpoint would otherwise make every `enforce` request wait the
+full timeout and then 503. Each guard endpoint (by slug) has its own circuit breaker, the
+same state machine as the step-7 routing breaker but a **separate instance**: guard
+failures never open a routing circuit and routing failures never open a guard circuit.
+
+```yaml
+policy:
+  content_guard_breaker:
+    enabled: true          # false = previous behaviour (no breaker)
+    failure_threshold: 3   # consecutive endpoint-unhealth failures to open
+    cooldown_s: 30         # first open interval; doubles on each failed trial
+    max_cooldown_s: 300
+```
+
+Lint rule: `cooldown_s` must be at least 2 × `content_guard_timeout_ms` / 1000 (the layer
+backstop), else boot fails with `CONTENT_GUARD_LIMIT_OUT_OF_RANGE`. Otherwise an evaluation
+started while closed could finish after a shorter cooldown and be taken as the half-open
+trial, ratcheting the cooldown. The defaults (30 s vs 2 × 2 s) pass.
+
+**What counts as a failure** (endpoint unhealth only): timeouts (including litellm
+timeouts), the layer's backstop timeout, connection and transport errors, HTTP 5xx and 429.
+
+**What never counts:** other 4xx, unparseable or malformed answers (`GuardProtocolError`
+without an unhealthy status), local errors, a model not permitted by placement, and
+cancellation. The circuit is shared by every app that uses the endpoint, so it must not be
+openable by the content of one app's request. A layer verdict (allow or block, including a
+block that wins over a chunk error) resets the count.
+
+**Open circuit.** The layer returns the error `circuit_open` without calling the endpoint
+and fails closed like any other layer error: in `enforce` the request is a 503
+`content_guard_unavailable`; in `monitor` the layer records `error` and the request is
+served.
+
+**Half-open.** After the cooldown, every in-flight request runs one trial **evaluation**, which
+is up to `content_guard_max_chunks` concurrent calls (default 8), not one call (one wave
+per cooldown, inherited from the step-7 breaker). A verdict closes the circuit; an
+endpoint-unhealth failure reopens it with a doubled cooldown, capped at `max_cooldown_s`.
+
+Input and output checks share one circuit per slug. State is per replica and in memory: a
+restart starts closed, and replicas may disagree. A burst of traffic that pushes the
+endpoint into timeouts or 429 opens the circuit for every app that uses it (accepted; the
+same as routing).
+
+**Console.** Infrastructure shows a `guard circuit open` / `guard half-open` badge on a
+guard-role row (`circuit_scope: "guard"` in `GET /admin/infra/models`). A chat model used
+as a judge shows its **routing** circuit; the guard circuit for a judge slug is tracked but
+not displayed. Metric: `routeforge_content_guard_circuit_transitions_total{to_state}`.
 
 ## Block and unavailable responses
 
@@ -472,6 +523,11 @@ policy:
   content_guard_timeout_ms: 2000       # per classifier/judge call; lint range 100-30000
   content_guard_max_scan_chars: 16000  # chunk size; 1000-200000
   content_guard_max_chunks: 8          # 1-64
+  content_guard_breaker:               # B132, see "Guard endpoint circuit breaker"
+    enabled: true
+    failure_threshold: 3
+    cooldown_s: 30
+    max_cooldown_s: 300
 ```
 
 Per-app limits: at most 50 rules; a rule `value` at most 200 chars; `id` and `category`

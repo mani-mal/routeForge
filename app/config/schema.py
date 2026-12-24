@@ -101,9 +101,11 @@ class SignalsCfg(BaseModel):
 
 
 class BreakerCfg(BaseModel):
-    """Per-endpoint circuit breaker (step 7; app/gateway/breaker.py). Owned by
-    routing.yaml only. `enabled: false` makes the breaker's open set always
-    empty -- exactly the pre-breaker routing, and the control arm."""
+    """Per-endpoint circuit breaker (step 7; app/gateway/breaker.py). The
+    routing breaker is owned by routing.yaml (`breaker`); the content guard's
+    separate instance (B132) by serving.yaml (`policy.content_guard_breaker`).
+    `enabled: false` makes the breaker's open set always empty -- exactly the
+    pre-breaker behaviour, and the control arm."""
     enabled: bool = True
     # Consecutive endpoint-unhealth failures (counts_as_endpoint_unhealth)
     # that open the circuit. Any success resets the count.
@@ -111,6 +113,31 @@ class BreakerCfg(BaseModel):
     # First open period; doubles on every failed half-open trial, capped below.
     cooldown_s: float = 30.0
     max_cooldown_s: float = 300.0
+
+
+def _is_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def breaker_cfg_or_raw(v: Any) -> Any:
+    """A `BreakerCfg` when `v` is a mapping of known keys with exactly-typed
+    values; otherwise `v` unchanged, so the config lint can NAME the bad value
+    (CONTENT_GUARD_LIMIT_OUT_OF_RANGE) instead of pydantic failing the load or
+    coercing it ("3" -> 3, true -> 1). Ranges are the lint's job."""
+    if isinstance(v, BreakerCfg):
+        return v
+    if not isinstance(v, dict) or not set(v) <= set(BreakerCfg.model_fields):
+        return v
+    if "enabled" in v and not isinstance(v["enabled"], bool):
+        return v
+    if "failure_threshold" in v and (
+            not isinstance(v["failure_threshold"], int)
+            or isinstance(v["failure_threshold"], bool)):
+        return v
+    for k in ("cooldown_s", "max_cooldown_s"):
+        if k in v and not _is_num(v[k]):
+            return v
+    return BreakerCfg(**v)
 
 
 QUALITY_FLOOR_MODES = ("off", "shadow", "enforce")
@@ -470,6 +497,13 @@ class ServingCfg(BaseModel):
     content_guard_timeout_ms: Any = 2000
     content_guard_max_scan_chars: Any = 16000
     content_guard_max_chunks: Any = 8
+    # B132: the content guard's own circuit breaker (a separate instance from
+    # routing's `breaker`): consecutive failed guard-layer evaluations open a
+    # guard endpoint's circuit, and while open the layer fails closed without
+    # a call. A BreakerCfg once valid; a malformed value stays raw (Any) so
+    # the lint names it (CONTENT_GUARD_LIMIT_OUT_OF_RANGE). Defaulted for
+    # upgrade safety.
+    content_guard_breaker: Any = Field(default_factory=BreakerCfg)
     # B69: the entity types the tool-argument bar applies to at all. Every
     # other type is always rewritten inside tool-call arguments. Never a
     # PROTECTED type (config lint, TOOL_ARGS_BAR_TYPE_PROTECTED).
@@ -503,6 +537,11 @@ class ServingCfg(BaseModel):
     # deployment on upgrade.
     outcomes: OutcomesCfg = OutcomesCfg()
     observability: ObservabilityCfg
+
+    @field_validator("content_guard_breaker", mode="before")
+    @classmethod
+    def _content_guard_breaker(cls, v: Any) -> Any:
+        return breaker_cfg_or_raw(v)
 
 
 class Settings(BaseModel):

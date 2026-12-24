@@ -63,7 +63,7 @@ job).
   `observe_*` call is a no-op, and `/metrics` returns **503**
   (`metrics unavailable: install the observability extra`).
 
-### The eight metric families
+### The nine metric families
 
 Source of truth: `app/obs/metrics.py`.
 
@@ -76,6 +76,7 @@ Source of truth: `app/obs/metrics.py`.
 | `routeforge_breaker_transitions_total` | Counter | `to_state` (`open`\|`half_open`\|`closed`) |
 | `routeforge_detector_queue_seconds` | Histogram | `hop`, `outcome` (§8) |
 | `routeforge_detector_run_seconds` | Histogram | `hop`, `outcome` (§8) |
+| `routeforge_content_guard_circuit_transitions_total` | Counter | `to_state` (`open`\|`half_open`\|`closed`) |
 | `routeforge_content_guard_total` | Counter | `layer` (`deterministic`\|`classifier`\|`judge`), `outcome` (`allow`\|`block`\|`error`\|`oversize`), `mode` (`monitor`\|`enforce`) |
 
 - `status` values you'll see: `ok`, `unauthorized`, `rate_limited`,

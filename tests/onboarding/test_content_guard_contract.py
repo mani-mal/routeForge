@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 
+import httpx
 import pytest
 
 from tests._litellm_fake import CALLS, make_response
@@ -561,3 +562,73 @@ def test_chat_request_pinned_to_guard_slug_not_served_by_it(monkeypatch):
         assert r.json()["model"] != GUARD
     else:
         assert 400 <= r.status_code < 500, r.text
+
+
+# --- B132: a dead classifier endpoint opens the guard circuit; the app still
+# gets the 503 `content_guard_unavailable` it already handles, fast, and the
+# dead endpoint is not called again. Fail closed: never served, never allow. --
+
+def _guard_down(monkeypatch) -> list:
+    guard_calls: list = []
+    real = litellm_backend.acompletion
+
+    async def fake(**kwargs):
+        if str(kwargs.get("model", "")).endswith(GUARD):
+            guard_calls.append(kwargs)
+            raise httpx.ConnectError("connection refused")
+        return await real(**kwargs)
+
+    monkeypatch.setattr(litellm_backend, "acompletion", fake)
+    return guard_calls
+
+
+def test_dead_classifier_opens_guard_circuit_and_stays_fail_closed(monkeypatch):
+    guard_calls = _guard_down(monkeypatch)
+    with conformance_client() as c:
+        app = _setup(c, "cg-breaker", content_guard=CLASSIFIER_CFG)
+        _add_guard(c)
+        for _ in range(3):
+            r = app.chat(_msgs("some request"))
+            assert r.status_code == 503, r.text
+            assert v1_error(r)["code"] == "content_guard_unavailable"
+        assert len(guard_calls) == 3
+        r = app.chat(_msgs("some request"))
+        assert r.status_code == 503, r.text
+        assert v1_error(r)["code"] == "content_guard_unavailable"
+        assert len(guard_calls) == 3               # circuit open: no call made
+        # The answering model never ran, on any request.
+        assert not any(str(k.get("model", "")).endswith(MODEL) for k in CALLS)
+        # Separate instances: guard failures never touch the step-7 breaker.
+        assert c.app.state.content_guard.breaker_state(GUARD).state == "open"
+        assert c.app.state.breaker.state(GUARD).state == "closed"
+        assert c.app.state.breaker.open_set() == frozenset()
+
+
+class _Upstream4xx(Exception):
+    """An upstream refusal of this request (litellm errors carry status_code)."""
+    status_code = 400
+
+
+def test_request_caused_classifier_4xx_never_opens_shared_circuit(monkeypatch):
+    """B132 fix round 1: one tenant's request shape that the guard endpoint
+    rejects (4xx) fails that request closed but must not open the circuit
+    every app shares."""
+    guard_calls: list = []
+    real = litellm_backend.acompletion
+
+    async def fake(**kwargs):
+        if str(kwargs.get("model", "")).endswith(GUARD):
+            guard_calls.append(kwargs)
+            raise _Upstream4xx("bad request")
+        return await real(**kwargs)
+
+    monkeypatch.setattr(litellm_backend, "acompletion", fake)
+    with conformance_client() as c:
+        app = _setup(c, "cg-breaker-4xx", content_guard=CLASSIFIER_CFG)
+        _add_guard(c)
+        for _ in range(5):
+            r = app.chat(_msgs("some request"))
+            assert r.status_code == 503, r.text
+            assert v1_error(r)["code"] == "content_guard_unavailable"
+        assert len(guard_calls) == 5               # still called every time
+        assert c.app.state.content_guard.breaker_state(GUARD).state == "closed"
