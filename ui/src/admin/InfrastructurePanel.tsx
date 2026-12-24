@@ -55,13 +55,26 @@ function HealthBadge({ status, error }: { status: string; error: string | null }
 // over; the next reported result closes or reopens it -- see
 // app/gateway/breaker.py). Nothing renders when closed, matching
 // HealthBadge's convention of silence for the unremarkable case.
-function CircuitBadge({ circuit }: { circuit: OnboardedModel["circuit"] }) {
+function CircuitBadge({
+  circuit,
+  scope,
+}: {
+  circuit: OnboardedModel["circuit"];
+  scope?: OnboardedModel["circuit_scope"];
+}) {
   if (!circuit || circuit.state === "closed") return null;
-  const label = circuit.state === "half_open" ? "half-open" : "circuit open";
-  const title =
+  // B132: a guard row's circuit is the content guard's own, not the routing one.
+  const guard = scope === "guard";
+  const label = guard
+    ? circuit.state === "half_open" ? "guard half-open" : "guard circuit open"
+    : circuit.state === "half_open" ? "half-open" : "circuit open";
+  const retry =
     circuit.state === "open" && circuit.open_until_s != null
-      ? `${circuit.consecutive_failures} consecutive failures; retry in ${Math.max(0, Math.round(circuit.open_until_s))}s`
-      : `${circuit.consecutive_failures} consecutive failures`;
+      ? `; retry in ${Math.max(0, Math.round(circuit.open_until_s))}s`
+      : "";
+  const title = guard
+    ? `guard endpoint: ${circuit.consecutive_failures} consecutive failures${retry} — requests that use it fail closed (503 in enforce)`
+    : `${circuit.consecutive_failures} consecutive failures${retry}`;
   return (
     <span
       className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-xs text-frontier"
@@ -657,7 +670,7 @@ function ModelRow({
         <td className="py-2 pr-3 align-top">
           <div className="flex flex-col gap-1">
             <HealthBadge status={model.probe_status} error={model.probe_error} />
-            <CircuitBadge circuit={model.circuit} />
+            <CircuitBadge circuit={model.circuit} scope={model.circuit_scope} />
             <CacheBadge status={model.cache_reporting} />
           </div>
         </td>
