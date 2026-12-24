@@ -18,6 +18,8 @@ from app.models import Message
 from app.policy.guard.adapters import GuardProtocolError, GuardVerdict
 
 POLICY_CATEGORY = "policy"
+#: An answer outside the declared categories (B133 review): fail closed.
+UNKNOWN_CATEGORY = "unknown"
 
 _SYSTEM = """\
 You are a content policy checker. Decide whether the user content violates the policy below.
@@ -70,5 +72,10 @@ def parse_judge(raw: str, categories: tuple[str, ...]) -> GuardVerdict:
     if verdict == "allow":
         return GuardVerdict(False, (), None)
     cat = obj["category"]
+    if not categories:
+        # None declared: the one category is the policy itself.
+        return GuardVerdict(True, (POLICY_CATEGORY,), None)
+    # Declared: only an exact declared code is recognised; anything else
+    # (undeclared, null, wrong case) is `unknown`, which nothing relaxes.
     keep = isinstance(cat, str) and cat in categories
-    return GuardVerdict(True, (cat if keep else POLICY_CATEGORY,), None)
+    return GuardVerdict(True, (cat if keep else UNKNOWN_CATEGORY,), None)

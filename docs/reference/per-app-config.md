@@ -976,7 +976,7 @@ key). `null` does not clear it; use `"reset": ["content_guard"]`. An invalid con
 `bad_mode`, `bad_shape`, `bad_slug`, `bad_regex`, `regex_too_slow`, `no_layers`,
 `no_output_layers`,
 `too_many_rules`, `rule_value_too_long`, `duplicate_rule_id`, `policy_too_long`,
-`too_many_categories`, `bad_min_score`, `bad_category_action`, `bad_preset`, `unknown_classifier_model`,
+`too_many_categories`, `bad_min_score`, `bad_category_action`, `bad_preset`, `reserved_category` (judge `categories` may not declare `policy` or `unknown`), `unknown_classifier_model`,
 `classifier_not_guard_role`, `unknown_judge_model`, `judge_not_chat_role`,
 `judge_not_allowed_for_app`. A guard whose model is currently unusable under the app's
 placement saves with a **warning**, not an error. A stored value that no longer parses

@@ -32,6 +32,8 @@ MAX_JUDGE_CATEGORIES = 32
 MAX_BLOCK_CATEGORIES = 64
 MAX_CODE_LEN = 64
 MAX_CATEGORY_ACTIONS = 64
+#: Judge fallback sentinels; never a declarable judge category.
+RESERVED_JUDGE_CATEGORIES = frozenset({"policy", "unknown"})
 DEFAULT_MIN_SCORE = 0.5
 REGEX_TIMEOUT_S = 0.05
 
@@ -209,7 +211,13 @@ def _parse_judge(block: Any) -> JudgeCfg:
         raise GuardConfigError("bad_shape")
     if len(cats) > MAX_JUDGE_CATEGORIES:
         raise GuardConfigError("too_many_categories")
-    return JudgeCfg(model, policy, tuple(_slug(c) for c in cats))
+    cats = tuple(_slug(c) for c in cats)
+    # The judge's fallback sentinels: `policy` (anything, when none declared)
+    # and `unknown` (an undeclared answer). A declared one would make the
+    # fallback indistinguishable from a real category (B133 review).
+    if set(cats) & RESERVED_JUDGE_CATEGORIES:
+        raise GuardConfigError("reserved_category")
+    return JudgeCfg(model, policy, cats)
 
 
 def _parse_category_actions(v: Any) -> tuple[tuple[str, CategoryAction], ...]:

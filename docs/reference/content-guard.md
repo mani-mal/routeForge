@@ -313,6 +313,14 @@ and is declared to be data; delimiter-looking sequences inside it are broken. Th
 must answer **exactly** `{"verdict":"allow"|"block","category":"<slug>"}`. Parsing is
 strict: extra keys, prose around the JSON, duplicate keys or non-JSON is an error.
 
+A block's recorded category depends on whether the operator declared any:
+
+- With declared `categories`, the category is the declared code. An answer outside them
+  (undeclared, null, wrong case) is recorded as `unknown`.
+- With none declared, the category is `policy`.
+
+`policy` and `unknown` cannot be declared (`reserved_category`).
+
 ## Cost accounting
 
 A judge call, and a call to a **chat-protocol** classifier (`llama_guard`,
@@ -599,6 +607,10 @@ There is no per-category `off`: to ignore a category, use the classifier's
   - oversize input, unless the map has an explicit `oversize` entry;
   - a flag with no category;
   - the classifier's `unknown` category.
+  - a judge answer outside its declared `categories`. That answer is recorded as `unknown`.
+    The judge may not declare `policy` or `unknown` (`reserved_category`). With no declared
+    categories, the judge's single `policy` category relaxes only through an explicit
+    `policy` entry.
 
   The same applies on the input check and the output check.
 - `mode: off` runs nothing, whatever the map says.
