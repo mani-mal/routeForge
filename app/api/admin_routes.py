@@ -1367,8 +1367,8 @@ async def rejections(
         _: str = Depends(require_admin)) -> dict:
     """Refused requests, newest first, from existing content-free rows
     (`usage_records` + the matching `routing_outcomes` status). `rejected`
-    rows by default; `include_errors=true` adds `error` rows. Paged by
-    `limit` (capped) / `offset`. No request content is ever returned."""
+    rows by default; `include_errors=true` adds `error` rows. Window
+    defaults to the last 7 days. Paged by `limit` (capped) / `offset`. No request content is ever returned."""
     if reason is not None and reason != "unknown" and reason not in USAGE_REASONS:
         raise HTTPException(
             422, f"unknown reason {reason!r}; expected one of "
@@ -1378,7 +1378,9 @@ async def rejections(
     if offset < 0:
         raise HTTPException(422, "offset must be >= 0")
     limit = min(limit, _REJECTIONS_MAX_LIMIT)
-    since_dt, until_dt = _parse_export_dt(since), _parse_export_dt(until)
+    # Bounded like /outcomes/export: no `since` means the last 7 days.
+    until_dt = _parse_export_dt(until) or dt.datetime.now(dt.timezone.utc)
+    since_dt = _parse_export_dt(since) or (until_dt - dt.timedelta(days=7))
     async with request.app.state.db.session() as session:
         res = await store.list_rejections(
             session, application_id=application_id, reason=reason,
@@ -1397,6 +1399,7 @@ async def rejections(
         "outcome_status": res["outcome_status"].get((r.application_id, r.request_id)),
     } for r in res["rows"]]
     return {"items": items, "total": res["total"], "limit": limit, "offset": offset,
+            "since": _export_iso(since_dt), "until": _export_iso(until_dt),
             "counts_by_reason": res["counts"]}
 
 

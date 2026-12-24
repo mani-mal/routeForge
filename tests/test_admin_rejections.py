@@ -17,7 +17,9 @@ from app.main import create_app
 from app.models import GuardLayerResult, GuardRecord
 from tests.test_admin_api import _login
 
-T0 = dt.datetime(2026, 12, 1, 12, 0, tzinfo=dt.timezone.utc)
+# Relative to now: the endpoint defaults to a 7-day window.
+T0 = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).replace(
+    second=0, microsecond=0)
 
 
 def _client() -> TestClient:
@@ -74,7 +76,7 @@ def test_lists_only_rejected_newest_first_with_counts():
     assert item["application_id"] == "default"
     assert item["application_name"]
     assert item["cost_usd"] == 0.1 and item["guard_cost_usd"] == 0.1
-    assert item["created_at"].startswith("2026-12-01T12:03")
+    assert item["created_at"] == (T0 + dt.timedelta(minutes=3)).isoformat()
     assert body["items"][0]["reason"] is None
 
 
@@ -94,8 +96,8 @@ def test_filters_reason_app_and_window():
         by_reason = c.get("/admin/rejections?reason=content_blocked").json()
         by_app = c.get("/admin/rejections?application_id=other").json()
         windowed = c.get("/admin/rejections", params={
-            "since": "2026-12-01T12:02:00+00:00",
-            "until": "2026-12-01T12:03:30+00:00"}).json()
+            "since": (T0 + dt.timedelta(minutes=2)).isoformat(),
+            "until": (T0 + dt.timedelta(minutes=3, seconds=30)).isoformat()}).json()
         bad = c.get("/admin/rejections?reason=nope")
         bad_dt = c.get("/admin/rejections?since=yesterday")
     assert [i["request_id"] for i in by_reason["items"]] == ["r3", "r2"]
@@ -160,3 +162,29 @@ def test_content_free_for_a_real_blocked_request():
     assert [i["reason"] for i in body["items"]] == ["content_blocked"]
     for needle in ("123-45-6789", "zebra-tango", "launch code"):
         assert needle not in resp.text
+
+
+def test_default_window_is_seven_days_and_echoed():
+    old = [("old", -8 * 24 * 60, "rejected", "budget", "default", 0.0, None),
+           ("new", 1, "rejected", "budget", "default", 0.0, None)]
+    with _client() as c:
+        _seed(c, old)
+        _login(c)
+        default = c.get("/admin/rejections").json()
+        explicit = c.get("/admin/rejections", params={
+            "since": (T0 - dt.timedelta(days=9)).isoformat()}).json()
+    assert [i["request_id"] for i in default["items"]] == ["new"]
+    assert [i["request_id"] for i in explicit["items"]] == ["new", "old"]
+    assert default["counts_by_reason"] == {"budget": 1}
+    d_since = dt.datetime.fromisoformat(default["since"])
+    d_until = dt.datetime.fromisoformat(default["until"])
+    assert d_until - d_since == dt.timedelta(days=7)
+    assert explicit["since"] == (T0 - dt.timedelta(days=9)).isoformat()
+
+
+def test_join_absent_when_no_outcome_row():
+    with _client() as c:
+        _seed(c, _rows())
+        _login(c)
+        items = c.get("/admin/rejections").json()["items"]
+    assert items and all(i["outcome_status"] is None for i in items)

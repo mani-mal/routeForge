@@ -616,6 +616,8 @@ export interface RejectionsResponse {
   total: number;
   limit: number;
   offset: number;
+  since?: string;
+  until?: string;
   counts_by_reason: Record<string, number>;
 }
 
@@ -623,6 +625,7 @@ export interface RejectionsParams {
   applicationId?: string;
   reason?: string;
   includeErrors?: boolean;
+  since?: string;
   limit?: number;
   offset?: number;
 }
@@ -669,6 +672,7 @@ export const adminApi = {
     if (p.applicationId) q.set("application_id", p.applicationId);
     if (p.reason) q.set("reason", p.reason);
     if (p.includeErrors) q.set("include_errors", "true");
+    if (p.since) q.set("since", p.since);
     if (p.limit) q.set("limit", String(p.limit));
     if (p.offset) q.set("offset", String(p.offset));
     const r = await fetch(`/admin/rejections?${q.toString()}`, { credentials: "same-origin" });

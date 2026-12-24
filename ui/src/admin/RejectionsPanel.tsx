@@ -22,6 +22,11 @@ export function reasonLabel(reason: string | null): string {
 }
 
 const PAGE = 100;
+const WINDOWS: { hours: number; label: string }[] = [
+  { hours: 24, label: "Last 24 hours" },
+  { hours: 24 * 7, label: "Last 7 days" },
+  { hours: 24 * 30, label: "Last 30 days" },
+];
 const GRID = "grid grid-cols-[150px_minmax(120px,1.5fr)_minmax(160px,2fr)_minmax(100px,1.5fr)_90px] items-center gap-3";
 const HEAD = "text-[11px] font-display font-semibold uppercase tracking-[0.12em] text-gray-500";
 
@@ -30,6 +35,7 @@ export function RejectionsPanel() {
   const [appId, setAppId] = useState("");
   const [reason, setReason] = useState("");
   const [includeErrors, setIncludeErrors] = useState(false);
+  const [hours, setHours] = useState(24 * 7);
   const [offset, setOffset] = useState(0);
   const [data, setData] = useState<RejectionsResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -43,20 +49,25 @@ export function RejectionsPanel() {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    const since = new Date(Date.now() - hours * 3600_000).toISOString();
     adminApi
-      .rejections({ applicationId: appId, reason, includeErrors, limit: PAGE, offset })
+      .rejections({ applicationId: appId, reason, includeErrors, since, limit: PAGE, offset })
       .then((r) => {
         if (cancelled) return;
         setUnavailable(r === null);
         setData(r);
         setError(null);
+        // Clamp: rows may have aged out since the last page.
+        if (r && r.items.length === 0 && r.total > 0 && offset > 0) {
+          setOffset(Math.max(0, Math.floor((r.total - 1) / PAGE) * PAGE));
+        }
       })
       .catch((e: Error) => !cancelled && setError(e.message))
       .finally(() => !cancelled && setLoading(false));
     return () => {
       cancelled = true;
     };
-  }, [appId, reason, includeErrors, offset]);
+  }, [appId, reason, includeErrors, hours, offset]);
 
   const counts = Object.entries(data?.counts_by_reason ?? {}).sort((a, b) => b[1] - a[1]);
   const items = data?.items ?? [];
@@ -92,6 +103,16 @@ export function RejectionsPanel() {
                 <option key={r} value={r}>{REASON_LABELS[r]}</option>
               ))}
             </select>
+            <select
+              aria-label="Time window"
+              className={select}
+              value={hours}
+              onChange={(e) => { setHours(Number(e.target.value)); setOffset(0); }}
+            >
+              {WINDOWS.map((w) => (
+                <option key={w.hours} value={w.hours}>{w.label}</option>
+              ))}
+            </select>
             <label className="flex items-center gap-1.5 text-sm text-gray-400">
               <input
                 type="checkbox"
@@ -113,7 +134,7 @@ export function RejectionsPanel() {
           )}
 
           {error && <p className="text-sm text-red-400">{error}</p>}
-          {loading && !data ? (
+          {loading ? (
             <p className="text-sm text-gray-500">Loading rejections…</p>
           ) : items.length === 0 ? (
             <p className="text-sm text-gray-500">No rejected requests match.</p>
