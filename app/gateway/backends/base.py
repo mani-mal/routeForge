@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import AsyncIterator, Protocol
 
@@ -7,6 +8,33 @@ from pydantic import BaseModel, Field
 
 from app.config.schema import PriceCfg
 from app.models import GenerationResult, Message
+
+
+class DispatchMarker:
+    """B147: whether a backend has actually made its provider call. The
+    gateway installs one per stream (`DISPATCH_MARKER`); a backend that
+    declares `marks_dispatch = True` calls `mark_dispatched()` immediately
+    before awaiting the provider. A local error raised while the marker is
+    unset happened before anything was sent."""
+
+    __slots__ = ("dispatched",)
+
+    def __init__(self) -> None:
+        self.dispatched = False
+
+
+#: B147: the current stream's marker. Read by the backend only at the moment
+#: it dispatches (the same `__anext__` in which the gateway set it), so a
+#: later iteration in another task does not need the variable.
+DISPATCH_MARKER: ContextVar[DispatchMarker | None] = ContextVar(
+    "routeforge_dispatch_marker", default=None)
+
+
+def mark_dispatched() -> None:
+    """B147: call immediately before awaiting the provider call."""
+    marker = DISPATCH_MARKER.get()
+    if marker is not None:
+        marker.dispatched = True
 
 
 def count_tokens(text: str | None) -> int:

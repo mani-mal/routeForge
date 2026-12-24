@@ -2076,16 +2076,17 @@ class Pipeline:
         advice, advisor_tier = await self._advise(request_id, ctx, comp.messages,
                                                   internals)
         # B146: the streamed model's cost, metered while the stream runs. The
-        # gateway fills this accumulator on the stream's first chunk (the
-        # chosen pool slug, the post-compression prompt count the router
-        # priced, completion tokens counted as chunks arrive, all at the
-        # registry price, `cost_estimated: True`) and replaces it with the
-        # backend's exact figures on the final usage chunk. A stream that dies,
-        # or whose client leaves before that chunk, is metered from it by the
-        # route's `error` / `cancelled` row -- as `Pipeline.run`'s B139
-        # accumulator is. Empty until the first chunk: a backend that fails
-        # before streaming anything paid for nothing we can see (and the route
-        # then falls back to `run()`, which installs its own accumulator).
+        # gateway fills this accumulator when the backend request is
+        # dispatched (B147: the chosen pool slug and the post-compression
+        # prompt count the router priced, at the registry price,
+        # `cost_estimated: True`), adds completion tokens as chunks arrive,
+        # and replaces it with the backend's exact figures on the final usage
+        # chunk. A stream that dies, or whose client leaves before that chunk,
+        # is metered from it by the route's `error` / `cancelled` row -- as
+        # `Pipeline.run`'s B139 accumulator is. A stream that fails before any
+        # chunk keeps the prompt estimate unless the failure proves the
+        # provider never took the prompt (`prompt_may_have_been_billed`: a
+        # connect error, a local error, a 4xx/429), which empties it.
         served_usage: dict = {}
         if internals is not None:
             internals["served_usage"] = served_usage

@@ -275,7 +275,10 @@ def test_recorded_cost_is_reported_beside_the_replayed_cost_overall_and_per_app(
     assert b["cost_usd"]["recorded"] == pytest.approx(0.75)
     assert b["cost_usd"]["replayed"] == pytest.approx(2 * per_row)
     assert b["cost_usd"]["replayed"] == pytest.approx(sim["totals"]["cost_usd"]["current"])
-    assert b["cost_by_app"]["app-a"] == {"recorded": 0.5, "replayed": pytest.approx(per_row)}
+    # These rows carry no `guard_cost_usd` (B134): their guard spend is unknown.
+    assert b["cost_by_app"]["app-a"]["recorded"] == 0.5
+    assert b["cost_by_app"]["app-a"]["replayed"] == pytest.approx(per_row)
+    assert b["cost_by_app"]["app-a"]["guard_unknown_rows"] == 1
     assert b["cost_by_app"]["app-b"]["recorded"] == 0.25
     report = render_report(sim)
     assert "Cost of the simulated rows: recorded $0.750000, replayed (current arm) $" in report

@@ -24,6 +24,7 @@ RUN npm ci --no-audit --no-fund \
     && test -x node_modules/.bin/tsc \
     && test -x node_modules/.bin/vite
 COPY . .
+RUN npm test                  # vitest run: pure-helper unit tests gate the image build
 RUN npm run build   # tsc -b && vite build -> dist/
 
 # ---- serve -----------------------------------------------------------------

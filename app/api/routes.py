@@ -277,7 +277,9 @@ async def _stamp_last_used(request: Request, token_id: str) -> None:
 def health(request: Request) -> dict:
     """`status` is the API process's own liveness (compose healthchecks key on
     it) and stays "ok". `models` lists only models not known to be down; the
-    excluded ones are named, with a reason, under `unavailable` (B37)."""
+    excluded ones are named, with a reason, under `unavailable` (B37).
+    `version` / `commit` (B148) are the image's release build args, present
+    only when set and non-empty."""
     s = request.app.state.settings
     registry = getattr(request.app.state, "registry", None)
     pool = registry.effective_pool() if registry else s.routing.model_pool
@@ -306,11 +308,15 @@ def health(request: Request) -> dict:
     # B131: guard presets referenced by a stored app but no longer defined
     # (names only, never app ids); same None / [] convention.
     pm = getattr(request.app.state, "content_guard_presets_missing", [])
-    return {"status": "ok", "backend": "litellm",
+    body = {"status": "ok", "backend": "litellm",
             "models": models, "unavailable": unavailable,
             "schema_missing": schema_missing,
             "schema_too_narrow": schema_too_narrow,
             "content_guard_presets_missing": None if pm is None else list(pm)}
+    # B148: the running release (`version`, and `commit` only when passed
+    # explicitly), read once at startup; a key is omitted when not given.
+    body.update(getattr(request.app.state, "release", None) or {})
+    return body
 
 
 @router.get("/metrics")
@@ -522,14 +528,16 @@ def _served_usage(internals: dict | None) -> dict | None:
 
 
 def _carry_stream_estimate(internals: dict | None) -> None:
-    """B146: when a live stream falls back to the buffered `run()` after the
-    provider already sent something (the estimate exists), stash that
+    """B146: when a live stream falls back to the buffered `run()` after its
+    prompt may have been billed (the estimate exists -- B147: from dispatch,
+    unless the failure proved the prompt never reached the provider), stash that
     estimate as `internals["stream_fallback_usage"]`. Both calls were made,
     so both are metered, each ONCE: `Pipeline.run` seeds its fresh
     accumulator with it (a refused/failed/cancelled row then carries it), and
     `_finalize` adds its cost to the `ok` row (which never reads that
-    accumulator) and flags the row estimated. A stream that failed before any
-    provider chunk leaves no estimate and nothing is carried."""
+    accumulator) and flags the row estimated. A stream whose failure proved
+    the prompt was never sent (connect error, local error, 4xx/429) leaves no
+    estimate and nothing is carried."""
     served = _served_usage(internals)
     if internals is not None and served is not None:
         internals["stream_fallback_usage"] = {**served, "cost_estimated": True}
@@ -1121,6 +1129,15 @@ async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
                                    include_output=(status == "cancelled"))
         if guard_spend:
             row["cost_usd"] = float(row.get("cost_usd") or 0.0) + guard_spend
+        # B134: the guard share of `cost_usd`, so the simulator can separate
+        # it; 0.0 (known) when no guard ran, as on an `ok` row.
+        # An output-check 503's cost already carries the output check's spend
+        # (in the stashed served usage), so only the guard share adds it.
+        out_rec = internals.get("output_guard_record")
+        extra_out = (float(out_rec.cost_usd)
+                     if status == "content_guard_unavailable"
+                     and isinstance(out_rec, GuardRecord) else 0.0)
+        row["guard_cost_usd"] = float(guard_spend or 0.0) + extra_out
     except Exception:
         logging.getLogger("serving.obs").warning(
             "outcome record failed request=%s", request_id, exc_info=True)
@@ -1583,9 +1600,10 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
                     deltas = await _prime_stream(deltas)
             except StreamFallback:
                 # fall through: run the FULL verified pipeline, then chunk it.
-                # B146: a live stream that failed before its first item may
-                # already have been billed (a role-only or reasoning chunk
-                # arrived); carry its estimate into the buffered request.
+                # B146/B147: a live stream that failed before its first item
+                # may already have been billed (its prompt was sent, or a
+                # role-only/reasoning chunk arrived); carry its estimate into
+                # the buffered request.
                 _carry_stream_estimate(internals)
             else:
                 if stream_mode == "stream_unverified":

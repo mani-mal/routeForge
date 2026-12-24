@@ -1709,7 +1709,26 @@ row, whatever its status. The token counts differ by status:
 | `ok` | The **final** answer's tokens: the same `usage` the client received. After an escalation, the replaced call's tokens are in `cost_usd` but not in the token counts. |
 | `rejected` / `error` / `cancelled` after a model answered | The **sum over every paid backend call** of the request, so the counts match `cost_usd`. No answer reached the client, so no wire `usage` exists to match. |
 | Any status, before a model answered | `0`. |
-| `error` / `cancelled` for a real-token stream (`stream_unverified`, `incremental_verify`) that ended before its final usage chunk (B146) | An **estimate**, flagged `cost_estimated = true`: the post-compression prompt count the router priced, plus the completion tokens counted as chunks were emitted (reasoning tokens included; the estimate starts on the provider's first chunk of any kind), priced at the model's registry price. A stream that fails before its first visible token and falls back to the buffered path carries this estimate into that request's row (an `ok` row adds it to `cost_usd` only, like an escalation's replaced call, and is flagged estimated). The backend died, or the client left and the drain never finished, so no provider usage exists. Every other row carries `cost_estimated` false or NULL (provider-reported). `GET /admin/usage` reports the estimated share of `total_usd` as `estimated_usd`. |
+| `error` / `cancelled` for a real-token stream (`stream_unverified`, `incremental_verify`) that ended before its final usage chunk (B146) | An **estimate**, flagged `cost_estimated = true`: the post-compression prompt count the router priced, plus the completion tokens counted as chunks were emitted (reasoning tokens included; B147: the prompt estimate starts when the backend request is dispatched, so a stream whose prompt was sent but never answered is metered too, unless the failure proves the provider never took it; see the table below), priced at the model's registry price. A stream that fails before its first visible token and falls back to the buffered path carries this estimate into that request's row (an `ok` row adds it to `cost_usd` only, like an escalation's replaced call, and is flagged estimated). The backend died, or the client left and the drain never finished, so no provider usage exists. Every other row carries `cost_estimated` false or NULL (provider-reported). `GET /admin/usage` reports the estimated share of `total_usd` as `estimated_usd`. |
+
+**A real-token stream that fails before any chunk (B147).** The prompt estimate (prompt
+tokens at the registry price, zero completion, `cost_estimated = true`) is seeded when the
+request is dispatched. It is kept or cleared by what the failure proves (class names only, the
+cause chain read, "after send" first, `__context__` only when not suppressed; `app/gateway/gateway.py::prompt_may_have_been_billed`):
+
+| Failure before any chunk | Prompt estimate | Why |
+|---|---|---|
+| Read/write timeout, read/write error, reset, broken pipe, `RemoteProtocolError`, malformed response | Kept | The request went out. |
+| The cause chain names `httpx.ConnectError`, `ConnectTimeout`, `PoolTimeout`, `socket.gaierror` (DNS) or `ConnectionRefusedError` | Cleared (`0`) | Never sent. |
+| A bare connection error whose original class is lost (for example litellm `APIConnectionError` with no cause) | Kept | Not proven unsent (budget-safe). |
+| Local programming error raised before the provider call | Cleared | Never sent. |
+| Local error after dispatch (parsing the reply), or from a backend that does not mark dispatch | Kept | The request went out (or may have). |
+| 429, any other 4xx, context overflow | Cleared | The provider refused the prompt. |
+| 5xx, a bare timeout, anything unclassified | Kept | Not proven unbilled (budget-safe). |
+
+`incremental_verify` has no fallback: its `error` row carries the kept estimate.
+`stream_unverified` falls back to the buffered path, which carries the kept estimate into its
+single row, so each call is metered once.
 
 `usage_records.reason` (B135, nullable `VARCHAR(32)`) says why a `rejected` row was
 rejected. It is a closed enum: `budget`, `content_blocked`, `content_guard_unavailable`,

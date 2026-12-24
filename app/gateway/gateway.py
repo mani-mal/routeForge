@@ -12,7 +12,8 @@ from app.apps.outcomes import decision_trace
 from app.apps.secret_box import scrub_secrets, scrubbed_exception
 from app.config.schema import Settings
 from app.errors import BackendUnavailable, ContextWindowExceeded, NoEligibleCandidate
-from app.gateway.backends.base import InferenceBackend, StreamChunk, count_tokens
+from app.gateway.backends.base import (DISPATCH_MARKER, DispatchMarker, InferenceBackend,
+                                       StreamChunk, count_tokens)
 from app.gateway.session_forward import session_forward_params
 from app.models import DecisionRecord, ExecutionPolicyContext, GenerationResult, Message
 from app.obs import metrics
@@ -216,6 +217,88 @@ def classify_backend_error(exc: object) -> dict:
         return {"type": name[:80], "http_status": status, "kind": kind}
     except Exception:
         return {"type": "unknown", "http_status": None, "kind": "other"}
+
+#: B147: exception classes (anywhere in the cause/context chain) that prove
+#: the request had already gone out when the call failed.
+_AFTER_SEND_CLASSES = frozenset({
+    "ReadTimeout", "WriteTimeout", "ReadError", "WriteError", "RemoteProtocolError",
+    "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
+    "JSONDecodeError",
+})
+#: B147: classes that POSITIVELY prove the connection was never made (DNS,
+#: refused, connect/pool timeout), so the provider never saw the prompt. A
+#: generic connection error (litellm's `APIConnectionError` with its original
+#: class lost, a bare `ConnectionError`) proves nothing and is not listed.
+_BEFORE_SEND_CLASSES = frozenset({
+    "ConnectTimeout", "PoolTimeout", "ConnectError", "ConnectionRefusedError",
+    "gaierror", "herror",
+})
+#: B147: `classify_backend_error` kinds that mean the provider refused the
+#: prompt. NOT `connect`: that kind is also given to errors whose cause is
+#: unknown. `local_error` clears only when raised before dispatch (see below).
+_REFUSED_KINDS = frozenset({"http_429", "http_4xx", "context_overflow"})
+#: B147: the chain walk's hop bound (a pathological or cyclic chain ends).
+_CHAIN_MAX_HOPS = 16
+
+
+def prompt_may_have_been_billed(exc: BaseException, *,
+                                dispatched: bool = True) -> bool:
+    """B147: may the provider have billed the prompt of a stream that failed
+    BEFORE any chunk arrived? False only when the failure proves it never took
+    the prompt; anything unproven is True (budget-safe: the estimate is kept).
+
+    ===========================================  ======
+    failure before any chunk                     billed
+    ===========================================  ======
+    read/write timeout, read/write error,        True   (the request went out)
+    reset, broken pipe, RemoteProtocolError,
+    a malformed response (JSONDecodeError)
+    httpx ConnectError / ConnectTimeout /        False  (never sent)
+    PoolTimeout, DNS (gaierror), refused, in
+    the chain
+    a bare connection error (original class      True   (not proven)
+    lost, e.g. litellm APIConnectionError)
+    local programming error raised BEFORE the    False
+    provider call (`dispatched=False`)
+    local programming error after dispatch       True   (parsing a reply)
+    429, any other 4xx, context overflow         False  (provider refused)
+    5xx, a bare timeout, anything unclassified   True
+    ===========================================  ======
+
+    `dispatched` is whether the backend had made its provider call when the
+    error was raised (the gateway's `DispatchMarker`). It defaults to True:
+    a caller that cannot tell keeps the estimate.
+
+    The cause chain is read (a library error often wraps the transport one),
+    "after send" first: `__cause__` always, `__context__` only when
+    `__suppress_context__` is false (a `raise ... from None` hides a stale
+    context that says nothing about this failure), at most 16 hops, cycles
+    stopped. Class names only, never the message. Never raises: an
+    unexpected failure reads True."""
+    try:
+        names: set[str] = set()
+        cur: BaseException | None = exc
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen and len(seen) < _CHAIN_MAX_HOPS:
+            seen.add(id(cur))
+            names |= {c.__name__ for c in type(cur).__mro__}
+            if cur.__cause__ is not None:
+                cur = cur.__cause__
+            elif not cur.__suppress_context__:
+                cur = cur.__context__
+            else:
+                cur = None
+        if names & _AFTER_SEND_CLASSES:
+            return True
+        if names & _BEFORE_SEND_CLASSES:
+            return False
+        kind = classify_backend_error(exc).get("kind")
+        if kind == "local_error":
+            return dispatched
+        return kind not in _REFUSED_KINDS
+    except Exception:
+        return True
+
 
 def _exhausted(last_error: str, overflow_errors: list[str], failures: int,
                 attempted: list[str], records: list[DecisionRecord],
@@ -510,7 +593,10 @@ class Gateway:
 
         `spend` (B146), when given, carries the stream's model cost while it
         runs, so a stream that fails or is abandoned before its final usage
-        chunk is still metered. On the first backend chunk of ANY kind
+        chunk is still metered. B147: it is seeded when the backend request is
+        dispatched (prompt only, zero completion) and cleared if the stream
+        fails before any chunk with a failure `prompt_may_have_been_billed`
+        says the provider never took. On each backend chunk of ANY kind
         (role-only and reasoning-only progress chunks included) it is set to the
         chosen candidate's pool slug, the post-compression prompt count the
         router priced (`tokens_after`), the completion tokens counted so far
@@ -552,6 +638,19 @@ class Gateway:
             t0 = time.perf_counter()
             ttft_ms: float | None = None
             emitted_tokens = 0
+            got_chunk = False
+            # B147: a backend that `marks_dispatch` flags this right before
+            # its provider call; one that does not is assumed dispatched
+            # (a local error then keeps the estimate -- budget-safe).
+            marker = DispatchMarker()
+            DISPATCH_MARKER.set(marker)
+            tracks_dispatch = bool(getattr(self._backend, "marks_dispatch", False))
+            if spend is not None:
+                # B147: the prompt is billable from the moment the request is
+                # dispatched (the backend sends it on this first iteration),
+                # not from the first chunk -- a provider that times out
+                # after taking it may still bill it.
+                _estimate_stream_spend(spend, cand.name, price, tokens_after, 0)
             try:
                 async for chunk in self._backend.generate_stream(
                         cand.name, messages, price, cand.tier, hint,
@@ -559,6 +658,7 @@ class Gateway:
                     if ttft_ms is None and (chunk.delta is not None
                                             or chunk.tool_calls_delta is not None):
                         ttft_ms = (time.perf_counter() - t0) * 1000.0
+                    got_chunk = True
                     if spend is not None and chunk.final is None:
                         emitted_tokens += _chunk_tokens(chunk)
                         _estimate_stream_spend(spend, cand.name, price,
@@ -581,6 +681,13 @@ class Gateway:
                             self._breaker.record_success(cand.name)
                     yield chunk
             except Exception as exc:
+                dispatched = marker.dispatched or not tracks_dispatch
+                if (spend is not None and not got_chunk
+                        and not prompt_may_have_been_billed(exc, dispatched=dispatched)):
+                    # B147: the failure proves the provider never took the
+                    # prompt (no connection, a local error before dispatch, a
+                    # 4xx/429 refusal): nothing was billed, nothing is metered.
+                    spend.clear()
                 # B117: the failed stream's router record carries the class;
                 # the pipeline re-dumps it into the outcome row's trace.
                 record.backend_error = classify_backend_error(exc)

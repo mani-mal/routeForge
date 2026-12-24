@@ -70,6 +70,50 @@ edit, is refused with `CONTENT_GUARD_BELOW_CEILING` until its guard is raised.
 least the ceiling; otherwise the boot fails (`CONTENT_GUARD_DEFAULT_PRESET_NO_LAYERS`,
 `CONTENT_GUARD_DEFAULT_PRESET_BELOW_CEILING`).
 
+## Unreleased - policy simulator guard spend (B134)
+
+### Fixed
+
+- **Policy simulator compares like with like on content-guard spend (B134).** A guarded
+  request's recorded cost includes its guard spend, which replay does not price, so it
+  showed up as a routing effect. `routing_outcomes` gains a nullable `guard_cost_usd`
+  column (run `scripts/migrate_app_policies.py` before rolling the image; it is in the
+  outcome export). The simulator now subtracts it: `baseline.cost_usd.recorded` is
+  routing-only, and guard spend is its own report line, overall and per app. Refusal and
+  failure rows record the field too. Rows or exports without it (older ones) are reported as
+  "unknown", never assumed 0; non-finite values count as unknown and a guard share above the
+  recorded total is counted, not hidden.
+
+## Unreleased - UI unit tests (B129)
+
+### Added
+
+- **UI unit-test runner (B129).** `ui/` now has Vitest: `npm test` runs `vitest run`.
+  Committed tests cover `savings.ts` (baseline minus total-minus-guard), `streamEvents.ts`,
+  `normalizeGuard` and the other pure content-guard editor helpers, and the rejections
+  view's `reasonLabel` and offset clamp (the clamp is now the exported `clampedOffset`;
+  behaviour unchanged). `ui/Dockerfile` runs `npm test` before `npm run build`.
+
+## Unreleased - B147, B148 (0.50.0)
+
+### Fixed
+
+- **A streamed prompt sent but never answered is metered (B147).** A real-token stream
+  (`stream_unverified`, `incremental_verify`) now seeds its B146 estimate (prompt at the
+  registry price, `cost_estimated: true`) when the backend request is dispatched, not on the
+  first chunk. A read timeout, reset or 5xx before any chunk keeps it, so it counts in the
+  daily budget, as does a bare connection error whose cause is unknown. A failure the cause chain proves was never sent (connect error, connect/pool timeout, DNS, refused), a local error, a 429 or another 4xx clears it to 0. A
+  `stream_unverified` fallback still writes one row with each call metered once. See
+  `docs/reference/per-app-config.md`.
+
+### Added
+
+- **`/health` reports the running release (B148).** Build the API image with
+  `--build-arg RELEASE_VERSION=<tag>` (optionally `--build-arg RELEASE_COMMIT=<sha>`) and
+  `GET /health` returns `version` (and `commit`) exactly as given. Each key is omitted when
+  unset or empty. Read once at startup; the FastAPI app version uses the same value.
+  Requested by DevFoundry (F-1224).
+
 ## 0.49.0 - rejections view (B128)
 
 ### Added

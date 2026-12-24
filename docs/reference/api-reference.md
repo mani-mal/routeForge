@@ -717,7 +717,7 @@ isn't installed). Bounded labels only — no tenant or PII. See
 
 ## `GET /health`
 
-No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null, "content_guard_presets_missing": [...] | null }`.
+No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null, "content_guard_presets_missing": [...] | null, "version"?, "commit"? }`.
 `status` is API liveness; `models` excludes known-down models (open circuit or
 non-healthy probe), which appear under `unavailable`. `schema_missing` lists DB
 columns the code expects but the live DB lacks; `null` means the boot-time
@@ -734,6 +734,10 @@ stored app references but `serving.yaml` no longer defines. Those apps fail clos
 
 The call has no side effects on
 breaker state.
+`version` (B148) is the running release, exactly the `RELEASE_VERSION` build arg the image
+was built with (`ROUTEFORGE_VERSION` in its environment); `commit` is `RELEASE_COMMIT`
+(`ROUTEFORGE_COMMIT`), never derived. Each key is **omitted** when its value is unset or
+empty, so a missing field means "not given". Both are read once at startup.
 Use it for readiness checks.
 
 ---
