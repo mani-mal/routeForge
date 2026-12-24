@@ -136,8 +136,9 @@ class AdmissionTicket:
     """One admitted request. `release()` is idempotent and never raises."""
 
     def __init__(self, limiter: "AdmissionLimiter", app_id: str, request_id: str,
-                 admitted_at: float, reconcile: bool) -> None:
+                 admitted_at: float, reconcile: bool, tokens: int = 0) -> None:
         self._limiter = limiter
+        self.tokens = tokens          # the admission estimate (survives a pruned row)
         self.app_id = app_id
         self.request_id = request_id
         self.admitted_at = admitted_at
@@ -203,7 +204,8 @@ class AdmissionLimiter:
             raise AdmissionRejected(
                 LIMIT_TPM, int(self._window),
                 f"request too large for this application's token rate limit: "
-                f"estimated {tokens} prompt tokens, max_tpm {limits.max_tpm}. "
+                f"estimated {tokens} tokens (prompt + output estimate), "
+                f"max_tpm {limits.max_tpm}. "
                 "It can never fit; raise max_tpm or send a smaller request.")
         for attempt in (1, 2):
             try:
@@ -282,7 +284,7 @@ class AdmissionLimiter:
                 charged_at=None, replica_id=self._replica))
             await s.commit()
         ticket = AdmissionTicket(self, app_id, request_id, now,
-                                 reconcile=limits.max_tpm is not None)
+                                 reconcile=limits.max_tpm is not None, tokens=tokens)
         self._held.add(ticket)
         return ticket
 
@@ -299,15 +301,26 @@ class AdmissionLimiter:
                         select(AdmissionLease.tokens)
                         .where(AdmissionLease.request_id == ticket.request_id))
                     ).scalar_one_or_none()
+                    if estimate is None:          # row already pruned
+                        estimate = ticket.tokens
                     usage = (await s.execute(
                         select(UsageRecord.status, UsageRecord.reason,
                                UsageRecord.total_tokens)
                         .where(UsageRecord.application_id == ticket.app_id,
                                UsageRecord.request_id == ticket.request_id))).all()
                     values["tokens"] = reconciled_tokens(int(estimate or 0), usage)
-                await s.execute(update(AdmissionLease)
-                                .where(AdmissionLease.request_id == ticket.request_id)
-                                .values(**values))
+                res = await s.execute(update(AdmissionLease)
+                                      .where(AdmissionLease.request_id == ticket.request_id)
+                                      .values(**values))
+                if res.rowcount == 0 and values.get("tokens", 0) > 0:
+                    # A late release: the lease lapsed and was pruned while the
+                    # request ran (e.g. this replica stalled past the TTL).
+                    # Re-insert it released, so its tokens still count.
+                    await s.execute(insert(AdmissionLease).values(
+                        request_id=ticket.request_id, application_id=ticket.app_id,
+                        admitted_at=ticket.admitted_at, tokens=values["tokens"],
+                        lease_until=now, released_at=now, charged_at=now,
+                        replica_id=self._replica))
                 await s.commit()
         except Exception:
             # The ticket has left the held set, so its lease is no longer
@@ -316,9 +329,13 @@ class AdmissionLimiter:
                         ticket.request_id, int(self._ttl), exc_info=True)
 
     def _dead(self, now: float) -> tuple:
+        return self._dead_at(now, self._window)
+
+    @staticmethod
+    def _dead_at(now: float, window: float) -> tuple:
         """Rows nothing counts any more: out of the RPM window, and either
         released with their charge out of the TPM window, or a lapsed lease."""
-        since = now - self._window
+        since = now - window
         released = AdmissionLease.released_at.is_not(None)
         return (AdmissionLease.admitted_at < since,
                 or_(and_(released, or_(AdmissionLease.charged_at.is_(None),
@@ -352,9 +369,23 @@ class AdmissionLimiter:
             log.warning("admission ledger prune failed", exc_info=True)
         return renewed
 
+    @classmethod
+    def _prune_stmt(cls, now: float, window: float, dialect: str):
+        """Delete dead rows across apps. On Postgres the rows are chosen with
+        `FOR UPDATE SKIP LOCKED`: the prune never waits on a row an admit's
+        per-app delete holds, so the two cannot deadlock (a skipped row goes
+        next round). SQLite serializes writers, so it needs nothing."""
+        dead = cls._dead_at(now, window)
+        if dialect != "postgresql":
+            return delete(AdmissionLease).where(*dead)
+        victims = (select(AdmissionLease.request_id).where(*dead)
+                   .with_for_update(skip_locked=True).scalar_subquery())
+        return delete(AdmissionLease).where(AdmissionLease.request_id.in_(victims))
+
     async def _prune(self, now: float) -> None:
         async with self._db.session() as s:
-            await s.execute(delete(AdmissionLease).where(*self._dead(now)))
+            dialect = s.get_bind().dialect.name
+            await s.execute(self._prune_stmt(now, self._window, dialect))
             await s.commit()
 
     async def release_all(self) -> None:
@@ -405,7 +436,8 @@ def reconciled_tokens(estimate: int, usage_rows) -> int:
     (`(status, reason, total_tokens)`):
 
     - no usage row: the estimate (nothing says it was cheaper);
-    - a served (`ok`) row: the metered total;
+    - a served (`ok`) row: the metered total, or the estimate if that is 0
+      (the meter's stash failed);
     - only pre-dispatch refusals with no tokens: 0 (nothing reached a backend);
     - anything else (cancelled, error/timeout, refused after a backend call):
       max(metered, estimate) -- a backend may have done the work.
@@ -414,7 +446,9 @@ def reconciled_tokens(estimate: int, usage_rows) -> int:
         return estimate
     metered = sum(int(r[2] or 0) for r in usage_rows)
     if any(r[0] == "ok" for r in usage_rows):
-        return metered
+        # A served row with 0 tokens means the meter's stash failed, not that
+        # the call was free: keep the estimate.
+        return metered if metered > 0 else estimate
     if all(r[0] == "rejected" and r[1] in PRE_DISPATCH_REASONS and not r[2]
            for r in usage_rows):
         return 0

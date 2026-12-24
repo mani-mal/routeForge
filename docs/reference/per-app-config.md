@@ -1633,7 +1633,9 @@ one). `0`, a negative number, a fraction, `true` or a string is a 422. Each is f
 2. **At release** (the request ends, however it ends) the estimate is replaced by the
    reconciled amount, which then counts for 60 s from the release instant (`charged_at`),
    so a 90-second stream's output counts in the minute it finished:
-   - a served request (`ok` usage row): the metered `total_tokens`;
+   - a served request (`ok` usage row): the metered `total_tokens` -- or the estimate if
+     that is 0 (the meter failed to record the backend's counts; a served call is never
+     free);
    - a request refused before anything was sent to a backend (usage reason `budget`,
      `content_blocked`, `content_guard_unavailable`, `pinned_model`, `no_eligible`,
      `rate_limited`, with no tokens): 0;
@@ -1647,6 +1649,16 @@ last 60 s's reconciled tokens, by the database's clock (every replica reads the 
 clock). **Retry-After** on a TPM 429 is the time until enough released charges leave the
 window; if released charges alone cannot free enough (the app is blocked by requests
 still in flight), it is a fixed **5 s** -- the window cannot predict when a request ends.
+A request whose lease lapsed while it ran (its replica stopped renewing, and the row was
+pruned) is still charged at release: the row is re-written as released.
+
+**Size `max_tpm` for your clients' `max_tokens`.** A request's estimate includes up to
+8192 output tokens, and a request whose estimate exceeds `max_tpm` can never fit (429,
+`Retry-After: 60`). So an app with `max_tpm` below roughly 8192 + its typical prompt
+cannot serve a client that always sends a large `max_tokens` (many SDKs and agents send
+the model's full output limit) -- every such request is refused. Raise `max_tpm`, or have
+the client send a realistic `max_tokens`.
+
 Why 8192: it bounds how much one request can reserve up front (a client sending
 `max_tokens: 1000000` would otherwise fill or "never fit" the minute), while staying above
 most real completions; release reconciles to the truth either way.

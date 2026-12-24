@@ -309,6 +309,7 @@ async def _lease_tokens(db, rid):
     ("rejected", "budget", 0, 0),              # budget refusal before dispatch refunds
     ("rejected", "no_eligible", 0, 0),         # router refusal before dispatch refunds
     ("ok", None, 120, 120),                    # served: the metered total
+    ("ok", None, 0, 400),                      # served, meter stash failed: estimate
 ])
 def test_release_reconciles_by_what_was_dispatched(url, status, reason, total, expected):
     async def go():
@@ -443,3 +444,81 @@ def test_renewal_commits_even_if_the_prune_fails(url):
         assert await a.in_flight("acme") == 1   # renewed despite the prune error
         await held.release()
     run(go())
+
+
+def test_a_late_release_after_prune_still_charges_its_tokens(url):
+    """The lease expired and was pruned before the request ended: release
+    re-inserts a released row so the reconciled tokens still count."""
+    async def go():
+        clock = Clock()
+        db = await _db(url)
+        a = AdmissionLimiter(db, "r1", clock=clock, lease_ttl_s=60)
+        lim = AdmissionLimits(max_tpm=1000)
+        rid = _rid()
+        t = await a.admit("acme", rid, lim, tokens=100)
+        a._held.discard(t)                    # stop renewing: let it lapse
+        clock.t += 200
+        await a._prune(clock())
+        assert await a.window_tokens("acme") == 0
+        await _usage(db, rid, total=800)
+        await t.release()
+        assert await a.window_tokens("acme") == 800
+        with pytest.raises(AdmissionRejected):
+            await a.admit("acme", _rid(), lim, tokens=300)
+    run(go())
+
+
+def test_a_late_release_with_nothing_to_charge_inserts_nothing(url):
+    from app.apps.models import AdmissionLease
+
+    async def go():
+        clock = Clock()
+        db = await _db(url)
+        a = AdmissionLimiter(db, "r1", clock=clock, lease_ttl_s=60)
+        rid = _rid()
+        t = await a.admit("acme", rid, AdmissionLimits(max_tpm=1000), tokens=100)
+        a._held.discard(t)
+        clock.t += 200
+        await a._prune(clock())
+        await _usage(db, rid, status="rejected", reason="budget", total=0)
+        await t.release()
+        async with db.session() as s:
+            return await s.get(AdmissionLease, rid)
+    assert run(go()) is None
+
+
+def test_prune_skips_rows_locked_by_an_admit_on_postgres():
+    """Cross-app prune must never wait on (and so never deadlock with) an
+    admit's per-app delete: on Postgres it deletes only the rows it could lock
+    without waiting."""
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    stmt = AdmissionLimiter._prune_stmt(1000.0, 60.0, "postgresql")
+    sql = str(stmt.compile(dialect=postgresql.dialect()))
+    assert "FOR UPDATE SKIP LOCKED" in sql
+    lite = str(AdmissionLimiter._prune_stmt(1000.0, 60.0, "sqlite")
+               .compile(dialect=sqlite.dialect()))
+    assert "FOR UPDATE" not in lite
+
+
+def test_a_prune_failure_never_fails_an_admit(url):
+    async def go():
+        a = AdmissionLimiter(await _db(url), "r1")
+
+        async def boom(now):
+            raise RuntimeError("deadlock detected")
+        a._prune = boom
+        await a.renew()
+        assert await a.admit("acme", _rid(), AdmissionLimits(max_tpm=1000),
+                             tokens=10) is not None
+    run(go())
+
+
+def test_never_fit_message_names_the_whole_estimate(url):
+    async def go():
+        a = AdmissionLimiter(await _db(url), "r1")
+        with pytest.raises(AdmissionRejected) as ei:
+            await a.admit("acme", _rid(), AdmissionLimits(max_tpm=100), tokens=500)
+        return ei.value.message
+    msg = run(go())
+    assert "estimated 500 tokens (prompt + output estimate)" in msg
