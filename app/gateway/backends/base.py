@@ -50,10 +50,19 @@ class StreamChunk:
     ``confidence=None`` -- logprobs are unavailable while streaming -- and its
     ``cost_usd`` is priced from ``pricing.yaml`` (never litellm.completion_cost),
     exactly like the non-streaming ``generate()`` path.
+
+    ``reasoning_tokens`` (B146) is a content-free COUNT of the reasoning
+    (``reasoning_content``) tokens the provider streamed with this chunk --
+    never the reasoning text, which is not forwarded. A chunk may carry none
+    of ``delta``/``tool_calls_delta``/``final`` -- a *progress* chunk -- when
+    the provider sent something billable but not visible: the stream's first
+    raw chunk (e.g. role-only), or reasoning before any text. Consumers
+    forward nothing for it; the gateway meters it.
     """
     delta: str | None = None
     tool_calls_delta: list[dict] | None = None
     final: GenerationResult | None = None
+    reasoning_tokens: int = 0
 
 
 class InferenceBackend(Protocol):

@@ -402,7 +402,24 @@ against the real lab registry (B129: the UI has no test runner). **To do:** afte
 B130 deploy, configure a guard through the console on a new test app, send a blocked and
 an allowed request, and check the editor, the warnings and the drill-down.
 
-## B145 — Step-7 breaker does not count a litellm timeout (status 408)  🔴 OPEN
+## B147 — Stream failing before any provider chunk: prompt not metered (incremental_verify has no fallback)  🔴 OPEN
+
+**Found 2026-12-24** in the B146 review. The B146 estimate starts on the provider's first
+raw chunk. A real-token stream whose backend fails after the request was sent but before
+any chunk arrives (a read timeout, a reset) has no estimate. `stream_unverified` then falls
+back to the buffered `run()`, which meters its own calls only. `incremental_verify` has no
+fallback and writes an `error` row with `cost_usd = 0`. If the provider bills a prompt it
+never answered, that prompt is not metered. A client cannot trigger this on its own; it
+needs a backend failure. **To do:** decide whether a sent-but-unanswered prompt is metered
+(as an estimate), and if so seed the estimate when the request is sent rather than on the
+first chunk.
+
+## B145 — Step-7 breaker does not count a litellm timeout (status 408)  ✅ RESOLVED (0.49.0)
+
+**Fix.** `counts_as_endpoint_unhealth` now counts any failure `classify_backend_error`
+reads as `timeout` or `connect`, whatever status it carries, before the status check: the
+same rule as the guard breaker (B132). A plain HTTP 408 an endpoint returns is still a 4xx
+and does not count. Tests: `tests/test_gateway_breaker.py` (`*_b145`).
 
 Found in the B132 review. `counts_as_endpoint_unhealth` classifies by `status_code`, and
 `litellm.Timeout` carries 408, so when the inner litellm timeout surfaces, a dead endpoint
@@ -484,7 +501,24 @@ now forwards an application-scoped opaque key (`sha256(application_id + NUL + se
 Never to cloud or guard calls. Traces carry `sp.backend_session_forwarded`, failed traces
 included. RouteForge still selects no replica.
 
-## B146 — Streaming: model cost of a disconnected or failed stream is not metered  🔴 OPEN
+## B146 — Streaming: model cost of a disconnected or failed stream is not metered  ✅ RESOLVED (0.49.0)
+
+**Fix.** `Pipeline.run_stream` installs `internals["served_usage"]` and the gateway keeps it
+current as the stream runs. On the first chunk it holds the chosen pool slug, the
+post-compression prompt count the router priced and the completion tokens counted so far
+(`count_tokens` per emitted chunk), priced at the registry price, with `cost_estimated: True`.
+The final usage chunk replaces it with the exact figures. A stream whose backend dies writes
+its `error` row from it. `_finalize_stream` now also catches `CancelledError` during the
+drain-on-disconnect, writes the shielded `cancelled` row, and re-raises. The B47/B88 shielding
+is unchanged. The new nullable `usage_records.cost_estimated` marks estimated rows, and
+`GET /admin/usage` adds `estimated_usd`. A stream that completes writes one exact `ok` row.
+Fix round 1 (security review): the estimate starts on the provider's first raw chunk of any
+kind, including role-only and reasoning-only chunks, and counts streamed reasoning tokens.
+`StreamChunk.reasoning_tokens` is a count; reasoning text is never forwarded. A live stream
+that falls back to the buffered path before its first item carries its estimate into that
+request's row, once. Follow-up: B147.
+**Migration:** `scripts/migrate_app_policies.py` adds the column. Tests:
+`tests/test_budget_paid_then_refused.py` (`*_b146`), which replace the pin.
 
 **Found 2026-12-24** in the security review of the B139 fix. B139 meters every backend call
 that *returned* (`Gateway.run` fills `internals["served_usage"]` as each call returns). A

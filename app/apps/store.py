@@ -187,6 +187,7 @@ async def record_usage(
     semantic_cache_saved_usd: float | None = None,
     guard_cost_usd: float | None = None,
     reason: str | None = None,
+    cost_estimated: bool | None = None,
 ) -> UsageRecord:
     """Persist one usage row (caller commits). `reason` (B135) is a closed
     enum (`USAGE_REASONS`); anything else is stored as NULL and logged by
@@ -221,6 +222,7 @@ async def record_usage(
         semantic_cache_saved_usd=semantic_cache_saved_usd,
         guard_cost_usd=guard_cost_usd,
         reason=reason,
+        cost_estimated=cost_estimated,
     )
     session.add(row)
     return row
@@ -731,6 +733,11 @@ async def usage_summary(session: AsyncSession, *, application_id: str | None = N
         "rejected_by_reason": rejected_by_reason,
         "error_count": sum(1 for r in rows if r.status == "error"),
         "total_usd": total_usd,
+        # B146: the part of `total_usd` that is RouteForge's ESTIMATE (a
+        # real-token stream that ended before its final usage chunk), not a
+        # provider-reported figure.
+        "estimated_usd": sum(float(r.cost_usd or 0.0) for r in rows
+                             if r.cost_estimated),
         "guard_cost_usd": guard_usd,
         "baseline_usd": sum(r.baseline_usd for r in ok),
         "total_tokens": total_tokens,

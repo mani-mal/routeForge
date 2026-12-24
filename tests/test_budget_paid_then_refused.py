@@ -439,33 +439,244 @@ def test_backend_failure_with_no_paid_call_still_meters_nothing(monkeypatch):
     assert spent == 0.0
 
 
-def test_stream_that_dies_mid_stream_meters_no_model_cost_yet_b146(monkeypatch):
-    """Pins what ships today, NOT the target (open backlog B146): a real-token
-    stream whose backend dies after emitting tokens writes an `error` row with
-    no model cost, because the backend reports usage only in its final chunk
-    and RouteForge does not yet estimate a partial stream's cost. When B146
-    lands this test must change to expect the estimated cost."""
+# --------------------------------------------------------------------------- #
+# B146: a real-token stream meters the model's cost even when it never reaches
+# its final usage chunk (backend dies, or the client leaves and the drain is
+# cancelled). The figure is an ESTIMATE and the row says so.
+# --------------------------------------------------------------------------- #
+_B146_CHUNKS = ["partial answer ", "with a ", "few more tokens"]
+
+
+def _spy_routing_tokens(monkeypatch, c) -> list[int]:
+    """The post-compression prompt-token count the router priced, as given to
+    `Gateway.run_stream` -- the figure B146's estimate must use."""
+    seen: list[int] = []
+    gw = c.app.state.pipeline._gateway
+    real = gw.run_stream
+
+    async def spy(ctx, messages, tokens_after, *a, **kw):
+        seen.append(tokens_after)
+        return await real(ctx, messages, tokens_after, *a, **kw)
+    monkeypatch.setattr(gw, "run_stream", spy)
+    return seen
+
+
+def _expected_estimate(c, model: str, prompt_tokens: int, chunks: list[str]):
+    from app.gateway.backends.base import count_tokens
+    from app.routing.pricing import price_call
+    completion = sum(count_tokens(x) for x in chunks)
+    price = c.app.state.registry.price_for(model)
+    return completion, price_call(price, prompt_tokens=prompt_tokens,
+                                  completion_tokens=completion)
+
+
+@pytest.mark.parametrize("mode", ["stream_unverified", "incremental_verify"])
+def test_stream_that_dies_mid_stream_meters_estimated_model_cost_b146(
+        monkeypatch, mode):
+    """The backend dies after N chunks: one `error` row whose cost is the
+    prompt the router priced plus the N chunks emitted, at the model's
+    registry price, flagged `cost_estimated`, and counted by the budget."""
     from app.gateway.backends import litellm_backend
     from tests._litellm_fake import _FakeStreamChunk
     from tests.onboarding.harness import onboard
 
+    called: list[str] = []
+
     async def dies_mid_stream(model, call):
+        called.append(model)
+
         async def gen():
-            yield _FakeStreamChunk(content="partial answer ")
+            for x in _B146_CHUNKS:
+                yield _FakeStreamChunk(content=x)
             raise RuntimeError("backend connection reset")
         return gen()
 
     monkeypatch.setattr(litellm_backend, "_acompletion", dies_mid_stream)
     with _client() as c:
-        app = onboard(c, "b146-pin", stream_mode="stream_unverified")
+        seen = _spy_routing_tokens(monkeypatch, c)
+        app_id = f"b146-dies-{mode}"
+        app = onboard(c, app_id, stream_mode=mode)
         with c.stream("POST", "/v1/chat/completions", headers=app.headers,
                       json={**QUESTION, "stream": True}) as r:
             assert r.status_code == 200
             "".join(r.iter_text())
-        rows = [u for u in _usage(c) if u.application_id == "b146-pin"]
-        spent = _day_spend(c, "b146-pin")
-    assert [(u.status, u.cost_usd, u.total_tokens) for u in rows] == [("error", 0.0, 0)]
-    assert spent == 0.0
+        rows = [u for u in _usage(c) if u.application_id == app_id]
+        spent = _day_spend(c, app_id)
+        pool = {m.name: m for m in c.app.state.registry.effective_pool()}
+        assert len(rows) == 1, [(u.status, u.cost_usd) for u in rows]
+        u = rows[0]
+        assert u.status == "error"
+        assert u.cost_estimated is True
+        assert u.model in pool                    # the pool slug, not a backend name
+        assert (u.provider, u.tier) == (pool[u.model].provider, pool[u.model].tier)
+        completion, cost = _expected_estimate(c, u.model, seen[0], _B146_CHUNKS)
+    assert len(seen) == 1
+    assert u.prompt_tokens == seen[0]
+    assert u.completion_tokens == completion
+    assert u.total_tokens == seen[0] + completion
+    assert u.cost_usd == pytest.approx(cost)
+    assert cost > 0
+    assert spent == pytest.approx(cost)
+
+
+@pytest.mark.parametrize("mode", ["stream_unverified", "incremental_verify"])
+def test_stream_that_completes_writes_one_exact_row_b146(monkeypatch, mode):
+    """A stream that reaches its final usage chunk: ONE `ok` row with the
+    provider-reported figures (not estimated), counted once by the budget."""
+    from app.gateway.backends import litellm_backend
+    from tests._litellm_fake import _FakeStreamChunk
+    from tests.onboarding.harness import onboard
+
+    async def completes(model, call):
+        async def gen():
+            for x in _B146_CHUNKS:
+                yield _FakeStreamChunk(content=x)
+            yield _FakeStreamChunk(empty_choices=True,
+                                   usage={"prompt_tokens": 40,
+                                          "completion_tokens": 9})
+        return gen()
+
+    monkeypatch.setattr(litellm_backend, "_acompletion", completes)
+    with _client() as c:
+        app_id = f"b146-ok-{mode}"
+        app = onboard(c, app_id, stream_mode=mode)
+        with c.stream("POST", "/v1/chat/completions", headers=app.headers,
+                      json={**QUESTION, "stream": True}) as r:
+            assert r.status_code == 200
+            body = "".join(r.iter_text())
+        rows = [u for u in _usage(c) if u.application_id == app_id]
+        spent = _day_spend(c, app_id)
+        assert len(rows) == 1, [(u.status, u.cost_usd) for u in rows]
+        u = rows[0]
+        from app.routing.pricing import price_call
+        exact = price_call(c.app.state.registry.price_for(u.model),
+                           prompt_tokens=40, completion_tokens=9)
+    assert "[DONE]" in body
+    assert u.status == "ok"
+    assert not u.cost_estimated                     # False or NULL: provider-reported
+    assert (u.prompt_tokens, u.completion_tokens) == (40, 9)
+    assert u.cost_usd == pytest.approx(exact)
+    assert spent == pytest.approx(u.cost_usd)
+
+
+def test_client_disconnect_then_cancelled_drain_meters_a_cancelled_row_b146(
+        monkeypatch):
+    """The client leaves mid-stream (a REAL ASGI `http.disconnect` through the
+    app, not TestClient, which cannot deliver one mid-body) while the backend
+    is still generating, so the drain never reaches the final usage chunk.
+    One `cancelled` row carries the estimated model cost and is counted by
+    the budget."""
+    import json as _json
+
+    from app.gateway.backends import litellm_backend
+    from tests._litellm_fake import _FakeStreamChunk
+    from tests.onboarding.harness import onboard
+
+    async def hangs_after_two(model, call):
+        async def gen():
+            for x in _B146_CHUNKS[:2]:
+                yield _FakeStreamChunk(content=x)
+            await asyncio.sleep(30)                 # still generating
+            yield _FakeStreamChunk(content="never sent")
+        return gen()
+
+    monkeypatch.setattr(litellm_backend, "_acompletion", hangs_after_two)
+    with _client() as c:
+        seen = _spy_routing_tokens(monkeypatch, c)
+        app_id = "b146-cancel"
+        app = onboard(c, app_id, stream_mode="stream_unverified")
+        token = app.headers["Authorization"].encode()
+        payload = _json.dumps({**QUESTION, "stream": True}).encode()
+
+        async def go():
+            got_content = asyncio.Event()
+            sent_body = False
+            frames: list[bytes] = []
+
+            async def receive():
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": payload,
+                            "more_body": False}
+                await got_content.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if message.get("type") == "http.response.body":
+                    chunk = message.get("body", b"")
+                    frames.append(chunk)
+                    if b"with a " in chunk:
+                        got_content.set()
+
+            scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                     "http_version": "1.1", "method": "POST", "scheme": "http",
+                     "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions",
+                     "query_string": b"", "root_path": "",
+                     "headers": [(b"host", b"testserver"),
+                                 (b"content-type", b"application/json"),
+                                 (b"authorization", token)],
+                     "client": ("127.0.0.1", 1234), "server": ("testserver", 80)}
+            await asyncio.wait_for(c.app(scope, receive, send), timeout=10)
+            await asyncio.sleep(0.3)                # let the shielded write settle
+            return frames
+
+        frames = c.portal.call(go)
+        assert any(b"with a " in f for f in frames)
+        rows = [u for u in _usage(c) if u.application_id == app_id]
+        spent = _day_spend(c, app_id)
+        assert len(rows) == 1, [(u.status, u.cost_usd) for u in rows]
+        u = rows[0]
+        completion, cost = _expected_estimate(c, u.model, seen[0], _B146_CHUNKS[:2])
+    assert u.status == "cancelled"
+    assert u.cost_estimated is True
+    assert u.prompt_tokens == seen[0]
+    assert u.completion_tokens == completion
+    assert u.cost_usd == pytest.approx(cost) and cost > 0
+    assert spent == pytest.approx(cost)
+
+
+def test_finalize_stream_meters_cancelled_when_the_drain_itself_is_cancelled_b146(
+        monkeypatch):
+    """To-do 4: a `CancelledError` raised DURING the drain-on-disconnect (a
+    BaseException the B47 `except Exception` never saw) writes the shielded
+    `cancelled` row from `served_usage`, then re-raises."""
+    from app.apps.privacy import AppPrivacyProfile
+
+    async def deltas():
+        yield "one "
+        raise asyncio.CancelledError()             # the drain is cancelled
+
+    def get_meta():
+        raise RuntimeError("never reached")
+    get_meta.chosen_model = "m"
+    get_meta.ctx = None
+
+    with _client() as c:
+        model = _served_model(c)
+        internals = {"served_usage": {"model": model.name, "prompt_tokens": 100,
+                                      "completion_tokens": 4, "cost_usd": 0.0123,
+                                      "cost_estimated": True}}
+
+        async def go():
+            with pytest.raises(asyncio.CancelledError):
+                await routes._finalize_stream(
+                    SimpleNamespace(app=c.app), request_id="req-b146-drain",
+                    deltas=deltas(), get_meta=get_meta, meta=None,
+                    body=ChatRequest(model="auto",
+                                     messages=[Message(role="user", content="hi")]),
+                    tenant="default", app_policy=AppPolicyView(), app_langfuse=None,
+                    profile=AppPrivacyProfile(recognizers=(), rules=()),
+                    session_id=None, s=c.app.state.settings, internals=internals,
+                    started=0.0)
+        c.portal.call(go)
+        rows = [u for u in _usage(c) if u.request_id == "req-b146-drain"]
+        spent = _day_spend(c)
+    assert [(u.status, u.model, u.prompt_tokens, u.completion_tokens,
+             u.cost_estimated) for u in rows] == [
+        ("cancelled", model.name, 100, 4, True)]
+    assert rows[0].cost_usd == pytest.approx(0.0123)
+    assert spent == pytest.approx(0.0123)
 
 
 def test_row_names_the_pool_slug_even_if_the_backend_reports_another_name(monkeypatch):
@@ -526,3 +737,302 @@ def test_stream_without_a_final_chunk_is_a_backend_failure_not_verify(monkeypatc
     assert errors and errors[-1]["code"] == "backend_unavailable", body
     assert "response_failed_verification" not in body
     assert [(u.status, u.reason) for u in rows] == [("error", None)]
+
+
+def test_usage_summary_names_the_estimated_share_of_spend_b146():
+    """`total_usd` counts every row's cost; `estimated_usd` is the part of it
+    that is RouteForge's estimate (`cost_estimated`), so the console need not
+    read an estimate as provider-reported."""
+    from app.apps.db import Database
+
+    def row(rid, status, cost, est):
+        return dict(application_id="default", request_id=rid, model="m",
+                    provider="onprem", tier="cheap", prompt_tokens=1,
+                    completion_tokens=1, total_tokens=2, cost_usd=cost,
+                    baseline_usd=0.0, latency_ms=1.0, sensitivity="public",
+                    onprem_only=False, status=status, cost_estimated=est)
+
+    async def go():
+        db = Database(url="sqlite+aiosqlite://")
+        await db.ensure_ready()
+        async with db.session() as s:
+            for r in (row("a", "ok", 0.5, None), row("b", "error", 0.25, True),
+                      row("c", "cancelled", 0.125, True), row("d", "ok", 1.0, False)):
+                await store.record_usage(s, **r)
+            await s.commit()
+        async with db.session() as s:
+            return await store.usage_summary(s)
+
+    summary = asyncio.run(go())
+    assert summary["total_usd"] == pytest.approx(1.875)
+    assert summary["estimated_usd"] == pytest.approx(0.375)
+
+
+# --------------------------------------------------------------------------- #
+# B146 fix round 1: reasoning deltas and content-free first chunks. A thinking
+# model streams `reasoning_content` before any visible text; those tokens are
+# billed, so the estimate starts on the FIRST raw chunk of any kind and counts
+# reasoning tokens -- without ever forwarding reasoning text to the client.
+# --------------------------------------------------------------------------- #
+_REASONING = ["Let me think about the ticket. ", "It mentions a refund ",
+              "and a delayed shipment."]
+_SECRET_REASONING = "PRIVATE-CHAIN-OF-THOUGHT"
+
+
+def _reasoning_cost(c, model: str, prompt_tokens: int, reasoning: list[str],
+                    visible: list[str] = ()) -> float:
+    from app.gateway.backends.base import count_tokens
+    from app.routing.pricing import price_call
+    completion = (sum(count_tokens(x) for x in reasoning)
+                  + sum(count_tokens(x) for x in visible))
+    return price_call(c.app.state.registry.price_for(model),
+                      prompt_tokens=prompt_tokens, completion_tokens=completion)
+
+
+def _stream_only_fake(monkeypatch, gen_factory):
+    """Streams `gen_factory()`; any non-streamed call (the buffered fallback)
+    fails like the dead endpoint it is."""
+    from app.gateway.backends import litellm_backend
+
+    async def fake(model, call):
+        if not call.get("stream"):
+            raise RuntimeError("backend connection reset")
+        return gen_factory()
+    monkeypatch.setattr(litellm_backend, "_acompletion", fake)
+
+
+@pytest.mark.parametrize("mode", ["stream_unverified", "incremental_verify"])
+def test_reasoning_only_stream_that_dies_meters_prompt_and_reasoning_b146(
+        monkeypatch, mode):
+    from tests._litellm_fake import _FakeStreamChunk
+    from tests.onboarding.harness import onboard
+
+    def gen():
+        async def g():
+            for x in _REASONING:
+                yield _FakeStreamChunk(reasoning_content=x)
+            raise RuntimeError("backend connection reset")
+        return g()
+    _stream_only_fake(monkeypatch, gen)
+    with _client() as c:
+        seen = _spy_routing_tokens(monkeypatch, c)
+        app_id = f"b146-reason-dies-{mode}"
+        app = onboard(c, app_id, stream_mode=mode)
+        with c.stream("POST", "/v1/chat/completions", headers=app.headers,
+                      json={**QUESTION, "stream": True}) as r:
+            "".join(r.iter_text())
+        rows = [u for u in _usage(c) if u.application_id == app_id]
+        spent = _day_spend(c, app_id)
+        assert len(rows) == 1, [(u.status, u.model, u.cost_usd) for u in rows]
+        u = rows[0]
+        cost = _reasoning_cost(c, u.model, seen[0], _REASONING)
+    assert u.status == "error"
+    assert u.cost_estimated is True
+    assert u.prompt_tokens == seen[0]
+    assert u.completion_tokens > 0
+    assert u.cost_usd == pytest.approx(cost) and cost > 0
+    assert spent == pytest.approx(cost)
+
+
+@pytest.mark.parametrize("mode", ["stream_unverified", "incremental_verify"])
+def test_role_only_chunk_then_failure_is_metered_once_b146(monkeypatch, mode):
+    """Review M2: a role-only first chunk (no text, no reasoning) followed by a
+    failure still meters the prompt -- exactly once."""
+    from app.routing.pricing import price_call
+    from tests._litellm_fake import _FakeStreamChunk
+    from tests.onboarding.harness import onboard
+
+    def gen():
+        async def g():
+            yield _FakeStreamChunk(content=None)          # role-only
+            raise RuntimeError("backend connection reset")
+        return g()
+    _stream_only_fake(monkeypatch, gen)
+    with _client() as c:
+        seen = _spy_routing_tokens(monkeypatch, c)
+        app_id = f"b146-role-{mode}"
+        app = onboard(c, app_id, stream_mode=mode)
+        with c.stream("POST", "/v1/chat/completions", headers=app.headers,
+                      json={**QUESTION, "stream": True}) as r:
+            "".join(r.iter_text())
+        rows = [u for u in _usage(c) if u.application_id == app_id]
+        spent = _day_spend(c, app_id)
+        assert len(rows) == 1, [(u.status, u.model, u.cost_usd) for u in rows]
+        u = rows[0]
+        cost = price_call(c.app.state.registry.price_for(u.model),
+                          prompt_tokens=seen[0], completion_tokens=0)
+    assert (u.status, u.cost_estimated) == ("error", True)
+    assert (u.prompt_tokens, u.completion_tokens) == (seen[0], 0)
+    assert u.cost_usd == pytest.approx(cost) and cost > 0
+    assert spent == pytest.approx(cost)
+
+
+@pytest.mark.parametrize("mode", ["stream_unverified", "incremental_verify"])
+def test_reasoning_stream_that_completes_is_exact_and_never_leaks_reasoning_b146(
+        monkeypatch, mode):
+    from app.gateway.backends import litellm_backend
+    from app.routing.pricing import price_call
+    from tests._litellm_fake import _FakeStreamChunk
+    from tests.onboarding.harness import onboard
+
+    async def fake(model, call):
+        async def g():
+            yield _FakeStreamChunk(reasoning_content=_SECRET_REASONING)
+            for x in _REASONING:
+                yield _FakeStreamChunk(reasoning_content=x)
+            yield _FakeStreamChunk(content="The refund is approved.")
+            yield _FakeStreamChunk(empty_choices=True,
+                                   usage={"prompt_tokens": 50,
+                                          "completion_tokens": 30})
+        return g()
+    monkeypatch.setattr(litellm_backend, "_acompletion", fake)
+    with _client() as c:
+        app_id = f"b146-reason-ok-{mode}"
+        app = onboard(c, app_id, stream_mode=mode)
+        with c.stream("POST", "/v1/chat/completions", headers=app.headers,
+                      json={**QUESTION, "stream": True}) as r:
+            assert r.status_code == 200
+            body = "".join(r.iter_text())
+        rows = [u for u in _usage(c) if u.application_id == app_id]
+        spent = _day_spend(c, app_id)
+        assert len(rows) == 1, [(u.status, u.cost_usd) for u in rows]
+        u = rows[0]
+        exact = price_call(c.app.state.registry.price_for(u.model),
+                           prompt_tokens=50, completion_tokens=30)
+    assert "The refund is approved." in body
+    assert _SECRET_REASONING not in body and "delayed shipment" not in body
+    assert (u.status, bool(u.cost_estimated)) == ("ok", False)
+    assert (u.prompt_tokens, u.completion_tokens) == (50, 30)
+    assert u.cost_usd == pytest.approx(exact)
+    assert spent == pytest.approx(exact)
+
+
+def test_pre_first_item_fallback_carries_the_stream_estimate_once_b146(monkeypatch):
+    """A `stream_unverified` stream that reasons, then dies before any visible
+    token, falls back to the buffered `run()`, which succeeds. Both calls were
+    made, so the single `ok` row carries the fallback's exact cost PLUS the
+    dead stream's estimate (flagged estimated) -- each call metered once."""
+    from app.gateway.backends import litellm_backend
+    from app.routing.pricing import price_call
+    from tests._litellm_fake import _FakeStreamChunk, make_response
+    from tests.onboarding.harness import onboard
+
+    async def fake(model, call):
+        if not call.get("stream"):
+            return make_response(content="buffered answer")
+        async def g():
+            for x in _REASONING:
+                yield _FakeStreamChunk(reasoning_content=x)
+            raise RuntimeError("backend connection reset")
+        return g()
+    monkeypatch.setattr(litellm_backend, "_acompletion", fake)
+    with _client() as c:
+        seen = _spy_routing_tokens(monkeypatch, c)
+        app_id = "b146-fallback-carry"
+        app = onboard(c, app_id, stream_mode="stream_unverified")
+        with c.stream("POST", "/v1/chat/completions", headers=app.headers,
+                      json={**QUESTION, "stream": True}) as r:
+            assert r.status_code == 200
+            body = "".join(r.iter_text())
+        rows = [u for u in _usage(c) if u.application_id == app_id]
+        spent = _day_spend(c, app_id)
+        assert len(rows) == 1, [(u.status, u.cost_usd) for u in rows]
+        u = rows[0]
+        # The stream and the fallback chose the same (cheapest) candidate.
+        est = _reasoning_cost(c, u.model, seen[0], _REASONING)
+        buffered = price_call(c.app.state.registry.price_for(u.model),
+                              prompt_tokens=u.prompt_tokens,
+                              completion_tokens=u.completion_tokens)
+    assert "buffered answer" in body
+    assert u.status == "ok" and u.cost_estimated is True
+    assert u.cost_usd == pytest.approx(buffered + est)
+    assert spent == pytest.approx(u.cost_usd)
+
+
+def test_disconnect_during_egress_check_meters_via_the_cancelled_drain_b146(
+        monkeypatch, caplog):
+    """Review M4: the new `except CancelledError` branch of `_finalize_stream`,
+    reached through the real ASGI app. An `incremental_verify` stream's client
+    leaves while the egress hold-back check (`run_detector_for`) is awaiting,
+    so the cancellation lands OUTSIDE the backend stream, which is still
+    alive. The drain then waits on the still-generating backend, the
+    disconnect scope re-cancels it, and the shielded `cancelled` row is
+    written from the running estimate."""
+    import json as _json
+    import logging
+
+    from app.gateway.backends import litellm_backend
+    from tests._litellm_fake import _FakeStreamChunk
+    from tests.onboarding.harness import onboard
+
+    async def fake(model, call):
+        async def g():
+            for x in _B146_CHUNKS[:2]:
+                yield _FakeStreamChunk(content=x)
+            await asyncio.sleep(30)                 # still generating
+            yield _FakeStreamChunk(content="never sent")
+        return g()
+    monkeypatch.setattr(litellm_backend, "_acompletion", fake)
+
+    real_rdf = routes.run_detector_for
+
+    async def slow_feed(det, fn, *a, hop_label=None, **kw):
+        if hop_label == "stream_feed":
+            await asyncio.sleep(5)                  # the client leaves here
+        return await real_rdf(det, fn, *a, hop_label=hop_label, **kw)
+    monkeypatch.setattr(routes, "run_detector_for", slow_feed)
+
+    with _client() as c:
+        seen = _spy_routing_tokens(monkeypatch, c)
+        app_id = "b146-cancel-drain"
+        app = onboard(c, app_id, stream_mode="incremental_verify")
+        token = app.headers["Authorization"].encode()
+        payload = _json.dumps({**QUESTION, "stream": True}).encode()
+
+        async def go():
+            role_sent = asyncio.Event()
+            sent_body = False
+
+            async def receive():
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": payload,
+                            "more_body": False}
+                await role_sent.wait()
+                await asyncio.sleep(0.3)            # inside the slow feed
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if (message.get("type") == "http.response.body"
+                        and b'"role"' in message.get("body", b"")):
+                    role_sent.set()
+
+            scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                     "http_version": "1.1", "method": "POST", "scheme": "http",
+                     "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions",
+                     "query_string": b"", "root_path": "",
+                     "headers": [(b"host", b"testserver"),
+                                 (b"content-type", b"application/json"),
+                                 (b"authorization", token)],
+                     "client": ("127.0.0.1", 1234), "server": ("testserver", 80)}
+            try:
+                await asyncio.wait_for(c.app(scope, receive, send), timeout=10)
+            except asyncio.CancelledError:
+                pass
+            await asyncio.sleep(0.3)                # let the shielded write settle
+
+        with caplog.at_level(logging.WARNING, logger="serving.obs"):
+            c.portal.call(go)
+        rows = [u for u in _usage(c) if u.application_id == app_id]
+        spent = _day_spend(c, app_id)
+        assert len(rows) == 1, [(u.status, u.cost_usd) for u in rows]
+        u = rows[0]
+        completion, cost = _expected_estimate(c, u.model, seen[0], _B146_CHUNKS[:1])
+    assert any("drain-on-disconnect cancelled" in r.getMessage()
+               for r in caplog.records), [r.getMessage() for r in caplog.records]
+    assert (u.status, u.cost_estimated) == ("cancelled", True)
+    assert u.prompt_tokens == seen[0]
+    assert u.completion_tokens >= completion
+    assert u.cost_usd >= cost > 0
+    assert spent == pytest.approx(u.cost_usd)

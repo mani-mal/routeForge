@@ -1489,7 +1489,10 @@ class Pipeline:
         # `internals["served_usage"]`: the last paid model's name (for the
         # usage row's model/provider/tier), token and cost totals.
         # Content-free -- a name and numbers. Empty until a call is paid.
-        served_usage: dict = {}
+        # B146: seeded with a live stream's estimate when that stream was
+        # billed and then fell back here (the route's `_carry_stream_estimate`),
+        # so a row metered from this accumulator counts both calls, once each.
+        served_usage: dict = dict((internals or {}).get("stream_fallback_usage") or {})
         if internals is not None:
             internals["served_usage"] = served_usage
         result, records = await self._gateway.run(
@@ -2057,11 +2060,25 @@ class Pipeline:
         # B105/B108: same seam as run() -- once, after compression.
         advice, advisor_tier = await self._advise(request_id, ctx, comp.messages,
                                                   internals)
+        # B146: the streamed model's cost, metered while the stream runs. The
+        # gateway fills this accumulator on the stream's first chunk (the
+        # chosen pool slug, the post-compression prompt count the router
+        # priced, completion tokens counted as chunks arrive, all at the
+        # registry price, `cost_estimated: True`) and replaces it with the
+        # backend's exact figures on the final usage chunk. A stream that dies,
+        # or whose client leaves before that chunk, is metered from it by the
+        # route's `error` / `cancelled` row -- as `Pipeline.run`'s B139
+        # accumulator is. Empty until the first chunk: a backend that fails
+        # before streaming anything paid for nothing we can see (and the route
+        # then falls back to `run()`, which installs its own accumulator).
+        served_usage: dict = {}
+        if internals is not None:
+            internals["served_usage"] = served_usage
         stream, records = await self._gateway.run_stream(
             ctx, comp.messages, comp.tokens_after, complexity, hint,
             tools=tools, tool_choice=tool_choice,
             params=request.generation_params(), attempt_log=_attempt_log(internals),
-            advisor_tier=advisor_tier)
+            advisor_tier=advisor_tier, spend=served_usage)
         # The router record is known eagerly here (records[0]); only its cost
         # and latency are patched in later, so the advice is folded in now.
         self._record_advice(request_id, advice, records, internals)
