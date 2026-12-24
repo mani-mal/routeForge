@@ -5,8 +5,10 @@
 // operator sees them while typing, and a 422 from the save is shown inline.
 import { useEffect, useId, useState } from "react";
 import type { KeyboardEvent } from "react";
-import { onboardApi } from "../api";
-import type { ContentGuardCfg, GuardMode, GuardRuleCfg, OnboardedModel } from "../api";
+import { adminApi, onboardApi } from "../api";
+import type {
+  ContentGuardCfg, GuardCategoryAction, GuardMode, GuardPresets, GuardRuleCfg, OnboardedModel,
+} from "../api";
 
 // Mirrors app/policy/guard/config.py.
 export const MAX_RULES = 50;
@@ -14,6 +16,14 @@ export const MAX_RULE_VALUE = 200;
 export const MAX_POLICY = 4000;
 export const MAX_JUDGE_CATEGORIES = 32;
 export const MAX_BLOCK_CATEGORIES = 64;
+export const MAX_CATEGORY_ACTIONS = 64;
+export const CATEGORY_ACTIONS: GuardCategoryAction[] = ["monitor", "enforce"];
+const MODE_RANK: Record<GuardMode, number> = { off: 0, monitor: 1, enforce: 2 };
+
+/** True when `m` sits below the deployment ceiling (the server refuses it). */
+export function belowCeiling(m: GuardMode | undefined, ceiling: GuardMode | undefined): boolean {
+  return !!m && !!ceiling && MODE_RANK[m] < MODE_RANK[ceiling];
+}
 const SLUG = /^[a-z0-9_-]{1,64}$/;
 
 export const GUARD_MODES: GuardMode[] = ["off", "monitor", "enforce"];
@@ -30,7 +40,11 @@ export function isGuardError(msg: string | null | undefined): boolean {
  *  stays null (inherit; goes in `reset`). Never throws on a partial form. */
 export function normalizeGuard(g: ContentGuardCfg | null | undefined): ContentGuardCfg | null {
   if (!g) return null;
-  const out: ContentGuardCfg = { mode: g.mode };
+  const out: ContentGuardCfg = {};
+  if (g.preset) out.preset = g.preset;
+  if (g.mode) out.mode = g.mode;
+  const actions = Object.entries(g.category_actions ?? {}).filter(([c]) => c.trim());
+  if (actions.length) out.category_actions = Object.fromEntries(actions.map(([c, a]) => [c.trim(), a]));
   if (g.scan) out.scan = g.scan;
   if (g.on_oversize) out.on_oversize = g.on_oversize;
   if (g.check_output) out.check_output = true;
@@ -139,15 +153,29 @@ function Line({ label, hint, children, align = "center" }: {
   );
 }
 
-export function ContentGuardEditor({ value, onChange, serverError, effectiveMode, effectiveLayers }: {
+export function ContentGuardEditor({ value, onChange, serverError, effectiveMode, effectiveLayers,
+  effectivePreset, effectiveSource, required }: {
   value: ContentGuardCfg | null;
   onChange: (v: ContentGuardCfg | null) => void;
   serverError: string | null;
   // The server's compiled answer for the SAVED policy (`app.effective`).
   effectiveMode?: GuardMode;
   effectiveLayers?: string[];
+  effectivePreset?: string | null;
+  effectiveSource?: string;
+  // B131: the deployment ceiling -- a locked minimum for mode and actions.
+  required?: GuardMode;
 }) {
   const uid = useId();
+  const [presets, setPresets] = useState<GuardPresets | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    adminApi.guardPresets()
+      .then((p) => !cancelled && setPresets(p))
+      .catch(() => { /* older server: no presets, no ceiling shown */ });
+    return () => { cancelled = true; };
+  }, []);
+  const ceiling: GuardMode = required ?? presets?.required ?? "off";
   const [models, setModels] = useState<OnboardedModel[] | null>(null);
   const [modelsErr, setModelsErr] = useState(false);
   useEffect(() => {
@@ -170,30 +198,87 @@ export function ContentGuardEditor({ value, onChange, serverError, effectiveMode
   const judge = g?.judge ?? null;
   const policyLen = judge?.policy.length ?? 0;
 
+  const actions = g?.category_actions ?? {};
+  const actionRows = Object.entries(actions) as [string, GuardCategoryAction][];
+  const setActions = (next: [string, GuardCategoryAction][]) =>
+    set({ category_actions: next.length ? Object.fromEntries(next) : undefined });
+  const knownCategories = Array.from(new Set([
+    ...rules.map((r) => r.category).filter(Boolean),
+    ...(classifier?.block_categories ?? []),
+    ...(judge?.categories ?? []),
+  ]));
+
   function onMode(v: string) {
     if (v === "") onChange(null); // inherit: goes in `reset`
-    else onChange({ ...(g ?? {}), mode: v as GuardMode });
+    else if (v === "__preset__") {
+      const rest = { ...(g ?? {}) };
+      delete rest.mode;                // take the preset's mode
+      onChange(rest);
+    } else onChange({ ...(g ?? {}), mode: v as GuardMode });
+  }
+
+  function onPreset(v: string) {
+    if (v) { onChange({ ...(g ?? {}), preset: v }); return; }
+    const rest = { ...(g ?? {}) };
+    delete rest.preset;
+    onChange(rest.mode ? rest : null);  // no preset and no mode: nothing to keep
   }
 
   return (
     <div className="flex flex-col gap-3" data-testid="content-guard-editor">
+      {ceiling !== "off" && (
+        <p className="text-[10px] text-mid" data-testid="content-guard-ceiling">
+          Deployment minimum: <span className="font-mono">{ceiling}</span> (serving.yaml
+          policy.content_guard_required). Modes and category actions below it are locked;
+          {presets?.default_preset
+            ? <> an app with no guard runs preset <span className="font-mono">{presets.default_preset}</span>.</>
+            : <> an app with no guard is refused.</>}
+        </p>
+      )}
+      {(presets?.presets.length ?? 0) > 0 && (
+        <Line label="preset" hint="a shared deployment config; settings below override its keys whole">
+          <select aria-label="content guard preset" value={g?.preset ?? ""}
+            onChange={(e) => onPreset(e.target.value)} className={selectCls}>
+            <option value="">(none)</option>
+            {g?.preset && !presets?.presets.some((p) => p.name === g.preset) && (
+              <option value={g.preset}>{g.preset} (not defined)</option>
+            )}
+            {presets?.presets.map((p) => (
+              <option key={p.name} value={p.name}>
+                {p.name} — {p.mode}{p.layers.length ? ` · ${p.layers.join(", ")}` : ""}
+              </option>
+            ))}
+          </select>
+        </Line>
+      )}
       <Line label="mode" hint="an input-side request blocker; unset = off for this app">
-        <select id={`${uid}-mode`} aria-label="content guard mode" value={g?.mode ?? ""}
+        <select id={`${uid}-mode`} aria-label="content guard mode"
+          value={g ? (g.mode ?? "__preset__") : ""}
           onChange={(e) => onMode(e.target.value)} className={selectCls}>
-          <option value="">(inherit — no guard)</option>
-          {GUARD_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
+          <option value="">
+            {ceiling === "off" ? "(inherit — no guard)"
+              : `(inherit — ${presets?.default_preset ? `preset ${presets.default_preset}` : "refused"})`}
+          </option>
+          {g?.preset && <option value="__preset__">(from preset)</option>}
+          {GUARD_MODES.map((m) => (
+            <option key={m} value={m} disabled={belowCeiling(m, ceiling)}>
+              {m}{belowCeiling(m, ceiling) ? " (below deployment minimum)" : ""}
+            </option>
+          ))}
         </select>
         {effectiveMode && (
           <span className={hintCls}>
             saved: <span className="text-gray-400">{effectiveMode}</span>
             {effectiveLayers && effectiveLayers.length > 0 && <> · layers {effectiveLayers.join(", ")}</>}
+            {effectivePreset && <> · preset {effectivePreset}</>}
+            {effectiveSource && <> · from {effectiveSource}</>}
           </span>
         )}
       </Line>
 
       {g && (
         <>
-          {g.mode !== "off" && layerCount === 0 && (
+          {g.mode && g.mode !== "off" && !g.preset && layerCount === 0 && (
             <p className="text-[10px] text-mid">
               {g.mode} needs at least one layer below (rules, a classifier or a judge); the save is refused otherwise.
             </p>
@@ -342,6 +427,46 @@ export function ContentGuardEditor({ value, onChange, serverError, effectiveMode
             </>
           )}
         </>
+      )}
+
+      {g && (
+        <Line label="category actions" align="start"
+          hint={`${actionRows.length}/${MAX_CATEGORY_ACTIONS} · a category not listed uses the mode · errors refuse the request when any category enforces`}>
+          <div className="flex min-w-64 flex-1 flex-col gap-1.5" data-testid="content-guard-category-actions">
+            {actionRows.map(([cat, act], i) => {
+              const upd = (c: string, a: GuardCategoryAction) =>
+                setActions(actionRows.map((x, idx): [string, GuardCategoryAction] => (idx === i ? [c, a] : x)));
+              return (
+                <div key={i} className="grid grid-cols-[2fr_8rem_auto] items-center gap-1.5">
+                  <input list={`${uid}-cats`} aria-label={`category action ${i + 1} category`} value={cat}
+                    maxLength={64} onChange={(e) => upd(e.target.value, act)}
+                    placeholder="violence" className={`${inputCls} min-w-0`} />
+                  <select aria-label={`category action ${i + 1} action`} value={act}
+                    onChange={(e) => upd(cat, e.target.value as GuardCategoryAction)} className={selectCls}>
+                    {CATEGORY_ACTIONS.map((a) => (
+                      <option key={a} value={a} disabled={belowCeiling(a, ceiling)}>
+                        {a}{belowCeiling(a, ceiling) ? " (locked)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <button type="button" aria-label={`Delete category action ${i + 1}`}
+                    onClick={() => setActions(actionRows.filter((_, idx) => idx !== i))}
+                    className="cursor-pointer rounded text-xs text-frontier hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
+                    delete
+                  </button>
+                </div>
+              );
+            })}
+            <datalist id={`${uid}-cats`}>
+              {knownCategories.map((c) => <option key={c} value={c} />)}
+            </datalist>
+            <button type="button" disabled={actionRows.length >= MAX_CATEGORY_ACTIONS || "" in actions}
+              onClick={() => setActions([...actionRows, ["", belowCeiling("monitor", ceiling) ? "enforce" : "monitor"]])}
+              className={`${linkBtnCls} self-start`}>
+              + add category action
+            </button>
+          </div>
+        </Line>
       )}
 
       {/* Server 422 for this field, shown where it can be acted on. */}

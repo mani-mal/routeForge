@@ -337,7 +337,9 @@ function guardSummary(p: AdminPolicy, app: AdminApp): string {
   const saved = app.effective?.content_guard_mode;
   if (!g) return saved && saved !== "off" ? `unset (saved: ${saved})` : "off — no guard";
   const n = guardLayerCount(g);
-  return `${g.mode}${g.mode === "off" ? "" : ` · ${plural(n, "layer")}`}`;
+  const mode = g.mode ?? saved ?? "from preset";
+  const base = g.preset ? `preset ${g.preset} · ` : "";
+  return `${base}${mode}${mode === "off" || g.preset ? "" : ` · ${plural(n, "layer")}`}`;
 }
 
 function protectionSummary(p: AdminPolicy, effPolicyMode: string, effPii: string | null): string {
@@ -1827,7 +1829,10 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
             onChange={(v) => setP({ ...p, content_guard: v })}
             serverError={err}
             effectiveMode={app.effective?.content_guard_mode}
-            effectiveLayers={app.effective?.content_guard_layers} />
+            effectiveLayers={app.effective?.content_guard_layers}
+            effectivePreset={app.effective?.content_guard_preset}
+            effectiveSource={app.effective?.content_guard_source}
+            required={app.effective?.content_guard_required} />
         </SubGroup>
 
         {saveFor(3)}
