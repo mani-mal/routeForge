@@ -5,7 +5,7 @@ import sys
 
 from app.config.loader import load_settings
 from app.config.schema import (
-    QUALITY_FLOOR_MODES, BreakerCfg, PolicyCfg, PricingCfg, RoutingCfg, ServingCfg, Settings,
+    DETECTOR_MAX_QUEUED_RANGE, QUALITY_FLOOR_MODES, BreakerCfg, PolicyCfg, PricingCfg, RoutingCfg, ServingCfg, Settings,
 )
 from app.policy.enums import (
     ONPREM_PROVIDER, POLICY_MODES, RISK_CLASS, SENSITIVITY, TIERS,
@@ -496,6 +496,24 @@ def lint_settings(s: Settings) -> list[str]:
                 f"must be an integer from {lo} to {hi}; got {v!r}")
     errs.extend(_content_guard_breaker_errors(
         s.serving.content_guard_breaker, s.serving.content_guard_timeout_ms))
+    # B119: the detector executor's admission bound is always on -- a value
+    # that is not an integer in range would either refuse every request or
+    # bound nothing, silently. Named boot failure.
+    lo, hi = DETECTOR_MAX_QUEUED_RANGE
+    de = s.serving.detector_executor
+    mq = de.max_queued
+    if isinstance(mq, bool) or not isinstance(mq, int) or not lo <= mq <= hi:
+        errs.append(
+            f"DETECTOR_EXECUTOR_INVALID serving.yaml detector_executor.max_queued "
+            f"must be an integer from {lo} to {hi}; got {mq!r}")
+    for key in sorted(de.model_extra or {}):
+        errs.append(
+            f"DETECTOR_EXECUTOR_INVALID serving.yaml detector_executor.{key} is not a "
+            f"known key (known: {', '.join(sorted(type(de).model_fields))})")
+    if not isinstance(de.stream_lane, bool):
+        errs.append(
+            "DETECTOR_EXECUTOR_INVALID serving.yaml detector_executor.stream_lane "
+            f"must be true or false; got {de.stream_lane!r}")
     errs.extend(_content_guard_v2_errors(s.serving))
     # B69: the types the bar applies to. Each a non-empty string; never a
     # PROTECTED type -- the list can never put US_SSN under the bar (the bar

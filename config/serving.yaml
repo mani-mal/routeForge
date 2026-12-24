@@ -76,6 +76,22 @@ outcomes:
   enabled: true
   retention_days: 90
 
+# B119 — the detector executor (app/policy/detector_pool.py): one single-worker
+# executor per detector engine (the global one and each per-app mode). Always
+# bounded: when an engine's executor already has `max_queued` jobs WAITING, a
+# new request is refused fail-closed at the gate with a 503
+# (`detector_overloaded`) instead of queueing without limit. Later hops of an
+# admitted request are never refused. `stream_lane` is OPT-IN: true gives each
+# Presidio engine a second lane with its own engine replica so incremental_verify
+# deltas do not wait behind other requests' gate passes. Cost: ~0.5-1 GB more
+# memory per Presidio engine (a second spaCy model), and the first delta that
+# needs it stalls for the multi-second build. false (default) = deltas share the
+# engine's one worker. See docs/reference/routing-observability.md §8.
+# Env override: SP_DETECTOR_MAX_QUEUED.
+detector_executor:
+  max_queued: 64                 # 1-4096, waiting jobs per engine executor
+  stream_lane: false             # opt-in; see the memory cost above
+
 policy:
   pii_detection: presidio        # presidio | regex | off
   allow_app_pii_downgrade: true  # false = locked-down deployment: no app may weaken PII detection

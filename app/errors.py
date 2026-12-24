@@ -16,6 +16,16 @@ class PolicyGateError(Exception):
     Fail-closed: the request is rejected. Route maps -> 503."""
 
 
+class DetectorOverloaded(PolicyGateError):
+    """B119: the detector executor that a request's entry hop (the gate, or
+    the build of its per-app engine) needs already has its bound of queued
+    jobs, so the request is refused rather than queued without limit. A
+    `PolicyGateError`, so it fails closed exactly like any other gate failure
+    (nothing past the gate runs, same metering); the route maps it to a 503
+    with its own `detector_overloaded` code so a client can tell a transient
+    capacity refusal from a broken gate. The message is content-free."""
+
+
 class NoEligibleCandidate(ValueError):
     """No model survived the residency/budget/scope filter -- e.g. an
     onprem_only request with no healthy on-prem model (CLAUDE.md rule 3).

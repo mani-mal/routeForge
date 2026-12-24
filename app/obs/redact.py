@@ -55,6 +55,14 @@ def redact_tree(obj, recognizers: list[CustomRecognizer] | None = None):
         return [redact_tree(v, recognizers) for v in obj]
     return obj
 
+def redacted_copy_needs_detector(text: str | None, prepared: str | None = None) -> bool:
+    """Whether `redacted_copy(text, detector, prepared=prepared)` will call
+    the detector (B119): not for an empty text (returned as is) and not when
+    the gate's own redaction of it is `prepared`. Callers use it to decide
+    whether that work needs a detector-executor hop at all."""
+    return bool(text) and prepared is None
+
+
 def redacted_copy(text: str, detector, recognizers=None, *,
                   prepared: str | None = None) -> str:
     """A redacted copy of a RAW value, built here and not borrowed (design

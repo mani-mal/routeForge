@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import re
 import threading
+import time
 from typing import Protocol
 
 from app.models import Entity
@@ -46,6 +48,89 @@ def check_off_loop(what: str) -> None:
         OFF_LOOP_VIOLATIONS.append(msg)
         raise RuntimeError(msg)
     _log.warning(msg)
+
+
+#: B119: which lane of the detector executor the current call runs on --
+#: `main` (the engine's own worker) or `stream` (the engine's stream lane, for
+#: the short per-delta `incremental_verify` passes). Set by
+#: `app.policy.detector_pool` inside the job's own context, never by a caller.
+#: An engine that declares `supports_stream_lane` reads it to pick the engine
+#: replica that lane uses, so a delta never waits on the main engine's lock.
+ENGINE_LANE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "routeforge_detector_engine_lane", default="main")
+
+
+#: B119: how long a failed stream-lane replica build is remembered. Inside the
+#: window a delta fails closed at once (`StreamReplicaUnavailable`, an error
+#: frame to the client) instead of every delta retrying a multi-second spaCy
+#: load; afterwards the next delta retries once.
+STREAM_REPLICA_FAILURE_TTL_S = 30.0
+
+#: The replica-failure clock (tests replace it).
+_monotonic = time.monotonic
+
+
+class StreamReplicaUnavailable(RuntimeError):
+    """The stream lane's Presidio replica failed to build less than
+    `STREAM_REPLICA_FAILURE_TTL_S` ago; the delta is not scanned, so it is
+    not released (fail closed)."""
+
+
+class FifoLock:
+    """A non-reentrant lock granted in arrival order (B119).
+
+    `threading.Lock` makes no ordering promise, so with more than one thread
+    on an engine (the stream lane's fallback, an offline script) a waiter
+    could be overtaken indefinitely. Ticket-based: `acquire` takes the next
+    ticket and waits until it is served; `release` serves the next one."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._next_ticket = 0
+        self._serving = 0
+        #: Tickets whose waiter gave up (its wait raised) before being served.
+        self._abandoned: set[int] = set()
+
+    def acquire(self) -> None:
+        with self._cond:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            try:
+                self._cond.wait_for(lambda: self._serving == ticket)
+            except BaseException:
+                # Exception-safe: never leave a ticket that nobody will
+                # release. Served already -> pass the lock on; not yet ->
+                # mark it so `_advance` skips it when its turn comes.
+                if self._serving == ticket:
+                    self._advance()
+                else:
+                    self._abandoned.add(ticket)
+                raise
+
+    def _advance(self) -> None:
+        """Serve the next live ticket (caller holds `_cond`)."""
+        self._serving += 1
+        while self._serving in self._abandoned:
+            self._abandoned.discard(self._serving)
+            self._serving += 1
+        self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            self._advance()
+
+    def waiting(self) -> int:
+        """Threads holding a ticket that is not yet served (the holder is not
+        counted, nor an abandoned ticket). Tests use it to order arrivals."""
+        with self._cond:
+            return max(0, self._next_ticket - self._serving - 1 - len(self._abandoned))
+
+    def __enter__(self) -> "FifoLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
 
 
 class Detector(Protocol):
@@ -150,26 +235,65 @@ class PresidioDetector:
 
     _SSN = _PATTERNS["US_SSN"]
 
+    #: B119: this engine may be used from its stream lane as well as its main
+    #: worker, because each lane gets its OWN AnalyzerEngine (`_engine`): the
+    #: main one built here, a replica built lazily on the first stream-lane
+    #: call. Never two threads on one spaCy pipeline.
+    supports_stream_lane = True
+
     def __init__(self) -> None:
         from presidio_analyzer import AnalyzerEngine
         use_offline_tldextract()  # B114: before any recognizer can call it
         self._analyzer = AnalyzerEngine()
-        # B118: request-path detector work runs on the dedicated
+        # B118: request-path detector work runs on this engine's own
         # single-worker detector executor (app/policy/detector_pool.py), which
         # already serialises it. This lock is defence in depth for any other
-        # thread that reaches the engine (an offline script, a future second
-        # executor): spaCy does not promise its pipeline is thread-safe (its
-        # tokenizer mutates an internal cache on every call), so one engine
-        # is used by one thread at a time.
-        self._lock = threading.Lock()
+        # thread that reaches the engine (an offline script, a second lane):
+        # spaCy does not promise its pipeline is thread-safe (its tokenizer
+        # mutates an internal cache on every call), so one engine is used by
+        # one thread at a time. B119: FIFO, so no waiter is overtaken.
+        self._lock = FifoLock()
+        # B119: the stream lane's replica (engine, lock), built on first use.
+        self._stream_engine: tuple[object, FifoLock] | None = None
+        self._stream_build_lock = threading.Lock()
+        self._stream_build_failed_at: float | None = None
+
+    def _engine(self) -> tuple[object, FifoLock]:
+        """The (AnalyzerEngine, lock) the current lane uses. The main lane
+        (and any caller outside the pool) gets the engine built in
+        `__init__`; the stream lane gets its replica -- the same default
+        construction, so identical recognizers and identical results --
+        built and warmed on that lane's worker the first time it is needed.
+        Costs one more spaCy model in memory, only once an
+        `incremental_verify` stream has actually run on this engine."""
+        if ENGINE_LANE.get() != "stream":
+            return self._analyzer, self._lock
+        with self._stream_build_lock:
+            if self._stream_engine is None:
+                failed_at = self._stream_build_failed_at
+                if (failed_at is not None
+                        and _monotonic() - failed_at < STREAM_REPLICA_FAILURE_TTL_S):
+                    raise StreamReplicaUnavailable(
+                        "stream-lane detector replica failed to build recently")
+                try:
+                    from presidio_analyzer import AnalyzerEngine
+                    replica = AnalyzerEngine()
+                    replica.analyze(text=_WARMUP_TEXT, language="en")
+                except Exception:
+                    self._stream_build_failed_at = _monotonic()
+                    raise
+                self._stream_build_failed_at = None
+                self._stream_engine = (replica, FifoLock())
+            return self._stream_engine
 
     def analyze(self, text: str) -> list[Entity]:
         check_off_loop("PresidioDetector.analyze")
         return self._analyze(text)
 
     def _analyze(self, text: str) -> list[Entity]:
-        with self._lock:
-            results = self._analyzer.analyze(text=text, language="en")
+        analyzer, lock = self._engine()
+        with lock:
+            results = analyzer.analyze(text=text, language="en")
         # Carry Presidio's confidence onto the Entity: dedupe already treats a
         # missing score as 0.0 (so this only ever SHARPENS same-span tie-breaks,
         # and the SSN backstop's score=1.0 still wins), and it is what a per-app

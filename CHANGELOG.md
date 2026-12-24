@@ -3,6 +3,32 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.49.0).
 
+## Unreleased - detector executor admission (B119)
+
+### Fixed
+
+- **The PII detector executor is bounded (B119).** When the detector executor a request's gate
+  needs already has `detector_executor.max_queued` jobs waiting (`config/serving.yaml`, default
+  64, range 1–4096, env `SP_DETECTOR_MAX_QUEUED`), the request is refused fail-closed with a
+  503 `detector_overloaded` instead of queueing without limit. Counted in the new
+  `routeforge_detector_rejections_total{hop,reason}`.
+- **One detector executor per engine.** An app whose `pii_detection` differs from the global
+  mode no longer waits behind the global engine's work. `PresidioDetector`'s engine lock is FIFO.
+- **Opt-in stream lane.** With `detector_executor.stream_lane: true` (default `false`),
+  `incremental_verify` per-delta passes run on a stream lane with its own Presidio engine replica,
+  so they no longer wait behind other requests' gate passes. Costs ~0.5–1 GB more memory per
+  Presidio engine and a one-off build stall on the first delta; a failed replica build is cached
+  for 30 s and fails closed with an error frame.
+- **An `incremental_verify` stream that fails after its first byte** now ends with an OpenAI
+  error frame and `[DONE]` (as `stream_unverified` does) instead of a bare connection abort.
+- **Unknown keys under `detector_executor`** fail the boot lint (`DETECTOR_EXECUTOR_INVALID`).
+- **A failing per-app Presidio build is cached for 30 s**, still failing closed (503), instead of
+  re-running a multi-second load on every request.
+- **Hops with no detector work no longer queue**: egress tool-call redaction with no tool calls,
+  verify over an empty completion, the export under a working `capture_io: full`, a redacted
+  export/display with nothing left to scan. Redaction output is unchanged.
+  See `docs/reference/routing-observability.md` §8.
+
 ## Unreleased - content guard v2 (B131, B133)
 
 ### Added
