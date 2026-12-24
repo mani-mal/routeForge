@@ -698,6 +698,10 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
             # sentinel was dropped from the recognised set); the write is
             # refused so no new config can declare one.
             rejected.append(("content_guard", "reserved_category"))
+            if guard.category_actions:
+                # v1 had no category_actions, so a reserved judge alongside
+                # them is a crafted row, not an upgrade: deny to enforce.
+                guard = None
         if guard is None:
             guard, guard_preset = _GUARD_DENY, None
             sources["content_guard"] = _CEILING

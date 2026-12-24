@@ -93,3 +93,22 @@ def test_startup_logs_reserved_category_apps(caplog):
             pass
     assert any("CONTENT_GUARD_RESERVED_CATEGORY" in r.message and "v1j" in r.message
                for r in caplog.records)
+
+
+def test_reserved_judge_with_category_actions_denies_not_monitor():
+    """A crafted row: reserved judge sentinel + category_actions (impossible
+    at v1, so there is no upgrade to preserve). It must deny to enforce with
+    no usable layer (503 per request), never serve as monitor."""
+    raw = {"mode": "monitor",
+           "judge": {"model": "judge-m", "policy": "No weapons.", "categories": ["policy"]},
+           "category_actions": {"policy": "monitor"}}
+    eff = compile_policy(AppPolicyView(residency="any", content_guard=raw), S)
+    p = eff.protection
+    assert p.content_guard_mode == "enforce"
+    assert p.content_guard.judge is None and p.content_guard.classifier is None
+    assert p.content_guard.rules == ()
+    assert ("content_guard", "reserved_category") in eff.rejected
+    with pytest.raises(PolicyViolation) as e:
+        validate_effective(eff, S, has_own_langfuse_project=False)
+    assert e.value.code == "CONTENT_GUARD_INVALID"
+    assert "reserved_category" in e.value.message
