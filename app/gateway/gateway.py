@@ -90,11 +90,21 @@ def counts_as_endpoint_unhealth(exc: Exception) -> bool:
     never on a completion call, and litellm's `RouterRateLimitError[Basic]`,
     raised only by `litellm.Router`, which RouteForge does not use), so no
     explicit exemption is needed. Re-check if a new backend is added.
+
+    **A timeout or connect failure counts whatever status it carries (B145).**
+    litellm's `Timeout` reports status 408, so a dead endpoint whose inner
+    litellm timeout surfaces would read as a request error and never open its
+    circuit. `classify_backend_error` decides the kind (timeout before connect
+    before status), the same rule the guard breaker applies (B132,
+    `app/policy/guard/guard.py::_counts_as_guard_unhealth`). A plain 408 an
+    endpoint returns, with no timeout/connect class, stays a 4xx.
     """
     if isinstance(exc, ContextWindowExceeded):
         return False
     if isinstance(exc, _LOCAL_PROGRAMMING_ERRORS):
         return False
+    if classify_backend_error(exc).get("kind") in ("timeout", "connect"):
+        return True
     code = getattr(exc, "status_code", None)
     if code is None:
         return True
