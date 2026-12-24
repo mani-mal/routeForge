@@ -797,17 +797,24 @@ that work runs; the timings measure it the same way.
 - **Cancelled work.** A queued job whose request was cancelled never runs and
   frees its slot at once. A running job cannot be interrupted (it ends
   `orphaned`).
-- **Stream lane.** Under `incremental_verify`, each delta's `feed` (and the
-  final `flush`) runs on the engine's *stream lane* when the engine supports
-  one (Presidio does) and `detector_executor.stream_lane` is `true` (default).
-  The lane uses its own Presidio engine replica — the same default
-  construction, so identical results — built and warmed the first time a
-  stream needs it. Cost: one more spaCy model in memory per Presidio engine
-  that serves such a stream. With `stream_lane: false`, or for an engine that
-  does not declare it, deltas share the engine's one worker (B118 behaviour).
+- **Stream lane (opt-in).** By default (`detector_executor.stream_lane:
+  false`) an `incremental_verify` delta's `feed` (and the final `flush`)
+  shares the engine's one worker, as before B119, so a delta can wait behind
+  another request's gate pass. Set `stream_lane: true` to run them on the
+  engine's *stream lane* when the engine supports one (Presidio does). The
+  lane uses its own Presidio engine replica — the same default construction,
+  so identical results — built and warmed the first time a stream needs it.
+  **Cost:** about 0.5–1 GB more memory per Presidio engine (a second spaCy
+  model), and the first delta that needs the replica stalls for its
+  multi-second build. A replica build that fails is remembered for 30 s: in
+  that window each delta fails closed at once (`StreamReplicaUnavailable`; the
+  delta is not released, and the stream ends with an OpenAI error frame +
+  `[DONE]`) instead of retrying the build; afterwards the next delta retries.
+  With `stream_lane: false` no replica is ever built.
 - **Failed per-app builds** are remembered for 30 s: a request for that mode
   fails closed (503 `policy_unavailable`) at once, without another multi-second
-  spaCy load, and counts `routeforge_detector_rejections_total{hop="warmup",reason="build_failed"}`.
+  spaCy load. Both the failure itself and every refusal in the window count
+  `routeforge_detector_rejections_total{hop="warmup",reason="build_failed"}`.
   The first request after the window retries the build.
 - **No hop without detector work.** A hop is decided by whether real detector
   work will happen, not by the detector's type: the `model_input: raw` tool
@@ -845,7 +852,7 @@ caller, masks `fn`'s exception, or skips an export.
 build), `tool_view` (the per-message redacted view, `model_input: redact`
 only — the raw view is built inline with no hop, B120), `verify` (step 9),
 `cache_verify` (a semantic-cache hit's re-verify), `egress_redact` (tool-call
-argument redaction; no hop when there are no tool calls), `stream_feed`/`stream_flush` (`incremental_verify`, on the stream lane),
+argument redaction; no hop when there are no tool calls), `stream_feed`/`stream_flush` (`incremental_verify`; on the stream lane when it is on),
 `export` (the trace export), `display` (the console's redacted copy).
 
 **On the trace** — root span `serving.request`, emitted regardless of

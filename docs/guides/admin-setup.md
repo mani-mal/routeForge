@@ -39,7 +39,7 @@ boot-time config lint fails otherwise):
 - `config/serving.yaml` — infra switches (`pii_detection`, provider on/off, Langfuse
   on/off, `reject_stream_requests`, `auth_cache_ttl_s` — see §3; `detector_executor` —
   the PII detector executor's admission bound `max_queued` (default `64`, range 1–4096,
-  env `SP_DETECTOR_MAX_QUEUED`) and `stream_lane` (default `true`), see
+  env `SP_DETECTOR_MAX_QUEUED`) and `stream_lane` (default `false`; opt-in, costs ~0.5–1 GB more memory per Presidio engine), see
   [routing-observability §8](../reference/routing-observability.md#8-detector-queuerun-timings-b119-step-1-2026-11-15)). On-prem models are **onboarded at runtime**, not set
   here — see [`onboarding-models.md`](./onboarding-models.md).
 

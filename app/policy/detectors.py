@@ -5,6 +5,7 @@ import contextvars
 import logging
 import re
 import threading
+import time
 from typing import Protocol
 
 from app.models import Entity
@@ -59,6 +60,22 @@ ENGINE_LANE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "routeforge_detector_engine_lane", default="main")
 
 
+#: B119: how long a failed stream-lane replica build is remembered. Inside the
+#: window a delta fails closed at once (`StreamReplicaUnavailable`, an error
+#: frame to the client) instead of every delta retrying a multi-second spaCy
+#: load; afterwards the next delta retries once.
+STREAM_REPLICA_FAILURE_TTL_S = 30.0
+
+#: The replica-failure clock (tests replace it).
+_monotonic = time.monotonic
+
+
+class StreamReplicaUnavailable(RuntimeError):
+    """The stream lane's Presidio replica failed to build less than
+    `STREAM_REPLICA_FAILURE_TTL_S` ago; the delta is not scanned, so it is
+    not released (fail closed)."""
+
+
 class FifoLock:
     """A non-reentrant lock granted in arrival order (B119).
 
@@ -71,23 +88,42 @@ class FifoLock:
         self._cond = threading.Condition(threading.Lock())
         self._next_ticket = 0
         self._serving = 0
+        #: Tickets whose waiter gave up (its wait raised) before being served.
+        self._abandoned: set[int] = set()
 
     def acquire(self) -> None:
         with self._cond:
             ticket = self._next_ticket
             self._next_ticket += 1
-            self._cond.wait_for(lambda: self._serving == ticket)
+            try:
+                self._cond.wait_for(lambda: self._serving == ticket)
+            except BaseException:
+                # Exception-safe: never leave a ticket that nobody will
+                # release. Served already -> pass the lock on; not yet ->
+                # mark it so `_advance` skips it when its turn comes.
+                if self._serving == ticket:
+                    self._advance()
+                else:
+                    self._abandoned.add(ticket)
+                raise
+
+    def _advance(self) -> None:
+        """Serve the next live ticket (caller holds `_cond`)."""
+        self._serving += 1
+        while self._serving in self._abandoned:
+            self._abandoned.discard(self._serving)
+            self._serving += 1
+        self._cond.notify_all()
 
     def release(self) -> None:
         with self._cond:
-            self._serving += 1
-            self._cond.notify_all()
+            self._advance()
 
     def waiting(self) -> int:
         """Threads holding a ticket that is not yet served (the holder is not
-        counted). Tests use it to order arrivals."""
+        counted, nor an abandoned ticket). Tests use it to order arrivals."""
         with self._cond:
-            return max(0, self._next_ticket - self._serving - 1)
+            return max(0, self._next_ticket - self._serving - 1 - len(self._abandoned))
 
     def __enter__(self) -> "FifoLock":
         self.acquire()
@@ -220,6 +256,7 @@ class PresidioDetector:
         # B119: the stream lane's replica (engine, lock), built on first use.
         self._stream_engine: tuple[object, FifoLock] | None = None
         self._stream_build_lock = threading.Lock()
+        self._stream_build_failed_at: float | None = None
 
     def _engine(self) -> tuple[object, FifoLock]:
         """The (AnalyzerEngine, lock) the current lane uses. The main lane
@@ -233,9 +270,19 @@ class PresidioDetector:
             return self._analyzer, self._lock
         with self._stream_build_lock:
             if self._stream_engine is None:
-                from presidio_analyzer import AnalyzerEngine
-                replica = AnalyzerEngine()
-                replica.analyze(text=_WARMUP_TEXT, language="en")
+                failed_at = self._stream_build_failed_at
+                if (failed_at is not None
+                        and _monotonic() - failed_at < STREAM_REPLICA_FAILURE_TTL_S):
+                    raise StreamReplicaUnavailable(
+                        "stream-lane detector replica failed to build recently")
+                try:
+                    from presidio_analyzer import AnalyzerEngine
+                    replica = AnalyzerEngine()
+                    replica.analyze(text=_WARMUP_TEXT, language="en")
+                except Exception:
+                    self._stream_build_failed_at = _monotonic()
+                    raise
+                self._stream_build_failed_at = None
                 self._stream_engine = (replica, FifoLock())
             return self._stream_engine
 

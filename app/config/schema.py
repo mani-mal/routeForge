@@ -2,7 +2,7 @@ import datetime
 import logging
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.policy.enums import TOOL_ARGS_BAR_TYPES_DEFAULT
 from app.prompts.store import PromptArtifact
@@ -456,20 +456,26 @@ class SemanticCacheCfg(BaseModel):
 #: the range the config lint accepts (DETECTOR_EXECUTOR_INVALID).
 DETECTOR_MAX_QUEUED_DEFAULT = 64
 DETECTOR_MAX_QUEUED_RANGE = (1, 4096)
+#: B119 review: the stream lane is opt-in (memory: one more spaCy model per
+#: Presidio engine).
+DETECTOR_STREAM_LANE_DEFAULT = False
 
 
 class DetectorExecutorCfg(BaseModel):
     """B119: the detector executor (app/policy/detector_pool.py). Infra, so
     serving.yaml owns it. `max_queued` is the per-executor bound on WAITING
     jobs a request's entry hop (the gate) may join before it is refused
-    fail-closed with a 503 `detector_overloaded`; `stream_lane` gives each
-    stream-capable engine (Presidio) a second lane, with its own engine
-    replica, for `incremental_verify` deltas. Typed Any on purpose, like the
+    fail-closed with a 503 `detector_overloaded`; `stream_lane` (opt-in,
+    default false) gives each stream-capable engine (Presidio) a second lane,
+    with its own engine replica, for `incremental_verify` deltas. An unknown
+    key is kept (`extra="allow"`) so the lint can name it. Typed Any on purpose, like the
     content guard limits: a bad value must reach the lint to be named
     (DETECTOR_EXECUTOR_INVALID), not fail pydantic validation (or be coerced)
     at load. Defaulted so an older serving.yaml without the block boots."""
+    model_config = ConfigDict(extra="allow")   # unknown keys reach the lint
+
     max_queued: Any = DETECTOR_MAX_QUEUED_DEFAULT
-    stream_lane: Any = True
+    stream_lane: Any = DETECTOR_STREAM_LANE_DEFAULT
 
 
 class OutcomesCfg(BaseModel):

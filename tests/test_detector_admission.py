@@ -425,3 +425,110 @@ def test_needs_detector_executor_unwraps_filtered_and_effective_layers(fake_pres
     assert not needs_detector_executor(FilteredDetector(detectors.NullDetector()))
     assert not needs_detector_executor(None)
 
+
+
+# --- fix wave ------------------------------------------------------------------
+
+
+def test_stream_lane_is_off_by_default_and_then_no_replica_is_built(fake_presidio):
+    from app.config.schema import DETECTOR_STREAM_LANE_DEFAULT
+    assert DETECTOR_STREAM_LANE_DEFAULT is False
+    detector_pool.configure(max_queued=detector_pool.DEFAULT_MAX_QUEUED,
+                            stream_lane=DETECTOR_STREAM_LANE_DEFAULT)
+    det = detectors.PresidioDetector()
+
+    async def main():
+        for text in ("one", "two", "three"):
+            await run_detector_for(det, det.analyze, text, hop_label="stream_feed",
+                                   stream_lane=True)
+        await run_detector_for(det, det.analyze, "tail", hop_label="stream_flush",
+                               stream_lane=True)
+
+    asyncio.run(main())
+    assert len(fake_presidio.instances) == 1, "a stream replica was built"
+    assert det._stream_engine is None
+
+
+def test_failed_replica_build_is_cached_and_fails_closed(monkeypatch, fake_presidio):
+    det = detectors.PresidioDetector()          # main engine builds fine
+    builds: list[int] = []
+
+    class _Broken:
+        def __init__(self):
+            builds.append(1)
+            raise OSError("no memory for a second spaCy model")
+
+    monkeypatch.setattr(sys.modules["presidio_analyzer"], "AnalyzerEngine", _Broken)
+    now = [100.0]
+    monkeypatch.setattr(detectors, "_monotonic", lambda: now[0])
+
+    async def delta():
+        return await run_detector_for(det, det.analyze, "d", hop_label="stream_feed",
+                                      stream_lane=True)
+
+    with pytest.raises(OSError):
+        asyncio.run(delta())
+    now[0] += detectors.STREAM_REPLICA_FAILURE_TTL_S - 1
+    with pytest.raises(detectors.StreamReplicaUnavailable):
+        asyncio.run(delta())                    # inside the window: no rebuild
+    assert len(builds) == 1
+    now[0] += 2
+    with pytest.raises(OSError):
+        asyncio.run(delta())                    # window over: one retry
+    assert len(builds) == 2
+    assert detectors.STREAM_REPLICA_FAILURE_TTL_S == 30.0
+
+
+def test_fifo_lock_hands_the_ticket_on_when_a_waiter_is_interrupted():
+    lock = FifoLock()
+    real_wait_for = lock._cond.wait_for
+
+    def interrupted(pred, timeout=None):
+        if threading.current_thread().name == "victim":
+            raise RuntimeError("interrupted while waiting")
+        return real_wait_for(pred, timeout)
+
+    lock._cond.wait_for = interrupted
+    lock.acquire()                               # main holds ticket 0
+    errors: list[BaseException] = []
+
+    def victim():
+        try:
+            lock.acquire()
+        except RuntimeError as e:
+            errors.append(e)
+
+    v = threading.Thread(target=victim, name="victim", daemon=True)
+    v.start()
+    v.join(2)
+    assert errors, "the victim's wait was not interrupted"
+    got = threading.Event()
+    later = threading.Thread(target=lambda: (lock.acquire(), got.set(), lock.release()),
+                             daemon=True)
+    later.start()
+    lock.release()                               # ticket 1 was abandoned: skip to 2
+    assert got.wait(2), "a later waiter blocked forever behind an abandoned ticket"
+    later.join(2)
+    assert lock.waiting() == 0
+
+
+def test_fifo_lock_interrupted_after_being_served_passes_the_lock_on():
+    lock = FifoLock()
+    real_wait_for = lock._cond.wait_for
+    calls = []
+
+    def served_then_raise(pred, timeout=None):
+        real_wait_for(pred, timeout)             # our turn came ...
+        calls.append(1)
+        raise RuntimeError("... but we were interrupted")
+
+    lock._cond.wait_for = served_then_raise
+    with pytest.raises(RuntimeError):
+        lock.acquire()
+    lock._cond.wait_for = real_wait_for
+    got = threading.Event()
+    th = threading.Thread(target=lambda: (lock.acquire(), got.set(), lock.release()),
+                          daemon=True)
+    th.start()
+    assert got.wait(2), "the served-but-interrupted ticket kept the lock"
+    th.join(2)

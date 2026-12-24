@@ -2593,6 +2593,19 @@ def _incremental_verify_response(
                 yield sse_frame(usage_chunk(request_id, model, usage,
                                             created=created))
             yield SSE_DONE
+        except Exception as e:
+            # B119: bytes are already on the wire. A failure -- including a
+            # delta the detector could not scan, which is therefore never
+            # released (fail closed) -- ends the stream with an OpenAI error
+            # frame + [DONE], as `_stream_unverified_response` does, instead
+            # of a bare connection abort. Metering happens in `finally`.
+            mapped = _error_status_detail(e) or (500, "stream interrupted",
+                                                 CODE_INTERNAL_ERROR)
+            logging.getLogger("serving.api").warning(
+                "request %s stream failed after first byte: %s", request_id,
+                scrub_secrets(str(e)))
+            yield sse_error_frame(*mapped, extra=_error_extra(e))
+            yield SSE_DONE
         finally:
             # A backend failure is metered `error` instead of finalized (no
             # final metadata exists; spec §4). Otherwise best-effort finalize

@@ -477,6 +477,7 @@ class Pipeline:
                 raise                     # refused by admission: not a build failure
             except Exception:
                 self._detector_build_failed_at[mode] = _monotonic()
+                metrics.observe_detector_rejection("warmup", "build_failed")
                 raise
             self._detectors.setdefault(mode, built)
             return self._gate_inputs(app_policy, profile, build=False)

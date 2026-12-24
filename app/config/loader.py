@@ -26,8 +26,7 @@ def _detector_executor_cfg(raw) -> DetectorExecutorCfg:
         raw = {}
     if not isinstance(raw, dict):
         return DetectorExecutorCfg(max_queued=raw)
-    cfg = DetectorExecutorCfg(**{k: v for k, v in raw.items()
-                                 if k in DetectorExecutorCfg.model_fields})
+    cfg = DetectorExecutorCfg(**raw)   # unknown keys kept for the lint
     return cfg.model_copy(update={"max_queued": _env_or_raw(
         "SP_DETECTOR_MAX_QUEUED", cfg.max_queued)})
 

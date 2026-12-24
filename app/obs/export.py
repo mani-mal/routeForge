@@ -216,7 +216,25 @@ def export_needs_detector(capture_io: str, *, app_langfuse, detector,
       because the tracer cannot be built -- which does detector work unless
       every value it would redact is empty or already redacted by the gate.
 
-    `tracer_ok` (tests) replaces the per-app tracer check."""
+    `tracer_ok` (tests) replaces the per-app tracer check.
+
+    Never raises: any failure answers True, the safe direction -- the export
+    then runs on the detector executor exactly as before B119."""
+    try:
+        return _export_needs_detector(
+            capture_io, app_langfuse=app_langfuse, detector=detector,
+            raw_prompt=raw_prompt, prompt=prompt, redacted_prompt=redacted_prompt,
+            completion=completion, tracer_ok=tracer_ok)
+    except Exception:
+        log.warning("export hop decision failed; running the export on the "
+                    "detector executor", exc_info=True)
+        return True
+
+
+def _export_needs_detector(capture_io: str, *, app_langfuse, detector,
+                           raw_prompt: str, prompt: str,
+                           redacted_prompt: str | None, completion: str,
+                           tracer_ok) -> bool:
     resolved = resolve_capture_io(capture_io, detector=detector,
                                   has_own_project=app_langfuse is not None)
     if resolved == "full":

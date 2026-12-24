@@ -14,10 +14,14 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   `routeforge_detector_rejections_total{hop,reason}`.
 - **One detector executor per engine.** An app whose `pii_detection` differs from the global
   mode no longer waits behind the global engine's work. `PresidioDetector`'s engine lock is FIFO.
-- **Streamed deltas no longer wait behind other requests' gate passes.** Under
-  `incremental_verify`, per-delta passes run on a stream lane with its own Presidio engine
-  replica (`detector_executor.stream_lane: true`, default; costs one more spaCy model in memory
-  once such a stream runs).
+- **Opt-in stream lane.** With `detector_executor.stream_lane: true` (default `false`),
+  `incremental_verify` per-delta passes run on a stream lane with its own Presidio engine replica,
+  so they no longer wait behind other requests' gate passes. Costs ~0.5–1 GB more memory per
+  Presidio engine and a one-off build stall on the first delta; a failed replica build is cached
+  for 30 s and fails closed with an error frame.
+- **An `incremental_verify` stream that fails after its first byte** now ends with an OpenAI
+  error frame and `[DONE]` (as `stream_unverified` does) instead of a bare connection abort.
+- **Unknown keys under `detector_executor`** fail the boot lint (`DETECTOR_EXECUTOR_INVALID`).
 - **A failing per-app Presidio build is cached for 30 s**, still failing closed (503), instead of
   re-running a multi-second load on every request.
 - **Hops with no detector work no longer queue**: egress tool-call redaction with no tool calls,

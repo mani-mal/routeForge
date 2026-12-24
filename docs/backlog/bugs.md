@@ -1271,9 +1271,11 @@ maps to a 503 with code `detector_overloaded`; it is counted in the new
 `routeforge_detector_rejections_total{hop,reason}`. Later hops of an admitted request are never
 refused. A queued job whose request was cancelled never runs and frees its slot at once (the
 worker also skips a job marked abandoned). `PresidioDetector`'s lock is a FIFO ticket lock.
-**Stream deltas** (`incremental_verify` `feed`/`flush`) run on the engine's stream lane, with a
-lazily built Presidio replica (`detector_executor.stream_lane`, default true; one more spaCy model
-once such a stream runs), so they do not wait behind another request's gate pass. **Failed
+**Stream deltas** (`incremental_verify` `feed`/`flush`) can opt in to the engine's stream lane
+(`detector_executor.stream_lane: true`; default false, today's behaviour) with a lazily built
+Presidio replica (~0.5–1 GB more memory per engine, first-delta build stall; a failed build is
+cached 30 s and fails closed with an error frame), so they do not wait behind another request's
+gate pass. **Failed
 per-app builds** are cached for 30 s, still failing closed (503). **Hops with no detector work run
 inline:** egress tool-call redaction with no `tool_calls`, verify / cache re-verify over an empty
 completion (engine swapped for the NullDetector, per-app layers kept), the export under a working

@@ -11,10 +11,10 @@ from app.policy import detector_pool
 from tests.test_config_lint import _config_copy
 
 
-def test_shipped_default_is_on_with_a_generous_bound():
+def test_shipped_default_is_bounded_with_the_stream_lane_off():
     s = load_settings()
     assert s.serving.detector_executor.max_queued == 64
-    assert s.serving.detector_executor.stream_lane is True
+    assert s.serving.detector_executor.stream_lane is False
     assert detector_pool.DEFAULT_MAX_QUEUED == 64
 
 
@@ -22,7 +22,7 @@ def test_absent_block_boots_with_the_defaults(tmp_path):
     d = _config_copy(tmp_path, {"serving.yaml": lambda r: r.pop("detector_executor", None)})
     s = load_settings(d)
     assert s.serving.detector_executor.max_queued == 64
-    assert s.serving.detector_executor.stream_lane is True
+    assert s.serving.detector_executor.stream_lane is False
     assert lint_settings(s) == []
 
 
@@ -79,4 +79,13 @@ def test_app_startup_applies_the_block(monkeypatch):
     monkeypatch.setattr(detector_pool, "configure",
                         lambda **kw: seen.update(kw))
     create_app()
-    assert seen == {"max_queued": 12, "stream_lane": True}
+    assert seen == {"max_queued": 12, "stream_lane": False}
+
+
+@pytest.mark.parametrize("typo", ["max_queue", "streamlane"])
+def test_unknown_key_under_the_block_is_a_named_boot_failure(tmp_path, typo):
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r.setdefault(
+        "detector_executor", {}).update({typo: 8})})
+    errs = lint_settings(load_settings(d))
+    hit = [e for e in errs if e.startswith("DETECTOR_EXECUTOR_INVALID")]
+    assert hit and typo in hit[0], errs

@@ -356,3 +356,136 @@ def test_verify_detector_gives_identical_results_on_empty_and_non_empty_text(
         assert (detector_pool.needs_detector_executor(chosen) is (text != "")), text
     # The original detector is untouched by the swap.
     assert det._base._base is engine
+
+
+# --- fix wave ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stream_mode", ["stream_unverified", "incremental_verify"])
+def test_overloaded_gate_on_a_live_stream_is_a_503_before_any_stream_bytes(
+        monkeypatch, stream_mode):
+    """A real-token stream (no keepalive) runs the gate eagerly in
+    `run_stream`, before the response starts: an overloaded gate must be a
+    plain 503 JSON error, never a 200 SSE stream with an error frame."""
+    from fastapi.testclient import TestClient
+
+    import app.pipeline as pipeline_mod
+    from app.main import create_app
+    from tests.test_stream_unverified import _make_app
+
+    real = pipeline_mod.run_detector_for
+
+    async def refusing(detector, fn, /, *args, admit=False, **kw):
+        if admit:
+            raise DetectorOverloaded("detector queue full (64 waiting; hop=gate)")
+        return await real(detector, fn, *args, admit=admit, **kw)
+
+    monkeypatch.setattr(pipeline_mod, "run_detector_for", refusing)
+    client = TestClient(create_app())
+    token = _make_app(client, f"b119-live-{stream_mode}", stream_mode=stream_mode)
+    r = client.post("/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={"model": "auto", "stream": True, "messages": [
+                        {"role": "user", "content": "What is 2+2?"}]})
+    assert r.status_code == 503, r.text
+    assert not r.headers.get("content-type", "").startswith("text/event-stream")
+    assert "data:" not in r.text
+    assert r.json()["error"]["code"] == "detector_overloaded"
+
+
+def test_first_real_build_failure_is_counted_too(monkeypatch):
+    pytest.importorskip("prometheus_client")
+    from prometheus_client import REGISTRY
+
+    import app.pipeline as pipeline_mod
+    from app.apps.policy import AppPolicyView
+    from app.policy.detectors import RegexDetector
+
+    def count():
+        return REGISTRY.get_sample_value(
+            "routeforge_detector_rejections_total",
+            {"hop": "warmup", "reason": "build_failed"}) or 0.0
+
+    def failing_make(_mode):
+        raise OSError("spaCy model missing")
+
+    now = [5000.0]
+    monkeypatch.setattr(pipeline_mod, "make_detector", failing_make)
+    monkeypatch.setattr(pipeline_mod, "_monotonic", lambda: now[0])
+    pipeline = _pipeline(RegexDetector())
+    policy = AppPolicyView(pii_detection="presidio")
+    before = count()
+    for _ in range(2):           # the real failure, then a cached refusal
+        with pytest.raises(PolicyGateError):
+            asyncio.run(pipeline.run("b", "acme", _request(), app_policy=policy))
+    assert count() == before + 2
+
+
+def test_export_decision_failure_falls_back_to_the_executor():
+    from app.obs.export import export_needs_detector
+
+    def broken(_lf):
+        raise RuntimeError("tracer resolution broke")
+
+    lf = type("LF", (), {"host": "h", "public_key": "p", "secret_key": "s"})()
+    assert export_needs_detector(
+        "full", app_langfuse=lf, detector=object(), raw_prompt="r", prompt="p",
+        redacted_prompt=None, completion="c", tracer_ok=broken) is True
+
+
+def test_incremental_stream_delta_scan_failure_is_an_error_frame_not_raw_text(monkeypatch):
+    """A delta the detector could not scan (e.g. the stream-lane replica
+    failed to build) is never released: the stream ends with an OpenAI
+    error frame and [DONE], fail-closed."""
+    from app.api import routes
+    from app.apps.policy import AppPolicyView
+    from app.apps.privacy import AppPrivacyProfile
+    from app.config.loader import load_settings
+    from app.models import ChatRequest, Message
+
+    class _FailingVerifier:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def feed(self, delta):
+            raise detectors.StreamReplicaUnavailable("replica failed recently")
+
+        def flush(self):
+            return ""
+
+    async def no_finalize(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(routes, "StreamingVerifier", _FailingVerifier)
+    monkeypatch.setattr(routes, "_finalize", no_finalize)
+
+    async def main() -> bytes:
+        async def deltas():
+            yield f"my ssn is {_SSN}"
+
+        def get_meta():
+            return {"raw_completion": "x", "trace": [], "model": "local-8b"}
+        get_meta.detector = _RecordingDetector()
+        get_meta.ctx = None
+        resp = routes._incremental_verify_response(
+            object(), request_id="req-b119-frame", deltas=deltas(),
+            get_meta=get_meta,
+            body=ChatRequest(model="auto", messages=[Message(role="user", content="hi")]),
+            tenant="acme", app_policy=AppPolicyView(), app_langfuse=None,
+            profile=AppPrivacyProfile(recognizers=(), rules=()),
+            session_id=None, s=load_settings(), started=0.0)
+        body = bytearray()
+
+        async def send(message):
+            body.extend(message.get("body", b""))
+
+        async def receive():
+            await asyncio.sleep(10)
+            return {"type": "http.disconnect"}
+
+        await resp({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send)
+        return bytes(body)
+
+    body = asyncio.run(main()).decode()
+    assert _SSN not in body
+    assert '"error"' in body and "[DONE]" in body

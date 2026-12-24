@@ -25,7 +25,8 @@ the base detector under the per-app Filtered/Effective layers -- so an app's
 per-mode engine never waits behind the global one, and one engine is only
 ever used by one thread at a time (FIFO, in submission order;
 `PresidioDetector`'s FIFO lock stays as defence in depth). An engine that
-declares `supports_stream_lane` also gets a second lane for the short
+declares `supports_stream_lane` can also get a second lane (opt-in,
+serving.yaml `detector_executor.stream_lane`, default off) for the short
 per-delta `incremental_verify` passes (`stream_lane=True`), which uses that
 engine's own replica (see `PresidioDetector._engine`), so a delta is not
 stuck behind another request's 16 s gate pass. Work tied to no engine (a
@@ -81,7 +82,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.config.schema import DETECTOR_MAX_QUEUED_DEFAULT
+from app.config.schema import DETECTOR_MAX_QUEUED_DEFAULT, DETECTOR_STREAM_LANE_DEFAULT
 from app.errors import DetectorOverloaded
 from app.obs import metrics
 
@@ -101,7 +102,7 @@ THREAD_NAME_PREFIX = "rf-detector"
 DEFAULT_MAX_QUEUED = DETECTOR_MAX_QUEUED_DEFAULT
 
 _max_queued = DEFAULT_MAX_QUEUED
-_stream_lane_enabled = True
+_stream_lane_enabled = DETECTOR_STREAM_LANE_DEFAULT
 
 
 def configure(*, max_queued: int, stream_lane: bool) -> None:

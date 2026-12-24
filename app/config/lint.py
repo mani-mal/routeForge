@@ -434,6 +434,10 @@ def lint_settings(s: Settings) -> list[str]:
         errs.append(
             f"DETECTOR_EXECUTOR_INVALID serving.yaml detector_executor.max_queued "
             f"must be an integer from {lo} to {hi}; got {mq!r}")
+    for key in sorted(de.model_extra or {}):
+        errs.append(
+            f"DETECTOR_EXECUTOR_INVALID serving.yaml detector_executor.{key} is not a "
+            f"known key (known: {', '.join(sorted(type(de).model_fields))})")
     if not isinstance(de.stream_lane, bool):
         errs.append(
             "DETECTOR_EXECUTOR_INVALID serving.yaml detector_executor.stream_lane "
