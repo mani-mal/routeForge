@@ -17,7 +17,8 @@ from litellm import ContextWindowExceededError, acompletion
 from app.apps.secret_box import scrub_secrets, scrubbed_exception
 from app.config.schema import PriceCfg, Settings
 from app.errors import ContextWindowExceeded
-from app.gateway.backends.base import BackendHealth, StreamChunk, count_tokens
+from app.gateway.backends.base import (BackendHealth, StreamChunk, count_tokens,
+                                       mark_dispatched)
 from app.gateway.session_forward import session_forward_params
 from app.models import GenerationResult, Message
 from app.routing.pricing import price_call
@@ -235,6 +236,10 @@ class _ToolCallAssembler:
 
 class LiteLLMBackend:
     name = "litellm"
+    #: B147: `generate_stream` calls `mark_dispatched()` right before the
+    #: provider call, so the gateway can tell a local error raised while
+    #: building the call from one raised while parsing the reply.
+    marks_dispatch = True
 
     def __init__(self, settings: Settings, *, registry=None,
                  logprob_temperature: float = 1.0) -> None:
@@ -403,6 +408,7 @@ class LiteLLMBackend:
         finish = None
         assembler = _ToolCallAssembler()
         first_raw = True
+        mark_dispatched()   # B147: from here on, the prompt may be billed
         async for chunk in _scrubbed_stream(await _acompletion(model, call)):
             choices = getattr(chunk, "choices", None)
             content = None

@@ -698,7 +698,7 @@ isn't installed). Bounded labels only — no tenant or PII. See
 
 ## `GET /health`
 
-No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null }`.
+No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null, "version"?, "commit"? }`.
 `status` is API liveness; `models` excludes known-down models (open circuit or
 non-healthy probe), which appear under `unavailable`. `schema_missing` lists DB
 columns the code expects but the live DB lacks; `null` means the boot-time
@@ -708,6 +708,10 @@ narrower than the code writes. Postgres only: SQLite does not enforce lengths, s
 always empty there. `null` again means the check did not run. Either list being non-empty
 means `scripts/migrate_app_policies.py` has not been run. The call has no side effects on
 breaker state.
+`version` (B148) is the running release, exactly the `RELEASE_VERSION` build arg the image
+was built with (`ROUTEFORGE_VERSION` in its environment); `commit` is `RELEASE_COMMIT`
+(`ROUTEFORGE_COMMIT`), never derived. Each key is **omitted** when its value is unset or
+empty, so a missing field means "not given". Both are read once at startup.
 Use it for readiness checks.
 
 ---

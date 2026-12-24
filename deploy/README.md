@@ -39,6 +39,9 @@ at runtime.
 > export, asyncpg, and the Switchyard advisor, which stays off until enabled with
 > `docker-compose.switchyard.yml`; see `docs/reference/switchyard-integration.md`) — the "< 5 minutes" target assumes images are already built/pulled.
 > For a lean image build with `--build-arg EXTRAS=""`.
+> Pass `--build-arg RELEASE_VERSION=<tag>` (and optionally `--build-arg RELEASE_COMMIT=<sha>`)
+> so `GET /health` reports the running release as `version` (and `commit`); without it the
+> keys are omitted (B148).
 
 ## Single workstation — NVIDIA DGX Spark
 
