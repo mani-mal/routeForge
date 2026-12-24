@@ -1,9 +1,9 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.48.1).
+(the lab was last deployed at 0.49.0).
 
-## Unreleased - rejections view (B128)
+## 0.49.0 - rejections view (B128)
 
 ### Added
 
@@ -16,7 +16,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   and the reason counts; an older server without the endpoint shows a "not available"
   note. No new table, no migration. See `docs/reference/api-reference.md`.
 
-## Unreleased - B145, B146
+## 0.49.0 - B145, B146
 
 > **Migration: `usage_records.cost_estimated`. Run it before rolling the image.** B146 adds
 > the nullable boolean column `usage_records.cost_estimated`. The ORM names it on every usage
@@ -44,7 +44,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   reasoning phase, and counts streamed reasoning tokens. A client that disconnects
   mid-reasoning is metered. Reasoning text is still never forwarded.
 
-## Unreleased - backlog fixes (B127, B135, B139)
+## 0.49.0 - backlog fixes (B127, B135, B139)
 
 > **Migration — run before rolling the image.** B135 adds the nullable column
 > `usage_records.reason`. The ORM names it on every usage write, so an unmigrated database
@@ -86,7 +86,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   502 `backend_unavailable`, metered `error`. It used to be mislabelled as a 422
   `response_failed_verification`.
 
-## Unreleased - content guard: circuit breaker for guard endpoints (B132)
+## 0.49.0 - content guard: circuit breaker for guard endpoints (B132)
 
 A dead or overloaded content guard endpoint now trips its own circuit breaker, so requests
 fail fast with `circuit_open` (503 in `enforce`, `error` in `monitor`) instead of waiting the
