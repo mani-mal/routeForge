@@ -1694,14 +1694,15 @@ row, whatever its status. The token counts differ by status:
 **A real-token stream that fails before any chunk (B147).** The prompt estimate (prompt
 tokens at the registry price, zero completion, `cost_estimated = true`) is seeded when the
 request is dispatched. It is kept or cleared by what the failure proves (class names only, the
-whole cause chain read, "after send" first; `app/gateway/gateway.py::prompt_may_have_been_billed`):
+cause chain read, "after send" first, `__context__` only when not suppressed; `app/gateway/gateway.py::prompt_may_have_been_billed`):
 
 | Failure before any chunk | Prompt estimate | Why |
 |---|---|---|
 | Read/write timeout, read/write error, reset, broken pipe, `RemoteProtocolError`, malformed response | Kept | The request went out. |
 | The cause chain names `httpx.ConnectError`, `ConnectTimeout`, `PoolTimeout`, `socket.gaierror` (DNS) or `ConnectionRefusedError` | Cleared (`0`) | Never sent. |
 | A bare connection error whose original class is lost (for example litellm `APIConnectionError` with no cause) | Kept | Not proven unsent (budget-safe). |
-| Local programming error before sending | Cleared | Never sent. |
+| Local programming error raised before the provider call | Cleared | Never sent. |
+| Local error after dispatch (parsing the reply), or from a backend that does not mark dispatch | Kept | The request went out (or may have). |
 | 429, any other 4xx, context overflow | Cleared | The provider refused the prompt. |
 | 5xx, a bare timeout, anything unclassified | Kept | Not proven unbilled (budget-safe). |
 

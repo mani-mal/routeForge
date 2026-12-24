@@ -13,7 +13,8 @@ proves the provider never took the prompt:
     connect error (ConnectError, ConnectTimeout,  cleared  (never sent)
       PoolTimeout, DNS, refused) in the chain
     bare connection error, original class lost   kept     (not proven)
-    local error raised before sending            cleared
+    local error raised before the provider call  cleared
+    local error after dispatch (parsing a reply) kept
     429 / other 4xx / context overflow           cleared  (provider refused)
     read timeout                                 kept     (sent; budget-safe)
     reset / RemoteProtocolError after send       kept
@@ -217,7 +218,6 @@ def test_api_connection_error_caused_by_connect_error_clears_b147(monkeypatch):
     (httpx.ConnectTimeout("x"), False),
     (httpx.PoolTimeout("x"), False),
     (ConnectionRefusedError("x"), False),
-    (TypeError("x"), False),
     (_HTTPStatusFailure(429), False),
     (_HTTPStatusFailure(400), False),
     (httpx.ReadTimeout("x"), True),
@@ -238,3 +238,180 @@ def test_api_connection_error_caused_by_connect_error_clears_b147(monkeypatch):
 def test_prompt_may_have_been_billed_table_b147(exc, sent):
     from app.gateway.gateway import prompt_may_have_been_billed
     assert prompt_may_have_been_billed(exc) is sent
+
+
+# ---- fix round 2 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("exc", [TypeError("x"), KeyError("x"), ValueError("x")])
+def test_local_error_clears_only_before_dispatch_b147(exc):
+    """A local error proves nothing was sent only if it was raised before the
+    provider call was made; after dispatch (parsing a reply) it keeps."""
+    from app.gateway.gateway import prompt_may_have_been_billed
+    assert prompt_may_have_been_billed(exc, dispatched=False) is False
+    assert prompt_may_have_been_billed(exc, dispatched=True) is True
+    assert prompt_may_have_been_billed(exc) is True      # unknown: budget-safe
+
+
+def test_pydantic_validation_error_after_dispatch_keeps_b147():
+    from pydantic import BaseModel, ValidationError
+
+    from app.gateway.gateway import prompt_may_have_been_billed
+
+    class M(BaseModel):
+        n: int
+    try:
+        M(n="not a number")
+    except ValidationError as e:
+        exc = e
+    assert prompt_may_have_been_billed(exc, dispatched=True) is True
+
+
+def test_suppressed_context_is_not_followed_b147():
+    """`raise X from None` hides a stale `__context__`: a ConnectError there
+    proves nothing about X, so the estimate is kept."""
+    from app.gateway.gateway import prompt_may_have_been_billed
+    exc = _litellm_connection_error()
+    exc.__context__ = httpx.ConnectError("stale")
+    exc.__suppress_context__ = True
+    assert prompt_may_have_been_billed(exc) is True
+    exc.__suppress_context__ = False
+    assert prompt_may_have_been_billed(exc) is False
+    # __cause__ is always followed (it sets __suppress_context__ itself).
+    exc2 = _litellm_connection_error(httpx.ConnectError("cause"))
+    exc2.__suppress_context__ = True
+    assert prompt_may_have_been_billed(exc2) is False
+
+
+def test_cyclic_chain_terminates_and_keeps_b147():
+    from app.gateway.gateway import prompt_may_have_been_billed
+    a, b = RuntimeError("a"), RuntimeError("b")
+    a.__cause__, b.__cause__ = b, a
+    assert prompt_may_have_been_billed(a) is True
+
+
+def _chain(depth: int, tail: BaseException) -> BaseException:
+    head = tail
+    for i in range(depth):
+        outer = RuntimeError(f"wrap {i}")
+        outer.__cause__ = head
+        head = outer
+    return head
+
+
+def test_chain_walk_is_bounded_at_16_hops_b147():
+    from app.gateway.gateway import prompt_may_have_been_billed
+    # The ConnectError is the 16th link (15 wrappers): seen -> cleared.
+    assert prompt_may_have_been_billed(_chain(15, httpx.ConnectError("x"))) is False
+    # Deeper than 16 hops: never seen, nothing proven -> kept.
+    assert prompt_may_have_been_billed(_chain(20, httpx.ConnectError("x"))) is True
+
+
+def test_local_error_before_the_provider_call_meters_nothing_b147(monkeypatch):
+    """The litellm backend fails building the call (before `acompletion`
+    is awaited): the prompt never left, so the row costs 0."""
+    from app.gateway.backends import litellm_backend
+
+    async def never_called(model, call):          # pragma: no cover
+        raise AssertionError("the provider must not be called")
+    monkeypatch.setattr(litellm_backend, "_acompletion", never_called)
+
+    def broken_map(self, model, session=None):
+        raise KeyError("no connection mapping")
+    monkeypatch.setattr(litellm_backend.LiteLLMBackend, "_map", broken_map)
+    with _client() as c:
+        _, rows, spent = _run(c, "b147-local-before", "incremental_verify")
+    assert len(rows) == 1
+    u = rows[0]
+    assert u.cost_usd == 0.0 and not u.cost_estimated
+    assert spent == 0.0
+
+
+@pytest.mark.parametrize("exc", [KeyError("choices"), TypeError("bad chunk")])
+def test_local_error_parsing_the_reply_keeps_the_estimate_b147(monkeypatch, exc):
+    """The provider was called and its reply broke our parsing before any
+    chunk came out: the prompt went out, so the estimate is kept."""
+    from app.gateway.backends import litellm_backend
+
+    async def replies_badly(model, call):
+        async def gen():
+            raise exc
+            yield  # pragma: no cover
+        return gen()
+    monkeypatch.setattr(litellm_backend, "_acompletion", replies_badly)
+    with _client() as c:
+        seen = _spy_routing_tokens(monkeypatch, c)
+        _, rows, spent = _run(c, f"b147-local-after-{type(exc).__name__}",
+                              "incremental_verify")
+        assert len(rows) == 1
+        u = rows[0]
+        cost = _prompt_cost(c, u.model, seen[0])
+    assert (u.status, u.cost_estimated) == ("error", True)
+    assert u.cost_usd == pytest.approx(cost) and cost > 0
+    assert spent == pytest.approx(cost)
+
+
+def test_client_disconnect_before_the_first_chunk_meters_one_cancelled_row_b147(
+        monkeypatch):
+    """The client leaves (a REAL ASGI `http.disconnect`) while the provider
+    holds the prompt and has not answered yet: exactly one `cancelled` row,
+    carrying the prompt estimate."""
+    import asyncio
+    import json as _json
+
+    from app.gateway.backends import litellm_backend
+    from tests.onboarding.harness import onboard
+
+    dispatched = asyncio.Event()
+
+    async def thinks_forever(model, call):
+        dispatched.set()
+        async def gen():
+            await asyncio.sleep(30)
+            yield  # pragma: no cover
+        return gen()
+    monkeypatch.setattr(litellm_backend, "_acompletion", thinks_forever)
+    with _client() as c:
+        seen = _spy_routing_tokens(monkeypatch, c)
+        app_id = "b147-disconnect-pre-chunk"
+        app = onboard(c, app_id, stream_mode="incremental_verify")
+        token = app.headers["Authorization"].encode()
+        payload = _json.dumps({**QUESTION, "stream": True}).encode()
+
+        async def go():
+            sent_body = False
+
+            async def receive():
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": payload,
+                            "more_body": False}
+                await dispatched.wait()
+                await asyncio.sleep(0.2)
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                pass
+
+            scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                     "http_version": "1.1", "method": "POST", "scheme": "http",
+                     "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions",
+                     "query_string": b"", "root_path": "",
+                     "headers": [(b"host", b"testserver"),
+                                 (b"content-type", b"application/json"),
+                                 (b"authorization", token)],
+                     "client": ("127.0.0.1", 1234), "server": ("testserver", 80)}
+            await asyncio.wait_for(c.app(scope, receive, send), timeout=10)
+            await asyncio.sleep(0.3)                # let the shielded write settle
+
+        c.portal.call(go)
+        rows = [u for u in _usage(c) if u.application_id == app_id]
+        spent = _day_spend(c, app_id)
+        assert len(rows) == 1, [(u.status, u.cost_usd) for u in rows]
+        u = rows[0]
+        cost = _prompt_cost(c, u.model, seen[0])
+    assert dispatched.is_set()
+    assert (u.status, u.cost_estimated) == ("cancelled", True)
+    assert (u.prompt_tokens, u.completion_tokens) == (seen[0], 0)
+    assert u.cost_usd == pytest.approx(cost) and cost > 0
+    assert spent == pytest.approx(cost)

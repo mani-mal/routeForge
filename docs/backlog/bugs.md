@@ -430,7 +430,8 @@ exception classes in the whole cause chain ("after send" checked first) whether 
 | Read/write timeout, read/write error, reset, broken pipe, `RemoteProtocolError`, `JSONDecodeError` | Kept (sent) |
 | The cause/context chain names `httpx.ConnectError`, `ConnectTimeout`, `PoolTimeout`, `socket.gaierror` (DNS) or `ConnectionRefusedError` | Cleared (never sent) |
 | A bare connection error whose original class is lost (litellm `APIConnectionError` with no cause, a plain `ConnectionError`) | Kept (not proven unsent) |
-| Local programming error raised before sending (kind `local_error`) | Cleared |
+| Local programming error raised before the provider call (kind `local_error`, backend marked not yet dispatched) | Cleared |
+| Local error after dispatch (for example `KeyError`/`TypeError`/`ValidationError` parsing the reply), or from a backend that does not mark dispatch | Kept |
 | 429, other 4xx, context overflow (provider refused) | Cleared |
 | 5xx, a bare timeout, `other` | Kept (budget-safe) |
 
@@ -440,6 +441,10 @@ call is metered once. Docs: `docs/reference/per-app-config.md` (tokens and cost)
 `tests/test_stream_sent_unanswered_b147.py`.
 Fix round 1: kind `connect` alone no longer clears; only a chain that positively names a
 pre-send failure does, so a bare `APIConnectionError` keeps the estimate.
+Fix round 2: a local error clears only if raised before the provider call (`LiteLLMBackend`
+calls `mark_dispatched()` right before awaiting it; the gateway's `DispatchMarker` reads it),
+and the chain walk follows `__context__` only when `__suppress_context__` is false
+(`__cause__` always, at most 16 hops, cycles stopped).
 
 
 **Found 2026-12-24** in the B146 review. The B146 estimate starts on the provider's first
