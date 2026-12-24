@@ -405,6 +405,18 @@ against the real lab registry (B129: the UI has no test runner). **To do:** afte
 B130 deploy, configure a guard through the console on a new test app, send a blocked and
 an allowed request, and check the editor, the warnings and the drill-down.
 
+## B148 — FEATURE: `/health` reports the running release version  ✅ RESOLVED (0.50.0)
+
+Requested by DevFoundry (F-1224) so its Model gateway page can show the running release.
+The API image takes `--build-arg RELEASE_VERSION=<tag>` (runtime stage, as
+`ROUTEFORGE_VERSION`) and, optionally, `--build-arg RELEASE_COMMIT=<sha>`
+(`ROUTEFORGE_COMMIT`). `create_app` reads both once (`app.main.release_info`); `GET /health`
+returns them as `version` / `commit`, exactly as given, and **omits** a key whose value is
+unset or empty (a missing field means "not given"). The FastAPI app version uses the same
+value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs:
+`docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
+build line. Tests: `tests/test_health_version_b148.py`.
+
 ## B147 — Stream failing before any provider chunk: prompt not metered (incremental_verify has no fallback)  🔴 OPEN
 
 **Found 2026-12-24** in the B146 review. The B146 estimate starts on the provider's first

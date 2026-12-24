@@ -277,7 +277,9 @@ async def _stamp_last_used(request: Request, token_id: str) -> None:
 def health(request: Request) -> dict:
     """`status` is the API process's own liveness (compose healthchecks key on
     it) and stays "ok". `models` lists only models not known to be down; the
-    excluded ones are named, with a reason, under `unavailable` (B37)."""
+    excluded ones are named, with a reason, under `unavailable` (B37).
+    `version` / `commit` (B148) are the image's release build args, present
+    only when set and non-empty."""
     s = request.app.state.settings
     registry = getattr(request.app.state, "registry", None)
     pool = registry.effective_pool() if registry else s.routing.model_pool
@@ -303,10 +305,14 @@ def health(request: Request) -> dict:
     # B127: same None / [] convention for columns that exist but are too narrow.
     tn = getattr(request.app.state, "schema_too_narrow", [])
     schema_too_narrow = None if tn is None else list(tn)
-    return {"status": "ok", "backend": "litellm",
+    body = {"status": "ok", "backend": "litellm",
             "models": models, "unavailable": unavailable,
             "schema_missing": schema_missing,
             "schema_too_narrow": schema_too_narrow}
+    # B148: the running release (`version`, and `commit` only when passed
+    # explicitly), read once at startup; a key is omitted when not given.
+    body.update(getattr(request.app.state, "release", None) or {})
+    return body
 
 
 @router.get("/metrics")

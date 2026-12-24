@@ -3,6 +3,16 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.49.0).
 
+## Unreleased - B147, B148
+
+### Added
+
+- **`/health` reports the running release (B148).** Build the API image with
+  `--build-arg RELEASE_VERSION=<tag>` (optionally `--build-arg RELEASE_COMMIT=<sha>`) and
+  `GET /health` returns `version` (and `commit`) exactly as given. Each key is omitted when
+  unset or empty. Read once at startup; the FastAPI app version uses the same value.
+  Requested by DevFoundry (F-1224).
+
 ## 0.49.0 - rejections view (B128)
 
 ### Added

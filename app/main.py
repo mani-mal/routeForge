@@ -53,6 +53,20 @@ from app.routing.signals import SignalStore
 _DEFAULT_SERVER_PORT = 8080
 
 
+def release_info() -> dict[str, str]:
+    """B148: the running release, as the image was built with it -- the
+    Dockerfile's `RELEASE_VERSION` / `RELEASE_COMMIT` build args become
+    `ROUTEFORGE_VERSION` / `ROUTEFORGE_COMMIT`. Only values that are set and
+    non-empty are returned (`version`, `commit`); a missing key means "not
+    given", never a guess. Read once, in `create_app`."""
+    out: dict[str, str] = {}
+    for key, env in (("version", "ROUTEFORGE_VERSION"), ("commit", "ROUTEFORGE_COMMIT")):
+        value = os.environ.get(env, "")
+        if value:
+            out[key] = value
+    return out
+
+
 def _self_port() -> int:
     """Port THIS app is listening on — the /api/traffic control's self-call
     target (see app/api/ui_routes.py).
@@ -289,8 +303,10 @@ def create_app() -> FastAPI:
     except Exception:
         logging.getLogger("serving.policy").exception(
             "detector warmup failed (swallowed); first request may pay cold-start")
-    app = FastAPI(title="Serving Plane", version="0.1.0")
+    release = release_info()
+    app = FastAPI(title="Serving Plane", version=release.get("version", "0.1.0"))
     app.state.settings = settings
+    app.state.release = release
     # Multi-tenant application/token/usage store (spec 2026-07-25). The engine
     # is created here (no I/O); schema + demo seeding happen lazily on first DB
     # access inside the serving loop, so nothing binds to create_app's throwaway
