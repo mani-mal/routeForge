@@ -188,7 +188,7 @@ def test_tpm_charges_the_estimate_and_reconciles_to_the_usage_row(url):
         t = await a.admit("acme", rid, lim, tokens=900)
         with pytest.raises(AdmissionRejected) as ei:
             await a.admit("acme", _rid(), lim, tokens=200)
-        assert ei.value.limit == "tpm" and ei.value.retry_after == 60
+        assert ei.value.limit == "tpm" and ei.value.retry_after == 5   # blocked by an in-flight lease
         # The backend billed 300 tokens in all: reconcile frees 600.
         async with db.session() as s:
             await store.record_usage(
@@ -344,16 +344,62 @@ def test_a_long_streams_tokens_count_in_the_minute_it_finished(url):
     run(go())
 
 
-def test_an_in_flight_lease_counts_its_estimate_at_admission(url):
+def test_an_in_flight_lease_counts_its_estimate_for_as_long_as_it_is_in_flight(url):
+    """In flight = unreleased and unexpired: its estimate counts whatever its
+    `admitted_at`; Retry-After is the fixed in-flight value, since the window
+    cannot predict a release."""
+    from app.apps.admission import INFLIGHT_RETRY_AFTER_S
+
     async def go():
         clock = Clock()
         a = AdmissionLimiter(await _db(url), "r1", clock=clock, lease_ttl_s=600)
         lim = AdmissionLimits(max_tpm=1000)
-        await a.admit("acme", _rid(), lim, tokens=900)     # still in flight
-        with pytest.raises(AdmissionRejected):
+        held = await a.admit("acme", _rid(), lim, tokens=900)
+        clock.t += 61
+        with pytest.raises(AdmissionRejected) as ei:
             await a.admit("acme", _rid(), lim, tokens=200)
-        clock.t += 61                                      # estimate aged out
+        assert ei.value.limit == "tpm" and ei.value.retry_after == INFLIGHT_RETRY_AFTER_S
+        await held.release()                 # no usage row: keeps 900, at release
+        clock.t += 61
         assert await a.admit("acme", _rid(), lim, tokens=200) is not None
+    run(go())
+
+
+def test_three_long_streams_block_a_fourth_request_while_they_run(url):
+    async def go():
+        clock = Clock()
+        a = AdmissionLimiter(await _db(url), "r1", clock=clock, lease_ttl_s=600)
+        lim = AdmissionLimits(max_tpm=1000)
+        start, streams = clock.t, []
+        for _ in range(3):
+            streams.append(await a.admit("acme", _rid(), lim, tokens=300))
+            clock.t += 1
+        clock.t = start + 70                 # all three still running
+        with pytest.raises(AdmissionRejected) as ei:
+            await a.admit("acme", _rid(), lim, tokens=200)
+        assert ei.value.limit == "tpm"
+        for t in streams:
+            await t.release()
+    run(go())
+
+
+def test_retry_after_uses_the_window_when_released_charges_suffice(url):
+    """Blocked by a mix: if released charges leaving the window free enough,
+    Retry-After is when they leave; in-flight leases are never counted on."""
+    async def go():
+        clock = Clock()
+        db = await _db(url)
+        a = AdmissionLimiter(db, "r1", clock=clock, lease_ttl_s=600)
+        lim = AdmissionLimits(max_tpm=1000)
+        await a.admit("acme", _rid(), lim, tokens=300)          # stays in flight
+        rid = _rid()
+        done = await a.admit("acme", rid, lim, tokens=600)
+        await _usage(db, rid, total=600)
+        await done.release()                                    # charged at t0
+        clock.t += 10
+        with pytest.raises(AdmissionRejected) as ei:
+            await a.admit("acme", _rid(), lim, tokens=200)
+        assert ei.value.retry_after == 50
     run(go())
 
 

@@ -3,10 +3,10 @@
 Three per-app limits, each null = no limit (`app_policies`):
 
 - `max_rpm`        -- requests admitted in the last 60 s;
-- `max_tpm`        -- tokens charged in the last 60 s. A request in flight
-                      counts its admission estimate (prompt + a bounded output
-                      estimate) at the moment it was admitted; once released it
-                      counts its reconciled tokens at the moment it was released
+- `max_tpm`        -- every request in flight (unreleased, unexpired) counts
+                      its admission estimate (prompt + a bounded output
+                      estimate) for as long as it is in flight; a released one
+                      counts its reconciled tokens for 60 s from its release
                       (`charged_at`), so a long stream's output lands in the
                       minute it finished. Reconciled = the metered total for a
                       served request; the larger of metered and estimate for one
@@ -62,6 +62,9 @@ MAX_HOLD_S = 3600.0
 # Retry-After on a concurrency refusal (no slot has a predictable release time)
 # and on a fail-closed 503.
 CONCURRENCY_RETRY_AFTER_S = 1
+# Retry-After when only in-flight leases stand in the way of a TPM admission:
+# the window cannot predict when a request ends, so a short fixed poll.
+INFLIGHT_RETRY_AFTER_S = 5
 UNAVAILABLE_RETRY_AFTER_S = 5
 
 LIMIT_RPM = "rpm"
@@ -173,24 +176,18 @@ class AdmissionLimiter:
         return float((await session.execute(text(sql))).scalar_one())
 
     @staticmethod
-    def _tpm_charges(app_id: str, since: float):
-        """(time, tokens) of every TPM charge in the window: an in-flight row
-        at `admitted_at` with its estimate, a released row at `charged_at`
-        with its reconciled tokens."""
+    def _tpm_charges(app_id: str, now: float, since: float):
+        """Every TPM charge: each in-flight row (unreleased, unexpired) with
+        its estimate, whatever its `admitted_at`; each released row whose
+        charge (`charged_at`, else `admitted_at` for a pre-column row) is in
+        the window, with its reconciled tokens."""
         released = AdmissionLease.released_at.is_not(None)
         when = func.coalesce(AdmissionLease.charged_at, AdmissionLease.admitted_at)
-        at = (select(AdmissionLease.admitted_at, AdmissionLease.charged_at,
-                     AdmissionLease.released_at, AdmissionLease.tokens)
-              .where(AdmissionLease.application_id == app_id,
-                     or_(and_(~released, AdmissionLease.admitted_at >= since),
-                         and_(released, when >= since))))
-        return at
-
-    @staticmethod
-    def _charge_time(row) -> float:
-        if row.released_at is None:
-            return row.admitted_at
-        return row.charged_at if row.charged_at is not None else row.admitted_at
+        return (select(AdmissionLease.released_at, AdmissionLease.charged_at,
+                       AdmissionLease.admitted_at, AdmissionLease.tokens)
+                .where(AdmissionLease.application_id == app_id,
+                       or_(and_(~released, AdmissionLease.lease_until > now),
+                           and_(released, when >= since))))
 
     # --- admission -------------------------------------------------------
 
@@ -257,23 +254,28 @@ class AdmissionLimiter:
                         f"rate limit exceeded for this application "
                         f"(max_rpm {limits.max_rpm})")
             if limits.max_tpm is not None:
-                charges = sorted(
-                    (self._charge_time(r), int(r.tokens or 0))
-                    for r in (await s.execute(self._tpm_charges(app_id, since))).all())
-                used = sum(t for _, t in charges)
+                rows = (await s.execute(self._tpm_charges(app_id, now, since))).all()
+                in_flight = sum(int(r.tokens or 0) for r in rows if r.released_at is None)
+                charged = sorted(
+                    (r.charged_at if r.charged_at is not None else r.admitted_at,
+                     int(r.tokens or 0))
+                    for r in rows if r.released_at is not None)
+                used = in_flight + sum(t for _, t in charged)
                 if used + tokens > limits.max_tpm:
+                    # Only released charges leave the window on a schedule; if
+                    # they cannot free enough, the wait is on in-flight leases.
                     need = used + tokens - limits.max_tpm
-                    freed, at = 0, now + self._window
-                    for ts, t in charges:
+                    retry, freed = INFLIGHT_RETRY_AFTER_S, 0
+                    for ts, t in charged:
                         freed += t
                         if freed >= need:
-                            at = ts + self._window
+                            retry = _ceil_s(ts + self._window - now)
                             break
                     raise AdmissionRejected(
-                        LIMIT_TPM, _ceil_s(at - now),
+                        LIMIT_TPM, retry,
                         f"token rate limit exceeded for this application "
-                        f"(max_tpm {limits.max_tpm}; {used} used in the last "
-                        f"minute, this request estimated at {tokens})")
+                        f"(max_tpm {limits.max_tpm}; {used} charged in the last "
+                        f"minute or in flight, this request estimated at {tokens})")
             await s.execute(insert(AdmissionLease).values(
                 request_id=request_id, application_id=app_id, admitted_at=now,
                 tokens=tokens, lease_until=now + self._ttl, released_at=None,
@@ -392,8 +394,9 @@ class AdmissionLimiter:
     async def window_tokens(self, app_id: str) -> int:
         """What `max_tpm` currently counts for the app (see the module doc)."""
         async with self._db.session() as s:
-            since = await self._now(s) - self._window
-            rows = (await s.execute(self._tpm_charges(app_id, since))).all()
+            now = await self._now(s)
+            rows = (await s.execute(
+                self._tpm_charges(app_id, now, now - self._window))).all()
             return sum(int(r.tokens or 0) for r in rows)
 
 

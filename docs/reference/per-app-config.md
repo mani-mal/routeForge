@@ -1618,7 +1618,7 @@ one). `0`, a negative number, a fraction, `true` or a string is a 422. Each is f
 | Field | Counts | Refused with |
 |---|---|---|
 | `max_rpm` | requests admitted in the last 60 s (sliding) | 429 `rate_limit_exceeded`, `Retry-After` = seconds until the oldest counted request leaves the window |
-| `max_tpm` | tokens charged in the last 60 s -- exactly as defined under **What `max_tpm` counts** below | 429 `rate_limit_exceeded`, `Retry-After` = seconds until enough charged tokens leave the window; a request whose own estimate exceeds `max_tpm` can never fit: 429 with `Retry-After: 60` and a message naming both numbers |
+| `max_tpm` | tokens of requests in flight plus those released in the last 60 s -- exactly as defined under **What `max_tpm` counts** below | 429 `rate_limit_exceeded`, `Retry-After` = seconds until enough released charges leave the window, or 5 when only in-flight requests stand in the way; a request whose own estimate exceeds `max_tpm` can never fit: 429 with `Retry-After: 60` and a message naming both numbers |
 | `max_concurrent` | requests in flight | 429 `rate_limit_exceeded`, `Retry-After: 1` |
 
 **What `max_tpm` counts.** Each admitted request has one charge, at one instant:
@@ -1627,10 +1627,12 @@ one). `0`, a negative number, a fraction, `true` or a string is a 422. Each is f
    message text + replayed tool-call arguments + tool schemas, or the calibrated estimate,
    see `cost_estimate_stance`) **plus** an output estimate: the request's own
    `max_completion_tokens` (else `max_tokens`), capped at **8192**, else 0. While the
-   request is in flight the estimate counts at its admission instant.
-2. **At release** (the request ends, however it ends) the charge is replaced by the
-   reconciled amount and moves to the release instant (`charged_at`), so a 90-second
-   stream's output counts in the minute it finished, not the minute it started:
+   request is in flight (not released, lease not expired) its estimate counts **for as
+   long as it is in flight**, however long ago it was admitted -- a 90-second stream holds
+   its estimate against the limit for all 90 seconds.
+2. **At release** (the request ends, however it ends) the estimate is replaced by the
+   reconciled amount, which then counts for 60 s from the release instant (`charged_at`),
+   so a 90-second stream's output counts in the minute it finished:
    - a served request (`ok` usage row): the metered `total_tokens`;
    - a request refused before anything was sent to a backend (usage reason `budget`,
      `content_blocked`, `content_guard_unavailable`, `pinned_model`, `no_eligible`,
@@ -1640,7 +1642,11 @@ one). `0`, a negative number, a fraction, `true` or a string is a 422. Each is f
      estimate -- the backend may have done the work;
    - no usage row at all: the estimate.
 
-The window is the last 60 s by the database's clock (every replica reads the same clock).
+So the TPM sum is: every in-flight request's estimate + every request released in the
+last 60 s's reconciled tokens, by the database's clock (every replica reads the same
+clock). **Retry-After** on a TPM 429 is the time until enough released charges leave the
+window; if released charges alone cannot free enough (the app is blocked by requests
+still in flight), it is a fixed **5 s** -- the window cannot predict when a request ends.
 Why 8192: it bounds how much one request can reserve up front (a client sending
 `max_tokens: 1000000` would otherwise fill or "never fit" the minute), while staying above
 most real completions; release reconciles to the truth either way.
