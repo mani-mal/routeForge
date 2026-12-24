@@ -485,3 +485,67 @@ def test_metric_helper_is_noop_safe():
 def test_default_settings_build_enabled_breaker():
     assert S.serving.content_guard_breaker == BreakerCfg(
         enabled=True, failure_threshold=3, cooldown_s=30, max_cooldown_s=300)
+
+
+# ---- fix round 2 ------------------------------------------------------------------
+
+def _litellm_timeout():
+    litellm = pytest.importorskip("litellm")
+    return litellm.Timeout(message="timed out", model="lg", llm_provider="openai")
+
+
+def test_litellm_timeout_opens_despite_status_408():
+    be = FakeBackend(exc=_litellm_timeout())
+    g = _guard(be)
+    _enforce_all_503(g, _ccfg(), n=3)
+    assert g.breaker_state("lg").state == "open"
+
+
+def test_litellm_connection_error_opens():
+    litellm = pytest.importorskip("litellm")
+    be = FakeBackend(exc=litellm.APIConnectionError(
+        message="refused", model="lg", llm_provider="openai"))
+    g = _guard(be)
+    _enforce_all_503(g, _ccfg(), n=3)
+    assert g.breaker_state("lg").state == "open"
+
+
+def test_plain_408_status_without_timeout_class_does_not_count():
+    """A bare 408 is the endpoint saying the request took too long to send --
+    request-shaped, like every other 4xx -- unless the exception is a timeout
+    class (above)."""
+    be = FakeBackend(exc=StatusError(408))
+    g = _guard(be)
+    _enforce_all_503(g, _ccfg(), n=4)
+    assert g.breaker_state("lg").consecutive_failures == 0
+
+
+class _BlockAndTimeoutBackend(FakeBackend):
+    """Per chunk: text with 'B' hangs past the per-call timeout, the rest
+    answers unsafe -- one layer, a block AND an unhealthy timeout."""
+
+    async def generate(self, model, messages, price, tier, hint, tools=None,
+                       tool_choice=None, params=None):
+        self.calls.append(model)
+        text = "".join(str(m.content) for m in messages)
+        if "B" * 5 in text:
+            await asyncio.sleep(1.0)
+        return GenerationResult(model=model, text="unsafe\nS1", tokens_in=1,
+                                tokens_out=1, latency_ms=1.0, cost_usd=0.0)
+
+
+def test_block_wins_over_unhealthy_chunk_and_records_success():
+    from app.errors import ContentBlocked
+    serving = S.serving.model_copy(update={
+        "content_guard_breaker": BreakerCfg(), "content_guard_timeout_ms": 100,
+        "content_guard_max_scan_chars": 40, "content_guard_max_chunks": 8})
+    g = ContentGuard(S.model_copy(update={"serving": serving}), REG,
+                     _BlockAndTimeoutBackend(), clock=Clock())
+    g._breaker.record_failure("lg", now=1000.0)
+    g._breaker.record_failure("lg", now=1000.0)          # one short of open
+    msgs = [Message(role="user", content="a" * 60 + "B" * 60)]
+    with pytest.raises(ContentBlocked) as ei:
+        asyncio.run(g.evaluate(_ccfg(), _ctx(), msgs, detector=None))
+    assert _layer(ei.value.record).outcome == "block"
+    st = g.breaker_state("lg")
+    assert st.state == "closed" and st.consecutive_failures == 0

@@ -37,7 +37,7 @@ from app.config.schema import BreakerCfg, Settings
 from app.errors import ContentBlocked, ContentGuardUnavailable
 from app.gateway.backends.base import GuardCallBackend
 from app.gateway.breaker import CircuitBreaker, CircuitState
-from app.gateway.gateway import counts_as_endpoint_unhealth
+from app.gateway.gateway import classify_backend_error, counts_as_endpoint_unhealth
 from app.models import ExecutionPolicyContext, GuardLayerResult, GuardRecord, Message
 from app.obs import metrics
 from app.policy.detector_pool import run_detector_for
@@ -94,7 +94,9 @@ def _counts_as_guard_unhealth(exc: BaseException) -> bool:
         unparseable answer), unless it carries a REST status, which is then
         classified like any other status;
       * `httpx.HTTPStatusError` keeps its status on `.response`, not
-        `.status_code`.
+        `.status_code`;
+      * a timeout / connect class counts even with a 4xx status (litellm's
+        `Timeout` carries 408) -- see below.
     """
     if isinstance(exc, asyncio.CancelledError):
         return False
@@ -106,6 +108,14 @@ def _counts_as_guard_unhealth(exc: BaseException) -> bool:
         return _status_is_unhealth(exc.response.status_code)
     if not isinstance(exc, Exception):
         return False
+    # A timeout or connect failure is unhealth whatever status it carries:
+    # litellm's `Timeout` reports 408 and would otherwise read as a request
+    # error, so a dead endpoint whose inner timeout wins the race against the
+    # outer wait_for would never open its circuit. The gateway's classifier
+    # decides the kind (timeout before connect before status). A bare 408
+    # that is not a timeout class stays a 4xx and does not count.
+    if classify_backend_error(exc).get("kind") in ("timeout", "connect"):
+        return True
     return counts_as_endpoint_unhealth(exc)
 
 
