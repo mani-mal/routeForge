@@ -570,6 +570,42 @@ response text. Line format, columns and an example:
 
 ---
 
+## `GET /admin/rejections` (admin)
+
+Refused requests, newest first (B128). Request history stores served requests only; this
+view reads the refused ones from `usage_records` (`status = rejected`, with the B135
+`reason`) and joins the `routing_outcomes` row for the same request when one exists.
+Admin session cookie required (`401` without). No new table.
+
+| Parameter | Default | Notes |
+|---|---|---|
+| `application_id` | all | filter to one application |
+| `reason` | all | one of `budget`, `content_blocked`, `content_guard_unavailable`, `pinned_model`, `no_eligible`, `context_overflow`, `verify_failed`, or `unknown` (rows with no recorded reason); anything else is `422` |
+| `since`, `until` | `until` = now, `since` = `until` minus 7 days | ISO-8601; a value with no offset is UTC; a bad value is `422`. The effective values are echoed in the response |
+| `include_errors` | `false` | `true` adds `status = error` rows (backend failures) to the `rejected` rows |
+| `limit` | `100` | capped at `1000`; below 1 is `422` |
+| `offset` | `0` | below 0 is `422`. Offset paging: pages can shift when new rows arrive between requests |
+
+Response: `items`, `total` (rows matching all filters), `limit`, `offset`, the effective
+`since` and `until`, and `counts_by_reason`. `counts_by_reason` covers the whole window (application, time and
+`include_errors` filters) but not the `reason` filter, so it still lists the other reasons;
+a NULL reason counts as `unknown`. Each item:
+
+```json
+{"request_id": "...", "created_at": "2026-12-01T12:03:00+00:00",
+ "application_id": "default", "application_name": "Demo", "status": "rejected",
+ "reason": "content_blocked", "model": "-", "provider": "-", "tier": "-",
+ "cost_usd": 0.1, "guard_cost_usd": 0.1, "outcome_status": "content_blocked"}
+```
+
+`model`, `provider` and `tier` are `-` when the request was refused before routing.
+`outcome_status` is the `routing_outcomes.status` for the request, or `null` when no
+outcome row exists (outcome records off, or pruned). The content-guard layer and category
+detail is not stored in `routing_outcomes`, so it is not on this view. Rows hold ids, enums
+and numbers only, never request or response text.
+
+---
+
 ## `POST`/`PUT`/`GET /admin/infra/models` — endpoint API key fields (admin-only)
 
 The full onboarding body is in

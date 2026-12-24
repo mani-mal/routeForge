@@ -237,6 +237,62 @@ async def list_usage(session: AsyncSession, *, application_id: str | None = None
     return list((await session.execute(stmt)).scalars().all())
 
 
+async def list_rejections(
+    session: AsyncSession, *, application_id: str | None = None,
+    reason: str | None = None, since: dt.datetime | None = None,
+    until: dt.datetime | None = None, include_errors: bool = False,
+    limit: int = 100, offset: int = 0,
+) -> dict:
+    """B128: refused requests from `usage_records` (+ the matching
+    `routing_outcomes` status), newest first. Content-free: only columns those
+    tables already hold. `counts_by_reason` covers the whole window (app /
+    time / status filters) but NOT the `reason` filter, so a summary can still
+    be used to pick another reason; a NULL reason counts as `unknown`."""
+    statuses = ["rejected", "error"] if include_errors else ["rejected"]
+    window = [UsageRecord.status.in_(statuses)]
+    if application_id is not None:
+        window.append(UsageRecord.application_id == application_id)
+    if since is not None:
+        window.append(UsageRecord.ts >= since)
+    if until is not None:
+        window.append(UsageRecord.ts <= until)
+
+    counts: dict[str, int] = {}
+    for rsn, n in (await session.execute(
+            select(UsageRecord.reason, func.count()).where(*window)
+            .group_by(UsageRecord.reason))).all():
+        key = rsn or "unknown"
+        counts[key] = counts.get(key, 0) + n
+
+    listed = list(window)
+    if reason == "unknown":
+        listed.append(UsageRecord.reason.is_(None))
+    elif reason is not None:
+        listed.append(UsageRecord.reason == reason)
+    total = (await session.execute(
+        select(func.count()).select_from(UsageRecord).where(*listed))).scalar_one()
+    rows = list((await session.execute(
+        select(UsageRecord).where(*listed)
+        .order_by(UsageRecord.ts.desc(), UsageRecord.id.desc())
+        .limit(limit).offset(offset))).scalars().all())
+
+    outcome_status: dict[tuple[str, str], str] = {}
+    names: dict[str, str] = {}
+    if rows:
+        for o in (await session.execute(
+                select(RoutingOutcome.application_id, RoutingOutcome.request_id,
+                       RoutingOutcome.status).where(
+                    RoutingOutcome.request_id.in_({r.request_id for r in rows}))
+        )).all():
+            outcome_status[(o[0], o[1])] = o[2]
+        for a in (await session.execute(
+                select(Application.id, Application.name).where(
+                    Application.id.in_({r.application_id for r in rows})))).all():
+            names[a[0]] = a[1]
+    return {"rows": rows, "total": total, "counts": counts,
+            "outcome_status": outcome_status, "names": names}
+
+
 async def cache_reporting_status(session: AsyncSession, models: list[str], *,
                                  window: int = 200, min_rows: int = 20,
                                  lookback_days: int = 30,

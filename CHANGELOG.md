@@ -3,6 +3,19 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.48.1).
 
+## Unreleased - rejections view (B128)
+
+### Added
+
+- **Rejections view (B128).** `GET /admin/rejections` lists refused requests newest first
+  from the existing content-free `usage_records` rows (`status = rejected`, with the B135
+  `reason`), joined to the `routing_outcomes` status when present. Filters:
+  `application_id`, `reason`, `since`, `until`, `include_errors` (adds backend-error rows),
+  `limit` (default 100, max 1000) and `offset`. It returns `counts_by_reason` for the
+  window. The console has a new "Rejections" section with a table, app and reason filters
+  and the reason counts; an older server without the endpoint shows a "not available"
+  note. No new table, no migration. See `docs/reference/api-reference.md`.
+
 ## Unreleased - B145, B146
 
 > **Migration: `usage_records.cost_estimated`. Run it before rolling the image.** B146 adds

@@ -14,9 +14,10 @@ import { AppPage } from "./AppPage";
 import { ApplicationsPanel } from "../admin/ApplicationsPanel";
 import { InfrastructurePanel } from "../admin/InfrastructurePanel";
 import { CrossAppReport } from "../admin/CrossAppReport";
+import { RejectionsPanel } from "../admin/RejectionsPanel";
 import { ModelsPage } from "../admin/models/ModelsPage";
 
-type View = "fleet" | "manage" | "app" | "infra" | "models" | "usage";
+type View = "fleet" | "manage" | "app" | "infra" | "models" | "usage" | "rejections";
 
 type StationKey = Exclude<View, "app">;
 
@@ -26,6 +27,7 @@ const STATIONS: { key: StationKey; label: string }[] = [
   { key: "infra", label: "Infrastructure" },
   { key: "models", label: "Models" },
   { key: "usage", label: "Cross-app usage" },
+  { key: "rejections", label: "Rejections" },
 ];
 
 export function ConsoleShell() {
@@ -81,6 +83,7 @@ export function ConsoleShell() {
         {view === "infra" && <InfrastructurePanel />}
         {view === "models" && <ModelsPage />}
         {view === "usage" && <CrossAppReport />}
+        {view === "rejections" && <RejectionsPanel />}
         {view === "fleet" && <FleetOverview onOpenApp={openApp} />}
       </div>
     </div>

@@ -28,7 +28,7 @@ from app.apps.calibration_sets import (
 )
 from app.apps.langfuse_provision import LangfuseProvisioner, encrypt_secret
 from app.apps.models import (AppToken, OutcomeFeedback, RoutingOutcome,
-                             ServiceCredential)
+                             ServiceCredential, USAGE_REASONS)
 from app.apps.outcomes import _WORKLOAD_RE, _validate_tag
 from app.apps.policy_lint import price_warnings
 from app.apps.probe import probe_endpoint
@@ -1350,6 +1350,57 @@ async def usage_by_application(request: Request, hours: int | None = None,
     async with request.app.state.db.session() as session:
         apps = await store.usage_by_application(session, since=since)
     return {"apps": apps, "window_hours": hours}
+
+
+# --- rejections view (B128) -------------------------------------------------
+
+_REJECTIONS_DEFAULT_LIMIT = 100
+_REJECTIONS_MAX_LIMIT = 1000
+
+
+@admin_router.get("/rejections")
+async def rejections(
+        request: Request, application_id: str | None = None,
+        reason: str | None = None, since: str | None = None,
+        until: str | None = None, include_errors: bool = False,
+        limit: int = _REJECTIONS_DEFAULT_LIMIT, offset: int = 0,
+        _: str = Depends(require_admin)) -> dict:
+    """Refused requests, newest first, from existing content-free rows
+    (`usage_records` + the matching `routing_outcomes` status). `rejected`
+    rows by default; `include_errors=true` adds `error` rows. Window
+    defaults to the last 7 days. Paged by `limit` (capped) / `offset`. No request content is ever returned."""
+    if reason is not None and reason != "unknown" and reason not in USAGE_REASONS:
+        raise HTTPException(
+            422, f"unknown reason {reason!r}; expected one of "
+                 f"{sorted(USAGE_REASONS)} or 'unknown'")
+    if limit < 1:
+        raise HTTPException(422, "limit must be >= 1")
+    if offset < 0:
+        raise HTTPException(422, "offset must be >= 0")
+    limit = min(limit, _REJECTIONS_MAX_LIMIT)
+    # Bounded like /outcomes/export: no `since` means the last 7 days.
+    until_dt = _parse_export_dt(until) or dt.datetime.now(dt.timezone.utc)
+    since_dt = _parse_export_dt(since) or (until_dt - dt.timedelta(days=7))
+    async with request.app.state.db.session() as session:
+        res = await store.list_rejections(
+            session, application_id=application_id, reason=reason,
+            since=since_dt, until=until_dt, include_errors=include_errors,
+            limit=limit, offset=offset)
+    items = [{
+        "request_id": r.request_id,
+        "created_at": _export_iso(r.ts),
+        "application_id": r.application_id,
+        "application_name": res["names"].get(r.application_id, r.application_id),
+        "status": r.status,
+        "reason": r.reason,
+        "model": r.model, "provider": r.provider, "tier": r.tier,
+        "cost_usd": float(r.cost_usd or 0.0),
+        "guard_cost_usd": float(r.guard_cost_usd or 0.0),
+        "outcome_status": res["outcome_status"].get((r.application_id, r.request_id)),
+    } for r in res["rows"]]
+    return {"items": items, "total": res["total"], "limit": limit, "offset": offset,
+            "since": _export_iso(since_dt), "until": _export_iso(until_dt),
+            "counts_by_reason": res["counts"]}
 
 
 # --- per-app privacy profile (recognizers + sensitivity rules) --------------

@@ -595,6 +595,41 @@ export interface AdminMe {
   deployment?: DeploymentEnvelope;
 }
 
+// B128: refused requests (GET /admin/rejections). Content-free by contract.
+export interface RejectionItem {
+  request_id: string;
+  created_at: string;
+  application_id: string;
+  application_name: string;
+  status: "rejected" | "error";
+  reason: string | null; // closed B135 enum; null on rows older than the column
+  model: string;
+  provider: string;
+  tier: string;
+  cost_usd: number;
+  guard_cost_usd: number;
+  outcome_status: string | null; // routing_outcomes.status when a row exists
+}
+
+export interface RejectionsResponse {
+  items: RejectionItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  since?: string;
+  until?: string;
+  counts_by_reason: Record<string, number>;
+}
+
+export interface RejectionsParams {
+  applicationId?: string;
+  reason?: string;
+  includeErrors?: boolean;
+  since?: string;
+  limit?: number;
+  offset?: number;
+}
+
 export const adminApi = {
   me: () => fetch("/admin/me", { credentials: "same-origin" }).then(j<AdminMe>),
   login: (email: string, password: string) =>
@@ -629,6 +664,20 @@ export const adminApi = {
     if (applicationId) q.set("application_id", applicationId);
     if (hours) q.set("hours", String(hours));
     return fetch(`/admin/usage?${q.toString()}`, { credentials: "same-origin" }).then(j<UsageSummary>);
+  },
+  // Resolves null when the server predates the endpoint (404), so the panel can
+  // say "not available on this server" instead of showing an error.
+  rejections: async (p: RejectionsParams = {}): Promise<RejectionsResponse | null> => {
+    const q = new URLSearchParams();
+    if (p.applicationId) q.set("application_id", p.applicationId);
+    if (p.reason) q.set("reason", p.reason);
+    if (p.includeErrors) q.set("include_errors", "true");
+    if (p.since) q.set("since", p.since);
+    if (p.limit) q.set("limit", String(p.limit));
+    if (p.offset) q.set("offset", String(p.offset));
+    const r = await fetch(`/admin/rejections?${q.toString()}`, { credentials: "same-origin" });
+    if (r.status === 404) return null;
+    return j<RejectionsResponse>(r);
   },
   usageByApplication: (hours?: number) => {
     const q = new URLSearchParams();
