@@ -650,9 +650,9 @@ def build_failure_outcome(*, status: str, request_id: str, application_id: str,
         "circuit_bypass": False,
         "cache_hit": False,
         "cost_usd": 0.0,
-        # B134: unknown -- the caller adds guard spend to `cost_usd` after the
-        # build, so it is not recorded separately here.
-        "guard_cost_usd": None,
+        # B134: the caller (`routes._record_failure_outcome`) adds guard spend
+        # to `cost_usd` after the build and sets this to the same share.
+        "guard_cost_usd": 0.0,
         "latency_ms": latency_ms,
         "prompt_tokens": 0,
         "completion_tokens": 0,

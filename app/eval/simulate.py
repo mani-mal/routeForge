@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import statistics
 from collections import Counter
 from dataclasses import dataclass
@@ -863,7 +864,7 @@ def _recorded_guard(row: dict) -> float | None:
     None when the export does not carry it (an older row or export, or a
     refusal row) -- unknown, which is not the same as 0."""
     value = row.get("guard_cost_usd")
-    return float(value) if _is_number(value) else None
+    return float(value) if _is_number(value) and math.isfinite(value) else None
 
 
 def _recorded_vs_replayed(rows: list[RowResult]) -> dict:
@@ -875,23 +876,29 @@ def _recorded_vs_replayed(rows: list[RowResult]) -> dict:
     guard`), `guard` the known guard spend, and `guard_unknown_rows` the
     rows that spent something (`cost_usd > 0`) with no recorded guard figure
     -- nothing is subtracted for them, and the report says so."""
-    total = guard = 0.0
-    unknown = 0
+    total = guard = routing = 0.0
+    unknown = exceeds = 0
     for r in rows:
         cost = _recorded_cost(r.row)
         total += cost
         g = _recorded_guard(r.row)
-        if g is not None:
-            guard += g
-        elif cost > 0:
-            unknown += 1
-    out = {"recorded": total - guard,
+        if g is None:
+            routing += cost
+            if cost > 0:
+                unknown += 1
+            continue
+        guard += g
+        if g > cost:
+            exceeds += 1        # inconsistent record: routing cost clamps to 0
+        routing += max(0.0, cost - g)
+    out = {"recorded": routing,
            "replayed": sum(r.current.cost_usd or 0.0 for r in rows
                            if r.current.outcome == "routed")}
-    if guard or unknown:
+    if guard or unknown or exceeds:
         # Additive keys, present only when there is guard spend to report, so
         # a run over unguarded rows keeps its pinned (golden) output.
-        out.update(recorded_total=total, guard=guard, guard_unknown_rows=unknown)
+        out.update(recorded_total=total, guard=guard, guard_unknown_rows=unknown,
+                   guard_exceeds_total_rows=exceeds)
     return out
 
 
@@ -1266,10 +1273,11 @@ def _guard_spend_line(cost: dict, by_app: dict) -> str | None:
     when there is neither (or on a baseline from before these keys)."""
     guard = cost.get("guard") or 0.0
     unknown = cost.get("guard_unknown_rows") or 0
-    if not guard and not unknown:
+    exceeds = cost.get("guard_exceeds_total_rows") or 0
+    if not guard and not unknown and not exceeds:
         return None
     parts = []
-    if guard or not unknown:
+    if guard or not (unknown or exceeds):
         parts.append("Content guard spend (recorded, excluded from the cost comparison "
                      f"above): {_usd(guard)}.")
         per_app = " · ".join(f"{a} {_usd(c['guard'])}" for a, c in sorted(by_app.items())
@@ -1280,6 +1288,9 @@ def _guard_spend_line(cost: dict, by_app: dict) -> str | None:
         parts.append(f"Guard spend unknown for {unknown} row(s) (the export carries no "
                      "`guard_cost_usd` for them); nothing was subtracted, so any guard "
                      "spend inside their recorded cost still shows as a cost delta.")
+    if exceeds:
+        parts.append(f"Guard spend exceeds the recorded total on {exceeds} row(s); their "
+                     "routing cost is clamped to 0.")
     return " ".join(parts)
 
 

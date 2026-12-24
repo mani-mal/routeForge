@@ -335,8 +335,7 @@ spend inside `cost_usd`; added by `scripts/migrate_app_policies.py`, exported by
 `baseline.cost_usd.recorded` is routing-only and a guarded row with identical routing shows
 no delta. Guard spend is its own scorecard line (`guard`, overall and in `cost_by_app`).
 A row or export without the field is reported as unknown (`guard_unknown_rows`), never
-assumed 0. **Known gap:** refusal/failure rows still record `NULL` (their guard spend is added
-to `cost_usd` in `app/api/routes.py` after the row is built), so they read as unknown.
+assumed 0. Refusal and failure rows record it too (the guard share of their `cost_usd`); only rows from before the column read unknown.
 
 ## B135 — Usage status `rejected` mixes budget, policy and guard refusals  ✅ RESOLVED (2026-12-24, fix/backlog-b127-b135-b139)
 

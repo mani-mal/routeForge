@@ -56,3 +56,32 @@ def test_no_guard_line_when_nothing_to_say():
     rows = [_row("n1", attempts=["m1"], chosen="m1", cost_usd=0.0, guard_cost_usd=0.0)]
     _results, sim = _summary(rows, _mids())
     assert "Content guard spend" not in render_report(sim)
+
+
+def test_mixed_known_and_unknown_rows():
+    rows = [_row("k1", attempts=["m1"], chosen="m1", cost_usd=PER_ROW + 0.1,
+                 guard_cost_usd=0.1),
+            _row("u1", attempts=["m1"], chosen="m1", cost_usd=0.5)]
+    _results, sim = _summary(rows, _mids())
+    c = sim["baseline"]["cost_usd"]
+    assert c["guard"] == pytest.approx(0.1) and c["guard_unknown_rows"] == 1
+    assert c["recorded"] == pytest.approx(PER_ROW + 0.5)
+    report = render_report(sim)
+    assert "Content guard spend" in report and "Guard spend unknown for 1 row(s)" in report
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_non_finite_guard_counts_as_unknown(bad):
+    rows = [_row("n1", attempts=["m1"], chosen="m1", cost_usd=0.5, guard_cost_usd=bad)]
+    _results, sim = _summary(rows, _mids())
+    c = sim["baseline"]["cost_usd"]
+    assert c["guard_unknown_rows"] == 1 and c["guard"] == 0.0
+    assert c["recorded"] == pytest.approx(0.5)
+
+
+def test_guard_above_total_clamps_and_is_counted():
+    rows = [_row("x1", attempts=["m1"], chosen="m1", cost_usd=0.1, guard_cost_usd=0.3)]
+    _results, sim = _summary(rows, _mids())
+    c = sim["baseline"]["cost_usd"]
+    assert c["recorded"] == 0.0 and c["guard_exceeds_total_rows"] == 1
+    assert "Guard spend exceeds the recorded total on 1 row(s)" in render_report(sim)

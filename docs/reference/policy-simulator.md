@@ -505,18 +505,22 @@ their recorded open circuits; M reproduced" next to the agreement line.
 **Recorded cost beside replayed cost.** `baseline.cost_usd` is `{recorded, replayed}` over
 every simulated row: the sum of the rows' recorded `cost_usd` (a missing or non-numeric value
 reads as 0) beside the `current` arm's cost (its routed rows, as `totals.cost_usd.current`);
-`cost_by_app` is the same per app. **Content guard spend (B134).** A row's recorded `cost_usd` includes its content guard spend,
-which replay does not price. The row's `guard_cost_usd` is therefore taken out: `recorded` is
-routing-only, and `cost_usd` also carries `recorded_total` (before the subtraction), `guard`
-(the known guard spend) and `guard_unknown_rows` (rows with `cost_usd > 0` and no
-`guard_cost_usd` in the export; nothing is subtracted for them). `cost_by_app` has the same
-keys, present only when a row carries guard spend or lacks the figure (so a run over unguarded rows is unchanged). The report prints "Content guard spend (recorded, excluded from the cost comparison
-above)" as its own line, per app, and a "Guard spend unknown for N row(s)" note when an older
-export lacks the field. Refusal rows record no guard figure yet, so they count as unknown.
-Every report prints both. They are not expected to match
+`cost_by_app` is the same per app. Every report prints both. They are not expected to match
 exactly: replay prices at the snapshot's prices, does not replay confidence escalation (a
 recorded escalation's extra hops are in the recorded cost), and prices a row with no backend
 token count at its admission estimate (§6).
+
+**Content guard spend (B134).** A row's recorded `cost_usd` includes its content guard spend,
+which replay does not price. The row's `guard_cost_usd` is therefore taken out: `recorded` is
+routing-only (clamped at 0 per row), and `cost_usd` also carries `recorded_total` (before the
+subtraction), `guard` (the known guard spend), `guard_unknown_rows` (rows with `cost_usd > 0`
+and no finite `guard_cost_usd` in the export; nothing is subtracted for them) and
+`guard_exceeds_total_rows` (rows whose guard spend exceeds their recorded cost). `cost_by_app`
+has the same keys. They are present only when a row carries guard spend or lacks the figure,
+so a run over unguarded rows is unchanged. The report prints "Content guard spend (recorded,
+excluded from the cost comparison above)" as its own line, per app, plus a "Guard spend
+unknown for N row(s)" note when an older export lacks the field, and a note for the exceeds
+case. Every outcome row written since B134, refusals included, carries the figure.
 
 Every new key is additive, so `schema` stays `routeforge.simulation/v1` (as for `rows` in §8.5),
 and no existing key changes meaning. Replayed figures do change, for every caller of

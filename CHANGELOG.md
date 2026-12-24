@@ -12,8 +12,10 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   showed up as a routing effect. `routing_outcomes` gains a nullable `guard_cost_usd`
   column (run `scripts/migrate_app_policies.py` before rolling the image; it is in the
   outcome export). The simulator now subtracts it: `baseline.cost_usd.recorded` is
-  routing-only, and guard spend is its own report line, overall and per app. Rows or
-  exports without the field are reported as "unknown", never assumed 0.
+  routing-only, and guard spend is its own report line, overall and per app. Refusal and
+  failure rows record the field too. Rows or exports without it (older ones) are reported as
+  "unknown", never assumed 0; non-finite values count as unknown and a guard share above the
+  recorded total is counted, not hidden.
 
 ## Unreleased - UI unit tests (B129)
 
