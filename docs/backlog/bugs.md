@@ -289,12 +289,22 @@ A deployment ceiling, `content_guard_required: enforce`, so apps cannot turn the
 presets so many apps reuse one config instead of each carrying a full copy. v1 has neither:
 each app carries its own complete config and no ceiling applies.
 
-## B132 — FEATURE (content guard v2): circuit breaker and health tracking for guard endpoints  🔴 OPEN
+## B132 — FEATURE (content guard v2): circuit breaker and health tracking for guard endpoints  ✅ RESOLVED (feat/b132-guard-breaker, 2026-12-24)
 
 Guard endpoints currently get a plain per-call timeout and fail closed. A slow or down
 classifier makes every `enforce` request for its apps wait the full timeout and then 503.
 Add a breaker and health state (reusing the gateway's breaker where it fits) so a dead
 guard endpoint fails fast, and surface its health in the console.
+
+**Resolved.** Each guard endpoint has its own circuit breaker (a separate instance of the
+step-7 breaker). Only endpoint unhealth opens it: timeouts, connection errors, HTTP 5xx and
+429. An open circuit fails closed with layer error `circuit_open` and no call (enforce 503,
+monitor `error`). Config: `serving.yaml` `policy.content_guard_breaker` (`enabled`,
+`failure_threshold` 3, `cooldown_s` 30, `max_cooldown_s` 300). Metric:
+`routeforge_content_guard_circuit_transitions_total{to_state}`. The console shows a
+`guard circuit open` badge on guard rows (`circuit_scope` in `GET /admin/infra/models`).
+Tests: `tests/guard/`, `tests/onboarding/test_content_guard_contract.py`. Docs:
+`docs/reference/content-guard.md`.
 
 ## B133 — FEATURE (content guard v2): per-category actions  🔴 OPEN
 
@@ -370,6 +380,13 @@ The 0.46.x lab test drove the admin API and `/v1/chat/completions` directly; the
 against the real lab registry (B129: the UI has no test runner). **To do:** after the
 B130 deploy, configure a guard through the console on a new test app, send a blocked and
 an allowed request, and check the editor, the warnings and the drill-down.
+
+## B145 — Step-7 breaker does not count a litellm timeout (status 408)  🔴 OPEN
+
+Found in the B132 review. `counts_as_endpoint_unhealth` classifies by `status_code`, and
+`litellm.Timeout` carries 408, so when the inner litellm timeout surfaces, a dead endpoint
+does not trip the step-7 circuit. The guard breaker handles it (B132 fix round 2).
+**To do:** the same treatment in the gateway, with a test.
 
 ## B144 — Input redaction hides jailbreak cues from the guard classifier  ✅ RESOLVED (option 2, 0.48.1)
 
