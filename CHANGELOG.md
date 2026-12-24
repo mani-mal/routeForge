@@ -3,6 +3,44 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.49.0).
 
+## Unreleased - content guard v2 (B131, B133)
+
+### Added
+
+- **Guard ceiling (B131).** `serving.yaml` `policy.content_guard_required` (`"off"` by
+  default, or `"monitor"` / `"enforce"`; env `SP_CONTENT_GUARD_REQUIRED`) is a raise-only
+  minimum for every app's guard mode and per-category actions. A write below it is refused
+  (422 `CONTENT_GUARD_BELOW_CEILING`). A stored row is raised. Unguarded apps run
+  `policy.content_guard_default_preset`, which is required when the ceiling is not `off`.
+  A junk ceiling denies to `enforce` and fails the boot (`CONTENT_GUARD_REQUIRED_INVALID`;
+  quote `"off"`).
+- **Shared guard presets (B131).** `policy.content_guard_presets` holds name-to-guard
+  configs, validated at boot by the app guard's own parser
+  (`CONTENT_GUARD_PRESET_INVALID`). Apps reference one with
+  `content_guard: {"preset": "<name>", ...overrides}`, and the app's keys win whole. An
+  unknown preset is a 422 `CONTENT_GUARD_PRESET_UNKNOWN`. A preset removed while referenced
+  makes that app fail closed (503), logs `CONTENT_GUARD_PRESET_MISSING` at startup, and is
+  listed in `/health` `content_guard_presets_missing`. `GET /admin/content-guard/presets`
+  is read-only.
+- **Per-category actions (B133).** `content_guard.category_actions:
+  {<category>: monitor | enforce}`. The strictest flagged category wins, and unlisted
+  categories use `mode`. Per-category actions relax only clean verdicts: errors, partial
+  failures, regex timeouts, oversize input and unknown categories take `enforce` whenever
+  any enforce obligation exists. The checks apply to input and output. Layer records carry
+  `action` / `category_actions`.
+- Certificate and trace: `content_guard_source`, `content_guard_preset` and
+  `content_guard_required`, present only when a guard or ceiling applies. The ceiling and
+  preset are folded into `app_policy_version`.
+- Console: a guard preset selector, a per-category action table (duplicate rows block the
+  save), and the ceiling shown as a locked minimum.
+
+### Upgrade
+
+No migration. The new `serving.yaml` keys are optional, and the defaults are v1 behaviour.
+An unguarded app under ceiling `off` is unchanged byte for byte. A v1 guarded app's layer
+records are unchanged, except that a classifier block with a failed chunk now also carries
+that chunk's `error`.
+
 ## 0.49.0 - rejections view (B128)
 
 ### Added
