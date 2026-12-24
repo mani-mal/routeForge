@@ -1689,6 +1689,7 @@ row, whatever its status. The token counts differ by status:
 | `ok` | The **final** answer's tokens: the same `usage` the client received. After an escalation, the replaced call's tokens are in `cost_usd` but not in the token counts. |
 | `rejected` / `error` / `cancelled` after a model answered | The **sum over every paid backend call** of the request, so the counts match `cost_usd`. No answer reached the client, so no wire `usage` exists to match. |
 | Any status, before a model answered | `0`. |
+| `error` / `cancelled` for a real-token stream (`stream_unverified`, `incremental_verify`) that ended before its final usage chunk (B146) | An **estimate**, flagged `cost_estimated = true`: the post-compression prompt count the router priced, plus the completion tokens counted as chunks were emitted, priced at the model's registry price. The backend died, or the client left and the drain never finished, so no provider usage exists. Every other row carries `cost_estimated` false or NULL (provider-reported). `GET /admin/usage` reports the estimated share of `total_usd` as `estimated_usd`. |
 
 `usage_records.reason` (B135, nullable `VARCHAR(32)`) says why a `rejected` row was
 rejected. It is a closed enum: `budget`, `content_blocked`, `content_guard_unavailable`,

@@ -168,7 +168,12 @@ def test_real_token_stream_backend_failure_writes_one_error_row(monkeypatch, mod
         row = errors[0]
         assert chosen and row.model == chosen[0] == attempted[0]
         assert row.application_id == f"err-{mode}"
-        _assert_zero_footprint(row)
+        # B146: the stream emitted tokens before it died, so the row carries
+        # the ESTIMATED model cost (prompt + emitted completion), flagged.
+        assert row.cost_estimated is True
+        assert row.prompt_tokens > 0 and row.completion_tokens > 0
+        assert row.cost_usd > 0.0
+        assert row.baseline_usd == 0.0
         # No `ok` row: a failed stream has no final metadata to finalize.
         assert _rows(c, "ok") == []
 

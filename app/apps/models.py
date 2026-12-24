@@ -355,6 +355,12 @@ class UsageRecord(Base):
     # no default (added by scripts/migrate_app_policies.py); older rows read
     # NULL ("not recorded").
     reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # B146: True when `cost_usd`/tokens are RouteForge's ESTIMATE, not the
+    # provider's report -- a real-token stream that failed or was abandoned
+    # before its final usage chunk (prompt the router priced + completion
+    # tokens counted as emitted, at the registry price). False/NULL = reported.
+    # Nullable with no default (added by scripts/migrate_app_policies.py).
+    cost_estimated: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
 
 class EndpointObservation(Base):

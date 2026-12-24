@@ -12,11 +12,12 @@ from app.apps.outcomes import decision_trace
 from app.apps.secret_box import scrub_secrets, scrubbed_exception
 from app.config.schema import Settings
 from app.errors import BackendUnavailable, ContextWindowExceeded, NoEligibleCandidate
-from app.gateway.backends.base import InferenceBackend, StreamChunk
+from app.gateway.backends.base import InferenceBackend, StreamChunk, count_tokens
 from app.gateway.session_forward import session_forward_params
 from app.models import DecisionRecord, ExecutionPolicyContext, GenerationResult, Message
 from app.obs import metrics
 from app.obs.redact import redact_value
+from app.routing.pricing import price_call
 from app.routing.router import Router, expected_output_tokens
 from app.routing.signals import SignalStore
 
@@ -115,6 +116,32 @@ def counts_as_endpoint_unhealth(exc: Exception) -> bool:
     if code == 429:
         return True
     return not (400 <= code < 500)
+
+
+def _chunk_tokens(chunk: StreamChunk) -> int:
+    """B146: the completion tokens one streamed chunk carries, by the same
+    `count_tokens` estimate the pipeline uses elsewhere -- its text delta and
+    any tool-call fragment's name/arguments. 0 for a chunk with neither."""
+    n = 0
+    if chunk.delta:
+        n += count_tokens(chunk.delta)
+    for frag in chunk.tool_calls_delta or ():
+        fn = (frag.get("function") or {}) if isinstance(frag, dict) else {}
+        text = "".join(str(v) for v in (fn.get("name"), fn.get("arguments")) if v)
+        if text:
+            n += count_tokens(text)
+    return n
+
+
+def _estimate_stream_spend(spend: dict, model: str, price, prompt_tokens: int,
+                           completion_tokens: int) -> None:
+    """B146: the running ESTIMATE of a real-token stream's model cost, kept
+    current as chunks arrive (see `Gateway.run_stream`)."""
+    spend.update(model=model, prompt_tokens=int(prompt_tokens),
+                 completion_tokens=int(completion_tokens),
+                 cost_usd=price_call(price, prompt_tokens=int(prompt_tokens),
+                                     completion_tokens=int(completion_tokens)),
+                 cost_estimated=True)
 
 
 #: The closed `kind` enum of `classify_backend_error` (B117).
@@ -453,7 +480,8 @@ class Gateway:
                          tool_choice: str | dict | None = None,
                          params: dict | None = None,
                          attempt_log: list[str] | None = None,
-                         advisor_tier: str | None = None
+                         advisor_tier: str | None = None,
+                         spend: dict | None = None
                          ) -> tuple[AsyncIterator[StreamChunk], list[DecisionRecord]]:
         """Real streaming counterpart of `run()` for the direct (single-shot)
         path. Performs the SAME residency-clamped router selection and emits the
@@ -477,6 +505,16 @@ class Gateway:
         arrives, so the iterator patches the record in place when it sees `final`.
 
         `advisor_tier` (B108): as in `run()`, passed straight to `select`.
+
+        `spend` (B146), when given, carries the stream's model cost while it
+        runs, so a stream that fails or is abandoned before its final usage
+        chunk is still metered. On the first backend chunk it is set to the
+        chosen candidate's pool slug, the post-compression prompt count the
+        router priced (`tokens_after`), the completion tokens counted so far
+        (`count_tokens` per emitted text / tool-call fragment) and their cost
+        at the registry price, with `cost_estimated: True`. The terminal chunk
+        replaces it with the backend's exact figures (`cost_estimated: False`).
+        Content-free: a name and numbers.
         """
         with metrics.time_routing():
             decision = self._router.select(
@@ -509,6 +547,7 @@ class Gateway:
         async def _agen() -> AsyncIterator[StreamChunk]:
             t0 = time.perf_counter()
             ttft_ms: float | None = None
+            emitted_tokens = 0
             try:
                 async for chunk in self._backend.generate_stream(
                         cand.name, messages, price, cand.tier, hint,
@@ -516,7 +555,18 @@ class Gateway:
                     if ttft_ms is None and (chunk.delta is not None
                                             or chunk.tool_calls_delta is not None):
                         ttft_ms = (time.perf_counter() - t0) * 1000.0
+                    if spend is not None and chunk.final is None:
+                        emitted_tokens += _chunk_tokens(chunk)
+                        _estimate_stream_spend(spend, cand.name, price,
+                                               tokens_after, emitted_tokens)
                     if chunk.final is not None:
+                        if spend is not None:
+                            spend.update(
+                                model=cand.name,
+                                prompt_tokens=int(chunk.final.tokens_in),
+                                completion_tokens=int(chunk.final.tokens_out),
+                                cost_usd=float(chunk.final.cost_usd),
+                                cost_estimated=False)
                         record.actual_cost_usd = chunk.final.cost_usd
                         record.latency_ms = chunk.final.latency_ms
                         if self._signals is not None:
