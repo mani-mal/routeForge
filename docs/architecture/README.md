@@ -29,6 +29,7 @@ Three subdirectories, three different kinds of trust:
 | [`routing-tier-selection.md`](routing-tier-selection.md) | How the step-6 router actually picks a tier and model (length-based complexity, not semantic difficulty) and what it can't key on (no modality/capability axis). |
 | [`api-load-balancing.md`](api-load-balancing.md) | How the `api` deployment scales horizontally — L4/L7 balancing layers and why per-pod in-memory state was a bug. |
 | [`multidimensional-policy-model.md`](multidimensional-policy-model.md) | The conceptual policy model: why one strict/private/cheap switch is not enough, the placement and protection axes, worked policy profiles, and compile → feasible set → optimise → enforce. Status note at the top says which axes are built (tool access `G` is not). |
+| [`governance-interface.md`](governance-interface.md) | **DRAFT (B94), pending owner + harness sign-off.** What RouteForge offers an external governance controller: the `x-routeforge-governance` narrowing hint, the per-response evidence contract (deterministic vs estimated), what the B97 forecast will and will not predict. |
 
 ## Files in `architecture/specs/`
 

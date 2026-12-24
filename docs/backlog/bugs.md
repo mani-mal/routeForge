@@ -1469,7 +1469,12 @@ the B109 harness.
 > 4. **Probes consume, they don't host.** They stay inside residency, count against budget,
 >    and are off by default.
 >
-## B94 — FEATURE (SMARt G0): governance interface spec for RouteForge's share  🔴 OPEN
+## B94 — FEATURE (SMARt G0): governance interface spec for RouteForge's share  🔴 OPEN — draft delivered, sign-off pending
+
+**Draft delivered (2026-12-24):** `docs/architecture/governance-interface.md`, marked DRAFT
+until the owner and the first consuming harness sign off. The header is in
+`docs/reference/api-reference.md#governance-hint`. Stays open until both sign-offs.
+
 
 **Deliver** `docs/architecture/governance-interface.md`. It says what RouteForge offers to
 an external governance controller (any calling application's), and nothing about how that

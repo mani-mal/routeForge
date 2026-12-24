@@ -33,6 +33,8 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 - **Gateway-only evidence on every response (B96).** The `policy` block and the trace carry
   `verification_verdict`, `failover_attempts` and `backend_error_kinds`. These are closed
   enums and a count, with no text.
+- **Governance interface spec, DRAFT (B94).** `docs/architecture/governance-interface.md`
+  is pending owner and harness sign-off.
 
 ## Unreleased - policy simulator guard spend (B134)
 
