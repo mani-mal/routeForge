@@ -1605,6 +1605,72 @@ live view and never carries chat tokens, regardless of any app's `stream_mode`.
 
 Estimated-cost cap for one request, in USD. `null` inherits `budgets.default_max_spend_usd` (policy.yaml, 0.05). The router estimates `prompt_tokens × input price + (max_tokens or budgets.default_estimated_output_tokens) × output price`. It falls back to a cheaper allowed tier before rejecting, and never goes below the risk floor. A coding agent (≈25K prompt tokens, `max_tokens` 8192) on a model priced $10/$10 per 1M estimates ≈$0.33 and needs this raised, or the model priced realistically. On-prem models are often priced 0.
 
+With `cost_estimate_stance: calibrated` (below) the prompt is priced at the chosen
+candidate's calibrated estimate instead of RouteForge's own count, and the 422 names the
+calibrated count and says so.
+
+### `max_rpm`, `max_tpm`, `max_concurrent` -- admission limits (B59)
+
+Three per-app limits, each a whole number `>= 1` or `null` (no limit; `reset` clears
+one). `0`, a negative number, a fraction, `true` or a string is a 422. Each is folded into
+`app_policy_version` only when set.
+
+| Field | Counts | Refused with |
+|---|---|---|
+| `max_rpm` | requests admitted in the last 60 s (sliding) | 429 `rate_limit_exceeded`, `Retry-After` = seconds until the oldest counted request leaves the window |
+| `max_tpm` | tokens charged in the last 60 s: the admission estimate of the prompt, reconciled when the request ends to the usage row's `total_tokens` (prompt + completion, a B146/B147 stream estimate included); no usage row keeps the estimate | 429 `rate_limit_exceeded`, `Retry-After` = seconds until enough tokens leave the window; a request whose estimate alone exceeds `max_tpm` can never fit: 429 with `Retry-After: 60` and a message naming both numbers |
+| `max_concurrent` | requests in flight | 429 `rate_limit_exceeded`, `Retry-After: 1` |
+
+- **Shared across replicas, survives a restart.** The limiter's state is two tables in the
+  deployment's own database (`admission_state`, one lock row per app; `admission_leases`,
+  one row per admitted request), so N API replicas enforce one limit, not N. Each
+  admission is one transaction whose first statement locks the app's row, so two replicas
+  can never both take the last slot. `max_rpm` moved onto this store; its semantics are
+  unchanged.
+- **Every admitted request counts** toward RPM and TPM, including one refused later (by
+  the daily budget, the gate, the router). Its TPM charge reconciles to what was metered,
+  usually 0 for a refusal.
+- **Where it runs.** After the token is authenticated and scoped, before the daily budget,
+  alias resolution and the gate. The admission estimate is RouteForge's own count of the
+  request as received (message text + replayed tool-call arguments + tool schemas): local
+  arithmetic, nothing leaves the process (CLAUDE.md rule 1).
+- **Concurrency slots are leases.** A slot is released on every exit path -- a served
+  answer, any error, a client disconnect, the end of a stream however it ends. As a
+  backstop each slot has a 60 s lease that the replica holding it renews every 20 s; a
+  crashed replica's slots expire within 60 s. No slot is renewed past 1 hour.
+- **Fail closed.** If the limiter's store errors, a request for an app with a limit set is
+  refused: 503 `admission_unavailable`, `Retry-After: 5`. An app with no limit never
+  touches the store, so a DB outage changes nothing for it here.
+- **Visible.** A refusal writes a content-free `rejected` usage row with `reason:
+  rate_limited` (in the console's rejections view) and increments
+  `routeforge_admission_rejected_total{limit="rpm"|"tpm"|"concurrency"|"unavailable"}`.
+- **Known gap.** A served (`ok`) usage row carries the final answer's tokens, so a request
+  that failed over or escalated is reconciled to the final call's tokens only.
+
+### `cost_estimate_stance` -- conservative or calibrated (B64)
+
+`conservative | calibrated`; `null` = `conservative`, today's behaviour: the per-request
+budget check and the `max_tpm` charge size the prompt with RouteForge's own count (`len //
+4`), which runs ~1.5x what vLLM bills on English prose.
+
+`calibrated` sizes it from the endpoint's measured ratio. For an endpoint with at least 20
+served rows of at least 256 RouteForge tokens (from its most recent 500 served rows in the
+last 30 days), the estimate is `ceil(a × rf) + b`: `a` is the **largest** backend/RouteForge
+ratio over those rows, `b` the most any served row still exceeds `ceil(a × rf)` by
+(chat-template overhead on tiny prompts). So it is never below what the backend counted on
+any served request seen. `a` is not capped at 1.0: where the backend counts more, the
+calibrated estimate is higher than the conservative one. An endpoint without enough rows
+stays conservative.
+
+- The **budget check** prices each candidate at its own endpoint's estimate.
+- The **`max_tpm` charge** happens before routing, so it takes the largest estimate over the
+  endpoints the request could reach: the pinned or aliased model, else the known pool
+  narrowed by `allowed_models`. Any uncalibrated one in reach means RouteForge's own count.
+- Each replica rebuilds the calibration from `routing_outcomes` at startup and every
+  5 minutes. `GET /admin/usage/token-ratio` shows the per-endpoint numbers (and refreshes
+  the snapshot); the offline outcome report shows the same table.
+- The policy simulator replays budgets at the conservative estimate.
+
 ### `monthly_budget_usd`
 
 A monthly spend budget in USD, `> 0` when set (0 or negative is a 422); `null` (or `reset: ["monthly_budget_usd"]`) means none. **Display only.** The Metrics tab shows month-to-date spend against it with a month-end forecast and a risk band; it never blocks a request (the daily cap, `max_spend_usd_per_day`, is the only spend limit that does) and it is not part of `app_policy_version`, so setting it changes nothing about routing or the policy certificate.
@@ -1646,7 +1712,13 @@ ALTER TABLE app_policies ADD COLUMN monthly_budget_usd FLOAT;      -- 2026-11-05
 ALTER TABLE app_policies ADD COLUMN tool_args_min_score FLOAT;     -- 2026-11-11 (B69)
 ALTER TABLE app_policies ADD COLUMN adaptive_routing VARCHAR(16);  -- 2026-11-13 (B108)
 ALTER TABLE app_policies ADD COLUMN adaptive_routing_sample_rate FLOAT; -- 2026-11-13 (B108)
+ALTER TABLE app_policies ADD COLUMN max_tpm INTEGER;               -- 0.50.0 (B59)
+ALTER TABLE app_policies ADD COLUMN max_concurrent INTEGER;        -- 0.50.0 (B59)
+ALTER TABLE app_policies ADD COLUMN cost_estimate_stance VARCHAR(16); -- 0.50.0 (B64)
 ```
+
+The limiter's two tables (`admission_state`, `admission_leases`, B59) are new and are
+created by `create_all` at boot.
 
 (Postgres: `DOUBLE PRECISION` for the `FLOAT` columns, and `IF NOT EXISTS` is safe to add.
 `scripts/migrate_app_policies.py` applies all of them idempotently.)

@@ -2698,7 +2698,21 @@ the simulator) and B63 (the shadow-prices-only output has no `rows` block).
 See also B63 (the shadow-prices-only output has no `rows` block, so no estimated-row count
 can be printed beside the caveat in that mode).
 
-## B64 — The admission cost estimate over-counts tokens, so the per-request budget rejects requests that would cost less than the cap  🔴 OPEN
+## B64 — The admission cost estimate over-counts tokens, so the per-request budget rejects requests that would cost less than the cap  ✅ RESOLVED (0.50.0)
+
+> **Resolved (0.50.0, feat/b59-b64-admission-limits):** (1) the RouteForge-count vs
+> backend-reported prompt-token ratio is reported per endpoint from served
+> `routing_outcomes` rows -- `GET /admin/usage/token-ratio` (live) and a `token_count_ratio`
+> block/table in `scripts/outcome_report.py`'s `summary.json`/`report.md`, one pure function
+> (`app/routing/calibration.py::ratio_report`). (2) Per-app `cost_estimate_stance:
+> conservative | calibrated` (null = conservative, today). Calibrated sizes the prompt at
+> `ceil(a × rf) + b` for an endpoint with >= 20 served rows of >= 256 RouteForge tokens
+> (most recent 500, last 30 days): `a` = the largest per-row backend/RouteForge ratio, `b`
+> = the largest residual over every served row -- an upper envelope, so never below what
+> the backend counted on any served request seen. Too few rows = conservative. Used by the
+> router's per-request budget check (per candidate) and by B59's `max_tpm` charge (max over
+> reachable endpoints). The 422 names the calibrated count. Item (3) shipped earlier.
+
 
 **Update 2026-11-05 (fix/ops-batch-b62):** item (3) shipped -- the budget 422 (`app/routing/router.py`) now says the figure is an estimate from RouteForge's own token count, roughly 1.5x what vLLM reports on English prose. Admission math unchanged. Items (1) and (2) remain open, so this stays OPEN.
 
@@ -2847,7 +2861,24 @@ in `docs/research/feasible-route-bench.md` §19.4 when it is done.
 request's cost is the admission estimate; failover, escalation, breaker state and
 daily-spend/RPM admission are not replayed.
 
-## B59 — FEATURE: per-app tokens-per-minute / concurrency limits, and a limiter shared across replicas  🔴 OPEN
+## B59 — FEATURE: per-app tokens-per-minute / concurrency limits, and a limiter shared across replicas  ✅ RESOLVED (0.50.0)
+
+> **Resolved (0.50.0, feat/b59-b64-admission-limits):** per-app `max_tpm` (prompt +
+> completion per rolling minute: the admission estimate, reconciled on release to the usage
+> row's `total_tokens`, B146/B147 estimates included) and `max_concurrent` (in-flight
+> requests), with `max_rpm`, enforced by `app/apps/admission.py` on the deployment's own DB
+> -- two new tables (`admission_state` lock row per app, `admission_leases` one row per
+> admitted request), each admission one transaction whose first statement locks the app's
+> row, so the limit holds across replicas and survives a restart. Concurrency slots are
+> released on every exit path (served, every error, 499, every streaming response however it
+> ends) and are 60 s leases renewed every 20 s per replica, so a crashed replica's slots
+> expire. Over limit: 429 `rate_limit_exceeded` with `Retry-After`, OpenAI envelope, a
+> `rejected` usage row with reason `rate_limited`, `routeforge_admission_rejected_total{limit}`.
+> Store error: fail closed, 503 `admission_unavailable` (`Retry-After: 5`). An app with no
+> limit never touches the store. Admin API + console fields; migration adds three nullable
+> `app_policies` columns. Known gap: a failed-over `ok` request reconciles to the final
+> call's tokens only.
+
 
 **Severity:** medium (fairness on a shared model; no effect on privacy or routing correctness).
 **Found:** 2026-09-27, evaluating RouteForge as the per-user key gateway for a shared
