@@ -22,6 +22,13 @@ export function reasonLabel(reason: string | null): string {
 }
 
 const PAGE = 100;
+
+/** Where to jump when the current page came back empty because rows aged out
+ *  (last page that still has rows), or null when no jump is needed. */
+export function clampedOffset(total: number, itemCount: number, offset: number, page: number): number | null {
+  if (itemCount === 0 && total > 0 && offset > 0) return Math.max(0, Math.floor((total - 1) / page) * page);
+  return null;
+}
 const WINDOWS: { hours: number; label: string }[] = [
   { hours: 24, label: "Last 24 hours" },
   { hours: 24 * 7, label: "Last 7 days" },
@@ -58,9 +65,8 @@ export function RejectionsPanel() {
         setData(r);
         setError(null);
         // Clamp: rows may have aged out since the last page.
-        if (r && r.items.length === 0 && r.total > 0 && offset > 0) {
-          setOffset(Math.max(0, Math.floor((r.total - 1) / PAGE) * PAGE));
-        }
+        const jump = r ? clampedOffset(r.total, r.items.length, offset, PAGE) : null;
+        if (jump !== null) setOffset(jump);
       })
       .catch((e: Error) => !cancelled && setError(e.message))
       .finally(() => !cancelled && setLoading(false));

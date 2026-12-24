@@ -15,6 +15,36 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   routing-only, and guard spend is its own report line, overall and per app. Rows or
   exports without the field are reported as "unknown", never assumed 0.
 
+## Unreleased - UI unit tests (B129)
+
+### Added
+
+- **UI unit-test runner (B129).** `ui/` now has Vitest: `npm test` runs `vitest run`.
+  Committed tests cover `savings.ts` (baseline minus total-minus-guard), `streamEvents.ts`,
+  `normalizeGuard` and the other pure content-guard editor helpers, and the rejections
+  view's `reasonLabel` and offset clamp (the clamp is now the exported `clampedOffset`;
+  behaviour unchanged). `ui/Dockerfile` runs `npm test` before `npm run build`.
+
+## Unreleased - B147, B148 (0.50.0)
+
+### Fixed
+
+- **A streamed prompt sent but never answered is metered (B147).** A real-token stream
+  (`stream_unverified`, `incremental_verify`) now seeds its B146 estimate (prompt at the
+  registry price, `cost_estimated: true`) when the backend request is dispatched, not on the
+  first chunk. A read timeout, reset or 5xx before any chunk keeps it, so it counts in the
+  daily budget, as does a bare connection error whose cause is unknown. A failure the cause chain proves was never sent (connect error, connect/pool timeout, DNS, refused), a local error, a 429 or another 4xx clears it to 0. A
+  `stream_unverified` fallback still writes one row with each call metered once. See
+  `docs/reference/per-app-config.md`.
+
+### Added
+
+- **`/health` reports the running release (B148).** Build the API image with
+  `--build-arg RELEASE_VERSION=<tag>` (optionally `--build-arg RELEASE_COMMIT=<sha>`) and
+  `GET /health` returns `version` (and `commit`) exactly as given. Each key is omitted when
+  unset or empty. Read once at startup; the FastAPI app version uses the same value.
+  Requested by DevFoundry (F-1224).
+
 ## 0.49.0 - rejections view (B128)
 
 ### Added

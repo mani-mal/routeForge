@@ -78,6 +78,14 @@ WORKDIR /app
 # via their cwd-relative paths.
 COPY --from=builder --chown=app:app /app /app
 
+# B148: the release this image is, reported by /health as `version` (and
+# `commit`, only when passed). Empty by default: /health then omits the key.
+#   docker build --build-arg RELEASE_VERSION=0.50.0 [--build-arg RELEASE_COMMIT=<sha>] .
+ARG RELEASE_VERSION=""
+ARG RELEASE_COMMIT=""
+ENV ROUTEFORGE_VERSION=${RELEASE_VERSION} \
+    ROUTEFORGE_COMMIT=${RELEASE_COMMIT}
+
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     # Safe-boot defaults; override via compose/Helm/K8s env. regex needs no

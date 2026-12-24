@@ -264,14 +264,18 @@ content-free rows instead: `GET /admin/rejections` (`usage_records` `rejected` r
 paging and `counts_by_reason`) and a "Rejections" section in the console. No new table, no
 migration. Documented in `docs/reference/api-reference.md`.
 
-## B129 — The UI has no test runner, so the new content-guard helpers have no committed tests  🔴 OPEN
+## B129 — The UI has no test runner, so the new content-guard helpers have no committed tests  ✅ RESOLVED (0.50.0)
 
 `ui/` has no unit-test runner (only `npm run build` and the type check). The pure helpers
 added with the content guard, `savings.ts` (baseline minus total-minus-guard),
 `streamEvents.ts` and `normalizeGuard`, were exercised ad hoc but have **no committed
 tests**.
 
-**To do:** add Vitest to `ui/`, wire it into CI, and commit tests for those three helpers.
+**Resolved:** Vitest added to `ui/` (`npm test` = `vitest run`), with committed tests for
+`savings.ts`, `streamEvents.ts`, `normalizeGuard` (and the other pure content-guard editor
+helpers) and the B128 rejections helpers (`reasonLabel`, `clampedOffset`, extracted from the
+panel's inline clamp). The repo has no CI workflow file; `npm test` runs in the `ui/Dockerfile`
+build stage, so a failing test fails the image build.
 
 ## B130 — FEATURE (content guard v2): output-side guard in step 9  ✅ SHIPPED (0.47.0, PR #215; DGX lab deployed 2026-12-10)
 
@@ -404,7 +408,47 @@ against the real lab registry (B129: the UI has no test runner). **To do:** afte
 B130 deploy, configure a guard through the console on a new test app, send a blocked and
 an allowed request, and check the editor, the warnings and the drill-down.
 
-## B147 — Stream failing before any provider chunk: prompt not metered (incremental_verify has no fallback)  🔴 OPEN
+## B148 — FEATURE: `/health` reports the running release version  ✅ RESOLVED (0.50.0)
+
+Requested by DevFoundry (F-1224) so its Model gateway page can show the running release.
+The API image takes `--build-arg RELEASE_VERSION=<tag>` (runtime stage, as
+`ROUTEFORGE_VERSION`) and, optionally, `--build-arg RELEASE_COMMIT=<sha>`
+(`ROUTEFORGE_COMMIT`). `create_app` reads both once (`app.main.release_info`); `GET /health`
+returns them as `version` / `commit`, exactly as given, and **omits** a key whose value is
+unset or empty (a missing field means "not given"). The FastAPI app version uses the same
+value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs:
+`docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
+build line. Tests: `tests/test_health_version_b148.py`.
+
+## B147 — Stream failing before any provider chunk: prompt not metered (incremental_verify has no fallback)  ✅ RESOLVED (0.50.0)
+
+**Decision: yes, metered as an estimate.** `Gateway.run_stream` now seeds the B146
+estimate (the post-compression prompt the router priced, at the registry price, zero
+completion, `cost_estimated: True`) when the backend request is dispatched, not on the first
+chunk. If the stream fails before any chunk, `prompt_may_have_been_billed` decides from the
+exception classes in the whole cause chain ("after send" checked first) whether to keep it:
+
+| Failure before any chunk | Prompt estimate |
+|---|---|
+| Read/write timeout, read/write error, reset, broken pipe, `RemoteProtocolError`, `JSONDecodeError` | Kept (sent) |
+| The cause/context chain names `httpx.ConnectError`, `ConnectTimeout`, `PoolTimeout`, `socket.gaierror` (DNS) or `ConnectionRefusedError` | Cleared (never sent) |
+| A bare connection error whose original class is lost (litellm `APIConnectionError` with no cause, a plain `ConnectionError`) | Kept (not proven unsent) |
+| Local programming error raised before the provider call (kind `local_error`, backend marked not yet dispatched) | Cleared |
+| Local error after dispatch (for example `KeyError`/`TypeError`/`ValidationError` parsing the reply), or from a backend that does not mark dispatch | Kept |
+| 429, other 4xx, context overflow (provider refused) | Cleared |
+| 5xx, a bare timeout, `other` | Kept (budget-safe) |
+
+`incremental_verify` writes its `error` row with the kept estimate. `stream_unverified`
+keeps the B146 carry-forward rule: the fallback's single row carries the estimate, so each
+call is metered once. Docs: `docs/reference/per-app-config.md` (tokens and cost). Tests:
+`tests/test_stream_sent_unanswered_b147.py`.
+Fix round 1: kind `connect` alone no longer clears; only a chain that positively names a
+pre-send failure does, so a bare `APIConnectionError` keeps the estimate.
+Fix round 2: a local error clears only if raised before the provider call (`LiteLLMBackend`
+calls `mark_dispatched()` right before awaiting it; the gateway's `DispatchMarker` reads it),
+and the chain walk follows `__context__` only when `__suppress_context__` is false
+(`__cause__` always, at most 16 hops, cycles stopped).
+
 
 **Found 2026-12-24** in the B146 review. The B146 estimate starts on the provider's first
 raw chunk. A real-token stream whose backend fails after the request was sent but before
