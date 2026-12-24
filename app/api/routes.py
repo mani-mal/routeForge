@@ -521,14 +521,16 @@ def _served_usage(internals: dict | None) -> dict | None:
 
 
 def _carry_stream_estimate(internals: dict | None) -> None:
-    """B146: when a live stream falls back to the buffered `run()` after the
-    provider already sent something (the estimate exists), stash that
+    """B146: when a live stream falls back to the buffered `run()` after its
+    prompt may have been billed (the estimate exists -- B147: from dispatch,
+    unless the failure proved the prompt never reached the provider), stash that
     estimate as `internals["stream_fallback_usage"]`. Both calls were made,
     so both are metered, each ONCE: `Pipeline.run` seeds its fresh
     accumulator with it (a refused/failed/cancelled row then carries it), and
     `_finalize` adds its cost to the `ok` row (which never reads that
-    accumulator) and flags the row estimated. A stream that failed before any
-    provider chunk leaves no estimate and nothing is carried."""
+    accumulator) and flags the row estimated. A stream whose failure proved
+    the prompt was never sent (connect error, local error, 4xx/429) leaves no
+    estimate and nothing is carried."""
     served = _served_usage(internals)
     if internals is not None and served is not None:
         internals["stream_fallback_usage"] = {**served, "cost_estimated": True}
@@ -1582,9 +1584,10 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
                     deltas = await _prime_stream(deltas)
             except StreamFallback:
                 # fall through: run the FULL verified pipeline, then chunk it.
-                # B146: a live stream that failed before its first item may
-                # already have been billed (a role-only or reasoning chunk
-                # arrived); carry its estimate into the buffered request.
+                # B146/B147: a live stream that failed before its first item
+                # may already have been billed (its prompt was sent, or a
+                # role-only/reasoning chunk arrived); carry its estimate into
+                # the buffered request.
                 _carry_stream_estimate(internals)
             else:
                 if stream_mode == "stream_unverified":

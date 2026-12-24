@@ -417,7 +417,27 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
-## B147 — Stream failing before any provider chunk: prompt not metered (incremental_verify has no fallback)  🔴 OPEN
+## B147 — Stream failing before any provider chunk: prompt not metered (incremental_verify has no fallback)  ✅ RESOLVED (0.50.0)
+
+**Decision: yes, metered as an estimate.** `Gateway.run_stream` now seeds the B146
+estimate (the post-compression prompt the router priced, at the registry price, zero
+completion, `cost_estimated: True`) when the backend request is dispatched, not on the first
+chunk. If the stream fails before any chunk, `prompt_may_have_been_billed` decides from the
+exception classes in the whole cause chain ("after send" checked first) whether to keep it:
+
+| Failure before any chunk | Prompt estimate |
+|---|---|
+| Read/write timeout, read/write error, reset, broken pipe, `RemoteProtocolError`, `JSONDecodeError` | Kept (sent) |
+| Connect error: DNS, refused, `ConnectTimeout`, `PoolTimeout` (kind `connect`) | Cleared (never sent) |
+| Local programming error raised before sending (kind `local_error`) | Cleared |
+| 429, other 4xx, context overflow (provider refused) | Cleared |
+| 5xx, a bare timeout, `other` | Kept (budget-safe) |
+
+`incremental_verify` writes its `error` row with the kept estimate. `stream_unverified`
+keeps the B146 carry-forward rule: the fallback's single row carries the estimate, so each
+call is metered once. Docs: `docs/reference/per-app-config.md` (tokens and cost). Tests:
+`tests/test_stream_sent_unanswered_b147.py`.
+
 
 **Found 2026-12-24** in the B146 review. The B146 estimate starts on the provider's first
 raw chunk. A real-token stream whose backend fails after the request was sent but before

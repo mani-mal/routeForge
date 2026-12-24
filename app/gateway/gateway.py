@@ -217,6 +217,63 @@ def classify_backend_error(exc: object) -> dict:
     except Exception:
         return {"type": "unknown", "http_status": None, "kind": "other"}
 
+#: B147: exception classes (anywhere in the cause/context chain) that prove
+#: the request had already gone out when the call failed.
+_AFTER_SEND_CLASSES = frozenset({
+    "ReadTimeout", "WriteTimeout", "ReadError", "WriteError", "RemoteProtocolError",
+    "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
+    "JSONDecodeError",
+})
+#: B147: classes that prove the connection was never made (DNS, refused,
+#: connect/pool timeout), so the provider never saw the prompt.
+_BEFORE_SEND_CLASSES = frozenset({
+    "ConnectTimeout", "PoolTimeout", "ConnectError", "ConnectionRefusedError",
+    "gaierror",
+})
+#: B147: `classify_backend_error` kinds that mean the provider never took the
+#: prompt: no connection, our own bug before sending, or the provider refused it.
+_NOT_BILLED_KINDS = frozenset({"connect", "local_error", "http_429", "http_4xx",
+                               "context_overflow"})
+
+
+def prompt_may_have_been_billed(exc: BaseException) -> bool:
+    """B147: may the provider have billed the prompt of a stream that failed
+    BEFORE any chunk arrived? False only when the failure proves it never took
+    the prompt; anything unproven is True (budget-safe: the estimate is kept).
+
+    ===========================================  ======
+    failure before any chunk                     billed
+    ===========================================  ======
+    read/write timeout, read/write error,        True   (the request went out)
+    reset, broken pipe, RemoteProtocolError,
+    a malformed response (JSONDecodeError)
+    connect error, DNS, refused, connect/pool    False  (never sent)
+    timeout
+    local programming error (before sending)     False
+    429, any other 4xx, context overflow         False  (provider refused)
+    5xx, a bare timeout, anything unclassified   True
+    ===========================================  ======
+
+    The whole `__cause__`/`__context__` chain is read (a library error often
+    wraps the transport one), "after send" first. Class names only, never the
+    message. Never raises: an unexpected failure reads True."""
+    try:
+        names: set[str] = set()
+        cur: BaseException | None = exc
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen and len(seen) < 16:
+            seen.add(id(cur))
+            names |= {c.__name__ for c in type(cur).__mro__}
+            cur = cur.__cause__ or cur.__context__
+        if names & _AFTER_SEND_CLASSES:
+            return True
+        if names & _BEFORE_SEND_CLASSES:
+            return False
+        return classify_backend_error(exc).get("kind") not in _NOT_BILLED_KINDS
+    except Exception:
+        return True
+
+
 def _exhausted(last_error: str, overflow_errors: list[str], failures: int,
                 attempted: list[str], records: list[DecisionRecord],
                 no_candidate: NoEligibleCandidate | None = None) -> Exception:
@@ -510,7 +567,10 @@ class Gateway:
 
         `spend` (B146), when given, carries the stream's model cost while it
         runs, so a stream that fails or is abandoned before its final usage
-        chunk is still metered. On the first backend chunk of ANY kind
+        chunk is still metered. B147: it is seeded when the backend request is
+        dispatched (prompt only, zero completion) and cleared if the stream
+        fails before any chunk with a failure `prompt_may_have_been_billed`
+        says the provider never took. On each backend chunk of ANY kind
         (role-only and reasoning-only progress chunks included) it is set to the
         chosen candidate's pool slug, the post-compression prompt count the
         router priced (`tokens_after`), the completion tokens counted so far
@@ -552,6 +612,13 @@ class Gateway:
             t0 = time.perf_counter()
             ttft_ms: float | None = None
             emitted_tokens = 0
+            got_chunk = False
+            if spend is not None:
+                # B147: the prompt is billable from the moment the request is
+                # dispatched (the backend sends it on this first iteration),
+                # not from the first chunk -- a provider that times out
+                # after taking it may still bill it.
+                _estimate_stream_spend(spend, cand.name, price, tokens_after, 0)
             try:
                 async for chunk in self._backend.generate_stream(
                         cand.name, messages, price, cand.tier, hint,
@@ -559,6 +626,7 @@ class Gateway:
                     if ttft_ms is None and (chunk.delta is not None
                                             or chunk.tool_calls_delta is not None):
                         ttft_ms = (time.perf_counter() - t0) * 1000.0
+                    got_chunk = True
                     if spend is not None and chunk.final is None:
                         emitted_tokens += _chunk_tokens(chunk)
                         _estimate_stream_spend(spend, cand.name, price,
@@ -581,6 +649,12 @@ class Gateway:
                             self._breaker.record_success(cand.name)
                     yield chunk
             except Exception as exc:
+                if (spend is not None and not got_chunk
+                        and not prompt_may_have_been_billed(exc)):
+                    # B147: the failure proves the provider never took the
+                    # prompt (no connection, a local error, a 4xx/429
+                    # refusal): nothing was billed, so nothing is metered.
+                    spend.clear()
                 # B117: the failed stream's router record carries the class;
                 # the pipeline re-dumps it into the outcome row's trace.
                 record.backend_error = classify_backend_error(exc)

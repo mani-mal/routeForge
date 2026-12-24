@@ -5,6 +5,16 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 
 ## Unreleased - B147, B148
 
+### Fixed
+
+- **A streamed prompt sent but never answered is metered (B147).** A real-token stream
+  (`stream_unverified`, `incremental_verify`) now seeds its B146 estimate (prompt at the
+  registry price, `cost_estimated: true`) when the backend request is dispatched, not on the
+  first chunk. A read timeout, reset or 5xx before any chunk keeps it, so it counts in the
+  daily budget; a connect error, a local error, a 429 or other 4xx clears it to 0. A
+  `stream_unverified` fallback still writes one row with each call metered once. See
+  `docs/reference/per-app-config.md`.
+
 ### Added
 
 - **`/health` reports the running release (B148).** Build the API image with
