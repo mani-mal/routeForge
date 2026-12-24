@@ -473,6 +473,12 @@ class RoutingOutcome(Base):
     # failure) -- distinct from a reported 0, as in `usage_records`. Added
     # after the table shipped: scripts/migrate_app_policies.py adds it.
     cached_prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # B134: the content guard spend INSIDE `cost_usd` (input + output check),
+    # so the policy simulator can compare routing cost with routing cost.
+    # NULL = not recorded (a row written before the column, or a refusal row);
+    # the simulator reports that as unknown, never 0. Added after the table
+    # shipped: scripts/migrate_app_policies.py adds it.
+    guard_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
     # B72: the hashed trajectory id (None = no envelope in use or no id sent)
     # and the entity TYPES this request inherited from its envelope. Both are
     # content-free. `detected_entity_types` above already includes the

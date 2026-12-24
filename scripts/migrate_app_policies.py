@@ -200,6 +200,8 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     ("request_shape", "JSON", "JSON"),
     # 2026-12-15 B141 -- provider-reported prompt-cache hits; NULL = not reported.
     ("cached_prompt_tokens", "INTEGER", "INTEGER"),
+    # 2026-12-24 B134 -- content guard spend inside cost_usd; NULL = not recorded.
+    ("guard_cost_usd", "DOUBLE PRECISION", "FLOAT"),
 ]
 
 APPLICATIONS_TABLE = "applications"

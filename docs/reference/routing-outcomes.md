@@ -177,6 +177,15 @@ ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS cached_prompt_tokens INTEG
 
 (SQLite: without `IF NOT EXISTS`. `scripts/migrate_app_policies.py` adds it too.)
 
+**Upgrade: `guard_cost_usd` (B134, 2026-12-24).** One nullable float column. **Release note:
+run this ALTER before rolling this image**, as for `cached_prompt_tokens`.
+
+```sql
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS guard_cost_usd DOUBLE PRECISION;
+```
+
+(SQLite: `FLOAT`, without `IF NOT EXISTS`. `scripts/migrate_app_policies.py` adds it too.)
+
 **Upgrade: tool-argument bar counts (B69, 2026-11-11).** Three nullable columns record what
 the tool-argument bar did — `tool_arg_redactions`, `tool_arg_skipped` and
 `tool_arg_skipped_types` (§3.2). Null on older rows. Same failure mode as above if the
@@ -393,6 +402,7 @@ filled on it exactly as on an `ok` row.
 | `backend_errors` | JSON list, nullable | One entry per **failed** backend attempt, in `attempts` order: `{"model": slug, "type": exception class name, "http_status": int or null, "kind": ...}` (B117, `app/gateway/gateway.py::classify_backend_error`). `kind` is a closed enum, first match wins: `context_overflow` (`ContextWindowExceeded`), `local_error` (a local programming-error class, our bug), `timeout` (checked before `connect`: litellm's `Timeout` is also an `APIConnectionError`), `connect` (before the status, because litellm reports status 500 on a connection error that never got a response), then by status `http_429`, `http_4xx`, `http_5xx`, else `other`. Written on `backend_failed` rows (for a stream, the one streamed attempt), on buffered `context_overflow` rows (a streamed context overflow writes no outcome row at all, as before B117) and on `ok` rows that succeeded after a failover. `connect` also covers `httpx.RemoteProtocolError` ("server disconnected"). If a registered secret appeared in the upstream error text, the scrubbed exception (`UpstreamError`) replaces the original class, so only its status is kept and `kind` follows the status. Null when no attempt failed. Never the exception message, a URL or a host (§2). The failure trace carries the kinds as `sp.backend_error_kinds`, and each failed hop's span `sp.backend_error`. Added 2026-11-15 (B117). |
 | `request_shape` | JSON, nullable | The client request's shape as received (B123, `ChatRequest.shape()`): `has_tools` (bool), `n_tools`, `tool_mode` (bool: the client-driven tool path ran, `_is_tool_conversation`), `message_roles` (count per role; `system` \| `developer` \| `user` \| `assistant` \| `tool` \| `function`, anything else `other`), `content_parts` (count per content type across all messages: `string` for plain-string content, else the part type — `text` \| `input_text` \| `output_text` \| `image_url` \| `input_image` \| `file` \| `input_file` \| `input_audio` \| `refusal`, anything else `other`), `dropped_parts` (same keys: the non-text parts flattening discarded; `{}` when none) and `empty_messages` (system/developer/user messages with no text after flattening and no `tool_calls`). Closed-set keys and counts only — a client's role or part-type string is never stored verbatim. Written on every status that writes a row; null on older rows. The same record is on the trace root span as `sp.request.*`. Added 2026-11-18. |
 | `cached_prompt_tokens` | int, nullable | Prompt tokens the provider reported as served from its prefix cache for the served call (B141). `NULL` means the provider reported nothing, which is not the same as `0` (reported, none cached). Included in `GET /admin/outcomes/export`. Added 2026-12-15 (0.48.0). |
+| `guard_cost_usd` | float, nullable | Content guard spend (input and output check) already inside `cost_usd` (B134). `0.0` on an `ok` row with no guard; `NULL` on rows written before the column and on refusal rows (unknown, not 0). Included in `GET /admin/outcomes/export`. Added 2026-12-24 (0.50.0). |
 | `conflicting_core` | JSON, nullable | A `no_eligible` row's minimal conflicting core (P3b): `ConflictingCore.to_record()` — requirement ids/`security`/`source`/`detail`, endpoint state, `candidates_considered`; no `label`, no `hints`. Content-free. Null on every other status, and null when the router's own core computation failed (`core=None`). See `docs/reference/conflicting-core.md`. Added 2026-09-25 (P3b). |
 
 **`verify_mode`** is derived from the `verify` record, checking the reason first:

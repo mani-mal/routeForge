@@ -3,6 +3,18 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.49.0).
 
+## Unreleased - policy simulator guard spend (B134)
+
+### Fixed
+
+- **Policy simulator compares like with like on content-guard spend (B134).** A guarded
+  request's recorded cost includes its guard spend, which replay does not price, so it
+  showed up as a routing effect. `routing_outcomes` gains a nullable `guard_cost_usd`
+  column (run `scripts/migrate_app_policies.py` before rolling the image; it is in the
+  outcome export). The simulator now subtracts it: `baseline.cost_usd.recorded` is
+  routing-only, and guard spend is its own report line, overall and per app. Rows or
+  exports without the field are reported as "unknown", never assumed 0.
+
 ## 0.49.0 - rejections view (B128)
 
 ### Added
