@@ -1,0 +1,41 @@
+import { describe, expect, it } from "vitest";
+import { clampedOffset, reasonLabel } from "./RejectionsPanel";
+
+describe("reasonLabel", () => {
+  it("maps known reasons", () => {
+    expect(reasonLabel("budget")).toBe("Daily budget exhausted");
+    expect(reasonLabel("content_blocked")).toBe("Blocked by content guard");
+    expect(reasonLabel("no_eligible")).toBe("No eligible model");
+  });
+  it("null and 'unknown' read 'Not recorded'", () => {
+    expect(reasonLabel(null)).toBe("Not recorded");
+    expect(reasonLabel("unknown")).toBe("Not recorded");
+  });
+  it("an unrecognised reason is shown as-is", () => {
+    expect(reasonLabel("some_new_reason")).toBe("some_new_reason");
+  });
+  it("an empty string is not mapped and is returned as-is (pins current behaviour)", () => {
+    expect(reasonLabel("")).toBe("");
+  });
+});
+
+describe("clampedOffset", () => {
+  it("no jump when the page has rows", () => {
+    expect(clampedOffset(250, 100, 100, 100)).toBeNull();
+  });
+  it("no jump on the first page, even if empty", () => {
+    expect(clampedOffset(0, 0, 0, 100)).toBeNull();
+    expect(clampedOffset(5, 0, 0, 100)).toBeNull();
+  });
+  it("no jump when there are no rows at all", () => {
+    expect(clampedOffset(0, 0, 200, 100)).toBeNull();
+  });
+  it("jumps to the last page that still has rows", () => {
+    expect(clampedOffset(250, 0, 500, 100)).toBe(200);
+    expect(clampedOffset(101, 0, 300, 100)).toBe(100);
+  });
+  it("an exact multiple of the page size lands on the previous page", () => {
+    expect(clampedOffset(200, 0, 400, 100)).toBe(100);
+    expect(clampedOffset(100, 0, 200, 100)).toBe(0);
+  });
+});

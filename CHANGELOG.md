@@ -3,6 +3,16 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.49.0).
 
+## Unreleased - UI unit tests (B129)
+
+### Added
+
+- **UI unit-test runner (B129).** `ui/` now has Vitest: `npm test` runs `vitest run`.
+  Committed tests cover `savings.ts` (baseline minus total-minus-guard), `streamEvents.ts`,
+  `normalizeGuard` and the other pure content-guard editor helpers, and the rejections
+  view's `reasonLabel` and offset clamp (the clamp is now the exported `clampedOffset`;
+  behaviour unchanged). `ui/Dockerfile` runs `npm test` before `npm run build`.
+
 ## Unreleased - B147, B148 (0.50.0)
 
 ### Fixed

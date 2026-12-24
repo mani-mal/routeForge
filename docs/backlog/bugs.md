@@ -264,14 +264,18 @@ content-free rows instead: `GET /admin/rejections` (`usage_records` `rejected` r
 paging and `counts_by_reason`) and a "Rejections" section in the console. No new table, no
 migration. Documented in `docs/reference/api-reference.md`.
 
-## B129 — The UI has no test runner, so the new content-guard helpers have no committed tests  🔴 OPEN
+## B129 — The UI has no test runner, so the new content-guard helpers have no committed tests  ✅ RESOLVED (0.50.0)
 
 `ui/` has no unit-test runner (only `npm run build` and the type check). The pure helpers
 added with the content guard, `savings.ts` (baseline minus total-minus-guard),
 `streamEvents.ts` and `normalizeGuard`, were exercised ad hoc but have **no committed
 tests**.
 
-**To do:** add Vitest to `ui/`, wire it into CI, and commit tests for those three helpers.
+**Resolved:** Vitest added to `ui/` (`npm test` = `vitest run`), with committed tests for
+`savings.ts`, `streamEvents.ts`, `normalizeGuard` (and the other pure content-guard editor
+helpers) and the B128 rejections helpers (`reasonLabel`, `clampedOffset`, extracted from the
+panel's inline clamp). The repo has no CI workflow file; `npm test` runs in the `ui/Dockerfile`
+build stage, so a failing test fails the image build.
 
 ## B130 — FEATURE (content guard v2): output-side guard in step 9  ✅ SHIPPED (0.47.0, PR #215; DGX lab deployed 2026-12-10)
 
