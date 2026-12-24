@@ -261,11 +261,20 @@ class Gateway:
                   tool_choice: str | dict | None = None,
                   params: dict | None = None,
                   attempt_log: list[str] | None = None,
-                  advisor_tier: str | None = None
+                  advisor_tier: str | None = None,
+                  spend: dict | None = None,
                   ) -> tuple[GenerationResult, list[DecisionRecord]]:
         """`attempt_log`, when given, receives each candidate's name as its call
         starts, so a caller whose task is cancelled mid-call (a client
         disconnect, B78) can still say which endpoint was in flight.
+
+        `spend` (B139), when given, is updated right after EVERY backend call
+        that returns -- before any escalation or failover that follows -- with
+        the last paid model's name and the running totals of prompt tokens,
+        completion tokens and cost across all paid calls of this request. A
+        caller whose request then fails (failover exhausted after a paid,
+        escalated call) or is cancelled can still meter what was paid.
+        Content-free: a name and numbers.
 
         `advisor_tier` (B108) is handed unchanged to EVERY `select` of this
         request -- the first one, each failover re-select and each
@@ -377,6 +386,12 @@ class Gateway:
                         records) from exc
                 continue
 
+            if spend is not None:
+                spend["model"] = cand.name
+                spend["prompt_tokens"] = int(spend.get("prompt_tokens") or 0) + result.tokens_in
+                spend["completion_tokens"] = (int(spend.get("completion_tokens") or 0)
+                                              + result.tokens_out)
+                spend["cost_usd"] = float(spend.get("cost_usd") or 0.0) + result.cost_usd
             if self._signals is not None:
                 self._signals.observe_success(
                     cand.name, result.latency_ms,

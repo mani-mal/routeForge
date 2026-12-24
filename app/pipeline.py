@@ -1481,24 +1481,27 @@ class Pipeline:
         # this app's effective mode is `enforce` (see `_advise`).
         advice, advisor_tier = await self._advise(request_id, ctx, comp.messages,
                                                   internals)
+        # B139: every backend call that returns has been paid, whatever the
+        # gateway, step 9 or the output check decides next. The gateway fills
+        # this accumulator as EACH call returns (so a paid call followed by an
+        # escalation that exhausts failover is still seen), and a route exit
+        # that refuses, fails or loses the request meters it from
+        # `internals["served_usage"]`: the last paid model's name (for the
+        # usage row's model/provider/tier), token and cost totals.
+        # Content-free -- a name and numbers. Empty until a call is paid.
+        served_usage: dict = {}
+        if internals is not None:
+            internals["served_usage"] = served_usage
         result, records = await self._gateway.run(
             ctx, comp.messages, comp.tokens_after, complexity, hint,
             tools=tools, tool_choice=tool_choice, params=request.generation_params(),
-            attempt_log=_attempt_log(internals), advisor_tier=advisor_tier)
+            attempt_log=_attempt_log(internals), advisor_tier=advisor_tier,
+            spend=served_usage)
         self._record_advice(request_id, advice, records, internals)
         if internals is not None:
             internals["outcome_ctx"].update(reply_shape(result))
-            # B139: the model answered, so its cost is spent whatever step 9
-            # or the output check decides next. A route exit that refuses (or
-            # loses) this answer meters it from here: the served model's name
-            # (for the usage row's model/provider/tier), token counts and the
-            # gateway's cost. Content-free -- a name and numbers.
-            internals["served_usage"] = {
-                "model": result.model,
-                "prompt_tokens": result.tokens_in,
-                "completion_tokens": result.tokens_out,
-                "cost_usd": sum(r.actual_cost_usd or 0.0 for r in records),
-            }
+            # The answer being refused/lost is the one served.
+            served_usage["model"] = result.model
 
         # B118: step-9 verification runs the detector over the whole
         # completion -- a Presidio pass goes off the event loop, like the gate.

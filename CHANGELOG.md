@@ -28,6 +28,10 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   `cost_usd` on every row. Each of those rows now carries the answered model's cost, tokens,
   model, provider and tier, where the output-check 503 row used to show `-`. A
   `verify_failed` refusal now writes a `rejected` usage row even when no content guard ran.
+  A backend call that returned and was priced, followed by a failure, is metered on the
+  `error` row too. For example, a low-confidence answer whose escalation then exhausts
+  failover with a 502. The gateway records spend as each call returns. A real-token stream
+  that dies or is abandoned before its final usage chunk is still not metered (B146, open).
   The console's spend figures (`/admin/usage`, `/admin/usage/by-application`, the fleet
   overview) count the same total, so a cap the console shows as unspent can no longer refuse
   requests.

@@ -505,7 +505,9 @@ def _served_usage(internals: dict | None) -> dict | None:
     completion_tokens, cost_usd}`, content-free -- or None when no model has
     answered yet (a refusal before step 6, a cache hit, a failed gateway)."""
     served = (internals or {}).get("served_usage")
-    return served if isinstance(served, dict) else None
+    # The accumulator exists from the gateway call on, empty until a backend
+    # call is paid: empty reads as "nothing answered yet".
+    return served if isinstance(served, dict) and served.get("model") else None
 
 
 def _served_model_fields(request: Request, served: dict | None) -> dict:
@@ -770,10 +772,12 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
     client disconnect is already metered `cancelled`.
 
     `model` is the last candidate attempted (or the streamed candidate); its
-    tier/provider come from the registry. Tokens are zero -- nothing was
-    served. Cost is zero too, except for content guard spend the request
-    already paid (spec 5.7): then `cost_usd == guard_cost_usd`, and the
-    aggregates count that spend (and nothing else of this row). `metrics` is untouched:
+    tier/provider come from the registry. Tokens and cost are zero --
+    nothing was served -- except for what the request already paid: content
+    guard spend (spec 5.7, in `guard_cost_usd` too) and, since B139, any
+    backend call that returned before the failure (a paid answer whose
+    escalation then exhausted failover), from `internals["served_usage"]`.
+    `cost_usd` is their sum; the budget and the aggregates count it. `metrics` is untouched:
     the caller's existing `observe_request` already counted the failure.
 
     It also writes the request's `backend_failed` routing outcome (P2b-2),
@@ -781,6 +785,13 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
     from `routing_trace`, the routing decision behind them (B70 item 2);
     `no_failover` marks a feasible set of one (B70 item 1)."""
     guard_spend = _guard_spend(internals)
+    # B139 (security review): a backend call that returned before the request
+    # failed -- e.g. a paid answer whose escalation then exhausted failover --
+    # was paid; meter it. The row still names the last model attempted.
+    served = _served_usage(internals)
+    model_cost = float(served.get("cost_usd") or 0.0) if served else 0.0
+    p_tok = int(served.get("prompt_tokens") or 0) if served else 0
+    c_tok = int(served.get("completion_tokens") or 0) if served else 0
     try:
         cand = next((c for c in request.app.state.registry.effective_pool()
                      if c.name == model), None)
@@ -790,8 +801,9 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
                 model=model,
                 provider=cand.provider if cand is not None else "-",
                 tier=cand.tier if cand is not None else "-",
-                prompt_tokens=0, completion_tokens=0, total_tokens=0,
-                cost_usd=guard_spend or 0.0, baseline_usd=0.0,
+                prompt_tokens=p_tok, completion_tokens=c_tok,
+                total_tokens=p_tok + c_tok,
+                cost_usd=model_cost + (guard_spend or 0.0), baseline_usd=0.0,
                 compression_saved_usd=0.0, routing_saved_usd=0.0,
                 prompt_cache_saved_usd=0.0, semantic_cache_saved_usd=0.0,
                 guard_cost_usd=guard_spend,

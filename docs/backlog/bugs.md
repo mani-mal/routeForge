@@ -458,6 +458,32 @@ now forwards an application-scoped opaque key (`sha256(application_id + NUL + se
 Never to cloud or guard calls. Traces carry `sp.backend_session_forwarded`, failed traces
 included. RouteForge still selects no replica.
 
+## B146 — Streaming: model cost of a disconnected or failed stream is not metered  🔴 OPEN
+
+**Found 2026-12-24** in the security review of the B139 fix. B139 meters every backend call
+that *returned* (`Gateway.run` fills `internals["served_usage"]` as each call returns). A
+real-token stream (`stream_unverified`, `incremental_verify`) has no such figure until the
+backend's final usage chunk arrives, and `Pipeline.run_stream` never fills `served_usage`.
+So a stream whose backend dies after emitting tokens writes an `error` row with
+`cost_usd = 0`. So does a client disconnect whose drain-on-disconnect then fails, or is
+cancelled before the final chunk. Either way the daily budget does not count tokens the
+provider may have billed. A client that can trigger this repeatedly spends outside its cap. A
+disconnect whose drain completes is already metered from the final chunk.
+
+**To do:**
+1. In `run_stream`, set `internals["served_usage"]` when the stream starts, with the chosen
+   model and a prompt-token estimate (the post-compression count the router priced).
+2. Count the completion tokens emitted and price them at the model's registry price.
+3. Replace the estimate with exact figures when the final usage chunk arrives.
+4. In `_finalize_stream`, handle `asyncio.CancelledError` during the drain by writing the
+   shielded `cancelled` row before re-raising.
+
+The rows would then carry an *estimated* cost. Mark it as estimated (or add a column) so it
+is not read as provider-reported. **Pinned today** by
+`tests/test_budget_paid_then_refused.py::test_stream_that_dies_mid_stream_meters_no_model_cost_yet_b146`.
+Deferred from B139 because it touches the stream drain and its cancel-shielding (B47/B88),
+which is more than a budget fix should carry.
+
 ## B139 — Daily budget omits the model cost of a paid-then-refused request  ✅ RESOLVED (2026-12-24, fix/backlog-b127-b135-b139)
 
 **Resolved.** `day_spend_usd` now sums `cost_usd` on every row. Every non-`ok` writer was
@@ -466,7 +492,10 @@ checked first: budget, guard-only, pre-model and backend-failure rows all write
 served model's usage (`internals["served_usage"]`: name, tokens, model cost) as soon as the
 gateway answers. A `verify_failed` refusal, a 500 after the answer, and a client that leaves
 during step 9 or the output check all meter that model cost on their row and name the model.
-A `verify_failed` refusal now writes a `rejected` row even for an unguarded app. The
+A `verify_failed` refusal now writes a `rejected` row even for an unguarded app. After the
+security review, the gateway fills the accumulator as *each* backend call returns, so a paid
+call whose escalation then exhausts failover (502) is metered on the `error` row
+(`_record_failed`). Real-token streams are not covered: see B146. The
 output-check 503 row carries the served model, provider and tier instead of `-`. The console
 aggregates (`usage_summary`, `usage_by_application`, `fleet_from_usage`) count `total_usd` the
 same way, so the console and the budget agree. (The original note said `usage_summary`

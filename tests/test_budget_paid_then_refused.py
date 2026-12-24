@@ -363,3 +363,92 @@ def test_cancel_before_the_model_answered_meters_no_model_cost():
         rows = [u for u in _usage(c) if u.request_id == "req-early"]
     assert [(u.status, u.model, u.cost_usd, u.guard_cost_usd) for u in rows] == [
         ("cancelled", "-", 0.0, None)]
+
+
+# ---- a paid gateway call followed by a gateway failure -------------------------
+
+def test_paid_call_then_failover_exhaustion_meters_the_paid_call(monkeypatch):
+    """Security review of B139: the first backend call succeeds and is priced,
+    but its answer's low confidence escalates, and every escalation target
+    fails until failover is exhausted (502). The first call was paid: the
+    `error` row carries its cost and tokens, and the budget counts it."""
+    from app.gateway.backends import litellm_backend
+    from tests._litellm_fake import make_response
+    from tests.onboarding.harness import add_model
+
+    calls: list[str] = []
+
+    async def first_ok_then_down(**kw):
+        calls.append(kw["model"])
+        if len(calls) == 1:
+            # Low mean logprob -> confidence below the escalation threshold.
+            return make_response(content="maybe", prompt_tokens=40,
+                                 completion_tokens=20, logprobs=[-5.0] * 5)
+        raise ConnectionError("upstream down")
+
+    with _client() as c:
+        # Enough mid-tier peers that failover exhausts (max_failover_attempts
+        # = 2) before the escalation runs out of candidates and falls back to
+        # serving the first answer.
+        for slug in ("mid-b", "mid-c"):
+            add_model(c, slug, tier="mid", price_input=0.1, price_output=0.1)
+        monkeypatch.setattr(litellm_backend, "acompletion", first_ok_then_down)
+        r = c.post("/v1/chat/completions", headers=DEMO, json=QUESTION)
+        assert r.status_code == 502, r.text
+        assert r.json()["error"]["code"] == "backend_unavailable"
+        usage = _usage(c)
+        spent = _day_spend(c)
+    assert len(calls) >= 2
+    assert len(usage) == 1
+    u = usage[0]
+    assert u.status == "error"
+    assert (u.prompt_tokens, u.completion_tokens, u.total_tokens) == (40, 20, 60)
+    assert u.cost_usd > 0
+    assert u.guard_cost_usd is None
+    assert spent == pytest.approx(u.cost_usd)
+
+
+def test_backend_failure_with_no_paid_call_still_meters_nothing(monkeypatch):
+    """Every call fails: nothing was paid, so the `error` row stays at 0."""
+    from app.gateway.backends import litellm_backend
+
+    async def down(**kw):
+        raise ConnectionError("upstream down")
+
+    with _client() as c:
+        monkeypatch.setattr(litellm_backend, "acompletion", down)
+        assert c.post("/v1/chat/completions", headers=DEMO,
+                      json=QUESTION).status_code == 502
+        usage = _usage(c)
+        spent = _day_spend(c)
+    assert [(u.status, u.cost_usd, u.total_tokens) for u in usage] == [("error", 0.0, 0)]
+    assert spent == 0.0
+
+
+def test_stream_that_dies_mid_stream_meters_no_model_cost_yet_b146(monkeypatch):
+    """Pins what ships today, NOT the target (open backlog B146): a real-token
+    stream whose backend dies after emitting tokens writes an `error` row with
+    no model cost, because the backend reports usage only in its final chunk
+    and RouteForge does not yet estimate a partial stream's cost. When B146
+    lands this test must change to expect the estimated cost."""
+    from app.gateway.backends import litellm_backend
+    from tests._litellm_fake import _FakeStreamChunk
+    from tests.onboarding.harness import onboard
+
+    async def dies_mid_stream(model, call):
+        async def gen():
+            yield _FakeStreamChunk(content="partial answer ")
+            raise RuntimeError("backend connection reset")
+        return gen()
+
+    monkeypatch.setattr(litellm_backend, "_acompletion", dies_mid_stream)
+    with _client() as c:
+        app = onboard(c, "b146-pin", stream_mode="stream_unverified")
+        with c.stream("POST", "/v1/chat/completions", headers=app.headers,
+                      json={**QUESTION, "stream": True}) as r:
+            assert r.status_code == 200
+            "".join(r.iter_text())
+        rows = [u for u in _usage(c) if u.application_id == "b146-pin"]
+        spent = _day_spend(c, "b146-pin")
+    assert [(u.status, u.cost_usd, u.total_tokens) for u in rows] == [("error", 0.0, 0)]
+    assert spent == 0.0
