@@ -142,7 +142,8 @@ class _FakeStreamChunk:
 
     def __init__(self, *, content: str | None = None, usage: dict | None = None,
                  empty_choices: bool = False, tool_calls: list[dict] | None = None,
-                 finish_reason: str | None = None) -> None:
+                 finish_reason: str | None = None,
+                 reasoning_content: str | None = None) -> None:
         if empty_choices:
             self.choices = []
         else:
@@ -153,7 +154,10 @@ class _FakeStreamChunk:
                     function=SimpleNamespace(name=(t.get("function") or {}).get("name"),
                                              arguments=(t.get("function") or {}).get("arguments")))
                     for t in tool_calls]
-            delta = SimpleNamespace(content=content, tool_calls=tcs)
+            # `reasoning_content`: a thinking model's reasoning delta (B146
+            # fix round 1) -- metered as a count, never forwarded.
+            delta = SimpleNamespace(content=content, tool_calls=tcs,
+                                    reasoning_content=reasoning_content)
             self.choices = [SimpleNamespace(delta=delta, finish_reason=finish_reason)]
         self.usage = usage
 

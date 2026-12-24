@@ -16,6 +16,34 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   and the reason counts; an older server without the endpoint shows a "not available"
   note. No new table, no migration. See `docs/reference/api-reference.md`.
 
+## Unreleased - B145, B146
+
+> **Migration: `usage_records.cost_estimated`. Run it before rolling the image.** B146 adds
+> the nullable boolean column `usage_records.cost_estimated`. The ORM names it on every usage
+> write, so an unmigrated database fails usage writes (and `/health` lists it under
+> `schema_missing`). Run `DATABASE_URL=... python scripts/migrate_app_policies.py`. Existing
+> rows read NULL, meaning provider-reported.
+
+### Fixed
+
+- **The step-7 circuit breaker counts litellm timeouts (B145).** litellm's `Timeout` carries
+  status 408, so `counts_as_endpoint_unhealth` read it as a request error. A dead endpoint
+  whose inner litellm timeout surfaced therefore never opened its circuit. Timeout and
+  connection errors now count whatever status they carry, as the guard breaker already did
+  (B132). A plain HTTP 408 from an endpoint is unchanged and does not count.
+- **A failed or abandoned real-token stream meters its model cost (B146).** A
+  `stream_unverified` / `incremental_verify` stream whose backend died after emitting tokens,
+  or whose client left before the final usage chunk, used to write `cost_usd = 0`, so the
+  daily budget missed spend the provider may have billed. The row now carries an estimate:
+  the prompt the router priced plus the completion tokens counted as chunks were emitted, at
+  the registry price. It is flagged `cost_estimated = true` and counted by `day_spend_usd`. A
+  drain-on-disconnect that is itself cancelled now writes its shielded `cancelled` row. A
+  stream that completes still writes one exact `ok` row. `GET /admin/usage` adds
+  `estimated_usd`, the estimated share of `total_usd`. The estimate starts on the
+  provider's first chunk of any kind, including role-only chunks and a thinking model's
+  reasoning phase, and counts streamed reasoning tokens. A client that disconnects
+  mid-reasoning is metered. Reasoning text is still never forwarded.
+
 ## Unreleased - backlog fixes (B127, B135, B139)
 
 > **Migration — run before rolling the image.** B135 adds the nullable column

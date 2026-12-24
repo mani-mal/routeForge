@@ -149,6 +149,9 @@ USAGE_COLUMNS: list[tuple[str, str, str]] = [
     # 2026-12-24 B135 -- why a `rejected` row was rejected (closed enum).
     # NULL on every existing row = not recorded.
     ("reason", "VARCHAR(32)", "VARCHAR(32)"),
+    # 2026-12-24 B146 -- the row's cost is an estimate (a real-token stream
+    # that ended before its usage chunk). NULL on every existing row = reported.
+    ("cost_estimated", "BOOLEAN", "BOOLEAN"),
 ]
 
 

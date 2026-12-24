@@ -514,6 +514,29 @@ def _served_usage(internals: dict | None) -> dict | None:
     return served if isinstance(served, dict) and served.get("model") else None
 
 
+def _carry_stream_estimate(internals: dict | None) -> None:
+    """B146: when a live stream falls back to the buffered `run()` after the
+    provider already sent something (the estimate exists), stash that
+    estimate as `internals["stream_fallback_usage"]`. Both calls were made,
+    so both are metered, each ONCE: `Pipeline.run` seeds its fresh
+    accumulator with it (a refused/failed/cancelled row then carries it), and
+    `_finalize` adds its cost to the `ok` row (which never reads that
+    accumulator) and flags the row estimated. A stream that failed before any
+    provider chunk leaves no estimate and nothing is carried."""
+    served = _served_usage(internals)
+    if internals is not None and served is not None:
+        internals["stream_fallback_usage"] = {**served, "cost_estimated": True}
+
+
+def _served_cost_estimated(served: dict | None) -> bool | None:
+    """B146: `True` when the served usage is RouteForge's estimate of a
+    real-token stream that ended before its final usage chunk; `False` when it
+    is provider-reported; None when no model answered (nothing to qualify)."""
+    if not served:
+        return None
+    return bool(served.get("cost_estimated", False))
+
+
 def _served_model_fields(request: Request, served: dict | None) -> dict:
     """The usage row's `model`/`provider`/`tier` for a served-then-unserved
     request: the served model's registry values (B139), `-` when no model
@@ -732,7 +755,8 @@ async def _record_cancelled(request: Request, *, tenant: str, request_id: str,
                 prompt_cache_saved_usd=0.0, semantic_cache_saved_usd=0.0,
                 guard_cost_usd=guard_spend,
                 latency_ms=(time.monotonic() - started) * 1000,
-                sensitivity="-", onprem_only=False, status="cancelled")
+                sensitivity="-", onprem_only=False, status="cancelled",
+                cost_estimated=_served_cost_estimated(served))
             await session.commit()
     except Exception:
         logging.getLogger("serving.obs").exception(
@@ -821,7 +845,8 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
                 latency_ms=(time.monotonic() - started) * 1000,
                 sensitivity=ctx.sensitivity if ctx is not None else "-",
                 onprem_only=bool(ctx.onprem_only) if ctx is not None else False,
-                status="error")
+                status="error",
+                cost_estimated=_served_cost_estimated(served))
             await session.commit()
     except Exception:
         logging.getLogger("serving.obs").exception(
@@ -894,7 +919,8 @@ async def _record_guard_spend_usage(request: Request, *, tenant: str,
                 latency_ms=(time.monotonic() - started) * 1000,
                 sensitivity=str(outcome_ctx.get("sensitivity") or "-"),
                 onprem_only=bool(outcome_ctx.get("onprem_only", False)),
-                status=status, reason=reason if status == "rejected" else None)
+                status=status, reason=reason if status == "rejected" else None,
+                cost_estimated=_served_cost_estimated(served))
             await session.commit()
     except Exception:
         logging.getLogger("serving.obs").exception(
@@ -1549,7 +1575,11 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
                 if stream_mode == "stream_unverified":
                     deltas = await _prime_stream(deltas)
             except StreamFallback:
-                pass  # fall through: run the FULL verified pipeline, then chunk it
+                # fall through: run the FULL verified pipeline, then chunk it.
+                # B146: a live stream that failed before its first item may
+                # already have been billed (a role-only or reasoning chunk
+                # arrived); carry its estimate into the buffered request.
+                _carry_stream_estimate(internals)
             else:
                 if stream_mode == "stream_unverified":
                     return _stream_unverified_response(
@@ -2020,6 +2050,14 @@ async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
             quality=(resp.get("quality") or {}).get("chosen") or 0.0,
             quality_source=(resp.get("quality") or {}).get("source") or "?",
         )
+        # B146: a live stream that was billed and then fell back to this
+        # buffered answer (`_carry_stream_estimate`). Its cost is added here
+        # -- like an escalation's replaced call, in `cost_usd` but not in the
+        # answer's token counts -- and the row is flagged estimated.
+        carried = (internals or {}).get("stream_fallback_usage")
+        if carried:
+            usage_row["cost_usd"] += float(carried.get("cost_usd") or 0.0)
+            usage_row["cost_estimated"] = True
     except Exception:  # usage metering must never break serving
         logging.getLogger("serving.obs").exception(
             "usage record failed (swallowed)")
@@ -2592,6 +2630,28 @@ async def _finalize_stream(
                 async for _delta in deltas:
                     pass
                 meta = get_meta()
+            except asyncio.CancelledError:
+                # B146: the drain itself was cancelled (a re-cancelling
+                # disconnect scope, or shutdown) before the final usage chunk.
+                # The provider may still bill what it streamed, so write the
+                # `cancelled` row -- from `internals["served_usage"]`, the
+                # stream's running estimate -- shielded (B88), then re-raise:
+                # the cancellation is not ours to swallow.
+                log.warning("streaming: drain-on-disconnect cancelled for %s; "
+                            "metering it cancelled", request_id)
+                chosen = getattr(get_meta, "chosen_model", None)
+                with anyio.CancelScope(shield=True):
+                    await _record_cancelled(
+                        request, tenant=tenant, request_id=request_id,
+                        started=started if started is not None else time.monotonic(),
+                        s=s, internals=internals,
+                        attempts=(chosen,) if chosen else (),
+                        workload=workload, workload_source=workload_source,
+                        outcome_session=outcome_session,
+                        requested_alias=requested_alias,
+                        app_langfuse=app_langfuse, session_id=session_id,
+                        started_ns=started_ns)
+                raise
             except Exception:
                 # B47: the backend failed while the drain was recovering the
                 # accounting of a request whose client had ALREADY gone. That

@@ -401,3 +401,62 @@ def test_failed_hop_record_carries_tier_target_and_circuit_bypass():
     assert failed.tier_target is not None
     router = next(r for r in records if r.step == "router")
     assert failed.tier_target == router.tier_target
+
+
+# ---- B145: litellm timeouts / connection errors count as endpoint unhealth ----
+
+def _litellm_exc(name: str):
+    litellm = pytest.importorskip("litellm")
+    return getattr(litellm, name)(message="timed out", model="a",
+                                  llm_provider="openai")
+
+
+class _Exc408(Exception):
+    """A plain HTTP 408 an endpoint returned -- not a litellm `Timeout`."""
+    status_code = 408
+
+
+def test_litellm_timeout_counts_as_endpoint_unhealth_despite_408_b145():
+    from app.gateway.gateway import counts_as_endpoint_unhealth
+    exc = _litellm_exc("Timeout")
+    assert getattr(exc, "status_code", None) == 408     # the trap B145 is about
+    assert counts_as_endpoint_unhealth(exc) is True
+    assert counts_as_endpoint_unhealth(_litellm_exc("APIConnectionError")) is True
+
+
+def test_plain_408_and_400_keep_todays_classification_b145():
+    from app.gateway.gateway import counts_as_endpoint_unhealth
+    assert counts_as_endpoint_unhealth(_Exc408("request timeout")) is False
+    assert counts_as_endpoint_unhealth(_Exc400("bad request")) is False
+
+
+@pytest.mark.parametrize("name", ["Timeout", "APIConnectionError"])
+def test_litellm_timeout_opens_the_step7_circuit_b145(name):
+    """The inner litellm timeout (status 408) reported through the real
+    gateway opens the circuit after `failure_threshold`; the next request makes
+    no wasted attempt on the dead endpoint."""
+    reg = _reg({"a": _onprem("a", price=0.05), "b": _onprem("b", price=0.2)})
+    br = CircuitBreaker(S.routing.breaker)
+    backend = _FailWith(S, "a", lambda: _litellm_exc(name))
+    gw = _gw(backend, reg, br)
+    ctx = _ctx(reg, {"onprem"}, onprem=True)
+    for _ in range(S.routing.breaker.failure_threshold):
+        backend.calls.clear()
+        _call(gw, ctx)
+        assert backend.calls == ["a", "b"]
+    assert br.state("a").state == "open"
+    backend.calls.clear()
+    _call(gw, ctx)
+    assert backend.calls == ["b"]
+
+
+def test_plain_408_does_not_trip_the_breaker_b145():
+    reg = _reg({"a": _onprem("a"), "b": _onprem("b")})
+    br = CircuitBreaker(S.routing.breaker)
+    backend = _FailWith(S, "a", lambda: _Exc408("request timeout"))
+    gw = _gw(backend, reg, br)
+    ctx = _ctx(reg, {"onprem"}, onprem=True)
+    for _ in range(S.routing.breaker.failure_threshold + 1):
+        _call(gw, ctx)
+    assert br.state("a").consecutive_failures == 0
+    assert br.open_set() == frozenset()
