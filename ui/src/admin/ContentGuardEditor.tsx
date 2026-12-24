@@ -20,6 +20,29 @@ export const MAX_CATEGORY_ACTIONS = 64;
 export const CATEGORY_ACTIONS: GuardCategoryAction[] = ["monitor", "enforce"];
 const MODE_RANK: Record<GuardMode, number> = { off: 0, monitor: 1, enforce: 2 };
 
+/** Stricter of two actions (enforce beats monitor). */
+function stricter(a: GuardCategoryAction, b: GuardCategoryAction): GuardCategoryAction {
+  return MODE_RANK[a] >= MODE_RANK[b] ? a : b;
+}
+
+/** The per-category rows as the map the server takes. Names are trimmed and
+ *  blank rows skipped; `duplicates` lists every trimmed name that appears in
+ *  more than one row -- the form must not save then (it would silently drop a
+ *  row). Category codes are case-sensitive (`S1`), as on the server. */
+export function categoryRowsToMap(rows: [string, GuardCategoryAction][]): {
+  map: Record<string, GuardCategoryAction>; duplicates: string[];
+} {
+  const map: Record<string, GuardCategoryAction> = {};
+  const dups = new Set<string>();
+  for (const [raw, action] of rows) {
+    const c = raw.trim();
+    if (!c) continue;
+    if (c in map) { dups.add(c); map[c] = stricter(map[c], action); }
+    else map[c] = action;
+  }
+  return { map, duplicates: Array.from(dups) };
+}
+
 /** True when `m` sits below the deployment ceiling (the server refuses it). */
 export function belowCeiling(m: GuardMode | undefined, ceiling: GuardMode | undefined): boolean {
   return !!m && !!ceiling && MODE_RANK[m] < MODE_RANK[ceiling];
@@ -43,8 +66,9 @@ export function normalizeGuard(g: ContentGuardCfg | null | undefined): ContentGu
   const out: ContentGuardCfg = {};
   if (g.preset) out.preset = g.preset;
   if (g.mode) out.mode = g.mode;
-  const actions = Object.entries(g.category_actions ?? {}).filter(([c]) => c.trim());
-  if (actions.length) out.category_actions = Object.fromEntries(actions.map(([c, a]) => [c.trim(), a]));
+  // Trimmed; any remaining collision resolves to the stricter action.
+  const { map } = categoryRowsToMap(Object.entries(g.category_actions ?? {}));
+  if (Object.keys(map).length) out.category_actions = map;
   if (g.scan) out.scan = g.scan;
   if (g.on_oversize) out.on_oversize = g.on_oversize;
   if (g.check_output) out.check_output = true;
@@ -154,7 +178,7 @@ function Line({ label, hint, children, align = "center" }: {
 }
 
 export function ContentGuardEditor({ value, onChange, serverError, effectiveMode, effectiveLayers,
-  effectivePreset, effectiveSource, required }: {
+  effectivePreset, effectiveSource, required, onInvalid }: {
   value: ContentGuardCfg | null;
   onChange: (v: ContentGuardCfg | null) => void;
   serverError: string | null;
@@ -165,6 +189,9 @@ export function ContentGuardEditor({ value, onChange, serverError, effectiveMode
   effectiveSource?: string;
   // B131: the deployment ceiling -- a locked minimum for mode and actions.
   required?: GuardMode;
+  // Called with a reason while the form cannot be saved (duplicate
+  // category rows), and with null once it can.
+  onInvalid?: (reason: string | null) => void;
 }) {
   const uid = useId();
   const [presets, setPresets] = useState<GuardPresets | null>(null);
@@ -198,10 +225,29 @@ export function ContentGuardEditor({ value, onChange, serverError, effectiveMode
   const judge = g?.judge ?? null;
   const policyLen = judge?.policy.length ?? 0;
 
-  const actions = g?.category_actions ?? {};
-  const actionRows = Object.entries(actions) as [string, GuardCategoryAction][];
-  const setActions = (next: [string, GuardCategoryAction][]) =>
-    set({ category_actions: next.length ? Object.fromEntries(next) : undefined });
+  // The rows are an ordered array in local state, never re-keyed per
+  // keystroke: two rows naming one category must stay two rows (shown as a
+  // duplicate, save blocked), not silently collapse to whichever came last.
+  const [actionRows, setActionRows] = useState<[string, GuardCategoryAction][]>(
+    () => Object.entries(g?.category_actions ?? {}) as [string, GuardCategoryAction][]);
+  const savedKey = JSON.stringify(g?.category_actions ?? {});
+  useEffect(() => {
+    // An outside change (reset, preset switch, reload): adopt it unless it is
+    // just the echo of our own rows.
+    if (JSON.stringify(categoryRowsToMap(actionRows).map) !== savedKey)
+      setActionRows(Object.entries(JSON.parse(savedKey)) as [string, GuardCategoryAction][]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [savedKey]);
+  const { duplicates } = categoryRowsToMap(actionRows);
+  useEffect(() => {
+    onInvalid?.(duplicates.length ? `duplicate category: ${duplicates.join(", ")}` : null);
+  }, [duplicates.join("\u0000"), onInvalid]);  // eslint-disable-line react-hooks/exhaustive-deps
+  const setActions = (next: [string, GuardCategoryAction][]) => {
+    setActionRows(next);
+    const { map, duplicates: d } = categoryRowsToMap(next);
+    if (d.length) return;                 // keep the last valid map; save is blocked
+    set({ category_actions: Object.keys(map).length ? map : undefined });
+  };
   const knownCategories = Array.from(new Set([
     ...rules.map((r) => r.category).filter(Boolean),
     ...(classifier?.block_categories ?? []),
@@ -436,11 +482,13 @@ export function ContentGuardEditor({ value, onChange, serverError, effectiveMode
             {actionRows.map(([cat, act], i) => {
               const upd = (c: string, a: GuardCategoryAction) =>
                 setActions(actionRows.map((x, idx): [string, GuardCategoryAction] => (idx === i ? [c, a] : x)));
+              const dup = duplicates.includes(cat.trim());
               return (
                 <div key={i} className="grid grid-cols-[2fr_8rem_auto] items-center gap-1.5">
                   <input list={`${uid}-cats`} aria-label={`category action ${i + 1} category`} value={cat}
                     maxLength={64} onChange={(e) => upd(e.target.value, act)}
-                    placeholder="violence" className={`${inputCls} min-w-0`} />
+                    aria-invalid={dup}
+                    placeholder="violence" className={`${inputCls} min-w-0 ${dup ? "border-frontier" : ""}`} />
                   <select aria-label={`category action ${i + 1} action`} value={act}
                     onChange={(e) => upd(cat, e.target.value as GuardCategoryAction)} className={selectCls}>
                     {CATEGORY_ACTIONS.map((a) => (
@@ -457,10 +505,15 @@ export function ContentGuardEditor({ value, onChange, serverError, effectiveMode
                 </div>
               );
             })}
+            {duplicates.length > 0 && (
+              <span role="alert" className="text-[10px] text-frontier" data-testid="content-guard-duplicate-category">
+                duplicate category: {duplicates.join(", ")} — each category may appear once; save is blocked
+              </span>
+            )}
             <datalist id={`${uid}-cats`}>
               {knownCategories.map((c) => <option key={c} value={c} />)}
             </datalist>
-            <button type="button" disabled={actionRows.length >= MAX_CATEGORY_ACTIONS || "" in actions}
+            <button type="button" disabled={actionRows.length >= MAX_CATEGORY_ACTIONS || actionRows.some(([c]) => !c.trim())}
               onClick={() => setActions([...actionRows, ["", belowCeiling("monitor", ceiling) ? "enforce" : "monitor"]])}
               className={`${linkBtnCls} self-start`}>
               + add category action

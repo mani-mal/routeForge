@@ -219,7 +219,11 @@ def _parse_category_actions(v: Any) -> tuple[tuple[str, CategoryAction], ...]:
         raise GuardConfigError("too_many_categories")
     out: list[tuple[str, CategoryAction]] = []
     for cat, action in v.items():
-        if not isinstance(cat, str) or not cat or len(cat) > MAX_CODE_LEN:
+        # Keys are exact, case-sensitive category codes (classifier codes such
+        # as `S1` are case-significant). Padding is refused, so two keys can
+        # never name the same category after trimming.
+        if (not isinstance(cat, str) or not cat or len(cat) > MAX_CODE_LEN
+                or cat != cat.strip()):
             raise GuardConfigError("bad_category_action")
         if action not in CATEGORY_ACTIONS:
             raise GuardConfigError("bad_category_action")

@@ -181,6 +181,53 @@ def _action_categories(cfg: GuardConfig, res: GuardLayerResult) -> list[str]:
     return cats
 
 
+#: Categories a per-category action may never relax (design D10, security
+#: review): `unknown` is the classifier's fail-closed "unsafe, no recognised
+#: category" flag -- an operator cannot know what it hides.
+_NEVER_RELAXED = frozenset({"unknown"})
+
+
+def _closed(cfg: GuardConfig) -> str:
+    return "enforce" if cfg.fails_closed else "monitor"
+
+
+def _category_action(cfg: GuardConfig, cat: str, res: GuardLayerResult) -> str:
+    """One flagged category's action. A per-category entry applies only to a
+    CLEAN verdict for a named category: an error-carrying result, `unknown`,
+    and `oversize` (unless the operator listed `oversize` explicitly) take the
+    fail-closed action."""
+    if res.error:
+        return _closed(cfg)
+    if cat in _NEVER_RELAXED:
+        return _closed(cfg)
+    if cat == "oversize" or res.outcome == "oversize":
+        explicit = dict(cfg.category_actions).get("oversize")
+        return explicit if explicit is not None else _closed(cfg)
+    return cfg.action_for([cat])
+
+
+def layer_action(cfg: GuardConfig, res: GuardLayerResult) -> str | None:
+    """The action one layer result takes (B133, design D9/D10). None for
+    `allow`. The rule: per-category actions may relax a decision ONLY when the
+    layer gave a clean verdict for exactly the categories named. Anything
+    else -- an error, a block that also carries an error (a partial chunk
+    failure, a deterministic regex timeout), oversize input without an
+    explicit `oversize` entry, no categories at all, or `unknown` -- takes
+    `enforce` whenever the guard has any enforce obligation
+    (`cfg.fails_closed`). For a v1 config every path reduces to `cfg.mode`."""
+    if res.outcome == "allow":
+        return None
+    if res.outcome == "error" or res.error:
+        return _closed(cfg)
+    cats = _action_categories(cfg, res)
+    if res.outcome == "oversize" and not cats:
+        cats = ["oversize"]
+    if not cats:
+        return _closed(cfg)
+    return max((_category_action(cfg, c, res) for c in cats),
+               key={"monitor": 1, "enforce": 2}.__getitem__)
+
+
 class _Stop(Exception):
     """Internal: enforce mode hit a blocking or erroring layer."""
 
@@ -373,11 +420,7 @@ class ContentGuard:
         actions: list[str | None] = []
 
         def action_of(res: GuardLayerResult) -> str | None:
-            if res.outcome == "allow":
-                return None
-            if res.outcome == "error":
-                return "enforce" if fails_closed else "monitor"
-            return cfg.action_for(_action_categories(cfg, res))
+            return layer_action(cfg, res)
 
         def record(verdict: str) -> GuardRecord:
             try:
@@ -398,7 +441,8 @@ class ContentGuard:
                 try:
                     res = res.model_copy(update={
                         "action": action,
-                        "category_actions": {c: cfg.action_for([c]) for c in cats}})
+                        "category_actions": {c: _category_action(cfg, c, res)
+                                             for c in cats}})
                 except Exception:  # noqa: BLE001 -- the action still applies
                     log.warning("content guard action annotation failed")
             layers.append(res)
@@ -633,7 +677,11 @@ class ContentGuard:
         score = max(scores) if scores else None
         # Block wins over error: a definite block is a verdict.
         if blocked:
-            return done("block", categories=categories, score=score, cost=cost), unhealthy
+            # A definite block is still a block, but a chunk that failed is
+            # carried on it (`error`), so a per-category action can never
+            # relax a layer that only partly answered (B133, security review).
+            return done("block", categories=categories, score=score, cost=cost,
+                        error=errors[0] if errors else None), unhealthy
         if errors:
             return done("error", score=score, error=errors[0], cost=cost), unhealthy
         return done("allow", score=score, cost=cost), unhealthy
