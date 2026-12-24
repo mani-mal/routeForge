@@ -113,6 +113,15 @@ policy:
   content_guard_max_chunks: 8           # 1-64, chunks that scan is split into
   # Guard endpoint circuit breaker: 3 consecutive failed checks fail that endpoint fast (still closed) for 30 s, doubling to 300 s.
   content_guard_breaker: {enabled: true, failure_threshold: 3, cooldown_s: 30, max_cooldown_s: 300}
+  # B131 guard ceiling: the lowest guard mode any app may run at. Raise-only:
+  # an app below it is raised (its write refused). QUOTE "off" (YAML reads a
+  # bare off as false). Env override: SP_CONTENT_GUARD_REQUIRED.
+  content_guard_required: "off"          # off | monitor | enforce
+  # Shared guard configs, same schema as an app's content_guard. An app uses
+  # one with content_guard: {preset: <name>, ...overrides}.
+  content_guard_presets: {}
+  # The preset an app with no guard config runs; required when the ceiling is not off.
+  content_guard_default_preset: null
   # The ONLY entity types the bar applies to (the noisy ones seen misfiring on
   # shell text). Every other type is always redacted inside tool arguments --
   # Presidio scores real PII low too (PHONE_NUMBER 0.4 without a context word).

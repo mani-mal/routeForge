@@ -530,6 +530,21 @@ class ServingCfg(BaseModel):
     # the lint names it (CONTENT_GUARD_LIMIT_OUT_OF_RANGE). Defaulted for
     # upgrade safety.
     content_guard_breaker: Any = Field(default_factory=BreakerCfg)
+    # B131: the deployment ceiling on guard mode (`off | monitor | enforce`):
+    # `compile_policy` raises every app's guard mode, and every per-category
+    # action, to at least this. A value that is not one of the three strings
+    # (YAML reads a bare `off` as false) denies to `enforce` and is a named
+    # lint failure (CONTENT_GUARD_REQUIRED_INVALID). Typed Any so a junk value
+    # reaches the lint. Defaulted (`off`, today's behaviour) for upgrade safety.
+    content_guard_required: Any = "off"
+    # B131: deployment-level named guard configs, the same schema as an app's
+    # `content_guard` (validated by the same parser at boot,
+    # CONTENT_GUARD_PRESET_INVALID). An app references one with
+    # `content_guard: {preset: <name>, ...overrides}`.
+    content_guard_presets: Any = Field(default_factory=dict)
+    # B131: the preset an app with NO guard config runs when the ceiling is
+    # not `off`. Required then (CONTENT_GUARD_CEILING_NEEDS_DEFAULT_PRESET).
+    content_guard_default_preset: Any = None
     # B69: the entity types the tool-argument bar applies to at all. Every
     # other type is always rewritten inside tool-call arguments. Never a
     # PROTECTED type (config lint, TOOL_ARGS_BAR_TYPE_PROTECTED).

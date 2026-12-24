@@ -589,7 +589,7 @@ class Pipeline:
         shape whether or not the answer was checked."""
         ran = detection_ran(det)
         tool_args = tool_args or ToolArgStats()
-        return {
+        cert = {
             "placement": eff.placement.residency,
             "placement_sources": list(eff.placement.sources),
             "model_input_mode": eff.protection.model_input,
@@ -634,6 +634,17 @@ class Pipeline:
             "content_guard_output_would_block": (bool(output_guard.would_block)
                                                  if output_guard is not None else False),
         }
+        # B131: where the guard mode came from (rung of the precedence), the
+        # preset it resolved through, and the deployment ceiling. Only when a
+        # guard is configured or a ceiling applies, so an unguarded app under
+        # ceiling `off` gets exactly the certificate it got before.
+        p = eff.protection
+        if (p.content_guard_mode != "off" or p.content_guard_required != "off"
+                or p.content_guard_preset is not None):
+            cert["content_guard_source"] = p.sources.get("content_guard", "")
+            cert["content_guard_preset"] = p.content_guard_preset
+            cert["content_guard_required"] = p.content_guard_required
+        return cert
 
     async def _run_content_guard(self, eff: EffectivePolicy,
                                  ctx: ExecutionPolicyContext,
@@ -689,6 +700,10 @@ class Pipeline:
             return GuardRecord(mode=mode, verdict="error", layers=[
                 GuardLayerResult(layer="deterministic", outcome="error", error=code)])
 
+        # B133: an error refuses the request when the guard has ANY enforce
+        # obligation (mode, or one enforce category); `cfg` None is a bug
+        # path and fails closed whenever the mode is not monitor.
+        fails_closed = cfg.fails_closed if cfg is not None else mode == "enforce"
         if self._content_guard is None or cfg is None:
             # Not wired. Enforce fails closed (503); monitor never blocks, so
             # it records the error and the request is served -- like any
@@ -696,7 +711,7 @@ class Pipeline:
             record = failed("content_guard_not_wired")
             if internals is not None:
                 internals["guard_record"] = record
-            if mode == "enforce":
+            if fails_closed:
                 raise ContentGuardUnavailable(record)
             if internals is not None:
                 internals["guard_passed"] = True
@@ -726,7 +741,7 @@ class Pipeline:
                 _obs_log.warning("content guard failed unexpectedly (%s)",
                                  type(exc).__name__)
                 record = failed(type(exc).__name__)
-                if mode == "enforce":
+                if fails_closed:
                     raise ContentGuardUnavailable(record) from None
         except (ContentBlocked, ContentGuardUnavailable) as e:
             if internals is not None:
@@ -792,7 +807,7 @@ class Pipeline:
         if self._content_guard is None:
             record = failed("content_guard_not_wired")
             stash(record)
-            if mode == "enforce":
+            if cfg.fails_closed:
                 raise ContentGuardUnavailable(record)
             return record
         try:
@@ -808,7 +823,7 @@ class Pipeline:
                              type(exc).__name__)
             record = failed(type(exc).__name__)
             stash(record)
-            if mode == "enforce":
+            if cfg.fails_closed:
                 raise ContentGuardUnavailable(record) from None
             return record
         stash(record)

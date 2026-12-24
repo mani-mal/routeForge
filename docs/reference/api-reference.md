@@ -607,6 +607,25 @@ and numbers only, never request or response text.
 
 ---
 
+## `GET /admin/content-guard/presets` (admin)
+
+This endpoint reads the content guard's deployment settings (B131). Presets live in
+`config/serving.yaml` `policy:` and cannot be written through the API. An admin session
+cookie is required; without one the response is `401`.
+
+```json
+{"required": "enforce", "default_preset": "baseline",
+ "presets": [{"name": "baseline", "mode": "enforce", "layers": ["deterministic", "classifier"],
+              "category_actions": {"violence": "enforce"}, "check_output": false}]}
+```
+
+- `required` is `policy.content_guard_required`, the ceiling.
+- `default_preset` is the preset an app with no guard runs under that ceiling.
+- Each preset returns its name, mode, layer names, category actions and `check_output`.
+  Rule values and judge policy text are never returned.
+
+---
+
 ## `POST`/`PUT`/`GET /admin/infra/models` — endpoint API key fields (admin-only)
 
 The full onboarding body is in
@@ -699,7 +718,7 @@ isn't installed). Bounded labels only — no tenant or PII. See
 
 ## `GET /health`
 
-No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null, "version"?, "commit"? }`.
+No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null, "content_guard_presets_missing": [...] | null, "version"?, "commit"? }`.
 `status` is API liveness; `models` excludes known-down models (open circuit or
 non-healthy probe), which appear under `unavailable`. `schema_missing` lists DB
 columns the code expects but the live DB lacks; `null` means the boot-time
@@ -707,7 +726,14 @@ check did not run (it errored). `schema_too_narrow` lists widened columns (the m
 script's `WIDEN` list, for example `routing_outcomes.status`) whose live `VARCHAR` is
 narrower than the code writes. Postgres only: SQLite does not enforce lengths, so the list is
 always empty there. `null` again means the check did not run. Either list being non-empty
-means `scripts/migrate_app_policies.py` has not been run. The call has no side effects on
+means `scripts/migrate_app_policies.py` has not been run.
+
+`content_guard_presets_missing` (B131) lists, by name only, the guard presets that a
+stored app references but `serving.yaml` no longer defines. Those apps fail closed, with a
+`503` on every request. The app ids appear only in the startup log line
+`CONTENT_GUARD_PRESET_MISSING`. A `null` value means the startup check did not run.
+
+The call has no side effects on
 breaker state.
 `version` (B148) is the running release, exactly the `RELEASE_VERSION` build arg the image
 was built with (`ROUTEFORGE_VERSION` in its environment); `commit` is `RELEASE_COMMIT`

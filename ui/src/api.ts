@@ -394,8 +394,15 @@ export interface GuardRuleCfg {
   category: string;  // slug
 }
 
+export type GuardCategoryAction = "monitor" | "enforce";
+
 export interface ContentGuardCfg {
-  mode: GuardMode;
+  // B131: a deployment preset this config builds on; every key below then
+  // overrides the preset's key whole. `mode` may be omitted to take the preset's.
+  preset?: string;
+  mode?: GuardMode;
+  // B133: per-category action; a category not listed uses `mode`.
+  category_actions?: Record<string, GuardCategoryAction>;
   scan?: "all" | "new_turn";            // default all
   on_oversize?: "block" | "allow";      // default block
   check_output?: boolean;               // B130: also check the model's answer; omitted when false
@@ -479,6 +486,26 @@ export interface AdminEffectivePolicy {
   // Content guard, compiled (`_effective_dict`): what ran, not what was asked.
   content_guard_mode?: GuardMode;
   content_guard_layers?: string[];
+  // B131/B133 (absent on older servers): the rung the mode came from, the
+  // preset it resolved through, the deployment ceiling, compiled actions.
+  content_guard_source?: string;
+  content_guard_preset?: string | null;
+  content_guard_required?: GuardMode;
+  content_guard_category_actions?: Record<string, GuardCategoryAction>;
+}
+
+// B131: GET /admin/content-guard/presets (read-only; serving.yaml owns them).
+export interface GuardPresetSummary {
+  name: string;
+  mode: GuardMode;
+  layers: string[];
+  category_actions: Record<string, GuardCategoryAction>;
+  check_output: boolean;
+}
+export interface GuardPresets {
+  required: GuardMode;
+  default_preset: string | null;
+  presets: GuardPresetSummary[];
 }
 
 export interface LangfuseSummary {
@@ -640,6 +667,8 @@ export const adminApi = {
     fetch("/admin/applications", opts("POST", body)).then(j<{ application: AdminApp; token: string }>),
   updateApp: (id: string, body: Partial<{ name: string; owner_email: string; status: string; default_residency: string }>) =>
     fetch(`/admin/applications/${id}`, opts("PATCH", body)).then(j<AdminApp>),
+  guardPresets: () =>
+    fetch("/admin/content-guard/presets", { credentials: "same-origin" }).then(j<GuardPresets>),
   setPolicy: (id: string, body: AdminPolicyWrite) =>
     fetch(`/admin/applications/${id}/policy`, opts("PUT", body)).then(j<AdminApp>),
   // Per-app Langfuse creds (B15, B33). The secret is write-only: reads return

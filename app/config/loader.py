@@ -239,6 +239,18 @@ def load_settings(config_dir: str = "config") -> Settings:
         # the lint to name (schema.breaker_cfg_or_raw).
         content_guard_breaker=serving_raw["policy"].get(
             "content_guard_breaker", {}),
+        # B131: the guard ceiling (SP_CONTENT_GUARD_REQUIRED overrides, like
+        # SP_ALLOW_APP_PASSTHROUGH), the shared presets and the default
+        # preset. .get() defaults so an older serving.yaml boots; values stay
+        # raw for the lint to name.
+        content_guard_required=os.environ.get(
+            "SP_CONTENT_GUARD_REQUIRED",
+            serving_raw["policy"].get("content_guard_required", "off")),
+        content_guard_presets=(serving_raw["policy"].get("content_guard_presets")
+                               if serving_raw["policy"].get("content_guard_presets")
+                               is not None else {}),
+        content_guard_default_preset=serving_raw["policy"].get(
+            "content_guard_default_preset"),
         tool_args_bar_types=serving_raw["policy"].get(
             "tool_args_bar_types", list(TOOL_ARGS_BAR_TYPES_DEFAULT)),
         reject_stream_requests=serving_raw["server"]["reject_stream_requests"],

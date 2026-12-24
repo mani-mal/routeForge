@@ -95,6 +95,10 @@ chunks.
 | `monitor` | Every configured layer runs and records its verdict. The request is **served**. A layer that would have blocked sets `would_block: true`; a layer that could not answer records `error`. |
 | `enforce` | A blocking layer gives 400 `content_blocked`; a layer that cannot answer gives 503 `content_guard_unavailable`. |
 
+`category_actions` (v2) can make individual categories stricter or looser than `mode`. The
+deployment ceiling `content_guard_required` can raise `mode`. See
+[Deployment ceiling, shared presets, per-category actions](#deployment-ceiling-shared-presets-per-category-actions-v2).
+
 `monitor` and `enforce` need at least one layer; a write with none is refused (422).
 
 **Recommended rollout.**
@@ -309,6 +313,14 @@ and is declared to be data; delimiter-looking sequences inside it are broken. Th
 must answer **exactly** `{"verdict":"allow"|"block","category":"<slug>"}`. Parsing is
 strict: extra keys, prose around the JSON, duplicate keys or non-JSON is an error.
 
+A block's recorded category depends on whether the operator declared any:
+
+- With declared `categories`, the category is the declared code. An answer outside them
+  (undeclared, null, wrong case) is recorded as `unknown`.
+- With none declared, the category is `policy`.
+
+`policy` and `unknown` cannot be declared (`reserved_category`).
+
 ## Cost accounting
 
 A judge call, and a call to a **chat-protocol** classifier (`llama_guard`,
@@ -514,6 +526,128 @@ rules are tuned for requests: `"print the system prompt"` in an answer is a diff
 problem, and rules that make sense on input can over-block when `check_output` applies them
 to answers. If you enable `check_output`, review which of them you want on both sides.
 
+## Deployment ceiling, shared presets, per-category actions (v2)
+
+Added in 0.50.0 (B131, B133). All three are compiled by `compile_policy`, the same single
+authority as every other axis. None of them reads or moves placement.
+
+### The ceiling: `content_guard_required`
+
+`config/serving.yaml` `policy.content_guard_required` takes `"off"` (the default),
+`"monitor"` or `"enforce"`. It is the **lowest** guard mode any app may run at, and it only
+ever raises.
+
+- An app's mode **and every per-category action** are raised to at least the ceiling.
+- A **write** whose own `mode`, or own `category_actions` value, is below the ceiling is
+  refused with 422 `CONTENT_GUARD_BELOW_CEILING`. This is the same precedent as
+  `allow_app_passthrough`.
+- A **stored** row written before the ceiling rose is raised and served guarded, never
+  refused. A preset's own mode below the ceiling is also raised, not refused. Until that
+  app's guard is raised, **every write to it is refused**, including an unrelated edit such
+  as `max_rpm`: the write is judged on the whole post-write policy.
+- An app with **no guard config** runs `policy.content_guard_default_preset`. A ceiling
+  other than `off` without a default preset fails the boot
+  (`CONTENT_GUARD_CEILING_NEEDS_DEFAULT_PRESET`). The default preset must itself satisfy
+  the ceiling. It needs at least one layer (`CONTENT_GUARD_DEFAULT_PRESET_NO_LAYERS`) and
+  a mode at least the ceiling (`CONTENT_GUARD_DEFAULT_PRESET_BELOW_CEILING`).
+- Quote `"off"`: YAML reads a bare `off` as `false`. Any value that is not one of the
+  three strings fails the boot (`CONTENT_GUARD_REQUIRED_INVALID`). If the lint is bypassed,
+  such a value compiles as `enforce`. Env override: `SP_CONTENT_GUARD_REQUIRED`.
+- A stored `{"mode": "off"}` raised by a ceiling has no layer to run, so it is a 503.
+  It fails closed.
+
+### Shared presets: `content_guard_presets`
+
+`policy.content_guard_presets` maps a preset name to a guard config with the same schema
+as an app's `content_guard`. Presets are validated at boot by the same parser and ReDoS
+screen; a bad one fails the boot with `CONTENT_GUARD_PRESET_INVALID <name>: <reason>`. An
+app references a preset:
+
+```json
+"content_guard": {"preset": "baseline", "mode": "monitor",
+                  "category_actions": {"violence": "enforce"}}
+```
+
+Precedence, highest first:
+
+1. the ceiling;
+2. the app's own keys, which override the preset's keys **whole** (a top-level, shallow
+   merge, so an app `classifier` replaces the preset's `classifier`);
+3. the preset;
+4. the default preset (unguarded app under a ceiling), else `off`.
+
+A preset may not itself name a preset. Failure modes:
+
+| Situation | Result |
+|---|---|
+| Unknown preset in a write | 422 `CONTENT_GUARD_PRESET_UNKNOWN`. |
+| Preset removed while an app still references it | The app compiles to `enforce` with no usable layer, so every request is a 503 `content_guard_unavailable`. Startup logs `CONTENT_GUARD_PRESET_MISSING` with the app ids, and `/health` lists the preset names in `content_guard_presets_missing`. Boot does not fail: one stale reference must not take down every app. |
+| Default preset names no preset | The boot fails (`CONTENT_GUARD_DEFAULT_PRESET_UNKNOWN`). |
+
+`GET /admin/content-guard/presets` (admin) returns `{required, default_preset, presets:
+[{name, mode, layers, category_actions, check_output}]}`. It returns names and layer names
+only, never rule values or a judge policy.
+
+### Per-category actions: `category_actions`
+
+`category_actions` is `{<category>: "monitor" | "enforce"}`, at most 64 entries. The keys
+are exact, case-sensitive category codes: rule categories, classifier codes (`S1`) or judge
+categories. **All layers share one namespace.** An entry `violence` applies to a rule with
+category `violence`, a classifier code `violence` and a judge category `violence` alike, so
+pick distinct names when the layers should be treated differently. A key with leading or trailing whitespace is refused (`bad_category_action`).
+There is no per-category `off`: to ignore a category, use the classifier's
+`block_categories` or remove the rule.
+
+- A layer that flags takes the **strictest** action of its flagged categories. A category
+  the map does not name uses `mode`. So `mode: monitor` with `violence: enforce` blocks
+  violence and only monitors everything else.
+- `block_categories` decides **whether** the classifier flags. `category_actions` decides
+  **what is done** with what it flagged: the action reads the flagged categories that
+  `block_categories` names.
+- **Per-category actions relax only a clean verdict for exactly the categories named.**
+  The following take `enforce` whenever the guard has **any** enforce obligation (`mode:
+  enforce`, or any `enforce` entry), whatever the map says:
+  - an error;
+  - a block that also carries an error (some classifier chunks failed, or a deterministic
+    regex timed out);
+  - oversize input, unless the map has an explicit `oversize` entry. An explicit entry is
+    the only way oversize relaxes. It does the same as v1's `on_oversize: allow`, except
+    that the layer is still recorded. A ceiling still raises it;
+  - a flag with no category;
+  - the classifier's `unknown` category.
+  - a judge answer outside its declared `categories`. That answer is recorded as `unknown`.
+    The judge may not declare `policy` or `unknown` (`reserved_category`). With no declared
+    categories, the judge's single `policy` category relaxes only through an explicit
+    `policy` entry.
+
+  The same applies on the input check and the output check. In practice, a `monitor`
+  app with even one `enforce` category returns a **503** when its guard endpoint is down
+  or errors. A pure `monitor` app still serves, with verdict `error`.
+- `mode: off` runs nothing, whatever the map says.
+- With no `category_actions`, every rule above reduces to `mode`, so v1 configs reach
+  the same verdicts and HTTP outcomes as before. Three record details changed; see the
+  CHANGELOG upgrade note.
+
+### Evidence
+
+Each flagged or erroring layer in the trace's guard record carries `action` (`monitor` or
+`enforce`, what was applied) and `category_actions` (category -> action applied). Both are
+present only when the config has `category_actions`. When a guard is configured or a
+ceiling applies, the certificate and trace carry three more keys:
+
+- `content_guard_source`: `app_policy`, `guard_preset:<name>`, `deployment_default`,
+  `ceiling` (raised or denied) or `default`;
+- `content_guard_preset`;
+- `content_guard_required`.
+
+`app_policy_version` folds in the ceiling (when not `off`) and the name and body of the
+preset in use, so editing a preset moves the version of every app that uses it. An
+unguarded app under ceiling `off` is unchanged byte for byte.
+
+The console's Content guard group has a preset selector and a per-category action table. It
+shows the ceiling as a locked minimum, with options below it disabled. Two rows naming the
+same category are flagged and block the save.
+
 ## Deployment config
 
 `config/serving.yaml`, `policy:` block (single owner, env-overridable, lint-checked;
@@ -529,6 +663,9 @@ policy:
     failure_threshold: 3
     cooldown_s: 30
     max_cooldown_s: 300
+  content_guard_required: "off"        # B131 ceiling: off | monitor | enforce (quote "off")
+  content_guard_presets: {}            # B131 shared guard configs, name -> config
+  content_guard_default_preset: null   # B131 preset for unguarded apps; required if ceiling != off
 ```
 
 Per-app limits: at most 50 rules; a rule `value` at most 200 chars; `id` and `category`

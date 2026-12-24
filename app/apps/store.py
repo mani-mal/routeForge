@@ -581,6 +581,14 @@ async def get_application(session: AsyncSession, app_id: str) -> Application | N
     return await session.get(Application, app_id)
 
 
+async def list_content_guard_configs(session: AsyncSession) -> list[tuple[str, dict]]:
+    """B131: `(application_id, content_guard)` for every policy row that has a
+    guard config -- the startup preset-reference check reads only this."""
+    stmt = select(AppPolicy.application_id, AppPolicy.content_guard).where(
+        AppPolicy.content_guard.is_not(None))
+    return [(a, g) for a, g in (await session.execute(stmt)).all()]
+
+
 async def list_applications(session: AsyncSession) -> list[Application]:
     stmt = select(Application).order_by(Application.created_at.asc())
     return list((await session.execute(stmt)).scalars().all())

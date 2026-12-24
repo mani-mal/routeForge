@@ -377,6 +377,11 @@ _GUARD_LAYER_KEYS = ("layer", "model", "outcome", "categories", "rule_ids", "sco
                      "error", "latency_ms", "cost_usd")
 
 
+#: B133: per-layer action keys, carried only when set (a v1 guard's span is
+#: unchanged). Enums and operator category codes only.
+_GUARD_ACTION_KEYS = ("action", "category_actions")
+
+
 def _set_guard_root(root, *, mode: str, verdict: str, layers: str,
                     would_block: bool) -> None:
     """The four `sp.content_guard_*` root attributes (spec 5.10): what ran,
@@ -392,7 +397,8 @@ def _set_guard_step(span, rec: dict) -> None:
     `sp.candidates` -- see `_GUARD_LAYER_KEYS`. Guarded: a malformed record
     loses this attribute, never the span."""
     try:
-        layers = [{k: layer.get(k) for k in _GUARD_LAYER_KEYS}
+        layers = [{k: layer.get(k) for k in _GUARD_LAYER_KEYS
+                   + tuple(k for k in _GUARD_ACTION_KEYS if layer.get(k))}
                   for layer in (rec.get("layers") or []) if isinstance(layer, dict)]
         span.set_attribute("sp.content_guard_record", json.dumps(redact_tree(layers)))
     except Exception:
@@ -736,6 +742,14 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                     verdict=policy.get("content_guard_verdict", ""),
                     layers=policy.get("content_guard_layers", ""),
                     would_block=bool(policy.get("content_guard_would_block")))
+            if "content_guard_source" in policy:
+                # B131: the guard mode's rung, preset and the ceiling.
+                root.set_attribute("sp.content_guard_source",
+                                   str(policy["content_guard_source"]))
+                root.set_attribute("sp.content_guard_preset",
+                                   str(policy.get("content_guard_preset") or ""))
+                root.set_attribute("sp.content_guard_required",
+                                   str(policy.get("content_guard_required", "")))
             if "content_guard_output_verdict" in policy:
                 # B130: the output check's two certificate keys, same source.
                 root.set_attribute("sp.content_guard_output_verdict",
