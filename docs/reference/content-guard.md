@@ -184,6 +184,11 @@ policy:
     max_cooldown_s: 300
 ```
 
+Lint rule: `cooldown_s` must be at least 2 × `content_guard_timeout_ms` / 1000 (the layer
+backstop), else boot fails with `CONTENT_GUARD_LIMIT_OUT_OF_RANGE`. Otherwise an evaluation
+started while closed could finish after a shorter cooldown and be taken as the half-open
+trial, ratcheting the cooldown. The defaults (30 s vs 2 × 2 s) pass.
+
 **What counts as a failure** (endpoint unhealth only): timeouts (including litellm
 timeouts), the layer's backstop timeout, connection and transport errors, HTTP 5xx and 429.
 
@@ -198,8 +203,9 @@ and fails closed like any other layer error: in `enforce` the request is a 503
 `content_guard_unavailable`; in `monitor` the layer records `error` and the request is
 served.
 
-**Half-open.** After the cooldown, every in-flight request may make one trial call (one
-wave per cooldown, inherited from the step-7 breaker). A verdict closes the circuit; an
+**Half-open.** After the cooldown, every in-flight request runs one trial **evaluation**, which
+is up to `content_guard_max_chunks` concurrent calls (default 8), not one call (one wave
+per cooldown, inherited from the step-7 breaker). A verdict closes the circuit; an
 endpoint-unhealth failure reopens it with a doubled cooldown, capped at `max_cooldown_s`.
 
 Input and output checks share one circuit per slug. State is per replica and in memory: a

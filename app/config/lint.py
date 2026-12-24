@@ -38,7 +38,7 @@ _RESERVED_SESSION_HEADERS = frozenset({
     "content-type", "transfer-encoding", "connection", "cookie", "api-key",
     "x-api-key"})
 
-def _content_guard_breaker_errors(v: object) -> list[str]:
+def _content_guard_breaker_errors(v: object, timeout_ms: object = None) -> list[str]:
     """B132: serving.yaml policy.content_guard_breaker. Bounded so a typo can
     neither trip every guard endpoint on one failure nor hold one open for
     days. A malformed block reaches here raw (schema.breaker_cfg_or_raw)."""
@@ -71,6 +71,16 @@ def _content_guard_breaker_errors(v: object) -> list[str]:
     if not v.cooldown_s <= v.max_cooldown_s <= 86400:
         errs.append(f"{where}.max_cooldown_s must be from cooldown_s "
                     f"({v.cooldown_s!r}) to 86400 seconds; got {v.max_cooldown_s!r}")
+    # A guard evaluation started while closed can outlive a shorter cooldown
+    # (layer backstop = 2 x timeout) and be taken as the half-open trial,
+    # ratcheting the cooldown.
+    if (isinstance(timeout_ms, int) and not isinstance(timeout_ms, bool)
+            and timeout_ms > 0 and isinstance(v.cooldown_s, (int, float))
+            and not isinstance(v.cooldown_s, bool)
+            and 1 <= v.cooldown_s <= 3600 and v.cooldown_s < 2 * timeout_ms / 1000):
+        errs.append(f"{where}.cooldown_s must be at least 2 x content_guard_timeout_ms "
+                    f"({2 * timeout_ms / 1000:g} s, the layer backstop); got "
+                    f"cooldown_s={v.cooldown_s!r} with content_guard_timeout_ms={timeout_ms!r}")
     return errs
 
 
@@ -412,7 +422,8 @@ def lint_settings(s: Settings) -> list[str]:
             errs.append(
                 f"CONTENT_GUARD_LIMIT_OUT_OF_RANGE serving.yaml policy.{name} "
                 f"must be an integer from {lo} to {hi}; got {v!r}")
-    errs.extend(_content_guard_breaker_errors(s.serving.content_guard_breaker))
+    errs.extend(_content_guard_breaker_errors(
+        s.serving.content_guard_breaker, s.serving.content_guard_timeout_ms))
     # B69: the types the bar applies to. Each a non-empty string; never a
     # PROTECTED type -- the list can never put US_SSN under the bar (the bar
     # never exempts it anyway; this makes the misconfiguration loud).

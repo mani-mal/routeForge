@@ -549,3 +549,32 @@ def test_block_wins_over_unhealthy_chunk_and_records_success():
     assert _layer(ei.value.record).outcome == "block"
     st = g.breaker_state("lg")
     assert st.state == "closed" and st.consecutive_failures == 0
+
+
+# ---- final fix: half-open ignores request-caused errors ----------------------
+
+def _half_open(be):
+    clock = Clock()
+    g = _guard(be, clock)
+    for _ in range(3):
+        _eval(g, _ccfg())
+    clock.t += 30
+    assert g.breaker_state("lg").state == "half_open"
+    return g
+
+
+@pytest.mark.parametrize("kind", ["protocol", "400"])
+def test_half_open_request_caused_error_stays_half_open(kind):
+    be = _down()
+    g = _half_open(be)
+    if kind == "protocol":
+        be.exc = None
+        be.answers = {"lg": "???"}
+    else:
+        be.exc = StatusError(400)
+    _eval(g, _ccfg())
+    assert g.breaker_state("lg").state == "half_open"   # neither closed nor reopened
+    be.answers = {}
+    be.exc = httpx.ConnectError("refused")
+    _eval(g, _ccfg())
+    assert g.breaker_state("lg").state == "open"

@@ -63,7 +63,7 @@ job).
   `observe_*` call is a no-op, and `/metrics` returns **503**
   (`metrics unavailable: install the observability extra`).
 
-### The eight metric families
+### The nine metric families
 
 Source of truth: `app/obs/metrics.py`.
 

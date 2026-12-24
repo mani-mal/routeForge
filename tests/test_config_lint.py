@@ -598,3 +598,21 @@ def test_content_guard_breaker_unknown_key_is_named(tmp_path):
     errs = lint_settings(load_settings(d))
     assert any(e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE")
                and "content_guard_breaker" in e for e in errs), errs
+
+
+def test_content_guard_cooldown_below_twice_timeout_is_rejected(tmp_path):
+    def mut(r):
+        r["policy"].update(content_guard_timeout_ms=2000,
+                           content_guard_breaker=_guard_breaker(cooldown_s=3))
+    d = _config_copy(tmp_path, {"serving.yaml": mut})
+    hit = [e for e in lint_settings(load_settings(d))
+           if e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE")]
+    assert hit and "cooldown_s" in hit[0] and "2000" in hit[0], hit
+
+
+def test_content_guard_cooldown_at_twice_timeout_is_ok(tmp_path):
+    def mut(r):
+        r["policy"].update(content_guard_timeout_ms=2000,
+                           content_guard_breaker=_guard_breaker(cooldown_s=4))
+    d = _config_copy(tmp_path, {"serving.yaml": mut})
+    assert lint_settings(load_settings(d)) == []
