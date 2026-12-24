@@ -150,6 +150,8 @@ def test_guard_record_has_no_text_fields():
     assert set(GuardLayerResult.model_fields) == {
         "layer", "model", "outcome", "categories", "rule_ids", "score", "error",
         "latency_ms", "cost_usd",
+        # B133: an action enum and category code -> action enum; no text.
+        "action", "category_actions",
     }
 
 
