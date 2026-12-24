@@ -77,6 +77,20 @@ def _switchyard_tags(advice: dict) -> list[str]:
     return tags
 
 
+def _set_evidence(root, policy: dict) -> None:
+    """B96: the gateway-only evidence keys of the response `policy` block, as
+    trace attributes -- an enum, an int and a comma-joined list of closed
+    kinds. Read from the SAME dict the response carries, so the two cannot
+    disagree. Absent keys (a hand-built policy) are skipped, never invented."""
+    if policy.get("verification_verdict"):
+        root.set_attribute("sp.verification_verdict", str(policy["verification_verdict"]))
+    if "failover_attempts" in policy:
+        root.set_attribute("sp.failover_attempts", int(policy.get("failover_attempts") or 0))
+    if "backend_error_kinds" in policy:
+        root.set_attribute("sp.backend_error_kinds",
+                           ",".join(str(k) for k in policy.get("backend_error_kinds") or []))
+
+
 def _set_switchyard(root, advice: dict) -> None:
     """Stamp the advisor's content-free record and tags on the root span.
     Emitted regardless of `capture_io`, like `sp.candidates`: every value is
@@ -643,6 +657,7 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                                    int(policy.get("tool_arg_skipped") or 0))
                 root.set_attribute("sp.tool_arg_skipped_types",
                                    ",".join(policy.get("tool_arg_skipped_types") or []))
+            _set_evidence(root, policy)
             checks = policy.get("checks")
             if checks:
                 # sp.checks (design §6): the one per-request proof the

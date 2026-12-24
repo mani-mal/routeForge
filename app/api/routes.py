@@ -42,7 +42,7 @@ from app.apps.tokens import hash_token
 from app.apps.secret_box import scrub_secrets, scrubbed_exception
 from app.apps.outcomes import (
     backend_errors as outcome_backend_errors, build_failure_outcome, build_ok_outcome,
-    feedback_values, parse_workload,
+    feedback_values, parse_workload, response_evidence,
 )
 from app.apps.policy import AppPolicyView, day_spend_usd, policy_view_from
 from app.apps.privacy import AppPrivacyProfile
@@ -2717,6 +2717,11 @@ async def _finalize_stream(
             if isinstance(rec, dict) and rec.get("step") == "verify":
                 rec["reason"] = verify_reason
                 rec["performed"] = verify_performed
+        # B96: the policy block's verdict is derived from that same record, so
+        # re-derive it after the rewrite (`waived_stream` vs `incremental`).
+        if isinstance(resp.get("policy"), dict):
+            resp["policy"] = {**resp["policy"],
+                              **response_evidence(resp.get("trace") or [])}
         # Shielded (B88): this runs in the SSE generator's `finally`. A client
         # that hangs up right after `[DONE]` makes Starlette's disconnect
         # listener cancel -- and keep re-cancelling -- this generator, which

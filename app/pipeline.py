@@ -5,7 +5,8 @@ import logging
 import time
 from typing import AsyncIterator, Callable, TYPE_CHECKING
 
-from app.apps.outcomes import decision_trace, outcome_context, outcome_trace, reply_shape
+from app.apps.outcomes import (decision_trace, outcome_context, outcome_trace, reply_shape,
+                               response_evidence)
 from app.cache.store import CacheEntry, DeterministicSemanticCache
 from app.config.schema import ContextOptimizationCfg, PoolCandidate, Settings
 from app.errors import ContentBlocked, ContentGuardUnavailable, PolicyGateError, StreamIncomplete
@@ -1181,6 +1182,9 @@ class Pipeline:
                        # decided this answer.
                        "quality_floor": None,
                        **self._adaptive_stamp(ctx),
+                       # B96: the step-9 verdict, failover count and backend
+                       # error kinds, read off this response's own trace.
+                       **response_evidence(trace),
                        "checks": checks},
             "sanitized_prompt": sanitized,
             # No raw/pre-verify text exists for a cache hit (no model call ran
@@ -1780,6 +1784,9 @@ class Pipeline:
                        # B80: the served router hop's quality-floor record.
                        "quality_floor": self._served_quality_floor(records),
                        **self._adaptive_stamp(ctx),
+                       # B96: the step-9 verdict, failover count and backend
+                       # error kinds, read off this response's own trace.
+                       **response_evidence(trace),
                        "checks": self._eligibility_checks(ctx, records)},
             "sanitized_prompt": sanitized,
             "raw_completion": result.text,
@@ -2239,6 +2246,9 @@ class Pipeline:
                        # B80: the served router hop's quality-floor record.
                        "quality_floor": self._served_quality_floor(records),
                        **self._adaptive_stamp(ctx),
+                       # B96: the step-9 verdict, failover count and backend
+                       # error kinds, read off this response's own trace.
+                       **response_evidence(trace),
                        "checks": self._eligibility_checks(ctx, records)},
             "sanitized_prompt": sanitized,
             "raw_completion": result.text,
