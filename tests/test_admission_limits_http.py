@@ -390,10 +390,32 @@ def test_tpm_admission_charge_follows_the_cost_estimate_stance(monkeypatch):
     monkeypatch.setattr(AdmissionTicket, "release", keep)
     body = {"model": "local-8b", "messages": [{"role": "user", "content": "z" * 4000}]}
     with conformance_client() as c:
-        c.app.state.cost_calibration.replace({"local-8b": fit_endpoint([(1000, 650)] * 30)})
+        c.app.state.cost_calibration.replace(
+            {("adm-cal", "local-8b"): fit_endpoint([(1000, 650)] * 30),
+             ("adm-cons", "local-8b"): fit_endpoint([(1000, 650)] * 30)})
         cons = onboard(c, "adm-cons", max_tpm=100_000)
         cal = onboard(c, "adm-cal", max_tpm=100_000, cost_estimate_stance="calibrated")
         assert cons.chat(body).status_code == 200
         assert cal.chat(body).status_code == 200
         charged = {r.application_id: r.tokens for r in _rows(c, AdmissionLease)}
     assert charged == {"adm-cons": 1000, "adm-cal": 650}
+
+
+@pytest.mark.parametrize("params,output", [
+    ({}, 0),                                   # no cap sent: no output charge
+    ({"max_tokens": 500}, 500),
+    ({"max_completion_tokens": 700, "max_tokens": 50}, 700),
+    ({"max_tokens": 100_000}, 8192),           # bounded: ADMISSION_OUTPUT_CAP
+])
+def test_tpm_admission_charges_a_bounded_output_estimate(monkeypatch, params, output):
+    from app.apps.admission import AdmissionTicket
+
+    async def keep(self):
+        self.released = True
+    monkeypatch.setattr(AdmissionTicket, "release", keep)
+    body = {"model": "auto", "messages": [{"role": "user", "content": "z" * 4000}], **params}
+    with conformance_client() as c:
+        app = onboard(c, "adm-out", max_tpm=1_000_000)
+        assert app.chat(body).status_code == 200
+        lease = _rows(c, AdmissionLease, application_id="adm-out")[0]
+    assert lease.tokens == 1000 + output

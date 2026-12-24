@@ -112,7 +112,7 @@ The user then points their client at `https://<routeforge>/v1` with their
 | `allowed_models` | `["glm-5.3"]` | Pins the user to the shared model even after more models are onboarded. |
 | `max_tpm` / `max_concurrent` | sized per user | The fairness levers for a shared model: KV cache is measured in tokens, so `max_tpm` caps one user's share per minute and `max_concurrent` caps how many of their requests sit in the queue at once. Both hold across API replicas. A request whose own estimate exceeds `max_tpm` can never be served, so size it above your largest agent turn. |
 | `max_rpm` / `max_spend_usd_per_day` / `max_cost_usd_per_request` | sized per user | Request-count and spend caps on top of the above. |
-| `cost_estimate_stance` | `calibrated` once the model has served ~20 sizeable requests | RouteForge's own token count runs ~1.5x what vLLM bills; `calibrated` charges `max_tpm` and prices `max_cost_usd_per_request` at the measured backend count instead. Check `GET /admin/usage/token-ratio` first. |
+| `cost_estimate_stance` | `calibrated` once this user's app has ~20 sizeable served requests on the model (calibration is per app) | RouteForge's own token count runs ~1.5x what vLLM bills; `calibrated` charges `max_tpm` and prices `max_cost_usd_per_request` at the measured backend count instead. Check `GET /admin/usage/token-ratio` first. |
 
 If some users handle regulated data, give *their* applications `policy_mode: enforced`
 instead. The setting is per application, so you can mix both on the same deployment. See
@@ -165,9 +165,11 @@ Before relying on RouteForge for this, know these gaps. Each one is tracked in
    `require_verification` apply the same floor to requests without tools.
 2. **Token and concurrency limits shipped (B59, 0.50.0).** `max_tpm` and
    `max_concurrent` are enforced per application, and with `max_rpm` they are held in the
-   database, so they apply once across `replicaCount.api: N` and survive a restart. The
-   TPM charge is reconciled to the backend's reported tokens when a request ends; a
-   request that failed over is reconciled to the final call only.
+   database, so they apply once across `replicaCount.api: N` and survive a restart. A
+   request is charged its prompt estimate plus its `max_tokens` (capped at 8192) when
+   admitted, and its reconciled tokens when it ends, in the minute it ended -- see
+   `per-app-config.md` "What `max_tpm` counts". A served request that failed over is
+   reconciled to the final call's metered tokens.
 3. **A limiter outage refuses requests (by design).** If the database the limits live in
    errors, a limited application's requests get a 503 (`admission_unavailable`,
    `Retry-After: 5`) instead of running unlimited.

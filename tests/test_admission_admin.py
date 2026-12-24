@@ -59,26 +59,54 @@ def test_new_fields_fold_into_the_policy_version_only_when_set():
     assert AppPolicyView(cost_estimate_stance="calibrated").version() != base.version()
 
 
-def test_token_ratio_report_is_per_endpoint_and_content_free(admin):
+def _seed_outcomes(admin, app_id, n, *, cache_hit=False, prefix="r"):
     async def seed():
         async with admin.app.state.db.session() as s:
-            for i in range(25):
+            for i in range(n):
                 await store.write_outcome(s, {
-                    "request_id": f"req-ratio-{i}", "application_id": "lim",
+                    "request_id": f"req-{prefix}-{app_id}-{i}", "application_id": app_id,
                     "status": "ok", "chosen": "local-8b", "routing_tokens": 1000,
                     "prompt_tokens": 650, "completion_tokens": 5, "cost_usd": 0.0,
-                    "latency_ms": 1.0})
+                    "latency_ms": 1.0, "cache_hit": cache_hit})
             await s.commit()
     admin.portal.call(seed)
+
+
+def test_token_ratio_report_is_per_endpoint_and_per_app(admin):
+    admin.post("/admin/applications", json={"id": "lim2", "name": "lim2"})
+    _seed_outcomes(admin, "lim", 25)
+    _seed_outcomes(admin, "lim2", 5)
     r = admin.get("/admin/usage/token-ratio")
     assert r.status_code == 200, r.text
     body = r.json()
-    ep = body["endpoints"]["local-8b"]
-    assert ep["rows"] == 25 and ep["calibrated"] is True
-    assert ep["ratio"] == pytest.approx(0.65)
+    ep = body["endpoints"]["local-8b"]                  # admin-wide aggregate
+    assert ep["rows"] == 30 and ep["ratio"] == pytest.approx(0.65)
+    assert body["applications"]["lim"]["local-8b"]["calibrated"] is True
+    assert body["applications"]["lim2"]["local-8b"]["calibrated"] is False
     assert body["min_rows"] == 20 and body["window_days"] == 30
-    # The live snapshot the router uses was refreshed from the same rows.
-    assert admin.app.state.cost_calibration.get("local-8b") is not None
+
+
+def test_token_ratio_report_is_read_only(admin):
+    _seed_outcomes(admin, "lim", 25)
+    before = admin.app.state.cost_calibration.get("lim", "local-8b")
+    assert admin.get("/admin/usage/token-ratio").status_code == 200
+    assert admin.app.state.cost_calibration.get("lim", "local-8b") is before is None
+
+
+def test_refresh_calibrates_per_app_and_counts_null_cache_hit_rows(admin):
+    """`cache_hit` NULL (rows from before the column default) is not a hit."""
+    from app.apps.calibration_refresh import refresh_calibration
+    _seed_outcomes(admin, "lim", 25, cache_hit=None)
+    admin.portal.call(refresh_calibration, admin.app.state.db,
+                      admin.app.state.cost_calibration)
+    assert admin.app.state.cost_calibration.get("lim", "local-8b") is not None
+    assert admin.app.state.cost_calibration.get("other", "local-8b") is None
+
+
+@pytest.mark.parametrize("field", ["max_tpm", "max_concurrent", "max_rpm"])
+def test_limits_above_int32_are_a_422_not_a_500(admin, field):
+    assert _put(admin, **{field: 2_147_483_648}).status_code == 422
+    assert _put(admin, **{field: 2_147_483_647}).status_code == 200
 
 
 def test_token_ratio_report_requires_admin():

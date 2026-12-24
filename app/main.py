@@ -280,28 +280,6 @@ async def _quality_loop(app: FastAPI) -> None:
         await refresh_quality(app)
 
 
-async def refresh_calibration(app: FastAPI) -> None:
-    """B64: re-read served rows and replace the calibration snapshot. A
-    failure keeps the previous snapshot (empty at boot = conservative)."""
-    from app.routing.calibration import fit_endpoint
-    try:
-        async with app.state.db.session() as session:
-            pairs = await apps_store.load_token_count_rows(session)
-        app.state.cost_calibration.replace(
-            {slug: fit_endpoint(rows) for slug, rows in pairs.items()})
-    except Exception:
-        logging.getLogger("serving.routing").warning(
-            "cost calibration refresh failed; keeping the previous snapshot",
-            exc_info=True)
-
-
-async def _calibration_loop(app: FastAPI) -> None:
-    from app.routing.calibration import CALIBRATION_REFRESH_S
-    while True:
-        await refresh_calibration(app)
-        await asyncio.sleep(CALIBRATION_REFRESH_S)
-
-
 def create_app() -> FastAPI:
     # B57: first, so every startup line below (and every serving.* INFO line
     # after it) reaches stderr. Idempotent; touches only the `serving` logger.
@@ -517,8 +495,9 @@ def create_app() -> FastAPI:
         ledger) in the background; B64: load the token-count calibration and
         refresh it periodically. Neither may stop the app from serving."""
         app.state.admission.start()
+        from app.apps.calibration_refresh import calibration_loop
         app.state.calibration_task = asyncio.get_running_loop().create_task(
-            _calibration_loop(app))
+            calibration_loop(app.state.db, app.state.cost_calibration))
 
     @app.on_event("shutdown")
     async def _stop_admission() -> None:

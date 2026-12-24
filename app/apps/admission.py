@@ -3,9 +3,16 @@
 Three per-app limits, each null = no limit (`app_policies`):
 
 - `max_rpm`        -- requests admitted in the last 60 s;
-- `max_tpm`        -- tokens charged in the last 60 s: the admission estimate
-                      of the prompt, reconciled on release to what the meter
-                      recorded for the request (`usage_records.total_tokens`);
+- `max_tpm`        -- tokens charged in the last 60 s. A request in flight
+                      counts its admission estimate (prompt + a bounded output
+                      estimate) at the moment it was admitted; once released it
+                      counts its reconciled tokens at the moment it was released
+                      (`charged_at`), so a long stream's output lands in the
+                      minute it finished. Reconciled = the metered total for a
+                      served request; the larger of metered and estimate for one
+                      that reached a backend and then failed, was cancelled or
+                      refused; 0 for a refusal before anything was dispatched;
+                      the estimate when nothing was metered at all;
 - `max_concurrent` -- requests in flight.
 
 The store is the deployment's own database -- no new infrastructure. Two
@@ -24,6 +31,10 @@ within `lease_ttl_s`. A ticket dropped without `release()` (a bug) falls out
 of the held set when it is garbage collected and expires the same way, and
 no ticket is renewed past `max_hold_s`.
 
+Every timestamp and comparison uses the DATABASE's clock (read once per
+transaction), never a replica's, so replicas with skewed clocks share one
+window. (`clock=` exists only as a test hook.)
+
 Fail closed (CLAUDE.md rule 5): any store error at admission raises
 `AdmissionUnavailable`, which the route turns into a 503. An app with no limit
 set never touches the store. Content-free throughout: ids, counts, times.
@@ -33,12 +44,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import time
 import weakref
 from dataclasses import dataclass
 from typing import Callable
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import and_, delete, func, insert, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.apps.models import AdmissionLease, AdmissionState, UsageRecord
@@ -57,6 +67,31 @@ UNAVAILABLE_RETRY_AFTER_S = 5
 LIMIT_RPM = "rpm"
 LIMIT_TPM = "tpm"
 LIMIT_CONCURRENCY = "concurrency"
+
+# The output part of the TPM admission estimate: the client's own output cap
+# (`max_completion_tokens`, else `max_tokens`), bounded by this, else 0. The
+# bound keeps one request that sends `max_tokens: 1000000` from reserving (or
+# "never fitting") the whole minute on a cap it will not use; 8192 is above
+# most real completions, so a request that does generate long output reserves
+# a real share up front, and release reconciles to the metered total anyway.
+ADMISSION_OUTPUT_CAP = 8192
+
+# Usage-row reasons that mean "refused before any backend was dispatched": a
+# release whose only usage rows carry one of these (and no tokens) refunds the
+# TPM charge to 0. Every other non-`ok` outcome -- cancelled, error, timeout,
+# verify_failed, context_overflow, an output-guard refusal -- may have used the
+# backend, so it keeps max(metered, estimate).
+PRE_DISPATCH_REASONS = frozenset({
+    "budget", "content_blocked", "content_guard_unavailable", "pinned_model",
+    "no_eligible", "rate_limited"})
+
+_DB_NOW_SQL = {
+    # julianday('now') has millisecond resolution and is stable within a
+    # statement; clock_timestamp() is Postgres's wall clock (now() would be the
+    # transaction start, i.e. before the lock wait).
+    "sqlite": "SELECT (julianday('now') - 2440587.5) * 86400.0",
+    "postgresql": "SELECT EXTRACT(EPOCH FROM clock_timestamp())",
+}
 
 
 @dataclass(frozen=True)
@@ -118,7 +153,7 @@ class AdmissionLimiter:
                  lease_ttl_s: float = LEASE_TTL_S,
                  renew_interval_s: float = RENEW_INTERVAL_S,
                  max_hold_s: float = MAX_HOLD_S,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] | None = None) -> None:
         self._db = db
         self._replica = replica_id[:32]
         self._window = window_s
@@ -128,6 +163,34 @@ class AdmissionLimiter:
         self._clock = clock
         self._held: "weakref.WeakSet[AdmissionTicket]" = weakref.WeakSet()
         self._task: asyncio.Task | None = None
+
+    async def _now(self, session) -> float:
+        """Epoch seconds from the database's clock (the test hook overrides)."""
+        if self._clock is not None:
+            return self._clock()
+        dialect = session.get_bind().dialect.name
+        sql = _DB_NOW_SQL.get(dialect, "SELECT EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)")
+        return float((await session.execute(text(sql))).scalar_one())
+
+    @staticmethod
+    def _tpm_charges(app_id: str, since: float):
+        """(time, tokens) of every TPM charge in the window: an in-flight row
+        at `admitted_at` with its estimate, a released row at `charged_at`
+        with its reconciled tokens."""
+        released = AdmissionLease.released_at.is_not(None)
+        when = func.coalesce(AdmissionLease.charged_at, AdmissionLease.admitted_at)
+        at = (select(AdmissionLease.admitted_at, AdmissionLease.charged_at,
+                     AdmissionLease.released_at, AdmissionLease.tokens)
+              .where(AdmissionLease.application_id == app_id,
+                     or_(and_(~released, AdmissionLease.admitted_at >= since),
+                         and_(released, when >= since))))
+        return at
+
+    @staticmethod
+    def _charge_time(row) -> float:
+        if row.released_at is None:
+            return row.admitted_at
+        return row.charged_at if row.charged_at is not None else row.admitted_at
 
     # --- admission -------------------------------------------------------
 
@@ -167,13 +230,10 @@ class AdmissionLimiter:
             if locked.rowcount == 0:
                 await s.execute(insert(AdmissionState).values(
                     application_id=app_id, seq=1))
-            now = self._clock()
+            now = await self._now(s)
             since = now - self._window
             await s.execute(delete(AdmissionLease).where(
-                AdmissionLease.application_id == app_id,
-                AdmissionLease.admitted_at < since,
-                (AdmissionLease.released_at.is_not(None))
-                | (AdmissionLease.lease_until < now)))
+                AdmissionLease.application_id == app_id, *self._dead(now)))
             if limits.max_concurrent is not None:
                 live = (await s.execute(select(func.count()).where(
                     AdmissionLease.application_id == app_id,
@@ -184,37 +244,40 @@ class AdmissionLimiter:
                         LIMIT_CONCURRENCY, CONCURRENCY_RETRY_AFTER_S,
                         f"too many requests in flight for this application "
                         f"(max_concurrent {limits.max_concurrent})")
-            if limits.max_rpm is not None or limits.max_tpm is not None:
-                rows = (await s.execute(
-                    select(AdmissionLease.admitted_at, AdmissionLease.tokens)
+            if limits.max_rpm is not None:
+                times = (await s.execute(
+                    select(AdmissionLease.admitted_at)
                     .where(AdmissionLease.application_id == app_id,
                            AdmissionLease.admitted_at >= since)
-                    .order_by(AdmissionLease.admitted_at.asc()))).all()
-                if limits.max_rpm is not None and len(rows) >= limits.max_rpm:
-                    oldest = rows[len(rows) - limits.max_rpm].admitted_at
+                    .order_by(AdmissionLease.admitted_at.asc()))).scalars().all()
+                if len(times) >= limits.max_rpm:
+                    oldest = times[len(times) - limits.max_rpm]
                     raise AdmissionRejected(
                         LIMIT_RPM, _ceil_s(oldest + self._window - now),
                         f"rate limit exceeded for this application "
                         f"(max_rpm {limits.max_rpm})")
-                if limits.max_tpm is not None:
-                    used = sum(int(r.tokens or 0) for r in rows)
-                    if used + tokens > limits.max_tpm:
-                        need = used + tokens - limits.max_tpm
-                        freed, at = 0, now + self._window
-                        for r in rows:
-                            freed += int(r.tokens or 0)
-                            if freed >= need:
-                                at = r.admitted_at + self._window
-                                break
-                        raise AdmissionRejected(
-                            LIMIT_TPM, _ceil_s(at - now),
-                            f"token rate limit exceeded for this application "
-                            f"(max_tpm {limits.max_tpm}; {used} used in the last "
-                            f"minute, this request estimated at {tokens})")
+            if limits.max_tpm is not None:
+                charges = sorted(
+                    (self._charge_time(r), int(r.tokens or 0))
+                    for r in (await s.execute(self._tpm_charges(app_id, since))).all())
+                used = sum(t for _, t in charges)
+                if used + tokens > limits.max_tpm:
+                    need = used + tokens - limits.max_tpm
+                    freed, at = 0, now + self._window
+                    for ts, t in charges:
+                        freed += t
+                        if freed >= need:
+                            at = ts + self._window
+                            break
+                    raise AdmissionRejected(
+                        LIMIT_TPM, _ceil_s(at - now),
+                        f"token rate limit exceeded for this application "
+                        f"(max_tpm {limits.max_tpm}; {used} used in the last "
+                        f"minute, this request estimated at {tokens})")
             await s.execute(insert(AdmissionLease).values(
                 request_id=request_id, application_id=app_id, admitted_at=now,
                 tokens=tokens, lease_until=now + self._ttl, released_at=None,
-                replica_id=self._replica))
+                charged_at=None, replica_id=self._replica))
             await s.commit()
         ticket = AdmissionTicket(self, app_id, request_id, now,
                                  reconcile=limits.max_tpm is not None)
@@ -225,15 +288,21 @@ class AdmissionLimiter:
 
     async def _release(self, ticket: AdmissionTicket) -> None:
         self._held.discard(ticket)
-        values: dict = {"released_at": self._clock()}
-        if ticket.reconcile:
-            metered = (select(func.sum(UsageRecord.total_tokens))
-                       .where(UsageRecord.application_id == ticket.app_id,
-                              UsageRecord.request_id == ticket.request_id)
-                       .scalar_subquery())
-            values["tokens"] = func.coalesce(metered, AdmissionLease.tokens)
         try:
             async with self._db.session() as s:
+                now = await self._now(s)
+                values: dict = {"released_at": now, "charged_at": now}
+                if ticket.reconcile:
+                    estimate = (await s.execute(
+                        select(AdmissionLease.tokens)
+                        .where(AdmissionLease.request_id == ticket.request_id))
+                    ).scalar_one_or_none()
+                    usage = (await s.execute(
+                        select(UsageRecord.status, UsageRecord.reason,
+                               UsageRecord.total_tokens)
+                        .where(UsageRecord.application_id == ticket.app_id,
+                               UsageRecord.request_id == ticket.request_id))).all()
+                    values["tokens"] = reconciled_tokens(int(estimate or 0), usage)
                 await s.execute(update(AdmissionLease)
                                 .where(AdmissionLease.request_id == ticket.request_id)
                                 .values(**values))
@@ -244,29 +313,47 @@ class AdmissionLimiter:
             log.warning("admission release failed for %s (lease expires in %ss)",
                         ticket.request_id, int(self._ttl), exc_info=True)
 
+    def _dead(self, now: float) -> tuple:
+        """Rows nothing counts any more: out of the RPM window, and either
+        released with their charge out of the TPM window, or a lapsed lease."""
+        since = now - self._window
+        released = AdmissionLease.released_at.is_not(None)
+        return (AdmissionLease.admitted_at < since,
+                or_(and_(released, or_(AdmissionLease.charged_at.is_(None),
+                                       AdmissionLease.charged_at < since)),
+                    and_(~released, AdmissionLease.lease_until < now)))
+
     async def renew(self) -> int:
         """Push the lease of every ticket this replica holds (and has held
-        for less than `max_hold_s`) one TTL forward; prune dead rows. Returns
-        the number renewed. Never raises."""
-        now = self._clock()
-        ids = [t.request_id for t in list(self._held)
-               if not t.released and now - t.admitted_at < self._max_hold]
+        for less than `max_hold_s`) one TTL forward, then -- in a separate
+        transaction, so a failed prune never loses a renewal -- prune dead
+        rows. Returns the number renewed. Never raises."""
+        renewed = 0
         try:
             async with self._db.session() as s:
+                now = await self._now(s)
+                ids = [t.request_id for t in list(self._held)
+                       if not t.released and now - t.admitted_at < self._max_hold]
                 if ids:
                     await s.execute(update(AdmissionLease)
                                     .where(AdmissionLease.request_id.in_(ids),
                                            AdmissionLease.released_at.is_(None))
                                     .values(lease_until=now + self._ttl))
-                await s.execute(delete(AdmissionLease).where(
-                    AdmissionLease.admitted_at < now - 2 * self._window,
-                    (AdmissionLease.released_at.is_not(None))
-                    | (AdmissionLease.lease_until < now)))
-                await s.commit()
+                    await s.commit()
+                renewed = len(ids)
         except Exception:
             log.warning("admission lease renewal failed", exc_info=True)
             return 0
-        return len(ids)
+        try:
+            await self._prune(now)
+        except Exception:
+            log.warning("admission ledger prune failed", exc_info=True)
+        return renewed
+
+    async def _prune(self, now: float) -> None:
+        async with self._db.session() as s:
+            await s.execute(delete(AdmissionLease).where(*self._dead(now)))
+            await s.commit()
 
     async def release_all(self) -> None:
         """Shutdown: release every ticket this replica still holds."""
@@ -295,20 +382,40 @@ class AdmissionLimiter:
     # --- reads (tests, admin) ---------------------------------------------
 
     async def in_flight(self, app_id: str) -> int:
-        now = self._clock()
         async with self._db.session() as s:
+            now = await self._now(s)
             return int((await s.execute(select(func.count()).where(
                 AdmissionLease.application_id == app_id,
                 AdmissionLease.released_at.is_(None),
                 AdmissionLease.lease_until > now))).scalar_one())
 
     async def window_tokens(self, app_id: str) -> int:
-        since = self._clock() - self._window
+        """What `max_tpm` currently counts for the app (see the module doc)."""
         async with self._db.session() as s:
-            return int((await s.execute(select(
-                func.coalesce(func.sum(AdmissionLease.tokens), 0)).where(
-                AdmissionLease.application_id == app_id,
-                AdmissionLease.admitted_at >= since))).scalar_one())
+            since = await self._now(s) - self._window
+            rows = (await s.execute(self._tpm_charges(app_id, since))).all()
+            return sum(int(r.tokens or 0) for r in rows)
+
+
+def reconciled_tokens(estimate: int, usage_rows) -> int:
+    """The TPM charge a released request keeps, from its usage rows
+    (`(status, reason, total_tokens)`):
+
+    - no usage row: the estimate (nothing says it was cheaper);
+    - a served (`ok`) row: the metered total;
+    - only pre-dispatch refusals with no tokens: 0 (nothing reached a backend);
+    - anything else (cancelled, error/timeout, refused after a backend call):
+      max(metered, estimate) -- a backend may have done the work.
+    """
+    if not usage_rows:
+        return estimate
+    metered = sum(int(r[2] or 0) for r in usage_rows)
+    if any(r[0] == "ok" for r in usage_rows):
+        return metered
+    if all(r[0] == "rejected" and r[1] in PRE_DISPATCH_REASONS and not r[2]
+           for r in usage_rows):
+        return 0
+    return max(metered, estimate)
 
 
 async def release_shielded(ticket: AdmissionTicket | None,

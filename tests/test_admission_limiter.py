@@ -281,3 +281,119 @@ def test_release_error_is_swallowed_and_the_lease_stops_renewing(url):
         clock.t += 11
         assert await a.in_flight("acme") == 0
     run(go())
+
+
+# --- fix wave: refund rule, charge time, DB clock, renew/prune split --------
+
+async def _usage(db, rid, *, status="ok", reason=None, total=0):
+    async with db.session() as s:
+        await store.record_usage(
+            s, application_id="acme", request_id=rid, model="m", provider="onprem",
+            tier="cheap", prompt_tokens=total, completion_tokens=0, total_tokens=total,
+            cost_usd=0.0, baseline_usd=0.0, latency_ms=1.0, sensitivity="public",
+            onprem_only=False, status=status, reason=reason)
+        await s.commit()
+
+
+async def _lease_tokens(db, rid):
+    from app.apps.models import AdmissionLease
+    async with db.session() as s:
+        return (await s.get(AdmissionLease, rid)).tokens
+
+
+@pytest.mark.parametrize("status,reason,total,expected", [
+    ("cancelled", None, 10, 400),        # cancel after dispatch keeps the estimate
+    ("error", None, 0, 400),             # a 504 / backend failure keeps the estimate
+    ("rejected", "verify_failed", 900, 900),   # served then refused: the larger
+    ("rejected", "content_blocked", 0, 0),     # guard refusal before dispatch refunds
+    ("rejected", "budget", 0, 0),              # budget refusal before dispatch refunds
+    ("rejected", "no_eligible", 0, 0),         # router refusal before dispatch refunds
+    ("ok", None, 120, 120),                    # served: the metered total
+])
+def test_release_reconciles_by_what_was_dispatched(url, status, reason, total, expected):
+    async def go():
+        db = await _db(url)
+        a = AdmissionLimiter(db, "r1")
+        rid = _rid()
+        t = await a.admit("acme", rid, AdmissionLimits(max_tpm=1000), tokens=400)
+        await _usage(db, rid, status=status, reason=reason, total=total)
+        await t.release()
+        return await _lease_tokens(db, rid)
+    assert run(go()) == expected
+
+
+def test_a_long_streams_tokens_count_in_the_minute_it_finished(url):
+    """Admitted at t0 with a small estimate, finished at t0+90 having used
+    900 tokens: those 900 count against the minute after t0+90, not t0's."""
+    async def go():
+        clock = Clock()
+        db = await _db(url)
+        a = AdmissionLimiter(db, "r1", clock=clock, lease_ttl_s=600)
+        lim = AdmissionLimits(max_tpm=1000)
+        rid = _rid()
+        t = await a.admit("acme", rid, lim, tokens=100)
+        clock.t += 90
+        await _usage(db, rid, total=900)
+        await t.release()
+        clock.t += 1
+        with pytest.raises(AdmissionRejected) as ei:
+            await a.admit("acme", _rid(), lim, tokens=200)
+        assert ei.value.limit == "tpm" and ei.value.retry_after == 59
+        clock.t += 60
+        assert await a.admit("acme", _rid(), lim, tokens=200) is not None
+    run(go())
+
+
+def test_an_in_flight_lease_counts_its_estimate_at_admission(url):
+    async def go():
+        clock = Clock()
+        a = AdmissionLimiter(await _db(url), "r1", clock=clock, lease_ttl_s=600)
+        lim = AdmissionLimits(max_tpm=1000)
+        await a.admit("acme", _rid(), lim, tokens=900)     # still in flight
+        with pytest.raises(AdmissionRejected):
+            await a.admit("acme", _rid(), lim, tokens=200)
+        clock.t += 61                                      # estimate aged out
+        assert await a.admit("acme", _rid(), lim, tokens=200) is not None
+    run(go())
+
+
+def test_timestamps_come_from_the_database_clock(url):
+    """No clock injected: lease times are the DB's own `now` (read in the
+    admission transaction), not the replica's wall clock."""
+    import time as _time
+
+    from app.apps.models import AdmissionLease
+
+    async def go():
+        db = await _db(url)
+        a = AdmissionLimiter(db, "r1")
+        assert a._clock is None            # the injectable clock is a test hook only
+        rid = _rid()
+        t = await a.admit("acme", rid, AdmissionLimits(max_concurrent=1), tokens=1)
+        await t.release()
+        async with db.session() as s:
+            row = await s.get(AdmissionLease, rid)
+            from sqlalchemy import text
+            db_now = (await s.execute(text(
+                "SELECT (julianday('now') - 2440587.5) * 86400.0"))).scalar_one()
+        return row, db_now
+    row, db_now = run(go())
+    assert abs(row.admitted_at - db_now) < 5 and abs(db_now - _time.time()) < 5
+    assert row.released_at >= row.admitted_at and row.charged_at == row.released_at
+
+
+def test_renewal_commits_even_if_the_prune_fails(url):
+    async def go():
+        clock = Clock()
+        a = AdmissionLimiter(await _db(url), "r1", clock=clock, lease_ttl_s=60)
+        held = await a.admit("acme", _rid(), AdmissionLimits(max_concurrent=1), tokens=1)
+
+        async def boom(now):
+            raise RuntimeError("prune failed")
+        a._prune = boom
+        clock.t += 50
+        assert await a.renew() == 1
+        clock.t += 50
+        assert await a.in_flight("acme") == 1   # renewed despite the prune error
+        await held.release()
+    run(go())

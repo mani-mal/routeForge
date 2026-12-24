@@ -419,6 +419,25 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
+## B149 — A keepalive stream that is never iterated leaves its pipeline task running, unrecorded  🔴 OPEN
+
+**Severity:** low-medium (an orphaned backend call; no privacy effect).
+**Found:** 2026-12-24, B59 review (minor 7). Pre-existing; not changed by B59.
+
+`_serve_admitted` starts the pipeline as an `asyncio` task and, when it outlasts
+`serving.stream_keepalive_s`, returns `sse_response(_keepalive_stream(task=...))`. The
+generator's `finally` is what cancels a still-running task and meters it `cancelled`. If
+the generator never starts -- the ASGI send fails on `http.response.start`, or the
+response object is dropped before Starlette iterates it -- an unstarted async generator
+never runs its `finally`, so the task runs to completion with no caller: the backend call
+is billed but no usage/outcome row is written. Since B59 the request's concurrency slot is
+released when the ASGI call returns, i.e. while that orphan may still be using the backend.
+
+**Wanted:** tie the task to the response, not the generator -- e.g. a response wrapper
+(like B59's `_ReleasingResponse`) whose `__call__` cancels and records the task in a
+`finally` when the generator never ran, plus a test that fails the send before the first
+frame.
+
 ## B147 — Stream failing before any provider chunk: prompt not metered (incremental_verify has no fallback)  ✅ RESOLVED (0.50.0)
 
 **Decision: yes, metered as an estimate.** `Gateway.run_stream` now seeds the B146
@@ -2706,7 +2725,8 @@ can be printed beside the caveat in that mode).
 > block/table in `scripts/outcome_report.py`'s `summary.json`/`report.md`, one pure function
 > (`app/routing/calibration.py::ratio_report`). (2) Per-app `cost_estimate_stance:
 > conservative | calibrated` (null = conservative, today). Calibrated sizes the prompt at
-> `ceil(a × rf) + b` for an endpoint with >= 20 served rows of >= 256 RouteForge tokens
+> `ceil(a × rf) + b` (a clamped to [0.5, 4], b to [0, 1024]), fitted per (app, endpoint)
+> from that app's own rows, for an (app, endpoint) with >= 20 served rows of >= 256 RouteForge tokens
 > (most recent 500, last 30 days): `a` = the largest per-row backend/RouteForge ratio, `b`
 > = the largest residual over every served row -- an upper envelope, so never below what
 > the backend counted on any served request seen. Too few rows = conservative. Used by the
@@ -2864,8 +2884,9 @@ daily-spend/RPM admission are not replayed.
 ## B59 — FEATURE: per-app tokens-per-minute / concurrency limits, and a limiter shared across replicas  ✅ RESOLVED (0.50.0)
 
 > **Resolved (0.50.0, feat/b59-b64-admission-limits):** per-app `max_tpm` (prompt +
-> completion per rolling minute: the admission estimate, reconciled on release to the usage
-> row's `total_tokens`, B146/B147 estimates included) and `max_concurrent` (in-flight
+> completion per rolling minute: prompt + capped `max_tokens` estimate at admission, then at
+> release the metered total (served), 0 (refused before dispatch) or max(metered, estimate)
+> (anything else), charged at the release instant) and `max_concurrent` (in-flight
 > requests), with `max_rpm`, enforced by `app/apps/admission.py` on the deployment's own DB
 > -- two new tables (`admission_state` lock row per app, `admission_leases` one row per
 > admitted request), each admission one transaction whose first statement locks the app's

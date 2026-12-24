@@ -390,10 +390,11 @@ class AdmissionState(Base):
 
 class AdmissionLease(Base):
     """B59: one row per admitted request of an application with a limit. The
-    RPM count and TPM sum are over rows admitted in the last window; a row is
+    RPM count is over rows admitted in the last window; the TPM sum over
+    in-flight rows admitted in it plus released rows charged in it; a row is
     in flight while `released_at` is NULL and `lease_until` is in the future.
-    Times are epoch seconds (the replica's wall clock). Content-free: ids,
-    a token count and times."""
+    Times are epoch seconds from the DATABASE's clock. Content-free: ids, a
+    token count and times."""
 
     __tablename__ = "admission_leases"
     __table_args__ = (
@@ -407,6 +408,11 @@ class AdmissionLease(Base):
     tokens: Mapped[int] = mapped_column(Integer, default=0)
     lease_until: Mapped[float] = mapped_column(Float)
     released_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # When the reconciled `tokens` were charged (= release time). A released
+    # row counts toward `max_tpm` at this instant, an in-flight one at
+    # `admitted_at`. Added after the table's first commit:
+    # scripts/migrate_app_policies.py.
+    charged_at: Mapped[float | None] = mapped_column(Float, nullable=True)
     replica_id: Mapped[str] = mapped_column(String(32))
 
 

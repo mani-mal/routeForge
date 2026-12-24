@@ -288,6 +288,9 @@ MAX_EXEMPT_PATTERNS = 25
 MAX_EXEMPT_PATTERN_LEN = 200
 
 
+INT32_MAX = 2_147_483_647
+
+
 class PolicyIn(BaseModel):
     allowed_tiers: list[str] | None = None
     allowed_providers: list[str] | None = None
@@ -296,10 +299,11 @@ class PolicyIn(BaseModel):
     max_spend_usd_per_day: float | None = None
     monthly_budget_usd: float | None = None   # display only; never enforced
     max_cost_usd_per_request: float | None = None  # None = inherit budgets.default_max_spend_usd
-    max_rpm: int | None = None
+    # INTEGER columns: a value past int32 is a 422 here, not a DB error (500).
+    max_rpm: int | None = Field(None, le=INT32_MAX)
     # B59: tokens per rolling minute / requests in flight. None = no limit.
-    max_tpm: StrictInt | None = None       # strict: `true` / "5" / 5.0 are 422s
-    max_concurrent: StrictInt | None = None
+    max_tpm: StrictInt | None = Field(None, le=INT32_MAX)   # strict: true/"5"/5.0 -> 422
+    max_concurrent: StrictInt | None = Field(None, le=INT32_MAX)
     # B64: conservative | calibrated. None = conservative.
     cost_estimate_stance: str | None = None
     compression_enabled: bool | None = None   # None = inherit global Headroom toggle
@@ -1362,24 +1366,24 @@ async def usage_by_application(request: Request, hours: int | None = None,
 
 @admin_router.get("/usage/token-ratio")
 async def usage_token_ratio(request: Request, _: str = Depends(require_admin)) -> dict:
-    """B64 (1): per endpoint, RouteForge's own prompt-token count against the
-    backend-reported one, from served rows (`routing_outcomes`), and what the
-    `calibrated` cost-estimate stance uses. The rows are exactly those the
-    serving process calibrates from (most recent per endpoint, bounded
-    window), and the live snapshot is refreshed from them on this call.
-    Content-free: slugs and counts."""
-    from app.main import refresh_calibration
+    """B64 (1): RouteForge's own prompt-token count against the
+    backend-reported one, from served rows (`routing_outcomes`): per endpoint
+    across all applications (the admin's aggregate view), and per application
+    per endpoint -- the numbers the `calibrated` stance actually uses (serving
+    calibrates each app from its own rows only). Read-only: the serving
+    snapshot refreshes on its own schedule. Content-free: ids and counts."""
     from app.routing.calibration import (
         CALIBRATION_MAX_ROWS, CALIBRATION_MIN_ROUTING_TOKENS, CALIBRATION_MIN_ROWS,
-        CALIBRATION_WINDOW_DAYS, ratio_report)
+        CALIBRATION_REFRESH_S, CALIBRATION_WINDOW_DAYS, app_ratio_report, ratio_report)
     async with request.app.state.db.session() as session:
         records = await store.load_token_count_records(session)
-    await refresh_calibration(request.app)
     return {"endpoints": ratio_report(records),
+            "applications": app_ratio_report(records),
             "min_rows": CALIBRATION_MIN_ROWS,
             "min_routing_tokens": CALIBRATION_MIN_ROUTING_TOKENS,
             "max_rows_per_endpoint": CALIBRATION_MAX_ROWS,
-            "window_days": CALIBRATION_WINDOW_DAYS}
+            "window_days": CALIBRATION_WINDOW_DAYS,
+            "refresh_interval_s": CALIBRATION_REFRESH_S}
 
 
 # --- rejections view (B128) -------------------------------------------------

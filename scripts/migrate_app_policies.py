@@ -262,6 +262,16 @@ INDEXES: list[tuple[str, str, str]] = [
      "application_id, request_id"),
 ]
 
+# B59 limiter ledger. The table is created by create_all; `charged_at` (when a
+# released request's reconciled tokens count toward max_tpm) was added after
+# the table's first commit. NULL = released before the column existed: the row
+# counts at `admitted_at`, as before.
+ADMISSION_LEASES_TABLE = "admission_leases"
+
+ADMISSION_LEASES_COLUMNS: list[tuple[str, str, str]] = [
+    ("charged_at", "DOUBLE PRECISION", "FLOAT"),
+]
+
 ALL_TABLES: list[tuple[str, list[tuple[str, str, str]]]] = [
     (APPLICATIONS_TABLE, APPLICATIONS_COLUMNS),
     (TOKENS_TABLE, TOKENS_COLUMNS),
@@ -272,6 +282,7 @@ ALL_TABLES: list[tuple[str, list[tuple[str, str, str]]]] = [
     (OBSERVATIONS_TABLE, OBSERVATIONS_COLUMNS),
     (OUTCOMES_TABLE, OUTCOMES_COLUMNS),
     (EXTERNAL_SNAPSHOTS_TABLE, EXTERNAL_SNAPSHOTS_COLUMNS),
+    (ADMISSION_LEASES_TABLE, ADMISSION_LEASES_COLUMNS),
 ]
 
 

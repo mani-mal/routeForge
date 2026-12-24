@@ -29,8 +29,8 @@ def _ctx(stance):
     return s, reg, ctx.model_copy(update={"max_cost_usd": CAP})
 
 
-def _cal(slug="local-8b"):
-    return CostCalibration({slug: fit_endpoint([(1000, 650)] * 30)})
+def _cal(slug="local-8b", app="acme"):
+    return CostCalibration({(app, slug): fit_endpoint([(1000, 650)] * 30)})
 
 
 def test_context_carries_the_stance():
@@ -57,6 +57,14 @@ def test_calibrated_without_enough_rows_is_conservative():
     s, reg, ctx = _ctx("calibrated")
     with pytest.raises(NoEligibleCandidate) as ei:
         Router(s, registry=reg, calibration=_cal("other")).select(
+            ctx, 2000, 0.0, output_tokens=100)
+    assert "(2000 prompt + 100 output tokens)" in str(ei.value)
+
+
+def test_another_apps_calibration_is_not_used():
+    s, reg, ctx = _ctx("calibrated")
+    with pytest.raises(NoEligibleCandidate) as ei:
+        Router(s, registry=reg, calibration=_cal(app="someone-else")).select(
             ctx, 2000, 0.0, output_tokens=100)
     assert "(2000 prompt + 100 output tokens)" in str(ei.value)
 

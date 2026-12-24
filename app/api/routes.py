@@ -38,7 +38,7 @@ from app.api.streaming import (
 )
 from app.apps import store
 from app.apps.admission import (
-    UNAVAILABLE_RETRY_AFTER_S, AdmissionLimits, AdmissionRejected, AdmissionTicket,
+    ADMISSION_OUTPUT_CAP, UNAVAILABLE_RETRY_AFTER_S, AdmissionLimits, AdmissionRejected, AdmissionTicket,
     AdmissionUnavailable, release_shielded,
 )
 from app.apps.auth_cache import AuthCache, AuthEntry
@@ -1417,12 +1417,21 @@ def _admission_prompt_tokens(body: ChatRequest) -> int:
 
 
 async def _admission_tokens(request: Request, body: ChatRequest,
-                            app_policy: AppPolicyView) -> int:
-    """The TPM charge at admission. Conservative: RouteForge's own count. B64
+                            app_policy: AppPolicyView, tenant: str) -> int:
+    """The TPM charge at admission: a bounded output estimate (the client's
+    own output cap, at most `ADMISSION_OUTPUT_CAP`, else 0) plus the prompt.
+    Prompt, conservative: RouteForge's own count. B64
     `calibrated`: the endpoint is not chosen yet, so the largest calibrated
     estimate over every endpoint the request could reach -- the pinned (or
     aliased) one, else the known pool narrowed by the app's allowlist; any
     uncalibrated one, or a registry that is not loaded, is the own count."""
+    cap = client_output_cap(body.generation_params())
+    output = min(cap, ADMISSION_OUTPUT_CAP) if cap else 0
+    return output + await _admission_prompt_estimate(request, body, app_policy, tenant)
+
+
+async def _admission_prompt_estimate(request: Request, body: ChatRequest,
+                                     app_policy: AppPolicyView, tenant: str) -> int:
     rf = _admission_prompt_tokens(body)
     if app_policy.cost_estimate_stance != "calibrated":
         return rf
@@ -1440,7 +1449,7 @@ async def _admission_tokens(request: Request, body: ChatRequest,
         if app_policy.allowed_models:
             slugs = [x for x in slugs if x in app_policy.allowed_models]
     return request.app.state.cost_calibration.admission_tokens(
-        slugs, rf, app_policy.cost_estimate_stance)
+        tenant, slugs, rf, app_policy.cost_estimate_stance)
 
 
 async def _record_rate_limited(request: Request, tenant: str, request_id: str) -> None:
@@ -1469,7 +1478,7 @@ async def _admit(request: Request, body: ChatRequest, *, tenant: str,
     limits = AdmissionLimits.from_view(app_policy)
     if not limits.active:
         return None
-    tokens = (await _admission_tokens(request, body, app_policy)
+    tokens = (await _admission_tokens(request, body, app_policy, tenant)
               if limits.max_tpm is not None else 0)
     try:
         return await request.app.state.admission.admit(
