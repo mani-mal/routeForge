@@ -298,12 +298,26 @@ answer is a 200 `content_filter`, an error in `enforce` a 503; streaming floors 
 `docs/reference/content-guard.md` (Checking the answer). **Lab deploy pending**; see B138
 for the console check and B139 for a known budget gap.
 
-## B131 — FEATURE (content guard v2): a deployment ceiling and shared guard presets  🔴 OPEN
+## B131 — FEATURE (content guard v2): a deployment ceiling and shared guard presets  ✅ RESOLVED (0.50.0)
 
 A deployment ceiling, `content_guard_required: enforce`, so apps cannot turn the guard off
 (and the precedence rules in `compile_policy` for it), and deployment-level shared guard
 presets so many apps reuse one config instead of each carrying a full copy. v1 has neither:
 each app carries its own complete config and no ceiling applies.
+
+**Resolved.** `serving.yaml` `policy.content_guard_required` (`off | monitor | enforce`,
+default `off`, env `SP_CONTENT_GUARD_REQUIRED`) is a raise-only ceiling on every app's guard
+mode and per-category actions. Writes below it are refused (422 `CONTENT_GUARD_BELOW_CEILING`)
+and stored rows are raised. A junk value denies to `enforce` and fails the boot lint.
+`policy.content_guard_presets` holds shared configs. Apps reference one with
+`content_guard: {preset, ...overrides}`, a shallow merge in which the app's keys win. An
+unknown preset is a 422 `CONTENT_GUARD_PRESET_UNKNOWN`. A preset removed while referenced
+makes that app's requests 503, logs `CONTENT_GUARD_PRESET_MISSING` at startup, and is listed
+on `/health`. `policy.content_guard_default_preset` covers unguarded apps under a ceiling
+and is required when the ceiling is not `off`. The guard's source, preset and ceiling are on
+the certificate and trace, and are folded into `app_policy_version`.
+`GET /admin/content-guard/presets` lists the presets. The console has a preset selector and
+shows the ceiling as a locked minimum. Docs: `docs/reference/content-guard.md`.
 
 ## B132 — FEATURE (content guard v2): circuit breaker and health tracking for guard endpoints  ✅ RESOLVED (feat/b132-guard-breaker, 2026-12-24)
 
@@ -322,10 +336,20 @@ monitor `error`). Config: `serving.yaml` `policy.content_guard_breaker` (`enable
 Tests: `tests/guard/`, `tests/onboarding/test_content_guard_contract.py`. Docs:
 `docs/reference/content-guard.md`.
 
-## B133 — FEATURE (content guard v2): per-category actions  🔴 OPEN
+## B133 — FEATURE (content guard v2): per-category actions  ✅ RESOLVED (0.50.0)
 
 Block some categories and only monitor others, inside one app's guard. v1 has one mode per
 app and `block_categories` narrows only which classifier categories block.
+
+**Resolved.** `content_guard.category_actions: {<category>: monitor | enforce}` sets an
+action per category. A category the map does not name uses `mode`, and the strictest
+flagged category wins. `block_categories` still decides whether the classifier flags. The
+map relaxes only a clean verdict for exactly the named categories. Errors, partial chunk
+failures, regex timeouts, oversize input (without an explicit `oversize` entry), and unknown
+or missing categories take `enforce` whenever the guard has any enforce obligation, on
+input and output. A ceiling of `enforce` raises every category to `enforce`. Each layer
+record carries `action` and `category_actions` only when configured (v1 records gain
+neither; see the CHANGELOG upgrade note for three small v1 record changes). The console has a per-category table, and duplicate rows block the save.
 
 ## B134 — Policy simulator: recorded and replayed cost drift by the guard spend  ✅ RESOLVED (0.50.0)
 
@@ -1275,7 +1299,33 @@ the executor. Test: `test_raw_model_input_tool_view_skips_executor_hop` (run and
 without the fix. For `model_input: redact` apps the hop is real work and can still convoy; see
 B119 (fold the view into the gate's executor job, and prioritise short passes).
 
-## B119 — The detector executor has no admission bound  🔴 OPEN
+## B119 — The detector executor has no admission bound  ✅ RESOLVED (0.50.0)
+
+**Fix (2026-12-24, fix/b119-detector-admission).** `app/policy/detector_pool.py` now runs one
+single-worker FIFO executor ("lane") per detector engine (global, and each per-app mode), so an
+app's engine never waits behind the global one; a cache-miss build has its own default lane.
+**Bounded admission:** a request's entry hop (the gate, and its per-app engine build) is refused
+when its lane already has `detector_executor.max_queued` jobs waiting (serving.yaml, default 64,
+lint range 1–4096 `DETECTOR_EXECUTOR_INVALID`, env `SP_DETECTOR_MAX_QUEUED`; always on). The
+refusal is `DetectorOverloaded`, a `PolicyGateError`, so it fails closed like any gate failure and
+maps to a 503 with code `detector_overloaded`; it is counted in the new
+`routeforge_detector_rejections_total{hop,reason}`. Later hops of an admitted request are never
+refused. A queued job whose request was cancelled never runs and frees its slot at once (the
+worker also skips a job marked abandoned). `PresidioDetector`'s lock is a FIFO ticket lock.
+**Stream deltas** (`incremental_verify` `feed`/`flush`) can opt in to the engine's stream lane
+(`detector_executor.stream_lane: true`; default false, today's behaviour) with a lazily built
+Presidio replica (~0.5–1 GB more memory per engine, first-delta build stall; a failed build is
+cached 30 s and fails closed with an error frame), so they do not wait behind another request's
+gate pass. **Failed
+per-app builds** are cached for 30 s, still failing closed (503). **Hops with no detector work run
+inline:** egress tool-call redaction with no `tool_calls`, verify / cache re-verify over an empty
+completion (engine swapped for the NullDetector, per-app layers kept), the export under a working
+`capture_io: full` (decided after tracer resolution; B118's downgrade still queues), a redacted
+export/display with nothing left to scan; the raw tool-view check is single-sourced
+(`Pipeline._tool_view_detector`). Redaction output is unchanged. See
+`docs/reference/routing-observability.md` §8. Tests: `tests/test_detector_admission.py`,
+`tests/test_detector_hops.py`, `tests/test_detector_executor_config.py`.
+
 
 Step 1 (2026-11-15, feat/b119-detector-timing): per-request queue-wait/run-time instrumentation; decide the fix from lab data.
 (`sp.detector_*` trace attributes, a `detector_timing` log line, `routeforge_detector_{queue,run}_seconds{hop}`; see `docs/reference/routing-observability.md` §8.)

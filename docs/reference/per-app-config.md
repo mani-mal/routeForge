@@ -76,7 +76,7 @@ true in the compiler *and* in `app/policy/context.py`, which calls the same
 | `stream_mode` | `off` \| `verified_then_stream` \| `stream_unverified` \| `incremental_verify` | How `stream: true` is served. No deployment-wide default — `null` means the app never opted in. See [`stream_mode`](#stream_mode) below. |
 | `tool_args_min_score` | float in `[0.0, 1.0]` (deployment default `0.5`) | The **tool-argument bar**: inside tool-call `function.arguments` only, a detected span of a type in the deployment's `tool_args_bar_types` list is rewritten only if its detector score is at least this; every other type is always rewritten. Rewriting only — detection, classification and message text are unchanged. See [`tool_args_min_score`](#tool_args_min_score--the-tool-argument-bar) below. |
 | `escalate_residency_on_detection` | `true` (default when `null`) \| `false` | Whether a declared `sensitivity_rules` entry may **raise** this app's residency. It can only ever prevent a tightening; it can never loosen placement, and `false` does not stop the rule from setting `require_verification` or the sensitivity label. |
-| `content_guard` | `null` (off) \| an object (below) | A **request blocker** in step 2 (and, with `check_output`, an answer blocker in step 9): deterministic rules, a safety classifier and/or an LLM judge, in `monitor` or `enforce` mode. `null` = no guard, no cost, no behaviour change. No deployment default and no preset sets it. See [`content_guard`](#content_guard----block-disallowed-requests-and-prompt-injection) and [`content-guard.md`](content-guard.md). |
+| `content_guard` | `null` (off) \| an object (below) | A **request blocker** in step 2 (and, with `check_output`, an answer blocker in step 9): deterministic rules, a safety classifier and/or an LLM judge, in `monitor` or `enforce` mode. `null` = no guard, no cost, no behaviour change. `policy_mode` presets never set it. The deployment ceiling `content_guard_required` raises it, and an app may reference a shared guard preset (B131). See [`content_guard`](#content_guard----block-disallowed-requests-and-prompt-injection) and [`content-guard.md`](content-guard.md). |
 
 `policy_mode` is **a preset, not an axis.** It is a preset over two of them — see below.
 
@@ -919,12 +919,29 @@ section is the field reference.
   ]},
   "classifier": {"model": "<role=guard slug>", "block_categories": ["S1"], "min_score": 0.5},
   "judge": {"model": "<role=chat slug>", "policy": "plain English", "categories": ["slug", ...]},
-  "check_output": false                    // default false; also check the model's answer
+  "check_output": false,                   // default false; also check the model's answer
+  "preset": "<name>",                      // B131: build on a deployment preset
+  "category_actions": {"violence": "enforce", "profanity": "monitor"}  // B133
 }
 ```
 
-- **Absent or `null` is `off`.** There is no inheritance: each app that wants a guard
-  carries its complete config. `mode: off` runs nothing whatever else is set.
+- **Absent or `null` is `off`**, unless the deployment sets a ceiling
+  (`content_guard_required`). In that case the app runs `content_guard_default_preset`.
+  `mode: off` runs nothing whatever else is set.
+- **`preset`** (B131) names a deployment preset (`serving.yaml`
+  `policy.content_guard_presets`). The app's own keys override the preset's keys whole, and
+  `mode` may be omitted to take the preset's. An unknown name is a 422
+  `CONTENT_GUARD_PRESET_UNKNOWN`. A preset removed later fails the app closed: every
+  request is a 503.
+- **Ceiling** (B131). A write whose own `mode` or `category_actions` value is below
+  `content_guard_required` is a 422 `CONTENT_GUARD_BELOW_CEILING`. A stored row is raised
+  instead.
+- **`category_actions`** (B133) maps a category to `monitor` or `enforce`. A category the
+  map does not name uses `mode`, and the strictest flagged category wins. Errors, partial
+  failures, oversize input (without an explicit `oversize` entry), and unknown or missing
+  categories are never relaxed: they take `enforce` whenever the guard has any enforce
+  obligation. Bad values are refused with `bad_category_action`. See
+  [`content-guard.md`](content-guard.md#deployment-ceiling-shared-presets-per-category-actions-v2).
 - `monitor` and `enforce` need at least one layer. `classifier.model` must name an
   onboarded `role=guard` model; `judge.model` a `role=chat` model (onboarded or YAML pool)
   that is allowed for this app (`allowed_app_ids`).
@@ -959,7 +976,7 @@ key). `null` does not clear it; use `"reset": ["content_guard"]`. An invalid con
 `bad_mode`, `bad_shape`, `bad_slug`, `bad_regex`, `regex_too_slow`, `no_layers`,
 `no_output_layers`,
 `too_many_rules`, `rule_value_too_long`, `duplicate_rule_id`, `policy_too_long`,
-`too_many_categories`, `bad_min_score`, `unknown_classifier_model`,
+`too_many_categories`, `bad_min_score`, `bad_category_action`, `bad_preset`, `reserved_category` (judge `categories` may not declare `policy` or `unknown`), `unknown_classifier_model`,
 `classifier_not_guard_role`, `unknown_judge_model`, `judge_not_chat_role`,
 `judge_not_allowed_for_app`. A guard whose model is currently unusable under the app's
 placement saves with a **warning**, not an error. A stored value that no longer parses
@@ -970,7 +987,10 @@ never an unguarded pass.
 *compiled* mode that ran), `content_guard_verdict` (`allow | block | error | skipped`),
 `content_guard_layers` and `content_guard_would_block`, plus `content_guard_output_verdict`
 (`allow | block | error | skipped`) and `content_guard_output_would_block` for the answer
-check (`skipped` / `false` unless `check_output` ran). The non-null config is folded into
+check (`skipped` / `false` unless `check_output` ran). When a guard is configured or a
+ceiling applies, they also carry `content_guard_source`, `content_guard_preset` and
+`content_guard_required`. The ceiling (when not `off`) and the preset in use are folded into
+`app_policy_version` too. The non-null config is folded into
 `app_policy_version`, so a guarded app's version moves when the guard changes; an unguarded
 app's version is unchanged from before the feature.
 

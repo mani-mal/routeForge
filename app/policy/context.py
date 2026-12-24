@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 from app.config.schema import Settings
 from app.models import Entity, ExecutionPolicyContext
-from app.policy.compile import compile_policy, resolve_residency
+from app.policy.compile import compile_policy, policy_version, resolve_residency
 from app.policy.feasible import (  # noqa: F401  (re-exported: app/pipeline.py imports registry_permits from here)
     APP_SCOPE,
     DATA_HANDLING_HINTS,
@@ -308,7 +308,9 @@ def build_context(settings: Settings, request_id: str, tenant_id: str,
         # caller supplies none. A DATA axis only -- computed independently of
         # `residency`/`rule` above, never folded into the placement decision.
         content_integrity=content_integrity,
-        app_policy_version=(app_policy.version() if app_policy is not None else ""),
+        # B131: the app row's hash with the guard ceiling and preset folded
+        # in -- the same value `compile_policy` reports (`policy_version`).
+        app_policy_version=policy_version(app_policy, settings),
         # Placement-ADJACENT requirements, carried so that every later consumer
         # of this context (the router, the pinned-model check, the decision
         # certificate's eligibility check) asks `app/policy/feasible.py` the

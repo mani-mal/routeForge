@@ -424,13 +424,14 @@ Every error the inference endpoint can return:
 | `502` | `no backend could serve this request: … (last error: <model>: <ErrorType>: <message>)` | `backend_unavailable` | Every candidate failed upstream; the last upstream error is included. A context-window refusal mixed with any other failure stays `502`. When the request's only eligible endpoint failed, the message adds `; no failover candidate: the only eligible endpoint … failed`; when only candidates below the request's risk or escalation floor remain, it adds `; no failover candidate at or above the request's <risk floor\|escalation floor> (<tier>): …` -- failover never serves a request below that floor (2026-11-11). |
 | `503` | `policy evaluation unavailable` | `policy_unavailable` | **Fail-closed:** the privacy gate itself errored. |
 | `503` | `admission limits could not be checked; the request was refused rather than admitted unchecked` | `admission_unavailable` | **Fail-closed:** your app has a `max_rpm`/`max_tpm`/`max_concurrent` and the limiter's database errored. `Retry-After: 5`. |
+| `503` | `policy evaluation unavailable: detector queue full, retry later` | `detector_overloaded` | **Fail-closed, transient (B119):** the PII detector executor this request's gate needs already has `detector_executor.max_queued` jobs waiting (`config/serving.yaml`, default 64). Nothing past the gate ran; retry with backoff. |
 
 **Which codes are whose.** `context_length_exceeded`, `invalid_api_key`,
 `model_not_found`, `rate_limit_exceeded`, `insufficient_quota` and
 `invalid_value` are **OpenAI's own codes** — the ones a client's existing
 `except openai.BadRequestError` branches already look for. `no_eligible_model`,
 `response_failed_verification`, `streaming_not_supported`,
-`backend_unavailable`, `policy_unavailable`, `admission_unavailable`,
+`backend_unavailable`, `policy_unavailable`, `detector_overloaded`, `admission_unavailable`,
 `internal_error` and `invalid_request` are **routeForge's own** — conditions OpenAI has no
 equivalent for. routeForge
 never reuses an OpenAI code for a condition OpenAI does not have (a policy
@@ -609,6 +610,25 @@ and numbers only, never request or response text.
 
 ---
 
+## `GET /admin/content-guard/presets` (admin)
+
+This endpoint reads the content guard's deployment settings (B131). Presets live in
+`config/serving.yaml` `policy:` and cannot be written through the API. An admin session
+cookie is required; without one the response is `401`.
+
+```json
+{"required": "enforce", "default_preset": "baseline",
+ "presets": [{"name": "baseline", "mode": "enforce", "layers": ["deterministic", "classifier"],
+              "category_actions": {"violence": "enforce"}, "check_output": false}]}
+```
+
+- `required` is `policy.content_guard_required`, the ceiling.
+- `default_preset` is the preset an app with no guard runs under that ceiling.
+- Each preset returns its name, mode, layer names, category actions and `check_output`.
+  Rule values and judge policy text are never returned.
+
+---
+
 ## `POST`/`PUT`/`GET /admin/infra/models` — endpoint API key fields (admin-only)
 
 The full onboarding body is in
@@ -701,7 +721,7 @@ isn't installed). Bounded labels only — no tenant or PII. See
 
 ## `GET /health`
 
-No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null, "version"?, "commit"? }`.
+No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null, "content_guard_presets_missing": [...] | null, "version"?, "commit"? }`.
 `status` is API liveness; `models` excludes known-down models (open circuit or
 non-healthy probe), which appear under `unavailable`. `schema_missing` lists DB
 columns the code expects but the live DB lacks; `null` means the boot-time
@@ -709,7 +729,14 @@ check did not run (it errored). `schema_too_narrow` lists widened columns (the m
 script's `WIDEN` list, for example `routing_outcomes.status`) whose live `VARCHAR` is
 narrower than the code writes. Postgres only: SQLite does not enforce lengths, so the list is
 always empty there. `null` again means the check did not run. Either list being non-empty
-means `scripts/migrate_app_policies.py` has not been run. The call has no side effects on
+means `scripts/migrate_app_policies.py` has not been run.
+
+`content_guard_presets_missing` (B131) lists, by name only, the guard presets that a
+stored app references but `serving.yaml` no longer defines. Those apps fail closed, with a
+`503` on every request. The app ids appear only in the startup log line
+`CONTENT_GUARD_PRESET_MISSING`. A `null` value means the startup check did not run.
+
+The call has no side effects on
 breaker state.
 `version` (B148) is the running release, exactly the `RELEASE_VERSION` build arg the image
 was built with (`ROUTEFORGE_VERSION` in its environment); `commit` is `RELEASE_COMMIT`

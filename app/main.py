@@ -34,6 +34,7 @@ from app.api.ui_routes import router as ui_router
 from app.cache.store import DeterministicSemanticCache
 from app.compression.ccr import CCRStore
 from app.config.lint import enforce
+from app.policy.guard.config import missing_preset_refs, reserved_category_refs
 from app.config.loader import load_settings
 from app.gateway.backends.factory import resolve_backend
 from app.gateway.breaker import CircuitBreaker
@@ -42,6 +43,7 @@ from app.memory.store import DeterministicMemoryStore
 from app.obs import metrics
 from app.obs.log_config import configure_logging
 from app.pipeline import Pipeline
+from app.policy import detector_pool
 from app.policy.detectors import make_detector
 from app.policy.gate import Gate
 from app.policy.guard.guard import ContentGuard
@@ -292,6 +294,11 @@ def create_app() -> FastAPI:
     except Exception:  # telemetry must never break serving, not even at boot
         logging.getLogger("serving.obs").exception(
             "init_tracing failed (swallowed); telemetry disabled")
+    # B119: the detector executor's admission bound and stream lane, from
+    # serving.yaml `detector_executor` (already range-checked by `enforce`).
+    detector_pool.configure(
+        max_queued=settings.serving.detector_executor.max_queued,
+        stream_lane=settings.serving.detector_executor.stream_lane)
     detector = make_detector(settings.serving.pii_detection)
     # Force the detector's lazy first-call loading (spaCy pipeline + recognizer
     # registry for Presidio) at boot, so the demo's opening request doesn't pay
@@ -559,6 +566,41 @@ def create_app() -> FastAPI:
         except Exception:
             app.state.schema_too_narrow = None  # check did not run
             slog.warning("schema width check failed; continuing to boot",
+                         exc_info=True)
+
+    app.state.content_guard_presets_missing = []
+
+    @app.on_event("startup")
+    async def _check_guard_presets() -> None:
+        """B131 (design D5): name every app whose stored guard references a
+        preset this deployment no longer defines. Boot still succeeds -- the
+        boot lint cannot see the DB, and one stale reference must not take
+        down every app; those apps fail closed per request (503). The app ids
+        go to the log only; /health lists the preset names."""
+        plog = logging.getLogger("serving.policy")
+        try:
+            async with app.state.db.session() as session:
+                rows = await apps_store.list_content_guard_configs(session)
+            missing = missing_preset_refs(rows, settings.serving.content_guard_presets)
+            app.state.content_guard_presets_missing = sorted(missing)
+            reserved = reserved_category_refs(rows)
+            if reserved:
+                plog.error(
+                    "CONTENT_GUARD_RESERVED_CATEGORY app(s) %s declare the reserved "
+                    "judge category 'policy' or 'unknown' (legal before 0.50.0). They "
+                    "still serve -- such an answer reads as 'unknown' -- but the next "
+                    "write of their content_guard is refused until it is removed",
+                    ", ".join(reserved))
+            for name, app_ids in missing.items():
+                plog.error(
+                    "CONTENT_GUARD_PRESET_MISSING content_guard preset %r is "
+                    "referenced by app(s) %s but not defined in serving.yaml "
+                    "policy.content_guard_presets; their requests are refused "
+                    "(503) until the preset is restored or their guard is changed",
+                    name, ", ".join(app_ids))
+        except Exception:
+            app.state.content_guard_presets_missing = None   # check did not run
+            plog.warning("content guard preset check failed; continuing to boot",
                          exc_info=True)
 
     @app.on_event("startup")

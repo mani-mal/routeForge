@@ -2,7 +2,7 @@ import datetime
 import logging
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.policy.enums import TOOL_ARGS_BAR_TYPES_DEFAULT
 from app.prompts.store import PromptArtifact
@@ -452,6 +452,32 @@ class SemanticCacheCfg(BaseModel):
     embedding: str = "off"
 
 
+#: B119: the detector executor's default per-lane bound on waiting jobs, and
+#: the range the config lint accepts (DETECTOR_EXECUTOR_INVALID).
+DETECTOR_MAX_QUEUED_DEFAULT = 64
+DETECTOR_MAX_QUEUED_RANGE = (1, 4096)
+#: B119 review: the stream lane is opt-in (memory: one more spaCy model per
+#: Presidio engine).
+DETECTOR_STREAM_LANE_DEFAULT = False
+
+
+class DetectorExecutorCfg(BaseModel):
+    """B119: the detector executor (app/policy/detector_pool.py). Infra, so
+    serving.yaml owns it. `max_queued` is the per-executor bound on WAITING
+    jobs a request's entry hop (the gate) may join before it is refused
+    fail-closed with a 503 `detector_overloaded`; `stream_lane` (opt-in,
+    default false) gives each stream-capable engine (Presidio) a second lane,
+    with its own engine replica, for `incremental_verify` deltas. An unknown
+    key is kept (`extra="allow"`) so the lint can name it. Typed Any on purpose, like the
+    content guard limits: a bad value must reach the lint to be named
+    (DETECTOR_EXECUTOR_INVALID), not fail pydantic validation (or be coerced)
+    at load. Defaulted so an older serving.yaml without the block boots."""
+    model_config = ConfigDict(extra="allow")   # unknown keys reach the lint
+
+    max_queued: Any = DETECTOR_MAX_QUEUED_DEFAULT
+    stream_lane: Any = DETECTOR_STREAM_LANE_DEFAULT
+
+
 class OutcomesCfg(BaseModel):
     """P2b-2 routing outcome records (app/apps/outcomes.py). Infra switch, so
     serving.yaml owns it. `enabled: false` writes nothing and changes nothing
@@ -504,6 +530,21 @@ class ServingCfg(BaseModel):
     # the lint names it (CONTENT_GUARD_LIMIT_OUT_OF_RANGE). Defaulted for
     # upgrade safety.
     content_guard_breaker: Any = Field(default_factory=BreakerCfg)
+    # B131: the deployment ceiling on guard mode (`off | monitor | enforce`):
+    # `compile_policy` raises every app's guard mode, and every per-category
+    # action, to at least this. A value that is not one of the three strings
+    # (YAML reads a bare `off` as false) denies to `enforce` and is a named
+    # lint failure (CONTENT_GUARD_REQUIRED_INVALID). Typed Any so a junk value
+    # reaches the lint. Defaulted (`off`, today's behaviour) for upgrade safety.
+    content_guard_required: Any = "off"
+    # B131: deployment-level named guard configs, the same schema as an app's
+    # `content_guard` (validated by the same parser at boot,
+    # CONTENT_GUARD_PRESET_INVALID). An app references one with
+    # `content_guard: {preset: <name>, ...overrides}`.
+    content_guard_presets: Any = Field(default_factory=dict)
+    # B131: the preset an app with NO guard config runs when the ceiling is
+    # not `off`. Required then (CONTENT_GUARD_CEILING_NEEDS_DEFAULT_PRESET).
+    content_guard_default_preset: Any = None
     # B69: the entity types the tool-argument bar applies to at all. Every
     # other type is always rewritten inside tool-call arguments. Never a
     # PROTECTED type (config lint, TOOL_ARGS_BAR_TYPE_PROTECTED).
@@ -536,6 +577,9 @@ class ServingCfg(BaseModel):
     # block, and a required field here would KeyError every existing
     # deployment on upgrade.
     outcomes: OutcomesCfg = OutcomesCfg()
+    # B119: the detector executor's admission bound and stream lane.
+    # Defaulted like `outcomes`: an older serving.yaml has no such block.
+    detector_executor: DetectorExecutorCfg = DetectorExecutorCfg()
     observability: ObservabilityCfg
 
     @field_validator("content_guard_breaker", mode="before")

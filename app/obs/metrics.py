@@ -56,6 +56,14 @@ if AVAILABLE:
         "routeforge_detector_run_seconds",
         "Time a detector-executor job ran on the worker.",
         ["hop", "outcome"], buckets=_DETECTOR_BUCKETS)
+    # B119: entry hops refused by the detector executor's admission bound
+    # (`overloaded`) or by a cached per-app engine build failure
+    # (`build_failed`). `hop` is a fixed call-site label, `reason` a closed
+    # enum -- never a tenant or request data.
+    _detector_rejections = Counter(
+        "routeforge_detector_rejections_total",
+        "Requests refused fail-closed at a detector-executor entry hop, by hop and reason.",
+        ["hop", "reason"])
     # Content guard (step 2): one per layer result. `layer`, `outcome` and
     # `mode` and `stage` are closed enums (GuardLayerResult / GuardConfig) -- never a
     # tenant, rule id, category or model.
@@ -128,6 +136,12 @@ def observe_detector_job(hop: str, outcome: str, queue_s: float,
 def observe_admission_rejected(limit: str) -> None:
     if AVAILABLE:
         _admission_rejected.labels(limit=limit).inc()
+
+def observe_detector_rejection(hop: str, reason: str) -> None:
+    """One request refused at a detector entry hop (B119). `hop` is
+    `gate | warmup`; `reason` is `overloaded | build_failed`."""
+    if AVAILABLE:
+        _detector_rejections.labels(hop=hop, reason=reason).inc()
 
 
 def observe_content_guard(layer: str, outcome: str, mode: str,

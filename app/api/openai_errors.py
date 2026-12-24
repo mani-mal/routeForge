@@ -41,6 +41,8 @@ CODE_RESPONSE_FAILED_VERIFICATION = "response_failed_verification"
 CODE_STREAMING_NOT_SUPPORTED = "streaming_not_supported"
 CODE_BACKEND_UNAVAILABLE = "backend_unavailable"
 CODE_POLICY_UNAVAILABLE = "policy_unavailable"
+# B119: the detector executor's admission bound refused the request (503).
+CODE_DETECTOR_OVERLOADED = "detector_overloaded"
 CODE_INTERNAL_ERROR = "internal_error"
 CODE_INVALID_REQUEST = "invalid_request"
 CODE_UNKNOWN_MODEL_ALIAS = "unknown_model_alias"

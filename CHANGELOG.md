@@ -40,6 +40,99 @@ created by `create_all` at boot; the script also adds `admission_leases.charged_
 ledger created by an earlier build of this change. `GET /health` `schema_missing` names any column still
 missing.
 
+## Unreleased - detector executor admission (B119)
+
+### Fixed
+
+- **The PII detector executor is bounded (B119).** When the detector executor a request's gate
+  needs already has `detector_executor.max_queued` jobs waiting (`config/serving.yaml`, default
+  64, range 1–4096, env `SP_DETECTOR_MAX_QUEUED`), the request is refused fail-closed with a
+  503 `detector_overloaded` instead of queueing without limit. Counted in the new
+  `routeforge_detector_rejections_total{hop,reason}`.
+- **One detector executor per engine.** An app whose `pii_detection` differs from the global
+  mode no longer waits behind the global engine's work. `PresidioDetector`'s engine lock is FIFO.
+- **Opt-in stream lane.** With `detector_executor.stream_lane: true` (default `false`),
+  `incremental_verify` per-delta passes run on a stream lane with its own Presidio engine replica,
+  so they no longer wait behind other requests' gate passes. Costs ~0.5–1 GB more memory per
+  Presidio engine and a one-off build stall on the first delta; a failed replica build is cached
+  for 30 s and fails closed with an error frame.
+- **An `incremental_verify` stream that fails after its first byte** now ends with an OpenAI
+  error frame and `[DONE]` (as `stream_unverified` does) instead of a bare connection abort.
+- **Unknown keys under `detector_executor`** fail the boot lint (`DETECTOR_EXECUTOR_INVALID`).
+- **A failing per-app Presidio build is cached for 30 s**, still failing closed (503), instead of
+  re-running a multi-second load on every request.
+- **Hops with no detector work no longer queue**: egress tool-call redaction with no tool calls,
+  verify over an empty completion, the export under a working `capture_io: full`, a redacted
+  export/display with nothing left to scan. Redaction output is unchanged.
+  See `docs/reference/routing-observability.md` §8.
+
+## Unreleased - content guard v2 (B131, B133)
+
+### Added
+
+- **Guard ceiling (B131).** `serving.yaml` `policy.content_guard_required` (`"off"` by
+  default, or `"monitor"` / `"enforce"`; env `SP_CONTENT_GUARD_REQUIRED`) is a raise-only
+  minimum for every app's guard mode and per-category actions. A write below it is refused
+  (422 `CONTENT_GUARD_BELOW_CEILING`). A stored row is raised. Unguarded apps run
+  `policy.content_guard_default_preset`, which is required when the ceiling is not `off`.
+  A junk ceiling denies to `enforce` and fails the boot (`CONTENT_GUARD_REQUIRED_INVALID`;
+  quote `"off"`).
+- **Shared guard presets (B131).** `policy.content_guard_presets` holds name-to-guard
+  configs, validated at boot by the app guard's own parser
+  (`CONTENT_GUARD_PRESET_INVALID`). Apps reference one with
+  `content_guard: {"preset": "<name>", ...overrides}`, and the app's keys win whole. An
+  unknown preset is a 422 `CONTENT_GUARD_PRESET_UNKNOWN`. A preset removed while referenced
+  makes that app fail closed (503), logs `CONTENT_GUARD_PRESET_MISSING` at startup, and is
+  listed in `/health` `content_guard_presets_missing`. `GET /admin/content-guard/presets`
+  is read-only.
+- **Per-category actions (B133).** `content_guard.category_actions:
+  {<category>: monitor | enforce}`. The strictest flagged category wins, and unlisted
+  categories use `mode`. Per-category actions relax only clean verdicts: errors, partial
+  failures, regex timeouts, oversize input and unknown categories take `enforce` whenever
+  any enforce obligation exists. The checks apply to input and output. Layer records carry
+  `action` / `category_actions`.
+- Certificate and trace: `content_guard_source`, `content_guard_preset` and
+  `content_guard_required`, present only when a guard or ceiling applies. The ceiling and
+  preset are folded into `app_policy_version`.
+- Console: a guard preset selector, a per-category action table (duplicate rows block the
+  save), and the ceiling shown as a locked minimum.
+
+### Upgrade
+
+There is no migration, and the new `serving.yaml` keys are optional. With
+`content_guard_required: "off"` (the default) the following are unchanged:
+
+- **An unguarded app** sees its response, certificate and `app_policy_version` unchanged
+  byte for byte.
+- **A v1 guarded app** (no `preset`, no `category_actions`) keeps the same verdicts, the
+  same HTTP outcomes (served, 400 or 503), the same certificate keys and the same
+  `app_policy_version`. Its layer records gain no `action` or `category_actions` keys.
+
+Three things **do change** in a v1 guarded app's layer records. Dashboards that read these
+fields should be checked:
+
+- A classifier **block** where some chunks failed now carries the failed chunk's `error`
+  (before, the error was dropped).
+- A classifier **bare `unsafe`** verdict (no category) now records `categories: ["unknown"]`
+  (before, `[]`).
+- A judge with declared `categories` now records an undeclared, null or wrong-case answer
+  as **`unknown`** (before, `policy`). Dashboards keyed on `policy` will shift.
+
+**Reserved judge categories.** A stored judge that declares `policy` or `unknown` (legal
+before 0.50.0) keeps serving: those names are dropped from its recognised categories, so an
+answer naming one reads as `unknown`, which for a v1 config means it takes the app's mode,
+exactly as before. Startup logs `CONTENT_GUARD_RESERVED_CATEGORY` with the app ids. Any new
+write of such a guard, including an unrelated edit to that app, is refused with
+`CONTENT_GUARD_INVALID: reserved_category` until the name is removed.
+
+**Raising the ceiling.** Once `content_guard_required` is raised, an app whose own guard
+sits below it is served at the ceiling. Every write to that app, including an unrelated
+edit, is refused with `CONTENT_GUARD_BELOW_CEILING` until its guard is raised.
+
+**Default preset.** Under a ceiling, the default preset must have a layer and a mode at
+least the ceiling; otherwise the boot fails (`CONTENT_GUARD_DEFAULT_PRESET_NO_LAYERS`,
+`CONTENT_GUARD_DEFAULT_PRESET_BELOW_CEILING`).
+
 ## Unreleased - policy simulator guard spend (B134)
 
 ### Fixed

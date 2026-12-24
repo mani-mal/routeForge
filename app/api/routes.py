@@ -23,7 +23,7 @@ from app.api.history import summarize
 from app.policy.trajectory import Trajectory, parse_trajectory_id
 from app.api.openai_errors import (
     CODE_BACKEND_UNAVAILABLE, CODE_CONTENT_BLOCKED, CODE_CONTENT_GUARD_UNAVAILABLE,
-    CODE_CONTEXT_LENGTH_EXCEEDED, CODE_INSUFFICIENT_QUOTA,
+    CODE_CONTEXT_LENGTH_EXCEEDED, CODE_DETECTOR_OVERLOADED, CODE_INSUFFICIENT_QUOTA,
     CODE_INTERNAL_ERROR, CODE_INVALID_API_KEY, CODE_INVALID_VALUE, CODE_MODEL_NOT_FOUND,
     CODE_NO_ELIGIBLE_MODEL, CODE_POLICY_UNAVAILABLE, CODE_RATE_LIMIT_EXCEEDED,
     CODE_RESPONSE_FAILED_VERIFICATION, CODE_STREAMING_NOT_SUPPORTED, CODE_UNKNOWN_MODEL_ALIAS, TYPE_INSUFFICIENT_QUOTA,
@@ -53,13 +53,15 @@ from app.apps.policy import AppPolicyView, day_spend_usd, policy_view_from
 from app.apps.privacy import AppPrivacyProfile
 from app.errors import (
     BackendUnavailable, ContentBlocked, ContentGuardUnavailable, ContextWindowExceeded,
-    NoEligibleCandidate, PolicyGateError,
+    DetectorOverloaded, NoEligibleCandidate, PolicyGateError,
 )
 from app.models import ChatRequest, ExecutionPolicyContext, GuardRecord, client_finish_reason
 from app.routing.router import client_output_cap
 from app.obs import metrics
-from app.obs.export import export_failure_trace, export_trace, resolve_capture_io
-from app.obs.redact import redacted_copy
+from app.obs.export import (
+    export_failure_trace, export_needs_detector, export_trace, resolve_capture_io,
+)
+from app.obs.redact import redacted_copy, redacted_copy_needs_detector
 from app.obs.scores import SCORE_NAMES, ensure_score_config, post_score
 from app.output.streaming_verify import StreamingVerifier
 from app.pipeline import PipelineRejected, StreamFallback, _is_tool_conversation
@@ -310,10 +312,14 @@ def health(request: Request) -> dict:
     # B127: same None / [] convention for columns that exist but are too narrow.
     tn = getattr(request.app.state, "schema_too_narrow", [])
     schema_too_narrow = None if tn is None else list(tn)
+    # B131: guard presets referenced by a stored app but no longer defined
+    # (names only, never app ids); same None / [] convention.
+    pm = getattr(request.app.state, "content_guard_presets_missing", [])
     body = {"status": "ok", "backend": "litellm",
             "models": models, "unavailable": unavailable,
             "schema_missing": schema_missing,
-            "schema_too_narrow": schema_too_narrow}
+            "schema_too_narrow": schema_too_narrow,
+            "content_guard_presets_missing": None if pm is None else list(pm)}
     # B148: the running release (`version`, and `commit` only when passed
     # explicitly), read once at startup; a key is omitted when not given.
     body.update(getattr(request.app.state, "release", None) or {})
@@ -441,6 +447,10 @@ def _raw_error_status_detail(exc: BaseException) -> tuple[int, str, str | None] 
     if isinstance(exc, BackendUnavailable):
         return (502, f"no backend could serve this request: {exc}",
                 CODE_BACKEND_UNAVAILABLE)
+    if isinstance(exc, DetectorOverloaded):
+        # B119: a transient capacity refusal, told apart from a broken gate.
+        return (503, "policy evaluation unavailable: detector queue full, retry later",
+                CODE_DETECTOR_OVERLOADED)
     if isinstance(exc, PolicyGateError):
         return 503, "policy evaluation unavailable", CODE_POLICY_UNAVAILABLE
     return None
@@ -474,8 +484,11 @@ def _content_guard_extra(record: GuardRecord) -> dict | None:
     """`{"content_guard": {layer, categories, rule_ids}}` from the first layer
     whose outcome is `block` or `oversize`. Never raises."""
     try:
-        layer = next((l for l in record.layers if l.outcome in ("block", "oversize")),
-                     None)
+        flagged = [l for l in record.layers if l.outcome in ("block", "oversize")]
+        # B133: name the layer that actually blocked (action `enforce`), not
+        # an earlier monitor-only flag; v1 layers carry no action.
+        layer = next((l for l in flagged if l.action == "enforce"),
+                     flagged[0] if flagged else None)
         if layer is None:
             return {"content_guard": {"layer": None, "categories": [], "rule_ids": []}}
         return {"content_guard": {"layer": layer.layer,
@@ -1928,6 +1941,18 @@ def _redacted_display(*, raw_prompt: str | None, prompt: str,
     }
 
 
+def _redacted_display_needs_detector(*, raw_prompt: str | None, prompt: str,
+                                     redacted_prompt: str | None,
+                                     display_completion: str) -> bool:
+    """Whether `_redacted_display` will call the detector (B119): the same
+    selection it makes, read through `redacted_copy_needs_detector`."""
+    if raw_prompt:
+        prompt_work = redacted_copy_needs_detector(raw_prompt, redacted_prompt)
+    else:
+        prompt_work = redacted_copy_needs_detector(prompt)
+    return prompt_work or redacted_copy_needs_detector(display_completion)
+
+
 async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
                     tenant: str, app_policy: AppPolicyView,
                     app_langfuse: object | None, profile: AppPrivacyProfile,
@@ -2071,8 +2096,16 @@ async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
         # on every request). So whenever a detector is present and capture is
         # on, the export runs where that detector's work belongs: on the
         # detector executor for Presidio, inline for regex/off.
+        # B119: ... but only when it WILL scan: decided after the per-app
+        # tracer resolves (`export_needs_detector`), so a working `full`
+        # export -- raw I/O, no detector pass -- does not queue, while B118's
+        # downgrade of `full` still does.
+        export_det = detector if export_needs_detector(
+            capture_io, app_langfuse=app_langfuse, detector=detector,
+            raw_prompt=raw_prompt, prompt=prompt, redacted_prompt=redacted_prompt,
+            completion=completion) else None
         te = await run_detector_for(
-            detector if capture_io != "off" else None,
+            export_det,
             export_trace,
             request_id=resp["id"], tenant_id=tenant, model=resp["model"],
             cost=resp["cost"], policy=resp["policy"], trace=resp["trace"],
@@ -2122,7 +2155,11 @@ async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
         elif te.capture_io == "redacted":
             # B118: detector passes -- Presidio work off the event loop.
             resp["display"] = await run_detector_for(
-                detector, _redacted_display, raw_prompt=raw_prompt, prompt=prompt,
+                detector if _redacted_display_needs_detector(
+                    raw_prompt=raw_prompt, prompt=prompt,
+                    redacted_prompt=redacted_prompt,
+                    display_completion=display_completion) else None,
+                _redacted_display, raw_prompt=raw_prompt, prompt=prompt,
                 redacted_prompt=redacted_prompt,
                 display_completion=display_completion, detector=detector,
                 recognizers=profile.recognizers, hop_label="display")
@@ -2694,16 +2731,20 @@ def _incremental_verify_response(
                 # B118: a detector pass per delta. A Presidio one runs on the
                 # detector executor (a chunk may wait, the loop does not);
                 # regex/off stays inline.
+                # B119: on the engine's stream lane, so a delta is not stuck
+                # behind another request's long gate pass.
                 out = await run_detector_for(get_meta.detector,  # type: ignore[attr-defined]
                                              verifier.feed, delta,
-                                             hop_label="stream_feed")
+                                             hop_label="stream_feed",
+                                             stream_lane=True)
                 if out:
                     released.append(out)
                     yield sse_frame(openai_chunk(request_id, model, delta=out,
                                                  created=created))
             # release the held-back window (B118: off the event loop too)
             tail = await run_detector_for(get_meta.detector,  # type: ignore[attr-defined]
-                                          verifier.flush, hop_label="stream_flush")
+                                          verifier.flush, hop_label="stream_flush",
+                                          stream_lane=True)
             if tail:
                 released.append(tail)
                 yield sse_frame(openai_chunk(request_id, model, delta=tail,
@@ -2720,6 +2761,19 @@ def _incremental_verify_response(
             if usage is not None:   # B53: only when the client asked for it
                 yield sse_frame(usage_chunk(request_id, model, usage,
                                             created=created))
+            yield SSE_DONE
+        except Exception as e:
+            # B119: bytes are already on the wire. A failure -- including a
+            # delta the detector could not scan, which is therefore never
+            # released (fail closed) -- ends the stream with an OpenAI error
+            # frame + [DONE], as `_stream_unverified_response` does, instead
+            # of a bare connection abort. Metering happens in `finally`.
+            mapped = _error_status_detail(e) or (500, "stream interrupted",
+                                                 CODE_INTERNAL_ERROR)
+            logging.getLogger("serving.api").warning(
+                "request %s stream failed after first byte: %s", request_id,
+                scrub_secrets(str(e)))
+            yield sse_error_frame(*mapped, extra=_error_extra(e))
             yield SSE_DONE
         finally:
             # A backend failure is metered `error` instead of finalized (no

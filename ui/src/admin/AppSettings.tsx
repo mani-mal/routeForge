@@ -339,7 +339,9 @@ function guardSummary(p: AdminPolicy, app: AdminApp): string {
   const saved = app.effective?.content_guard_mode;
   if (!g) return saved && saved !== "off" ? `unset (saved: ${saved})` : "off — no guard";
   const n = guardLayerCount(g);
-  return `${g.mode}${g.mode === "off" ? "" : ` · ${plural(n, "layer")}`}`;
+  const mode = g.mode ?? saved ?? "from preset";
+  const base = g.preset ? `preset ${g.preset} · ` : "";
+  return `${base}${mode}${mode === "off" || g.preset ? "" : ` · ${plural(n, "layer")}`}`;
 }
 
 function protectionSummary(p: AdminPolicy, effPolicyMode: string, effPii: string | null): string {
@@ -738,18 +740,21 @@ function LangfuseCredsForm({ app, onSaved }: { app: AdminApp; onSaved: () => voi
 // which other steps it will carry along. The server's 422 detail is rendered
 // verbatim: it names the clamp that fired and the way out, and is the
 // operator's only guidance here (bug B23 — do not swallow it).
-function PolicySave({ busy, err, onSave, pendingReset, alsoSaving }: {
+function PolicySave({ busy, err, onSave, pendingReset, alsoSaving, blocked }: {
   busy: boolean;
   err: string | null;
   onSave: () => void;
   pendingReset: string[];
   alsoSaving: number[];
+  // A form-side reason the save may not run (e.g. duplicate guard categories).
+  blocked?: string | null;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-3 border-t border-edge/60 pt-3">
-      <button type="button" onClick={onSave} disabled={busy} className={btnCls}>
+      <button type="button" onClick={onSave} disabled={busy || !!blocked} className={btnCls}>
         {busy ? "saving…" : "Save policy"}
       </button>
+      {blocked && <span className="text-xs text-frontier">{blocked}</span>}
       <span className={hintCls}>
         One call covers steps 2–5 (placement, protection, telemetry, delivery).
         {alsoSaving.length > 0 && (
@@ -1181,6 +1186,8 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
   // The Content guard group opens when the app has one (or a save was refused
   // for it); otherwise it is one collapsed summary line.
   const [guardOpen, setGuardOpen] = useState(!!app.policy?.content_guard);
+  // Set by the guard editor while its form cannot be saved (duplicate rows).
+  const [guardInvalid, setGuardInvalid] = useState<string | null>(null);
 
   // The exact policy body this form would send. Used by `save`, and by the
   // render to tell the operator which stored values a save would clear.
@@ -1198,6 +1205,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
   }
 
   async function save() {
+    if (guardInvalid) { setErr(guardInvalid); return; }
     setBusy(true);
     setErr(null);
     try {
@@ -1433,6 +1441,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
       onSave={save}
       pendingReset={pendingReset}
       alsoSaving={dirtySteps.filter((n) => n !== step)}
+      blocked={guardInvalid}
     />
   );
 
@@ -1832,7 +1841,11 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
             onChange={(v) => setP({ ...p, content_guard: v })}
             serverError={err}
             effectiveMode={app.effective?.content_guard_mode}
-            effectiveLayers={app.effective?.content_guard_layers} />
+            effectiveLayers={app.effective?.content_guard_layers}
+            effectivePreset={app.effective?.content_guard_preset}
+            effectiveSource={app.effective?.content_guard_source}
+            required={app.effective?.content_guard_required}
+            onInvalid={setGuardInvalid} />
         </SubGroup>
 
         {saveFor(3)}

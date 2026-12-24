@@ -9,7 +9,9 @@ from collections import namedtuple
 from typing import TYPE_CHECKING
 
 from app.obs.otel import app_trace_url, get_app_tracer, get_tracer, trace_url
-from app.obs.redact import redact_tree, redact_value, redacted_copy
+from app.obs.redact import (
+    redact_tree, redact_value, redacted_copy, redacted_copy_needs_detector,
+)
 
 if TYPE_CHECKING:
     from app.models import GuardRecord
@@ -184,6 +186,71 @@ def resolve_capture_io(capture_io: str, *, has_own_project: bool,
     return capture_io
 
 
+def _redacted_io_needs_detector(*, raw_prompt: str, prompt: str,
+                                redacted_prompt: str | None, completion: str) -> bool:
+    """Whether `_set_io`'s `redacted` branch will call the detector: the
+    same prompt/completion selection it makes, read through
+    `redacted_copy_needs_detector`."""
+    if raw_prompt:
+        prompt_work = redacted_copy_needs_detector(raw_prompt, redacted_prompt)
+    else:
+        prompt_work = redacted_copy_needs_detector(prompt)
+    return prompt_work or redacted_copy_needs_detector(completion)
+
+
+def export_needs_detector(capture_io: str, *, app_langfuse, detector,
+                          raw_prompt: str, prompt: str,
+                          redacted_prompt: str | None, completion: str,
+                          tracer_ok=None) -> bool:
+    """Whether `export_trace` called with these values will run detector
+    work (B119), so the caller can put the export on the detector executor
+    only when it will. Mirrors `export_trace`'s own resolution step for step:
+
+    * `off` (or no detector, which resolves `redacted` to `off`): no I/O, no
+      detector work.
+    * `full` with the app's own project and a per-app tracer that builds:
+      raw I/O to that project, no detector work. The tracer is resolved here
+      the way `export_trace` resolves it (`_app_tracer`, cached per app, a
+      failed build cached too), so the two cannot disagree.
+    * otherwise `redacted` -- including B118's case, `full` downgraded
+      because the tracer cannot be built -- which does detector work unless
+      every value it would redact is empty or already redacted by the gate.
+
+    `tracer_ok` (tests) replaces the per-app tracer check.
+
+    Never raises: any failure answers True, the safe direction -- the export
+    then runs on the detector executor exactly as before B119."""
+    try:
+        return _export_needs_detector(
+            capture_io, app_langfuse=app_langfuse, detector=detector,
+            raw_prompt=raw_prompt, prompt=prompt, redacted_prompt=redacted_prompt,
+            completion=completion, tracer_ok=tracer_ok)
+    except Exception:
+        log.warning("export hop decision failed; running the export on the "
+                    "detector executor", exc_info=True)
+        return True
+
+
+def _export_needs_detector(capture_io: str, *, app_langfuse, detector,
+                           raw_prompt: str, prompt: str,
+                           redacted_prompt: str | None, completion: str,
+                           tracer_ok) -> bool:
+    resolved = resolve_capture_io(capture_io, detector=detector,
+                                  has_own_project=app_langfuse is not None)
+    if resolved == "full":
+        ok = (tracer_ok(app_langfuse) if tracer_ok is not None
+              else _app_tracer(app_langfuse, full=True) is not None)
+        if ok:
+            return False
+        resolved = resolve_capture_io("redacted", detector=detector,
+                                      has_own_project=False)
+    if resolved != "redacted":
+        return False
+    return _redacted_io_needs_detector(raw_prompt=raw_prompt, prompt=prompt,
+                                       redacted_prompt=redacted_prompt,
+                                       completion=completion)
+
+
 def _set_io(root, capture_io: str, prompt: str, completion: str,
             recognizers=None, detector=None, raw_prompt: str = "",
             redacted_prompt: str | None = None,
@@ -310,6 +377,11 @@ _GUARD_LAYER_KEYS = ("layer", "model", "outcome", "categories", "rule_ids", "sco
                      "error", "latency_ms", "cost_usd")
 
 
+#: B133: per-layer action keys, carried only when set (a v1 guard's span is
+#: unchanged). Enums and operator category codes only.
+_GUARD_ACTION_KEYS = ("action", "category_actions")
+
+
 def _set_guard_root(root, *, mode: str, verdict: str, layers: str,
                     would_block: bool) -> None:
     """The four `sp.content_guard_*` root attributes (spec 5.10): what ran,
@@ -325,7 +397,8 @@ def _set_guard_step(span, rec: dict) -> None:
     `sp.candidates` -- see `_GUARD_LAYER_KEYS`. Guarded: a malformed record
     loses this attribute, never the span."""
     try:
-        layers = [{k: layer.get(k) for k in _GUARD_LAYER_KEYS}
+        layers = [{k: layer.get(k) for k in _GUARD_LAYER_KEYS
+                   + tuple(k for k in _GUARD_ACTION_KEYS if layer.get(k))}
                   for layer in (rec.get("layers") or []) if isinstance(layer, dict)]
         span.set_attribute("sp.content_guard_record", json.dumps(redact_tree(layers)))
     except Exception:
@@ -669,6 +742,14 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                     verdict=policy.get("content_guard_verdict", ""),
                     layers=policy.get("content_guard_layers", ""),
                     would_block=bool(policy.get("content_guard_would_block")))
+            if "content_guard_source" in policy:
+                # B131: the guard mode's rung, preset and the ceiling.
+                root.set_attribute("sp.content_guard_source",
+                                   str(policy["content_guard_source"]))
+                root.set_attribute("sp.content_guard_preset",
+                                   str(policy.get("content_guard_preset") or ""))
+                root.set_attribute("sp.content_guard_required",
+                                   str(policy.get("content_guard_required", "")))
             if "content_guard_output_verdict" in policy:
                 # B130: the output check's two certificate keys, same source.
                 root.set_attribute("sp.content_guard_output_verdict",
