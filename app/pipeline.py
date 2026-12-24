@@ -1488,6 +1488,17 @@ class Pipeline:
         self._record_advice(request_id, advice, records, internals)
         if internals is not None:
             internals["outcome_ctx"].update(reply_shape(result))
+            # B139: the model answered, so its cost is spent whatever step 9
+            # or the output check decides next. A route exit that refuses (or
+            # loses) this answer meters it from here: the served model's name
+            # (for the usage row's model/provider/tier), token counts and the
+            # gateway's cost. Content-free -- a name and numbers.
+            internals["served_usage"] = {
+                "model": result.model,
+                "prompt_tokens": result.tokens_in,
+                "completion_tokens": result.tokens_out,
+                "cost_usd": sum(r.actual_cost_usd or 0.0 for r in records),
+            }
 
         # B118: step-9 verification runs the detector over the whole
         # completion -- a Presidio pass goes off the event loop, like the gate.

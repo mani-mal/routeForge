@@ -1,0 +1,365 @@
+"""B139: the daily budget counts the MODEL cost of a request that was served
+and then refused (or abandoned) before the client got the answer.
+
+A model call that returned has been paid for, whatever step 9 or the content
+guard's output check then decided. Before B139 `day_spend_usd` counted
+`cost_usd` only on `ok` rows and only `guard_cost_usd` on every other row,
+so that model spend never reached the daily budget.
+
+Consumer-contract style (see .claude/skills/consumer-contract-tests): the
+requests go through `POST /v1/chat/completions` on a real `create_app()`, and
+the assertions read the durable usage rows and the budget sum the next request
+is checked against -- never the trace's claims.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.api import routes
+from app.apps import store
+from app.apps.models import UsageRecord
+from app.apps.policy import AppPolicyView, day_spend_usd
+from app.errors import ContentGuardUnavailable
+from app.main import create_app
+from app.models import ChatRequest, GuardLayerResult, GuardRecord, Message
+from app.models import VerificationRecord
+
+DEMO = {"Authorization": "Bearer demo-key"}
+QUESTION = {"messages": [{"role": "user", "content":
+                          "Summarise the attached support ticket in two lines."}]}
+
+
+@contextmanager
+def _client():
+    with TestClient(create_app(), raise_server_exceptions=False) as c:
+        yield c
+
+
+def _usage(c: TestClient) -> list[UsageRecord]:
+    async def go():
+        async with c.app.state.db.session() as session:
+            return await store.list_usage(session, limit=1000)
+    return c.portal.call(go)
+
+
+def _day_spend(c: TestClient, app_id: str = "default") -> float:
+    """`demo-key` belongs to the seeded `default` application."""
+    async def go():
+        async with c.app.state.db.session() as session:
+            return await day_spend_usd(session, app_id)
+    return c.portal.call(go)
+
+
+def _refresh(c: TestClient) -> None:
+    """Load the seeded test models into the registry now (the first request
+    would otherwise do it), so a test can read the pool or run the pipeline
+    directly."""
+    async def go():
+        await c.app.state.registry.refresh(c.app.state.db)
+    c.portal.call(go)
+
+
+def _served_model(c: TestClient):
+    """A real pool candidate, so the row's provider/tier can be checked."""
+    _refresh(c)
+    return c.app.state.registry.effective_pool()[0]
+
+
+def _input_allow(cost: float) -> GuardRecord:
+    return GuardRecord(mode="enforce", verdict="allow", cost_usd=cost,
+                       layers=[GuardLayerResult(layer="judge", outcome="allow",
+                                                cost_usd=cost)])
+
+
+def _output_error(cost: float) -> GuardRecord:
+    return GuardRecord(step="content_guard_output", mode="enforce", verdict="error",
+                       cost_usd=cost, layers=[
+                           GuardLayerResult(layer="classifier", model="guard-m",
+                                            outcome="error", error="ConnectionError",
+                                            cost_usd=cost)])
+
+
+def _rules_guard(check_output: bool = True) -> dict:
+    return {"mode": "enforce", "check_output": check_output,
+            "deterministic": {"rules": [
+                {"id": "r1", "kind": "keyword", "value": "zz-never-zz",
+                 "category": "banned"}]}}
+
+
+def _with_guard(c: TestClient, guard: dict) -> None:
+    pipe = c.app.state.pipeline
+    real = pipe.run
+
+    async def run(*a, app_policy=None, **kw):
+        return await real(*a, app_policy=AppPolicyView(content_guard=guard), **kw)
+
+    pipe.run = run
+
+
+def _failing_verify(monkeypatch) -> None:
+    import app.pipeline as pipeline_mod
+
+    def _verify(det, ctx, text, **kw):
+        return text, VerificationRecord(required=True, performed=True, passed=False,
+                                        reason="leak detected; failed closed")
+
+    monkeypatch.setattr(pipeline_mod, "verify", _verify)
+
+
+# ---- the budget sum itself ------------------------------------------------------
+
+def test_day_spend_counts_cost_on_every_row():
+    """Every non-ok row writer sets `cost_usd` to what the request actually
+    spent (guard spend, plus the model's when it was served), so the budget
+    sums `cost_usd` on every row -- and a guard-only row is not counted twice."""
+    with _client() as c:
+        async def go():
+            async with c.app.state.db.session() as session:
+                common = dict(application_id="default", provider="onprem",
+                              tier="cheap", prompt_tokens=0, completion_tokens=0,
+                              total_tokens=0, baseline_usd=0.0, latency_ms=1.0,
+                              sensitivity="public", onprem_only=False)
+                await store.record_usage(session, request_id="a", model="m",
+                                         cost_usd=1.0, status="ok", **common)
+                # Served, then refused: model 2.0 + guard 0.5.
+                await store.record_usage(session, request_id="b", model="m",
+                                         cost_usd=2.5, guard_cost_usd=0.5,
+                                         status="rejected", **common)
+                # Guard-only refusal: cost == guard spend, counted once.
+                await store.record_usage(session, request_id="c", model="-",
+                                         cost_usd=0.25, guard_cost_usd=0.25,
+                                         status="rejected", **common)
+                # Budget refusal: nothing spent.
+                await store.record_usage(session, request_id="d", model="-",
+                                         cost_usd=0.0, status="rejected", **common)
+                await session.commit()
+        c.portal.call(go)
+        assert _day_spend(c) == pytest.approx(3.75)
+
+
+def test_usage_aggregates_count_the_same_spend_as_the_budget():
+    """The console's spend figures and the budget agree: `total_usd` sums
+    `cost_usd` on every row, so a refused answer's model cost is visible
+    where the budget that refused the next request counted it."""
+    with _client() as c:
+        async def seed():
+            async with c.app.state.db.session() as session:
+                common = dict(application_id="default", provider="onprem",
+                              tier="cheap", prompt_tokens=0, completion_tokens=0,
+                              total_tokens=0, baseline_usd=0.0, latency_ms=1.0,
+                              sensitivity="public", onprem_only=False)
+                await store.record_usage(session, request_id="a", model="m",
+                                         cost_usd=1.0, status="ok", **common)
+                await store.record_usage(session, request_id="b", model="m",
+                                         cost_usd=2.5, guard_cost_usd=0.5,
+                                         status="rejected", **common)
+                await store.record_usage(session, request_id="c", model="-",
+                                         cost_usd=0.25, guard_cost_usd=0.25,
+                                         status="cancelled", **common)
+                await session.commit()
+
+        async def read():
+            async with c.app.state.db.session() as session:
+                return (await store.usage_summary(session),
+                        await store.usage_by_application(session),
+                        await store.fleet_from_usage(session))
+        c.portal.call(seed)
+        summary, by_app, fleet = c.portal.call(read)
+        spent = _day_spend(c)
+    assert spent == pytest.approx(3.75)
+    assert summary["total_usd"] == pytest.approx(3.75)
+    assert summary["guard_cost_usd"] == pytest.approx(0.75)
+    assert [a["total_usd"] for a in by_app] == [pytest.approx(3.75)]
+    assert [a["total_usd"] for a in fleet] == [pytest.approx(3.75)]
+
+
+# ---- verify_failed: the model answered, step 9 refused it ----------------------
+
+def test_verify_failed_meters_the_model_cost_into_the_budget(monkeypatch):
+    """Real pipeline, no content guard: step 9 refuses a served answer. The
+    model was paid, so a `rejected` usage row carries its tokens and cost
+    and the next request's budget check sees it."""
+    _failing_verify(monkeypatch)
+    with _client() as c:
+        r = c.post("/v1/chat/completions", headers=DEMO, json=QUESTION)
+        assert r.status_code == 422, r.text
+        assert r.json()["error"]["code"] == "response_failed_verification"
+        usage = _usage(c)
+        spent = _day_spend(c)
+        pool = {m.name: m for m in c.app.state.registry.effective_pool()}
+    assert len(usage) == 1, [(u.status, u.cost_usd) for u in usage]
+    u = usage[0]
+    assert u.status == "rejected"
+    assert u.model in pool
+    assert (u.provider, u.tier) == (pool[u.model].provider, pool[u.model].tier)
+    assert u.prompt_tokens > 0 and u.completion_tokens > 0
+    assert u.total_tokens == u.prompt_tokens + u.completion_tokens
+    assert u.guard_cost_usd is None
+    assert u.cost_usd > 0
+    assert spent == pytest.approx(u.cost_usd)
+
+
+def test_verify_failed_after_guard_meters_model_plus_guard(monkeypatch):
+    """Same with an input guard that allowed: model + guard, each once."""
+    _failing_verify(monkeypatch)
+    with _client() as c:
+        _with_guard(c, _rules_guard(check_output=False))
+        r = c.post("/v1/chat/completions", headers=DEMO, json=QUESTION)
+        assert r.status_code == 422, r.text
+        usage = _usage(c)
+        spent = _day_spend(c)
+    assert len(usage) == 1
+    u = usage[0]
+    assert u.status == "rejected" and u.model != "-"
+    assert u.cost_usd >= float(u.guard_cost_usd or 0.0)
+    assert u.cost_usd > 0
+    assert spent == pytest.approx(u.cost_usd)
+
+
+def test_verify_failed_budget_blocks_the_next_request(monkeypatch):
+    """The point of the fix: a refused answer's model cost counts toward the
+    app's daily cap, so once it exhausts the cap the next request gets the
+    429 a client branches on (before B139 it was served: spend read 0)."""
+    from tests.onboarding.harness import conformance_client, onboard
+
+    _failing_verify(monkeypatch)
+    with conformance_client() as c:
+        app = onboard(c, "budget-after-refusal", max_spend_usd_per_day=1e-9)
+        first = app.chat(QUESTION)
+        assert first.status_code == 422, first.text
+        assert _day_spend(c, "budget-after-refusal") > 1e-9
+        second = app.chat(QUESTION)
+    assert second.status_code == 429, second.text
+    assert second.json()["error"]["code"] == "insufficient_quota"
+
+
+# ---- output-check 503: served, then the answer check failed closed --------------
+
+def test_output_check_503_counts_model_cost_and_names_the_served_model(monkeypatch):
+    """Real pipeline: the output check errors in enforce after the model
+    answered. The row names the served model (not `-`) and the budget counts
+    model + both guard checks."""
+    from app.policy.guard.guard import ContentGuard
+
+    async def boom(self, *a, **kw):
+        raise RuntimeError("down")
+    monkeypatch.setattr(ContentGuard, "evaluate_output", boom)
+    with _client() as c:
+        _with_guard(c, _rules_guard())
+        r = c.post("/v1/chat/completions", headers=DEMO, json=QUESTION)
+        assert r.status_code == 503, r.text
+        assert r.json()["error"]["code"] == "content_guard_unavailable"
+        usage = _usage(c)
+        spent = _day_spend(c)
+        pool = {m.name: m for m in c.app.state.registry.effective_pool()}
+    assert len(usage) == 1
+    u = usage[0]
+    assert u.status == "rejected"
+    assert u.model in pool
+    assert (u.provider, u.tier) == (pool[u.model].provider, pool[u.model].tier)
+    assert u.cost_usd > float(u.guard_cost_usd or 0.0)
+    assert spent == pytest.approx(u.cost_usd)
+
+
+def test_output_check_503_stash_meters_model_and_both_guards():
+    """Route side, deterministic costs: model 1.0 + input 0.2 + output 0.25."""
+    with _client() as c:
+        model = _served_model(c)
+
+        async def run(*a, internals=None, **kw):
+            out = _output_error(0.25)
+            internals["guard_record"] = _input_allow(0.2)
+            internals["guard_passed"] = True
+            internals["served_usage"] = {"model": model.name, "prompt_tokens": 3,
+                                         "completion_tokens": 4, "cost_usd": 1.0}
+            internals["output_guard_record"] = out
+            internals["outcome_trace"] = []
+            internals["outcome_usage"] = {"prompt_tokens": 3, "completion_tokens": 4,
+                                          "cost_usd": 1.25}
+            raise ContentGuardUnavailable(out)
+        c.app.state.pipeline.run = run
+        assert c.post("/v1/chat/completions", headers=DEMO,
+                      json=QUESTION).status_code == 503
+        usage = _usage(c)
+        spent = _day_spend(c)
+    assert [(u.status, u.model, u.provider, u.tier, round(u.cost_usd, 6),
+             round(u.guard_cost_usd, 6)) for u in usage] == [
+        ("rejected", model.name, model.provider, model.tier, 1.45, 0.45)]
+    assert spent == pytest.approx(1.45)
+
+
+# ---- a client that leaves while the answer is being checked --------------------
+
+def test_cancel_during_output_check_meters_the_model_cost():
+    """The real pipeline stashes the served model's usage before the output
+    check runs; the cancelled row then carries the model cost as well as both
+    guards' spend, and the budget counts all of it once."""
+    from app.policy.guard.guard import ContentGuard
+
+    started = asyncio.Event()
+
+    async def slow(self, *a, on_cancel=None, **kw):
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            if on_cancel is not None:
+                on_cancel(_output_error(0.25))
+            raise
+
+    with _client() as c, pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ContentGuard, "evaluate_output", slow)
+        _refresh(c)
+        internals: dict = {}
+
+        async def go():
+            body = ChatRequest(model="auto", messages=[
+                Message(role="user", content=QUESTION["messages"][0]["content"])])
+            task = asyncio.ensure_future(c.app.state.pipeline.run(
+                "req-cancel-out", "default", body,
+                app_policy=AppPolicyView(content_guard=_rules_guard()),
+                internals=internals))
+            waiter = asyncio.ensure_future(started.wait())
+            await asyncio.wait({task, waiter}, timeout=10,
+                               return_when=asyncio.FIRST_COMPLETED)
+            assert not task.done(), task.exception()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            req = SimpleNamespace(app=c.app)
+            await routes._record_cancelled(req, tenant="default",
+                                           request_id="req-cancel-out",
+                                           started=0.0, s=c.app.state.settings,
+                                           internals=internals)
+        c.portal.call(go)
+        rows = [u for u in _usage(c) if u.request_id == "req-cancel-out"]
+        spent = _day_spend(c)
+        pool = {m.name: m for m in c.app.state.registry.effective_pool()}
+    served = internals["served_usage"]
+    assert served["model"] in pool and served["cost_usd"] > 0
+    assert len(rows) == 1
+    u = rows[0]
+    assert u.status == "cancelled"
+    assert u.model == served["model"]
+    assert u.tier == pool[u.model].tier
+    assert u.cost_usd == pytest.approx(served["cost_usd"] + float(u.guard_cost_usd))
+    assert u.guard_cost_usd == pytest.approx(0.25)   # rules layer is free
+    assert spent == pytest.approx(u.cost_usd)
+
+
+def test_cancel_before_the_model_answered_meters_no_model_cost():
+    """Nothing was served yet: the cancelled row is unchanged (cost 0, `-`)."""
+    with _client() as c:
+        async def go():
+            await routes._record_cancelled(SimpleNamespace(app=c.app),
+                                           tenant="default", request_id="req-early",
+                                           started=0.0, s=c.app.state.settings,
+                                           internals={})
+        c.portal.call(go)
+        rows = [u for u in _usage(c) if u.request_id == "req-early"]
+    assert [(u.status, u.model, u.cost_usd, u.guard_cost_usd) for u in rows] == [
+        ("cancelled", "-", 0.0, None)]

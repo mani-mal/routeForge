@@ -401,12 +401,18 @@ _BASE = [
     _row("alpha", "a-can", "cancelled", cost=0.0, tokens=0, latency=50.0),
     _row("beta", "b-ok-1", "ok", cost=0.02, tokens=20, latency=200.0),
 ]
-# Error rows carry a deliberately NONZERO footprint: the route writes zeros, but
-# the aggregates must exclude them by status, not by luck.
+# Error rows carry a deliberately NONZERO token/latency/baseline footprint: the
+# route writes zeros, but the aggregates must exclude them by status, not by
+# luck. Their `cost_usd` is what the route writes for a backend failure with
+# no guard spend -- 0 -- because since B139 every row's `cost_usd` is real
+# spend, counted in `total_usd` and the daily budget whatever the status.
 _ERRORS = [
-    _row("alpha", "a-err-1", "error", cost=9.0, tokens=900, latency=9000.0),
-    _row("alpha", "a-err-2", "error", cost=9.0, tokens=900, latency=9000.0),
-    _row("beta", "b-err-1", "error", cost=9.0, tokens=900, latency=9000.0),
+    {**_row("alpha", "a-err-1", "error", cost=0.0, tokens=900, latency=9000.0),
+     "baseline_usd": 9.0},
+    {**_row("alpha", "a-err-2", "error", cost=0.0, tokens=900, latency=9000.0),
+     "baseline_usd": 9.0},
+    {**_row("beta", "b-err-1", "error", cost=0.0, tokens=900, latency=9000.0),
+     "baseline_usd": 9.0},
 ]
 
 

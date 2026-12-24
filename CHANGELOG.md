@@ -3,6 +3,21 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.48.1).
 
+## Unreleased - backlog fixes (B127, B135, B139)
+
+### Fixed
+
+- **The daily budget counts the model cost of a request that was served and then refused
+  (B139).** `day_spend_usd` used to count `cost_usd` only on `ok` rows, and only guard spend
+  on every other row. So the model cost of a `verify_failed` refusal, an output-check 503, or
+  a client that left during the output check never reached the budget. The budget now sums
+  `cost_usd` on every row. Each of those rows now carries the answered model's cost, tokens,
+  model, provider and tier, where the output-check 503 row used to show `-`. A
+  `verify_failed` refusal now writes a `rejected` usage row even when no content guard ran.
+  The console's spend figures (`/admin/usage`, `/admin/usage/by-application`, the fleet
+  overview) count the same total, so a cap the console shows as unspent can no longer refuse
+  requests. No migration for this fix.
+
 ## 0.48.1 - content guard: warn when a prompt-only classifier reads redacted input (B144)
 
 Saving an app policy now returns an advisory warning when the content guard is `monitor` or

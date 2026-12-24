@@ -394,8 +394,9 @@ check, and to the request total and the daily budget. It stays out of the saving
 A **503 after the model answered is metered with the model's cost.** The model call was
 paid for before the answer check refused it, so the usage row and the outcome row carry
 the model's tokens and cost plus the guard spend of both checks, with status `rejected`.
-Known gap (B139): the daily budget does not yet count that model cost, and the usage row's
-model, provider and tier read `-`.
+The daily budget counts that model cost too, and the usage row names the model that answered,
+with its provider and tier (B139). A client that disconnects during the answer check is
+metered the same way on its `cancelled` row.
 
 ### Telemetry for a blocked answer
 

@@ -35,9 +35,11 @@ def test_fleet_from_usage_counts_served_required_and_status():
             await _usage(s, "r2", onprem_only=False)                 # passthrough served
             await _usage(s, "r3", provider="azure", tier="frontier")  # cloud
             await _usage(s, "r4", provider="azure", onprem_only=True)  # violation
-            await _usage(s, "r5", status="error", cost=99.0)
-            await _usage(s, "r6", status="rejected", cost=99.0)
-            await _usage(s, "r7", status="cancelled", cost=99.0)
+            # Non-ok rows: their baseline never counts, but their `cost_usd`
+            # (what the request actually spent -- B139) is real spend.
+            await _usage(s, "r5", status="error", cost=0.0, base=99.0)
+            await _usage(s, "r6", status="rejected", cost=0.5, base=99.0)
+            await _usage(s, "r7", status="cancelled", cost=0.0, base=99.0)
             await _usage(s, "r8", app="a2")
             await store.write_outcome(s, dict(
                 request_id="r1", application_id="a1", status="ok",
@@ -55,7 +57,8 @@ def test_fleet_from_usage_counts_served_required_and_status():
     assert a["onprem_violations"] == 1
     assert a["pii_count"] == 1
     assert (a["error_count"], a["cancelled_count"], a["rejected_count"]) == (1, 1, 1)
-    assert abs(a["total_usd"] - 0.04) < 1e-9
+    assert abs(a["total_usd"] - 0.54) < 1e-9   # 4 ok x 0.01 + the refused 0.5
+    assert abs(a["baseline_usd"] - 0.16) < 1e-9
     assert a["tier_distribution"] == {"cheap": 3, "frontier": 1}
     assert "latency_p50_ms" in a and "token_intelligence_density" in a
     assert "routing_saved_usd" not in a

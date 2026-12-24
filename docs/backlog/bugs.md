@@ -446,7 +446,21 @@ now forwards an application-scoped opaque key (`sha256(application_id + NUL + se
 Never to cloud or guard calls. Traces carry `sp.backend_session_forwarded`, failed traces
 included. RouteForge still selects no replica.
 
-## B139 — Daily budget omits the model cost of a paid-then-refused request  🔴 OPEN
+## B139 — Daily budget omits the model cost of a paid-then-refused request  ✅ RESOLVED (2026-12-24, fix/backlog-b127-b135-b139)
+
+**Resolved.** `day_spend_usd` now sums `cost_usd` on every row. Every non-`ok` writer was
+checked first: budget, guard-only, pre-model and backend-failure rows all write
+`cost_usd == guard_cost_usd` or 0, so no spend is counted twice. `Pipeline.run` stashes the
+served model's usage (`internals["served_usage"]`: name, tokens, model cost) as soon as the
+gateway answers. A `verify_failed` refusal, a 500 after the answer, and a client that leaves
+during step 9 or the output check all meter that model cost on their row and name the model.
+A `verify_failed` refusal now writes a `rejected` row even for an unguarded app. The
+output-check 503 row carries the served model, provider and tier instead of `-`. The console
+aggregates (`usage_summary`, `usage_by_application`, `fleet_from_usage`) count `total_usd` the
+same way, so the console and the budget agree. (The original note said `usage_summary`
+already showed this cost. It did not: it also counted only guard spend on non-`ok` rows.)
+Tests: `tests/test_budget_paid_then_refused.py`.
+
 
 **Found 2026-12-10** while building the B130 output check. `day_spend_usd` counts
 `cost_usd` only for `status == "ok"` rows and only `guard_cost_usd` for every other row.

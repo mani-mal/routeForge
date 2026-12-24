@@ -68,13 +68,15 @@ def test_by_application_reconciles_with_rejected_rows(monkeypatch, tmp_path):
                 completion_tokens=5, total_tokens=15, cost_usd=0.01,
                 baseline_usd=0.02, latency_ms=5.0, sensitivity="public",
                 onprem_only=True, status="ok")
-            # Deliberately nonzero cost/tokens: if the ok-only filter is
-            # missing, this leaks into total_usd/total_tokens/count and the
-            # reconciliation assertions below fail.
+            # Deliberately nonzero tokens/baseline: if the ok-only filter is
+            # missing, they leak into total_tokens/count/baseline and the
+            # reconciliation assertions below fail. Its `cost_usd` (a refused
+            # answer the model was paid for) IS real spend since B139, and is
+            # counted in `total_usd` on both surfaces.
             await store.record_usage(
                 s, application_id=app_id, request_id="req-rej-1", model="m",
                 provider="onprem", tier="cheap", prompt_tokens=1,
-                completion_tokens=0, total_tokens=1, cost_usd=99.0,
+                completion_tokens=0, total_tokens=1, cost_usd=0.5,
                 baseline_usd=99.0, latency_ms=1.0, sensitivity="public",
                 onprem_only=True, status="rejected")
             await s.commit()
@@ -91,7 +93,9 @@ def test_by_application_reconciles_with_rejected_rows(monkeypatch, tmp_path):
     assert row["rejected_count"] == 1
     assert row["count"] == scoped["count"] == 1
     assert abs(row["total_usd"] - scoped["total_usd"]) < 1e-9
-    assert row["total_usd"] < 99.0
+    assert abs(row["total_usd"] - 0.51) < 1e-9
+    assert abs(row["baseline_usd"] - 0.02) < 1e-9
+    assert row["total_tokens"] == 15
 
 
 def test_by_application_and_summary_report_error_count(monkeypatch, tmp_path):
@@ -111,19 +115,22 @@ def test_by_application_and_summary_report_error_count(monkeypatch, tmp_path):
     app = create_app()
     app_id = "rollup-epsilon"
 
-    def _usage(request_id, status, cost, tokens):
+    def _usage(request_id, status, cost, tokens, baseline=None):
         return dict(application_id=app_id, request_id=request_id, model="m",
                     provider="onprem", tier="cheap", prompt_tokens=tokens,
                     completion_tokens=0, total_tokens=tokens, cost_usd=cost,
-                    baseline_usd=cost, latency_ms=5.0, sensitivity="public",
+                    baseline_usd=cost if baseline is None else baseline,
+                    latency_ms=5.0, sensitivity="public",
                     onprem_only=True, status=status)
 
     async def _seed():
         async with app.state.db.session() as s:
             await store.create_application(s, app_id=app_id, name="Epsilon")
             await store.record_usage(s, **_usage("req-ok-1", "ok", 0.01, 15))
-            await store.record_usage(s, **_usage("req-err-1", "error", 50.0, 500))
-            await store.record_usage(s, **_usage("req-err-2", "error", 50.0, 500))
+            # A backend failure spends nothing (cost 0, what `_record_failed`
+            # writes with no guard); its baseline/tokens must still not leak.
+            await store.record_usage(s, **_usage("req-err-1", "error", 0.0, 500, 50.0))
+            await store.record_usage(s, **_usage("req-err-2", "error", 0.0, 500, 50.0))
             await store.record_usage(s, **_usage("req-can-1", "cancelled", 0.0, 0))
             await s.commit()
 
