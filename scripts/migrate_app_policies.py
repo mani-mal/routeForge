@@ -98,6 +98,13 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("adaptive_routing_sample_rate", "DOUBLE PRECISION", "FLOAT"),
     # 2026-12-09 content guard -- per-app guard config. NULL = mode off.
     ("content_guard", "JSON", "JSON"),
+    # 2026-12-24 B59/B64 -- per-app admission limits and the cost-estimate
+    # stance. NULL = no limit / conservative (today's estimate), so an existing
+    # app is admitted exactly as before. The limiter's own tables
+    # (admission_state, admission_leases) are new: create_all builds them.
+    ("max_tpm", "INTEGER", "INTEGER"),
+    ("max_concurrent", "INTEGER", "INTEGER"),
+    ("cost_estimate_stance", "VARCHAR(16)", "VARCHAR(16)"),
 ]
 
 # The endpoint-side half of the same feature: what an operator DECLARED about

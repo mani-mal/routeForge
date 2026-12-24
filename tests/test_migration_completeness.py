@@ -57,6 +57,9 @@ ORIGINAL_COLUMNS: dict[str, frozenset[str]] = {
     "external_snapshots": frozenset({"id", "source", "origin", "retrieved_at", "index_version", "api_tier", "row_count"}),
     # d329a75
     "external_model_metrics": frozenset({"id", "snapshot_id", "ext_model_slug", "ext_model_name", "ext_creator", "intelligence_index", "coding_index", "math_index", "price_in", "price_out", "price_blended", "output_tps", "ttft_s", "ttfat_s", "prompt_length", "measurement_window"}),
+    # B59 (feat/b59-b64-admission-limits)
+    "admission_state": frozenset({"application_id", "seq"}),
+    "admission_leases": frozenset({"request_id", "application_id", "admitted_at", "tokens", "lease_until", "released_at", "replica_id"}),
     # d329a75
     "external_model_map": frozenset({"model", "ext_model_slug", "mapped_by", "mapped_at"}),
 }
@@ -65,6 +68,7 @@ ORIGINAL_COLUMNS: dict[str, frozenset[str]] = {
 # gained no column after their introducing commit, so nothing to migrate.
 CREATED_WHOLE = frozenset({
     "app_recognizers", "app_sensitivity_rules", "outcome_feedback", "trajectory_envelopes", "request_snapshots", "admin_users", "model_quality", "model_quality_bounds", "external_model_metrics", "external_model_map",
+    "admission_state", "admission_leases",
 })
 
 # Indexes added to an existing table after its first release.

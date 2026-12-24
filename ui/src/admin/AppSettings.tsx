@@ -28,6 +28,7 @@ import { adminApi, getPrivacy } from "../api";
 import type { AdminApp, AdminPolicy, DeploymentEnvelope, LangfuseSummary } from "../api";
 import { BUILTIN_ENTITIES, PrivacyRulesEditor } from "./PrivacyRulesEditor";
 import { TokenReveal } from "./clipboard";
+import { wholeOrNull } from "./limits";
 import { ContentGuardEditor, guardLayerCount, isGuardError, normalizeGuard } from "./ContentGuardEditor";
 
 const TIERS = ["cheap", "mid", "frontier"];
@@ -130,7 +131,8 @@ const STEP_FIELDS: Record<number, (keyof AdminPolicy)[]> = {
   2: ["residency", "allowed_providers", "allowed_tiers", "allowed_models"],
   3: ["policy_mode", "pii_detection", "pii_score_threshold", "pii_entity_denylist", "pii_exempt_patterns", "content_guard"],
   4: ["capture_io"],
-  5: ["stream_mode", "compression_enabled", "max_rpm", "max_spend_usd_per_day", "monthly_budget_usd", "max_cost_usd_per_request",
+  5: ["stream_mode", "compression_enabled", "max_rpm", "max_tpm", "max_concurrent",
+    "cost_estimate_stance", "max_spend_usd_per_day", "monthly_budget_usd", "max_cost_usd_per_request",
     "quality_floors", "quality_floor_mode", "adaptive_routing", "adaptive_routing_sample_rate"],
 };
 
@@ -398,6 +400,8 @@ function deliverySummary(p: AdminPolicy, dep: DeploymentEnvelope | null): string
         : "Headroom off";
   const limits: string[] = [];
   if (p.max_rpm) limits.push(`${p.max_rpm} rpm`);
+  if (p.max_tpm) limits.push(`${p.max_tpm} tpm`);
+  if (p.max_concurrent) limits.push(`${p.max_concurrent} in flight`);
   if (p.max_spend_usd_per_day) limits.push(`$${p.max_spend_usd_per_day}/day`);
   if (p.max_cost_usd_per_request) limits.push(`$${p.max_cost_usd_per_request}/request`);
   const mode = p.quality_floor_mode ?? dep?.quality_floors?.mode ?? null;
@@ -1158,6 +1162,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
     app.policy ?? {
       allowed_tiers: null, allowed_providers: null, allowed_models: null,
       residency: null, max_spend_usd_per_day: null, monthly_budget_usd: null, max_cost_usd_per_request: null, max_rpm: null,
+      max_tpm: null, max_concurrent: null, cost_estimate_stance: null,
       compression_enabled: null, capture_io: null,
       pii_detection: null, stream_mode: null, policy_mode: null,
       pii_entity_denylist: null, pii_score_threshold: null, pii_exempt_patterns: null,
@@ -1938,6 +1943,34 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
           <input id={`${uid}-rpm`} type="number" min={1} value={p.max_rpm ?? ""}
             onChange={(e) => setP({ ...p, max_rpm: e.target.value ? Number(e.target.value) : null })}
             className={`${inputCls} w-20`} />
+        </Row>
+
+        <Row label="max tpm" htmlFor={`${uid}-tpm`}
+          hint="tokens per minute (prompt + completion), shared across replicas; blank = no limit">
+          <input id={`${uid}-tpm`} type="number" min={1} step={1} value={p.max_tpm ?? ""}
+            onChange={(e) => setP({ ...p, max_tpm: wholeOrNull(e.target.value) })}
+            className={`${inputCls} w-24`} />
+        </Row>
+
+        <Row label="max in flight" htmlFor={`${uid}-conc`}
+          hint="concurrent requests, shared across replicas; blank = no limit">
+          <input id={`${uid}-conc`} type="number" min={1} step={1} value={p.max_concurrent ?? ""}
+            onChange={(e) => setP({ ...p, max_concurrent: wholeOrNull(e.target.value) })}
+            className={`${inputCls} w-20`} />
+        </Row>
+
+        <Row label="cost estimate" htmlFor={`${uid}-stance`}
+          hint="conservative prices admission at RouteForge's own token count; calibrated uses the endpoint's measured backend count once it has enough served rows">
+          <select id={`${uid}-stance`} value={p.cost_estimate_stance ?? ""}
+            onChange={(e) => setP({
+              ...p,
+              cost_estimate_stance: (e.target.value || null) as AdminPolicy["cost_estimate_stance"],
+            })}
+            className={selectCls}>
+            <option value="">(default — conservative)</option>
+            <option value="conservative">conservative</option>
+            <option value="calibrated">calibrated</option>
+          </select>
         </Row>
 
         <Row label="budget $/day" htmlFor={`${uid}-budget`} hint="daily spend cap; blank = uncapped">

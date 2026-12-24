@@ -298,6 +298,8 @@ def build_context(settings: Settings, request_id: str, tenant_id: str,
         quality_floor=quality_floor,
         quality_floor_mode=quality_floor_mode,
         adaptive_routing=adaptive_routing,
+        cost_estimate_stance=((app_policy.cost_estimate_stance or "conservative")
+                              if app_policy is not None else "conservative"),
         adaptive_routing_sample_rate=adaptive_rate,
         compression_override=(app_policy.compression_enabled
                               if app_policy is not None else None),

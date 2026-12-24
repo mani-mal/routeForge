@@ -60,7 +60,7 @@ def _allowed_then(exc: Exception):
 def test_reason_enum_is_closed_and_fits_the_column():
     assert USAGE_REASONS == frozenset({
         "budget", "content_blocked", "content_guard_unavailable", "pinned_model",
-        "no_eligible", "context_overflow", "verify_failed"})
+        "no_eligible", "context_overflow", "verify_failed", "rate_limited"})
     width = UsageRecord.__table__.c.reason.type.length
     assert all(len(r) <= width for r in USAGE_REASONS)
     assert UsageRecord.__table__.c.reason.nullable

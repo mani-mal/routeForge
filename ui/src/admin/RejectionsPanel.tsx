@@ -14,6 +14,7 @@ const REASON_LABELS: Record<string, string> = {
   no_eligible: "No eligible model",
   context_overflow: "Context too long",
   verify_failed: "Output verification failed",
+  rate_limited: "Rate limited (rpm / tpm / in flight)",
   unknown: "Not recorded",
 };
 

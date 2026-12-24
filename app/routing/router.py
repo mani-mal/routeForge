@@ -38,6 +38,7 @@ from app.routing.floor_select import (
 )
 from app.routing.pricing import price_call
 from app.routing.quality import QualityResolver
+from app.routing.calibration import CostCalibration
 from app.routing.signals import SignalStore
 from app.routing.strategy import RoutingStrategy, build_strategy
 
@@ -236,8 +237,13 @@ class Router:
                  quality_resolver: QualityResolver | None = None,
                  registry: "ModelRegistry | None" = None,
                  strategy: RoutingStrategy | None = None,
-                 signals: "SignalStore | None" = None) -> None:
+                 signals: "SignalStore | None" = None,
+                 calibration: CostCalibration | None = None) -> None:
         self._s = settings
+        # B64: per-endpoint token-count calibration, read only for a request
+        # whose `cost_estimate_stance` is `calibrated`. Empty by default, so
+        # every other construction site prices exactly as before.
+        self._calibration = calibration or CostCalibration()
         self._reg = registry
         # Registry-aware by default (onboarded on-prem models never appear in
         # the static YAML pool -- see QualityResolver's docstring) unless the
@@ -257,14 +263,20 @@ class Router:
     def _complexity_tier(self, complexity: float) -> str:
         return complexity_tier(complexity, self._s.routing.complexity_thresholds)
 
-    def _est_cost(self, cand: PoolCandidate, tokens_after: int, output_tokens: int) -> float:
+    def _est_cost(self, cand: PoolCandidate, tokens_after: int, output_tokens: int,
+                  stance: str | None = None) -> float:
         """Pre-call estimate. Deliberately assumes ZERO cached prompt tokens:
         the router cannot know the hit rate before the call, and guessing one
         biases routing toward whichever model the guess was generous about.
-        Estimate high, record true (see the actual cost on the DecisionRecord)."""
+        Estimate high, record true (see the actual cost on the DecisionRecord).
+
+        B64: `stance` `calibrated` prices the prompt at this candidate's own
+        calibrated estimate (never below what its backend counted on any
+        served row); anything else at RouteForge's own count."""
         p = (self._reg.price_for(cand.name) if self._reg
              else self._s.pricing.models[cand.name])
-        return price_call(p, prompt_tokens=tokens_after, completion_tokens=output_tokens)
+        prompt = self._calibration.prompt_tokens(cand.name, tokens_after, stance)
+        return price_call(p, prompt_tokens=prompt, completion_tokens=output_tokens)
 
     def select(self, ctx: ExecutionPolicyContext, tokens_after: int,
                complexity: float, min_tier: str | None = None,
@@ -401,7 +413,7 @@ class Router:
         for c in allowed:
             if _ORDER[c.tier] > _ORDER[tier_pick]:
                 continue
-            est = self._est_cost(c, tokens_after, out_tokens)
+            est = self._est_cost(c, tokens_after, out_tokens, ctx.cost_estimate_stance)
             v: set[str] = set()
             if est > ctx.max_cost_usd:
                 v.add(REQ_MAX_COST_USD_PER_REQUEST)
@@ -605,7 +617,7 @@ class Router:
                     name=c.name, provider=c.provider, tier=c.tier,
                     display_name=c.display_name, reason=reason))
                 continue
-            est = self._est_cost(c, tokens_after, out_tokens)
+            est = self._est_cost(c, tokens_after, out_tokens, ctx.cost_estimate_stance)
             if est > ctx.max_cost_usd:
                 rejected.append(RejectedCandidate(
                     name=c.name, provider=c.provider, tier=c.tier,
@@ -627,7 +639,7 @@ class Router:
             skipped: list[str] = []   # lower tiers passed over: every member over budget
             for t in lower:
                 fits = [(c, e) for c, e in
-                        ((c, self._est_cost(c, tokens_after, out_tokens))
+                        ((c, self._est_cost(c, tokens_after, out_tokens, ctx.cost_estimate_stance))
                          for c in allowed if c.tier == t)
                         if e <= ctx.max_cost_usd]
                 if fits:
@@ -645,6 +657,17 @@ class Router:
                 skipped.append(t)
         if not eligible:
             cheapest, cheapest_est = min(over, key=lambda ce: ce[1])
+            priced_prompt = self._calibration.prompt_tokens(
+                cheapest.name, tokens_after, ctx.cost_estimate_stance)
+            calibrated = (ctx.cost_estimate_stance == "calibrated"
+                          and self._calibration.get(cheapest.name) is not None)
+            estimate_words = (
+                "The figure is calibrated to the endpoint's measured token count "
+                f"(RouteForge counted {tokens_after}), sized to be no lower than the "
+                "backend's own count on any served request seen." if calibrated else
+                "The figure is an estimate from RouteForge's own token count, which "
+                "runs roughly 1.5x what vLLM reports for English prose, so the "
+                "request may cost less than shown.")
             # P3b: `floor` was set by the fallback block above, which always
             # runs before this one (both are guarded by `not eligible`).
             core = self._safe_core(lambda: self._budget_core(
@@ -654,12 +677,10 @@ class Router:
                 _with_core(
                     f"no candidates after budget filter: cheapest candidate {cheapest.name} "
                     f"(tier {cheapest.tier}) is estimated at ${cheapest_est:.4f} "
-                    f"({tokens_after} prompt + {out_tokens} output tokens), over the "
+                    f"({priced_prompt} prompt + {out_tokens} output tokens), over the "
                     f"per-request cap ${ctx.max_cost_usd:.4f}. Raise the application's "
                     "max_cost_usd_per_request, lower max_tokens, or lower the model's price. "
-                    "The figure is an estimate from RouteForge's own token count, which "
-                    "runs roughly 1.5x what vLLM reports for English prose, so the "
-                    "request may cost less than shown.",
+                    + estimate_words,
                     core),
                 rejected=tuple((c.name, None) for c, _e in over),
                 core=core)
@@ -752,7 +773,7 @@ class Router:
         for t in sorted((x for x in avail if _ORDER[hard] <= _ORDER[x] < _ORDER[tier]),
                         key=lambda x: -_ORDER[x]):
             fits = [(c, e) for c, e in
-                    ((c, self._est_cost(c, tokens_after, out_tokens))
+                    ((c, self._est_cost(c, tokens_after, out_tokens, ctx.cost_estimate_stance))
                      for c in allowed
                      if c.tier == t and c.name not in circuit_rejections)
                     if e <= ctx.max_cost_usd]
@@ -825,7 +846,7 @@ class Router:
             allowed, floor=floor, workload=workload, hard_tier=hard,
             prompt_tokens=tokens_after, output_tokens=out_tokens,
             max_cost_usd=ctx.max_cost_usd,
-            est_cost=lambda c: self._est_cost(c, tokens_after, out_tokens),
+            est_cost=lambda c: self._est_cost(c, tokens_after, out_tokens, ctx.cost_estimate_stance),
             lower=lambda name: self._quality.resolve_lower(name, workload))
         choice = (self._floor_choose(pick, ctx, circuit_rejections, tokens_after)
                   if pick.status == "met" else None)

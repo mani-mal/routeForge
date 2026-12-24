@@ -27,7 +27,7 @@ from app.apps.auth_cache import AuthCache
 from app.apps.snapshot_writer import SnapshotWriter
 from app.apps.bootstrap import seed_all
 from app.apps.db import Database, missing_schema_columns, too_narrow_schema_columns
-from app.apps.policy import RateLimiter
+from app.apps.admission import AdmissionLimiter
 from app.apps import store as apps_store
 from app.api.routes import router
 from app.api.ui_routes import router as ui_router
@@ -280,6 +280,28 @@ async def _quality_loop(app: FastAPI) -> None:
         await refresh_quality(app)
 
 
+async def refresh_calibration(app: FastAPI) -> None:
+    """B64: re-read served rows and replace the calibration snapshot. A
+    failure keeps the previous snapshot (empty at boot = conservative)."""
+    from app.routing.calibration import fit_endpoint
+    try:
+        async with app.state.db.session() as session:
+            pairs = await apps_store.load_token_count_rows(session)
+        app.state.cost_calibration.replace(
+            {slug: fit_endpoint(rows) for slug, rows in pairs.items()})
+    except Exception:
+        logging.getLogger("serving.routing").warning(
+            "cost calibration refresh failed; keeping the previous snapshot",
+            exc_info=True)
+
+
+async def _calibration_loop(app: FastAPI) -> None:
+    from app.routing.calibration import CALIBRATION_REFRESH_S
+    while True:
+        await refresh_calibration(app)
+        await asyncio.sleep(CALIBRATION_REFRESH_S)
+
+
 def create_app() -> FastAPI:
     # B57: first, so every startup line below (and every serving.* INFO line
     # after it) reaches stderr. Idempotent; touches only the `serving` logger.
@@ -312,8 +334,12 @@ def create_app() -> FastAPI:
     # access inside the serving loop, so nothing binds to create_app's throwaway
     # asyncio.run loop used by resolve_backend below.
     app.state.db = Database(seed=seed_all)
-    # Per-application rate limiter (in-memory sliding window; spec 2026-07-25).
-    app.state.rate_limiter = RateLimiter()
+    # B64: per-endpoint calibration of RouteForge's token count against the
+    # backend's (app/routing/calibration.py). Empty (everything conservative)
+    # until the startup refresh below reads `routing_outcomes`; shared by the
+    # Router (per-request budget) and the admission estimate (B59 TPM).
+    from app.routing.calibration import CostCalibration
+    app.state.cost_calibration = CostCalibration()
     # Per-app privacy profile cache (Task 9): in-memory, single-node, cleared
     # on the admin PUT (Task 10). routes.py reads it before pipeline.run;
     # a miss loads from the DB and populates it. See app/apps/privacy.py.
@@ -365,7 +391,8 @@ def create_app() -> FastAPI:
     quality = QualityResolver(settings, registry=registry)
     app.state.quality = quality
     model_router = Router(settings, quality_resolver=quality,
-                          registry=registry, signals=signals)
+                          registry=registry, signals=signals,
+                          calibration=app.state.cost_calibration)
     app.state.model_router = model_router
     # Step-7 circuit breaker (B45): ONE per-process instance, shared by the
     # Gateway (records outcomes, reads open_set() every hop) and the admin
@@ -462,6 +489,12 @@ def create_app() -> FastAPI:
     app.state.replica_id = uuid.uuid4().hex
     app.state.bridge = PgDecisionBridge(
         app.state.db, app.state.bus, replica_id=app.state.replica_id)
+    # B59: per-app max_rpm / max_tpm / max_concurrent, held in the shared DB
+    # so every replica enforces one limit (app/apps/admission.py). An app with
+    # no limit never touches it. `admission_pending` keeps shielded releases
+    # alive past a cancelled request.
+    app.state.admission = AdmissionLimiter(app.state.db, app.state.replica_id)
+    app.state.admission_pending = set()
     # B86: the console snapshot write is off the response path -- buffered and
     # written in batches, pruned every 100 writes, flushed on shutdown and
     # before this process's own console reads (app/apps/snapshot_writer.py).
@@ -477,6 +510,22 @@ def create_app() -> FastAPI:
     @app.on_event("startup")
     async def _start_snapshot_writer() -> None:
         app.state.snapshot_writer.start()
+
+    @app.on_event("startup")
+    async def _start_admission() -> None:
+        """B59: renew this replica's concurrency leases (and prune the
+        ledger) in the background; B64: load the token-count calibration and
+        refresh it periodically. Neither may stop the app from serving."""
+        app.state.admission.start()
+        app.state.calibration_task = asyncio.get_running_loop().create_task(
+            _calibration_loop(app))
+
+    @app.on_event("shutdown")
+    async def _stop_admission() -> None:
+        task = getattr(app.state, "calibration_task", None)
+        if task is not None:
+            task.cancel()
+        await app.state.admission.stop()
 
     @app.on_event("shutdown")
     async def _stop_snapshot_writer() -> None:
