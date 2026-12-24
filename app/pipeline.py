@@ -8,7 +8,7 @@ from typing import AsyncIterator, Callable, TYPE_CHECKING
 from app.apps.outcomes import decision_trace, outcome_context, outcome_trace, reply_shape
 from app.cache.store import CacheEntry, DeterministicSemanticCache
 from app.config.schema import ContextOptimizationCfg, PoolCandidate, Settings
-from app.errors import ContentBlocked, ContentGuardUnavailable, PolicyGateError
+from app.errors import ContentBlocked, ContentGuardUnavailable, PolicyGateError, StreamIncomplete
 from app.gateway.backends.base import count_tokens
 from app.gateway.gateway import Gateway
 from app.gateway.session_forward import session_affinity_key
@@ -1481,10 +1481,22 @@ class Pipeline:
         # this app's effective mode is `enforce` (see `_advise`).
         advice, advisor_tier = await self._advise(request_id, ctx, comp.messages,
                                                   internals)
+        # B139: every backend call that returns has been paid, whatever the
+        # gateway, step 9 or the output check decides next. The gateway fills
+        # this accumulator as EACH call returns (so a paid call followed by an
+        # escalation that exhausts failover is still seen), and a route exit
+        # that refuses, fails or loses the request meters it from
+        # `internals["served_usage"]`: the last paid model's name (for the
+        # usage row's model/provider/tier), token and cost totals.
+        # Content-free -- a name and numbers. Empty until a call is paid.
+        served_usage: dict = {}
+        if internals is not None:
+            internals["served_usage"] = served_usage
         result, records = await self._gateway.run(
             ctx, comp.messages, comp.tokens_after, complexity, hint,
             tools=tools, tool_choice=tool_choice, params=request.generation_params(),
-            attempt_log=_attempt_log(internals), advisor_tier=advisor_tier)
+            attempt_log=_attempt_log(internals), advisor_tier=advisor_tier,
+            spend=served_usage)
         self._record_advice(request_id, advice, records, internals)
         if internals is not None:
             internals["outcome_ctx"].update(reply_shape(result))
@@ -2086,13 +2098,17 @@ class Pipeline:
                 if internals is not None:
                     internals["routing_trace"] = decision_trace(records)
                 raise
+            if result is None:
+                # The backend stream ended without its terminal chunk (no
+                # usage, no final result): a BACKEND fault, not a step-9
+                # verification failure -- metered `error`, wire code
+                # `backend_unavailable`. Raised before `backend_completed` is
+                # set, so the route meters it as the backend failure it is.
+                raise StreamIncomplete("backend stream ended without a final result")
             # The backend stream ended normally: anything raised from here on
             # is a pipeline outcome, not a backend failure (spec §4).
             get_meta.backend_completed = True   # type: ignore[attr-defined]
-            if result is not None:
-                get_meta.finish_reason = result.finish_reason   # type: ignore[attr-defined]
-            if result is None:
-                raise PipelineRejected("stream ended without a final result")
+            get_meta.finish_reason = result.finish_reason   # type: ignore[attr-defined]
             meta.update(self._assemble_stream_meta(
                 request_id, ctx, sanitized, comp, records, result, eff,
                 det, recall.record, tool_mode=tool_mode,

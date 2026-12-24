@@ -146,6 +146,9 @@ USAGE_COLUMNS: list[tuple[str, str, str]] = [
     ("semantic_cache_saved_usd", "DOUBLE PRECISION", "FLOAT"),
     # 2026-12-09 content guard -- guard model call cost. NULL = no guard call.
     ("guard_cost_usd", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-24 B135 -- why a `rejected` row was rejected (closed enum).
+    # NULL on every existing row = not recorded.
+    ("reason", "VARCHAR(32)", "VARCHAR(32)"),
 ]
 
 

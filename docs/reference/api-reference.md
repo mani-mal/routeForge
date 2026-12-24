@@ -662,11 +662,16 @@ isn't installed). Bounded labels only — no tenant or PII. See
 
 ## `GET /health`
 
-No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null }`.
+No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null }`.
 `status` is API liveness; `models` excludes known-down models (open circuit or
 non-healthy probe), which appear under `unavailable`. `schema_missing` lists DB
 columns the code expects but the live DB lacks; `null` means the boot-time
-check did not run (it errored). The call has no side effects on breaker state.
+check did not run (it errored). `schema_too_narrow` lists widened columns (the migration
+script's `WIDEN` list, for example `routing_outcomes.status`) whose live `VARCHAR` is
+narrower than the code writes. Postgres only: SQLite does not enforce lengths, so the list is
+always empty there. `null` again means the check did not run. Either list being non-empty
+means `scripts/migrate_app_policies.py` has not been run. The call has no side effects on
+breaker state.
 Use it for readiness checks.
 
 ---

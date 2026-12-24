@@ -300,9 +300,13 @@ def health(request: Request) -> dict:
     # None = the boot-time check did not run (it errored); [] = ran, clean.
     sm = getattr(request.app.state, "schema_missing", [])
     schema_missing = None if sm is None else list(sm)
+    # B127: same None / [] convention for columns that exist but are too narrow.
+    tn = getattr(request.app.state, "schema_too_narrow", [])
+    schema_too_narrow = None if tn is None else list(tn)
     return {"status": "ok", "backend": "litellm",
             "models": models, "unavailable": unavailable,
-            "schema_missing": schema_missing}
+            "schema_missing": schema_missing,
+            "schema_too_narrow": schema_too_narrow}
 
 
 @router.get("/metrics")
@@ -499,6 +503,34 @@ def _guard_spend(internals: dict | None, *,
     return spend
 
 
+def _served_usage(internals: dict | None) -> dict | None:
+    """The served model's usage (B139), stashed by `Pipeline.run` the moment
+    the gateway returned an answer -- `{model, prompt_tokens,
+    completion_tokens, cost_usd}`, content-free -- or None when no model has
+    answered yet (a refusal before step 6, a cache hit, a failed gateway)."""
+    served = (internals or {}).get("served_usage")
+    # The accumulator exists from the gateway call on, empty until a backend
+    # call is paid: empty reads as "nothing answered yet".
+    return served if isinstance(served, dict) and served.get("model") else None
+
+
+def _served_model_fields(request: Request, served: dict | None) -> dict:
+    """The usage row's `model`/`provider`/`tier` for a served-then-unserved
+    request: the served model's registry values (B139), `-` when no model
+    answered or it is no longer in the pool."""
+    name = str(served.get("model") or "-") if served else "-"
+    cand = None
+    if name != "-":
+        try:
+            cand = next((c for c in request.app.state.registry.effective_pool()
+                         if c.name == name), None)
+        except Exception:
+            cand = None
+    return {"model": name,
+            "provider": cand.provider if cand is not None else "-",
+            "tier": cand.tier if cand is not None else "-"}
+
+
 def _core_record(core) -> dict | None:
     """`core.to_record()`, or None when there is no core or it cannot be
     serialized -- a broken core must never cost the outcome row itself."""
@@ -682,12 +714,19 @@ async def _record_cancelled(request: Request, *, tenant: str, request_id: str,
         "client disconnected; cancelled %s after %.1fs", request_id,
         time.monotonic() - started)
     guard_spend = _guard_spend(internals, include_output=True)
+    # B139: a client that left after the model answered (during step 9 or the
+    # output check) still cost the model call -- meter it on this row.
+    served = _served_usage(internals)
+    model_cost = float(served.get("cost_usd") or 0.0) if served else 0.0
+    p_tok = int(served.get("prompt_tokens") or 0) if served else 0
+    c_tok = int(served.get("completion_tokens") or 0) if served else 0
     try:
         async with request.app.state.db.session() as session:
             await store.record_usage(
                 session, application_id=tenant, request_id=request_id,
-                model="-", provider="-", tier="-", prompt_tokens=0,
-                completion_tokens=0, total_tokens=0, cost_usd=guard_spend or 0.0,
+                **_served_model_fields(request, served), prompt_tokens=p_tok,
+                completion_tokens=c_tok, total_tokens=p_tok + c_tok,
+                cost_usd=model_cost + (guard_spend or 0.0),
                 baseline_usd=0.0,
                 compression_saved_usd=0.0, routing_saved_usd=0.0,
                 prompt_cache_saved_usd=0.0, semantic_cache_saved_usd=0.0,
@@ -737,10 +776,13 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
     client disconnect is already metered `cancelled`.
 
     `model` is the last candidate attempted (or the streamed candidate); its
-    tier/provider come from the registry. Tokens are zero -- nothing was
-    served. Cost is zero too, except for content guard spend the request
-    already paid (spec 5.7): then `cost_usd == guard_cost_usd`, and the
-    aggregates count that spend (and nothing else of this row). `metrics` is untouched:
+    tier/provider come from the registry -- unless a backend call was paid
+    before the failure, when the row names that paid model instead (B139). Tokens and cost are zero --
+    nothing was served -- except for what the request already paid: content
+    guard spend (spec 5.7, in `guard_cost_usd` too) and, since B139, any
+    backend call that returned before the failure (a paid answer whose
+    escalation then exhausted failover), from `internals["served_usage"]`.
+    `cost_usd` is their sum; the budget and the aggregates count it. `metrics` is untouched:
     the caller's existing `observe_request` already counted the failure.
 
     It also writes the request's `backend_failed` routing outcome (P2b-2),
@@ -748,17 +790,31 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
     from `routing_trace`, the routing decision behind them (B70 item 2);
     `no_failover` marks a feasible set of one (B70 item 1)."""
     guard_spend = _guard_spend(internals)
+    # B139 (security review): a backend call that returned before the request
+    # failed -- e.g. a paid answer whose escalation then exhausted failover --
+    # was paid; meter it, and attribute the row to THAT model (its provider
+    # and tier), so by-tier spend lands where the money went. The failed
+    # candidates stay named on the `backend_failed` outcome row's attempts.
+    served = _served_usage(internals)
+    model_cost = float(served.get("cost_usd") or 0.0) if served else 0.0
+    p_tok = int(served.get("prompt_tokens") or 0) if served else 0
+    c_tok = int(served.get("completion_tokens") or 0) if served else 0
     try:
-        cand = next((c for c in request.app.state.registry.effective_pool()
-                     if c.name == model), None)
+        if served is not None:
+            model_fields = _served_model_fields(request, served)
+        else:
+            cand = next((c for c in request.app.state.registry.effective_pool()
+                         if c.name == model), None)
+            model_fields = {"model": model,
+                            "provider": cand.provider if cand is not None else "-",
+                            "tier": cand.tier if cand is not None else "-"}
         async with request.app.state.db.session() as session:
             await store.record_usage(
                 session, application_id=tenant, request_id=request_id,
-                model=model,
-                provider=cand.provider if cand is not None else "-",
-                tier=cand.tier if cand is not None else "-",
-                prompt_tokens=0, completion_tokens=0, total_tokens=0,
-                cost_usd=guard_spend or 0.0, baseline_usd=0.0,
+                **model_fields,
+                prompt_tokens=p_tok, completion_tokens=c_tok,
+                total_tokens=p_tok + c_tok,
+                cost_usd=model_cost + (guard_spend or 0.0), baseline_usd=0.0,
                 compression_saved_usd=0.0, routing_saved_usd=0.0,
                 prompt_cache_saved_usd=0.0, semantic_cache_saved_usd=0.0,
                 guard_cost_usd=guard_spend,
@@ -799,32 +855,46 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
 
 async def _record_guard_spend_usage(request: Request, *, tenant: str,
                                     request_id: str, started: float,
-                                    internals: dict | None, status: str) -> None:
-    """The usage row for a request that paid for the content guard and then
-    ended without being served on a path that writes no usage row of its own
-    (a pinned-model refusal, `no_eligible`, `context_overflow`,
-    `verify_failed`, an unmapped 500). Spec 5.7: guard spend counts toward the
-    usage row and the daily budget, so it gets exactly one row with
-    `cost_usd == guard_cost_usd` -- the same shape `_record_failed` and
-    `_record_cancelled` write. Nothing at all when no guard spend was incurred,
-    so an unguarded app's rows are unchanged. Best effort; never raises."""
+                                    internals: dict | None, status: str,
+                                    reason: str | None = None) -> None:
+    """The usage row for a request that ended without being served, on a path
+    that writes no usage row of its own (a pinned-model refusal,
+    `no_eligible`, `context_overflow`, `verify_failed`, an unmapped 500), when
+    it had already spent money:
+
+    - content guard spend (spec 5.7) -- counted toward the usage row and the
+      daily budget;
+    - the model's cost when a model had already answered (B139: a
+      `verify_failed` refusal, or a 500 after the answer) -- the row then
+      names the served model and carries its tokens.
+
+    `cost_usd` is the sum of both, `guard_cost_usd` the guard's share, so
+    `day_spend_usd` (which sums `cost_usd`) counts each once. `reason` is the
+    B135 enum value for a `rejected` row (`_usage_reject_reason`). Nothing at all
+    when neither happened, so a request refused before any spend writes no
+    row, as before. Best effort; never raises."""
     spend = _guard_spend(internals)
-    if not spend:
+    served = _served_usage(internals)
+    if not spend and served is None:
         return
+    model_cost = float(served.get("cost_usd") or 0.0) if served else 0.0
+    p_tok = int(served.get("prompt_tokens") or 0) if served else 0
+    c_tok = int(served.get("completion_tokens") or 0) if served else 0
     outcome_ctx = (internals or {}).get("outcome_ctx") or {}
     try:
         async with request.app.state.db.session() as session:
             await store.record_usage(
                 session, application_id=tenant, request_id=request_id,
-                model="-", provider="-", tier="-", prompt_tokens=0,
-                completion_tokens=0, total_tokens=0, cost_usd=spend,
+                **_served_model_fields(request, served), prompt_tokens=p_tok,
+                completion_tokens=c_tok, total_tokens=p_tok + c_tok,
+                cost_usd=model_cost + (spend or 0.0),
                 guard_cost_usd=spend, baseline_usd=0.0,
                 compression_saved_usd=0.0, routing_saved_usd=0.0,
                 prompt_cache_saved_usd=0.0, semantic_cache_saved_usd=0.0,
                 latency_ms=(time.monotonic() - started) * 1000,
                 sensitivity=str(outcome_ctx.get("sensitivity") or "-"),
                 onprem_only=bool(outcome_ctx.get("onprem_only", False)),
-                status=status)
+                status=status, reason=reason if status == "rejected" else None)
             await session.commit()
     except Exception:
         logging.getLogger("serving.obs").exception(
@@ -946,6 +1016,19 @@ def _outcome_failure_status(exc: BaseException) -> str | None:
     return None
 
 
+def _usage_reject_reason(exc: BaseException) -> str | None:
+    """The `reason` (B135, `USAGE_REASONS`) of the `rejected` usage row a
+    serving exception writes: the routing-outcome status for the exits that
+    have one, `pinned_model` for a pinned-model refusal, else None (a
+    policy-gate error, anything unmapped). Derived from the exception's type
+    plus, for `PipelineRejected`, the fixed prefix `_is_pinned_model_rejection`
+    tests to tell a pinned-model refusal from a verification failure. The
+    message itself is never stored: only the enum value is."""
+    if _is_pinned_model_rejection(exc):
+        return "pinned_model"
+    return _outcome_failure_status(exc)
+
+
 async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
                                   request_id: str, started: float, s=None,
                                   internals: dict | None = None,
@@ -1061,7 +1144,8 @@ async def _record_exception_outcome(request: Request, exc: BaseException, *,
     # request already paid still needs one (spec 5.7). Only when spend > 0.
     await _record_guard_spend_usage(
         request, tenant=tenant, request_id=request_id, started=started,
-        internals=internals, status="error" if label == "error" else "rejected")
+        internals=internals, status="error" if label == "error" else "rejected",
+        reason=_usage_reject_reason(exc))
     if status is None:
         return
     await _record_failure_outcome(
@@ -1133,12 +1217,16 @@ async def _record_guard_rejection(request: Request,
         prompt_tokens = int(served.get("prompt_tokens") or 0)
         completion_tokens = int(served.get("completion_tokens") or 0)
         trace_guard, output_guard = input_record, output_record
+        # B139: name the model that answered, not `-`.
+        model_fields = _served_model_fields(request, _served_usage(internals))
+    else:
+        model_fields = {"model": "-", "provider": "-", "tier": "-"}
     outcome_ctx = (internals or {}).get("outcome_ctx") or {}
     try:
         async with request.app.state.db.session() as session:
             await store.record_usage(
                 session, application_id=tenant, request_id=request_id,
-                model="-", provider="-", tier="-", prompt_tokens=prompt_tokens,
+                **model_fields, prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=prompt_tokens + completion_tokens, cost_usd=cost,
                 guard_cost_usd=spend, baseline_usd=0.0,
@@ -1147,7 +1235,7 @@ async def _record_guard_rejection(request: Request,
                 latency_ms=(time.monotonic() - started) * 1000,
                 sensitivity=str(outcome_ctx.get("sensitivity") or "-"),
                 onprem_only=bool(outcome_ctx.get("onprem_only", False)),
-                status="rejected")
+                status="rejected", reason=status)
             await session.commit()
     except Exception:
         logging.getLogger("serving.obs").exception(
@@ -1347,7 +1435,7 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
                         routing_saved_usd=0.0, prompt_cache_saved_usd=0.0,
                         semantic_cache_saved_usd=0.0, latency_ms=0.0,
                         sensitivity="-",
-                        onprem_only=False, status="rejected")
+                        onprem_only=False, status="rejected", reason="budget")
                     await session.commit()
             except Exception:
                 logging.getLogger("serving.obs").exception(

@@ -231,7 +231,16 @@ guard sees what the gate does not.
 function names, with the redaction applied on the forwarded copy. Add a consumer-contract
 test for an OpenAI-shaped replay with an object-typed `arguments`.
 
-## B127 — `/health` does not detect a too-narrow `routing_outcomes.status` column  🔴 OPEN
+## B127 — `/health` does not detect a too-narrow `routing_outcomes.status` column  ✅ RESOLVED (2026-12-24, fix/backlog-b127-b135-b139)
+
+**Resolved.** The boot-time schema check now compares live `VARCHAR` widths for the
+widened columns (`WIDENED_COLUMNS` in `app/apps/db.py`, which mirrors the migration script's
+`WIDEN` list) against the ORM's declared width. It reports them in `/health` as
+`schema_too_narrow`, with one error log line at boot. It runs only on Postgres; SQLite does
+not enforce lengths and the script never widens there. A test keeps the two lists, and each
+`WIDEN` target width, equal to the ORM. Tests: `tests/test_schema_check.py`. The comparison
+is tested directly, and the reflection against a SQLite DB whose `status` is `VARCHAR(20)`.
+
 
 `/health` `schema_missing` reports missing columns and tables. It cannot see that a
 column is too narrow. `routing_outcomes.status` was `VARCHAR(20)`; the content guard adds
@@ -323,7 +332,19 @@ to its guard spend, and the scorecard reads that as a routing effect.
 have the simulator compare like with like: subtract it from the recorded cost, or add the
 same guard spend to the replayed cost. Report guard spend as a separate scorecard line.
 
-## B135 — Usage status `rejected` mixes budget, policy and guard refusals  🔴 OPEN
+## B135 — Usage status `rejected` mixes budget, policy and guard refusals  ✅ RESOLVED (2026-12-24, fix/backlog-b127-b135-b139)
+
+**Resolved.** Usage rows have a nullable, content-free `reason` column (`VARCHAR(32)`, added by
+`scripts/migrate_app_policies.py`). It holds one of a closed enum (`USAGE_REASONS` in
+`app/apps/models.py`): `budget`, `content_blocked`, `content_guard_unavailable`,
+`pinned_model`, `no_eligible`, `context_overflow`, `verify_failed`. Every `rejected` row writer
+sets it. Every other status, and every row written before the column existed, reads NULL.
+`record_usage` drops a value outside the enum to NULL and still writes the row. `GET
+/admin/usage` and `GET /admin/usage/by-application` return `rejected_by_reason`, with NULL
+counted as `unknown`. There is no console change: no console view renders `rejected_count`
+today, so there was no usage view to extend. `ui/src/api.ts` types the new field. Tests:
+`tests/test_usage_reject_reason.py`.
+
 
 **Found 2026-12-09** in the content guard's final review. A usage row with
 `status="rejected"` is now written for a daily-budget refusal (cost 0), a content guard
@@ -463,7 +484,50 @@ now forwards an application-scoped opaque key (`sha256(application_id + NUL + se
 Never to cloud or guard calls. Traces carry `sp.backend_session_forwarded`, failed traces
 included. RouteForge still selects no replica.
 
-## B139 — Daily budget omits the model cost of a paid-then-refused request  🔴 OPEN
+## B146 — Streaming: model cost of a disconnected or failed stream is not metered  🔴 OPEN
+
+**Found 2026-12-24** in the security review of the B139 fix. B139 meters every backend call
+that *returned* (`Gateway.run` fills `internals["served_usage"]` as each call returns). A
+real-token stream (`stream_unverified`, `incremental_verify`) has no such figure until the
+backend's final usage chunk arrives, and `Pipeline.run_stream` never fills `served_usage`.
+So a stream whose backend dies after emitting tokens writes an `error` row with
+`cost_usd = 0`. So does a client disconnect whose drain-on-disconnect then fails, or is
+cancelled before the final chunk. Either way the daily budget does not count tokens the
+provider may have billed. A client that can trigger this repeatedly spends outside its cap. A
+disconnect whose drain completes is already metered from the final chunk.
+
+**To do:**
+1. In `run_stream`, set `internals["served_usage"]` when the stream starts, with the chosen
+   model and a prompt-token estimate (the post-compression count the router priced).
+2. Count the completion tokens emitted and price them at the model's registry price.
+3. Replace the estimate with exact figures when the final usage chunk arrives.
+4. In `_finalize_stream`, handle `asyncio.CancelledError` during the drain by writing the
+   shielded `cancelled` row before re-raising.
+
+The rows would then carry an *estimated* cost. Mark it as estimated (or add a column) so it
+is not read as provider-reported. **Pinned today** by
+`tests/test_budget_paid_then_refused.py::test_stream_that_dies_mid_stream_meters_no_model_cost_yet_b146`.
+Deferred from B139 because it touches the stream drain and its cancel-shielding (B47/B88),
+which is more than a budget fix should carry.
+
+## B139 — Daily budget omits the model cost of a paid-then-refused request  ✅ RESOLVED (2026-12-24, fix/backlog-b127-b135-b139)
+
+**Resolved.** `day_spend_usd` now sums `cost_usd` on every row. Every non-`ok` writer was
+checked first: budget, guard-only, pre-model and backend-failure rows all write
+`cost_usd == guard_cost_usd` or 0, so no spend is counted twice. `Pipeline.run` stashes the
+served model's usage (`internals["served_usage"]`: name, tokens, model cost) as soon as the
+gateway answers. A `verify_failed` refusal, a 500 after the answer, and a client that leaves
+during step 9 or the output check all meter that model cost on their row and name the model.
+A `verify_failed` refusal now writes a `rejected` row even for an unguarded app. After the
+security review, the gateway fills the accumulator as *each* backend call returns, so a paid
+call whose escalation then exhausts failover (502) is metered on the `error` row
+(`_record_failed`). Real-token streams are not covered: see B146. The
+output-check 503 row carries the served model, provider and tier instead of `-`. The console
+aggregates (`usage_summary`, `usage_by_application`, `fleet_from_usage`) count `total_usd` the
+same way, so the console and the budget agree. (The original note said `usage_summary`
+already showed this cost. It did not: it also counted only guard spend on non-`ok` rows.)
+Tests: `tests/test_budget_paid_then_refused.py`.
+
 
 **Found 2026-12-10** while building the B130 output check. `day_spend_usd` counts
 `cost_usd` only for `status == "ok"` rows and only `guard_cost_usd` for every other row.

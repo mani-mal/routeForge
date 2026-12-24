@@ -20,7 +20,7 @@ from app.apps.db import AUTH_STAMP_OPTION
 from app.apps.models import (
     Application, AppPolicy, AppRecognizer, AppSensitivityRule, AppToken,
     EndpointObservation, ModelQuality, ModelQualityBound, OnboardedModel, OutcomeFeedback,
-    RequestSnapshot, RoutingOutcome, ServiceCredential, UsageRecord, utcnow,
+    RequestSnapshot, RoutingOutcome, ServiceCredential, USAGE_REASONS, UsageRecord, utcnow,
 )
 from app.api.history import _LOCAL_PROVIDERS
 from app.apps.privacy import AppPrivacyProfile, SensitivityRuleView
@@ -186,8 +186,16 @@ async def record_usage(
     prompt_cache_saved_usd: float | None = None,
     semantic_cache_saved_usd: float | None = None,
     guard_cost_usd: float | None = None,
+    reason: str | None = None,
 ) -> UsageRecord:
-    """Persist one usage row (caller commits)."""
+    """Persist one usage row (caller commits). `reason` (B135) is a closed
+    enum (`USAGE_REASONS`); anything else is stored as NULL and logged by
+    name only -- the row itself is still written, because metering must
+    never fail on a label, and a free-text value must never reach the table."""
+    if reason is not None and reason not in USAGE_REASONS:
+        logging.getLogger("serving.obs").warning(
+            "usage reason outside the closed enum dropped request=%s", request_id)
+        reason = None
     row = UsageRecord(
         id=uuid.uuid4().hex,
         application_id=application_id,
@@ -212,6 +220,7 @@ async def record_usage(
         prompt_cache_saved_usd=prompt_cache_saved_usd,
         semantic_cache_saved_usd=semantic_cache_saved_usd,
         guard_cost_usd=guard_cost_usd,
+        reason=reason,
     )
     session.add(row)
     return row
@@ -649,6 +658,14 @@ def _pctile(sorted_vals: list[float], pct: float) -> float:
     return sorted_vals[idx]
 
 
+def _count_reason(dist: dict[str, int], r: UsageRecord) -> None:
+    """B135: tally one `rejected` row under its `reason`; NULL (a row written
+    before the column existed, or an exit with no enum value) is `unknown`."""
+    if r.status == "rejected":
+        key = r.reason or "unknown"
+        dist[key] = dist.get(key, 0) + 1
+
+
 def _guard_usd(r: UsageRecord) -> float:
     """A usage row's content guard spend; NULL (no guard ran, or a row older
     than the column) reads as 0."""
@@ -666,12 +683,15 @@ async def usage_summary(session: AsyncSession, *, application_id: str | None = N
     `error` rows are requests that failed on the backend (spec §4, B38) --
     shown so an outage is visible, never counted as served work.
 
-    The one exception is content guard spend (spec 5.7): a request the guard
-    refused, or one that failed after a guard ran, still paid for its judge
-    call, so `total_usd` is the `ok` rows' cost PLUS every other row's
-    `guard_cost_usd` -- real total spend. `guard_cost_usd` is that guard
-    spend summed over all rows (NULL read as 0), so a savings figure can
-    exclude it from both sides: `baseline_usd - (total_usd - guard_cost_usd)`."""
+    The one exception is spend a request incurred without being served:
+    `total_usd` is `cost_usd` summed over EVERY row -- real total spend, the
+    same sum the daily budget (`day_spend_usd`) enforces. A non-`ok` row's
+    `cost_usd` is the content guard spend it paid (spec 5.7) plus, when a
+    model had already answered before the request was refused or abandoned,
+    that model's cost (B139); 0 when nothing was spent. `guard_cost_usd` is
+    the guard spend summed over all rows (NULL read as 0), so a savings
+    figure can exclude it from both sides:
+    `baseline_usd - (total_usd - guard_cost_usd)`."""
     stmt = select(UsageRecord)
     if application_id is not None:
         stmt = stmt.where(UsageRecord.application_id == application_id)
@@ -687,6 +707,9 @@ async def usage_summary(session: AsyncSession, *, application_id: str | None = N
     # (see app/routing/quality.py's customer > calibrated > published >
     # tier_default ladder), never presented as measured accuracy.
     quality_source_dist: dict[str, int] = {}
+    rejected_by_reason: dict[str, int] = {}
+    for r in rows:
+        _count_reason(rejected_by_reason, r)
     for r in ok:
         tier_dist[r.tier] = tier_dist.get(r.tier, 0) + 1
         model_dist[r.model] = model_dist.get(r.model, 0) + 1
@@ -697,14 +720,15 @@ async def usage_summary(session: AsyncSession, *, application_id: str | None = N
     latencies = sorted(r.latency_ms for r in ok)
     total_tokens = sum(r.total_tokens for r in ok)
     guard_usd = sum(_guard_usd(r) for r in rows)
-    total_usd = (sum(r.cost_usd for r in ok)
-                 + sum(_guard_usd(r) for r in rows if r.status != "ok"))
+    total_usd = sum(float(r.cost_usd or 0.0) for r in rows)
     # Same numerator/formula as app/api/history.py:145-146 (stats_over):
     # quality summed across calls, over tokens (x1000) or over USD spend.
     quality_sum = sum(r.quality for r in ok)
     return {
         "count": len(ok),
         "rejected_count": sum(1 for r in rows if r.status == "rejected"),
+        # B135: `rejected_count` split by the row's content-free reason.
+        "rejected_by_reason": rejected_by_reason,
         "error_count": sum(1 for r in rows if r.status == "error"),
         "total_usd": total_usd,
         "guard_cost_usd": guard_usd,
@@ -760,8 +784,8 @@ async def usage_by_application(session: AsyncSession, *,
     aggregation across SQLite/Postgres — mirrors `usage_summary`'s style).
     Sorted by total_usd descending. As there, everything but `rejected_count`
     and `error_count` (backend failures, spec §4) is over `ok` rows only --
-    except content guard spend, which `total_usd` and `guard_cost_usd` count
-    on every row (see `usage_summary`)."""
+    except `total_usd` (every row's `cost_usd`) and `guard_cost_usd` (every
+    row's guard spend) -- see `usage_summary`."""
     stmt = select(UsageRecord)
     if since is not None:
         stmt = stmt.where(UsageRecord.ts >= since)
@@ -770,6 +794,7 @@ async def usage_by_application(session: AsyncSession, *,
     for r in rows:
         a = agg.setdefault(r.application_id, {
             "application_id": r.application_id, "count": 0, "rejected_count": 0,
+            "rejected_by_reason": {},
             "error_count": 0, "total_usd": 0.0, "guard_cost_usd": 0.0,
             "baseline_usd": 0.0, "total_tokens": 0, "onprem_count": 0,
             "tier_distribution": {}, "model_distribution": {}, "sensitivity_distribution": {},
@@ -777,12 +802,14 @@ async def usage_by_application(session: AsyncSession, *,
         })
         if r.status == "rejected":
             a["rejected_count"] += 1
+            _count_reason(a["rejected_by_reason"], r)
         if r.status == "error":
             a["error_count"] += 1
         a["guard_cost_usd"] += _guard_usd(r)
         if r.status != "ok":
-            # Guard spend on a refused/failed request is real spend.
-            a["total_usd"] += _guard_usd(r)
+            # What a refused/failed request spent (guard, and a model that
+            # answered before the refusal -- B139) is real spend.
+            a["total_usd"] += float(r.cost_usd or 0.0)
             continue
         a["count"] += 1
         a["total_usd"] += float(r.cost_usd or 0.0)
@@ -842,8 +869,8 @@ async def fleet_from_usage(session: AsyncSession, *,
     `pii_count` joins `routing_outcomes` on request_id; outcome rows exist
     only since P2b-2, so older rows count as no PII. Routing/compression
     savings are not durable columns and are deliberately absent.
-    `total_usd` and `guard_cost_usd` count content guard spend on every row,
-    as in `usage_summary`."""
+    `total_usd` is every row's `cost_usd` and `guard_cost_usd` every row's
+    guard spend, as in `usage_summary`."""
     U = UsageRecord
 
     def _w(stmt):
@@ -898,18 +925,19 @@ async def fleet_from_usage(session: AsyncSession, *,
         a["onprem_violations"] = int(viol)
         quality[app_id], tokens[app_id] = float(q or 0.0), int(tok or 0)
 
-    # Content guard spend (spec 5.7), every status: all of it into
-    # `guard_cost_usd`, and the non-`ok` rows' share into `total_usd` (an
+    # Content guard spend (spec 5.7), every status, into `guard_cost_usd`;
+    # and what every non-`ok` row spent (its `cost_usd`: guard spend, plus a
+    # model that answered before the refusal -- B139) into `total_usd` (an
     # `ok` row's guard spend is already inside its `cost_usd`).
     guard = func.coalesce(U.guard_cost_usd, 0.0)
-    for app_id, all_guard, other_guard in (await session.execute(_w(
+    for app_id, all_guard, other_cost in (await session.execute(_w(
             select(U.application_id,
                    func.coalesce(func.sum(guard), 0.0),
-                   _sum(U.status != "ok", guard))
+                   _sum(U.status != "ok", func.coalesce(U.cost_usd, 0.0)))
             .group_by(U.application_id)))).all():
         a = _row(app_id)
         a["guard_cost_usd"] = float(all_guard or 0.0)
-        a["total_usd"] += float(other_guard or 0.0)
+        a["total_usd"] += float(other_cost or 0.0)
 
     for app_id, tier, n in (await session.execute(_w(
             select(U.application_id, U.tier, func.count())

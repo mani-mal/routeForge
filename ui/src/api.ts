@@ -508,6 +508,10 @@ export interface AdminApp {
 export interface UsageSummary {
   count: number;
   rejected_count: number;
+  // B135: rejected_count split by reason (budget, content_blocked,
+  // content_guard_unavailable, pinned_model, no_eligible, context_overflow,
+  // verify_failed; "unknown" for rows written before the column existed).
+  rejected_by_reason?: Record<string, number>;
   // Requests that failed on the backend (status "error", spec §4 / B38).
   // Counted here only -- never in count, spend, tokens or latency.
   error_count: number;
@@ -538,6 +542,7 @@ export interface UsageByApp {
   application_id: string;
   count: number;
   rejected_count: number;
+  rejected_by_reason?: Record<string, number>; // B135, see UsageSummary
   error_count: number; // backend failures; not in count or spend (see UsageSummary)
   total_usd: number;
   guard_cost_usd?: number; // inside total_usd

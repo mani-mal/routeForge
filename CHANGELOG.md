@@ -3,6 +3,48 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.48.1).
 
+## Unreleased - backlog fixes (B127, B135, B139)
+
+> **Migration — run before rolling the image.** B135 adds the nullable column
+> `usage_records.reason`. The ORM names it on every usage write, so an unmigrated database
+> fails usage writes. Run `DATABASE_URL=... python scripts/migrate_app_policies.py`.
+> Existing rows read NULL.
+
+### Added
+
+- **Usage rows say why a request was rejected (B135).** `usage_records.reason` is a
+  content-free closed enum set on every `rejected` row: `budget`, `content_blocked`,
+  `content_guard_unavailable`, `pinned_model`, `no_eligible`, `context_overflow`,
+  `verify_failed`. NULL on other statuses and on older rows. `GET /admin/usage` and
+  `GET /admin/usage/by-application` add `rejected_by_reason`, where NULL counts as
+  `unknown`. The `rejected_count` total is unchanged.
+
+### Fixed
+
+- **`/health` reports a column that is too narrow (B127).** A new `schema_too_narrow` field
+  lists widened columns whose live `VARCHAR` is narrower than the code writes. For example,
+  `routing_outcomes.status` left at `VARCHAR(20)` silently drops `content_guard_unavailable`
+  outcome rows. This is checked on Postgres only, at boot, with one error log line. An empty
+  list means clean, and `null` means the check did not run.
+- **The daily budget counts the model cost of a request that was served and then refused
+  (B139).** `day_spend_usd` used to count `cost_usd` only on `ok` rows, and only guard spend
+  on every other row. So the model cost of a `verify_failed` refusal, an output-check 503, or
+  a client that left during the output check never reached the budget. The budget now sums
+  `cost_usd` on every row. Each of those rows now carries the answered model's cost, tokens,
+  model, provider and tier, where the output-check 503 row used to show `-`. A
+  `verify_failed` refusal now writes a `rejected` usage row even when no content guard ran.
+  A backend call that returned and was priced, followed by a failure, is metered on the
+  `error` row too. For example, a low-confidence answer whose escalation then exhausts
+  failover with a 502. The gateway records spend as each call returns. A real-token stream
+  that dies or is abandoned before its final usage chunk is still not metered (B146, open).
+  The console's spend figures (`/admin/usage`, `/admin/usage/by-application`, the fleet
+  overview) count the same total, so a cap the console shows as unspent can no longer refuse
+  requests. Two effects follow. The fleet `cost_intelligence_density` and the savings view now include
+  refused spend. And an app whose answers often fail verification reaches its daily cap
+  sooner than before. A real-token stream whose backend ends without its final chunk is now a
+  502 `backend_unavailable`, metered `error`. It used to be mislabelled as a 422
+  `response_failed_verification`.
+
 ## Unreleased - content guard: circuit breaker for guard endpoints (B132)
 
 A dead or overloaded content guard endpoint now trips its own circuit breaker, so requests

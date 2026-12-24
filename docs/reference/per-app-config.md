@@ -1679,6 +1679,22 @@ ALTER TABLE usage_records    ADD COLUMN cached_prompt_tokens INTEGER; -- 2026-09
   provider does not report it (indistinguishable from a genuine cache miss).
   Nullable in the model, written as `0` on every new row.
 
+**Tokens and cost on a usage row (B139).** `cost_usd` is always what the request spent on
+every paid backend call, including an earlier call that a confidence escalation replaced, plus
+any content guard spend. The daily budget and the console's `total_usd` sum `cost_usd` on every
+row, whatever its status. The token counts differ by status:
+
+| Status | `prompt_tokens` / `completion_tokens` |
+|---|---|
+| `ok` | The **final** answer's tokens: the same `usage` the client received. After an escalation, the replaced call's tokens are in `cost_usd` but not in the token counts. |
+| `rejected` / `error` / `cancelled` after a model answered | The **sum over every paid backend call** of the request, so the counts match `cost_usd`. No answer reached the client, so no wire `usage` exists to match. |
+| Any status, before a model answered | `0`. |
+
+`usage_records.reason` (B135, nullable `VARCHAR(32)`) says why a `rejected` row was
+rejected. It is a closed enum: `budget`, `content_blocked`, `content_guard_unavailable`,
+`pinned_model`, `no_eligible`, `context_overflow`, `verify_failed`. NULL on every other status
+and on rows written before the column existed. `scripts/migrate_app_policies.py` adds it.
+
 B50 (published context limits) adds one more column to `onboarded_models`:
 
 ```sql

@@ -14,7 +14,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
-from sqlalchemy import case, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -244,15 +244,19 @@ async def load_policy_view(session: AsyncSession, app_id: str) -> AppPolicyView 
 
 
 async def day_spend_usd(session: AsyncSession, app_id: str) -> float:
-    """Sum of today's (UTC) spend for an application: every served request's
-    cost, plus content guard spend on any other row (spec 5.7: a request the
-    guard refused still paid for its judge call, and that counts toward the
-    daily budget). NULL guard spend reads as 0."""
+    """Sum of today's (UTC) spend for an application: `cost_usd` on EVERY row,
+    whatever its status (B139). Each usage-row writer sets `cost_usd` to what
+    the request actually spent -- a served request its full cost; a request
+    served and then refused (`verify_failed`, an output-check 503) or
+    abandoned after the model answered, the model's cost plus any content
+    guard spend (spec 5.7); a guard-only refusal its guard spend
+    (`cost_usd == guard_cost_usd`); a budget, rate-limit or pre-model refusal
+    0 -- so summing it counts every dollar once. Before B139 a non-`ok` row
+    counted only `guard_cost_usd`, which left a refused answer's model cost
+    out of the budget."""
     start = dt.datetime.now(dt.timezone.utc).replace(
         hour=0, minute=0, second=0, microsecond=0)
-    spend = case((UsageRecord.status == "ok", UsageRecord.cost_usd),
-                 else_=func.coalesce(UsageRecord.guard_cost_usd, 0.0))
-    stmt = select(func.coalesce(func.sum(spend), 0.0)).where(
+    stmt = select(func.coalesce(func.sum(UsageRecord.cost_usd), 0.0)).where(
         UsageRecord.application_id == app_id,
         UsageRecord.ts >= start,
     )
