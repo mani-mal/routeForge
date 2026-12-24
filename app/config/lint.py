@@ -84,6 +84,59 @@ def _content_guard_breaker_errors(v: object, timeout_ms: object = None) -> list[
     return errs
 
 
+def _content_guard_v2_errors(serving) -> list[str]:
+    """B131: serving.yaml policy.content_guard_required / _presets /
+    _default_preset. Presets go through the app guard's own parser and ReDoS
+    screen, so one validator decides both; messages carry the parser's reason
+    code and the preset NAME only, never a rule value."""
+    from app.policy.guard.config import (CONTENT_GUARD_MODES_ALL, GuardConfigError,
+                                         _SLUG, parse_guard_config,
+                                         screen_guard_regexes)
+    errs: list[str] = []
+    ceiling = serving.content_guard_required
+    if not isinstance(ceiling, str) or ceiling not in CONTENT_GUARD_MODES_ALL:
+        hint = (" (YAML reads a bare off/on as a boolean: quote it, e.g. \"off\")"
+                if isinstance(ceiling, bool) else "")
+        errs.append("CONTENT_GUARD_REQUIRED_INVALID serving.yaml "
+                    "policy.content_guard_required must be one of "
+                    f"{list(CONTENT_GUARD_MODES_ALL)}; got {ceiling!r}{hint}")
+    presets = serving.content_guard_presets
+    names: set[str] = set()
+    if not isinstance(presets, dict):
+        errs.append("CONTENT_GUARD_PRESET_INVALID serving.yaml "
+                    "policy.content_guard_presets must be a mapping of preset name "
+                    f"to guard config; got {type(presets).__name__}")
+    else:
+        for name, body in presets.items():
+            if not isinstance(name, str) or not _SLUG.fullmatch(name):
+                errs.append("CONTENT_GUARD_PRESET_INVALID serving.yaml "
+                            f"policy.content_guard_presets: bad preset name {name!r} "
+                            "(lowercase letters, digits, _ and -; at most 64)")
+                continue
+            try:
+                if not isinstance(body, dict):
+                    raise GuardConfigError("bad_shape")
+                cfg = parse_guard_config(body)
+                screen_guard_regexes(cfg)
+            except GuardConfigError as exc:
+                errs.append(f"CONTENT_GUARD_PRESET_INVALID serving.yaml "
+                            f"policy.content_guard_presets.{name}: {exc.reason}")
+                continue
+            names.add(name)
+    default = serving.content_guard_default_preset
+    if default is not None and default not in names:
+        errs.append("CONTENT_GUARD_DEFAULT_PRESET_UNKNOWN serving.yaml "
+                    f"policy.content_guard_default_preset={default!r} names no valid "
+                    f"preset; defined: {sorted(names)}")
+    if (isinstance(ceiling, str) and ceiling in ("monitor", "enforce")
+            and default is None):
+        errs.append("CONTENT_GUARD_CEILING_NEEDS_DEFAULT_PRESET serving.yaml "
+                    f"policy.content_guard_required={ceiling!r} needs "
+                    "policy.content_guard_default_preset: apps with no guard config "
+                    "run that preset (without one, every such app would be refused)")
+    return errs
+
+
 # One owner per concern (CLAUDE.md "Configuration"): the top-level keys each
 # file owns, computed from the schema models so the table cannot drift from
 # them. serving.yaml's `policy` and `server` sections are flattened by the
@@ -97,6 +150,7 @@ _SERVING_FLATTENED = frozenset({
     "auth_cache_ttl_s",
     "content_guard_timeout_ms", "content_guard_max_scan_chars", "content_guard_max_chunks",
     "content_guard_breaker",
+    "content_guard_required", "content_guard_presets", "content_guard_default_preset",
     # Not read from serving.yaml at all: SP_SNAPSHOT_FLUSH_S (env) only.
     "snapshot_flush_s",
 })
@@ -424,6 +478,7 @@ def lint_settings(s: Settings) -> list[str]:
                 f"must be an integer from {lo} to {hi}; got {v!r}")
     errs.extend(_content_guard_breaker_errors(
         s.serving.content_guard_breaker, s.serving.content_guard_timeout_ms))
+    errs.extend(_content_guard_v2_errors(s.serving))
     # B69: the types the bar applies to. Each a non-empty string; never a
     # PROTECTED type -- the list can never put US_SSN under the bar (the bar
     # never exempts it anyway; this makes the misconfiguration loud).

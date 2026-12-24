@@ -303,10 +303,14 @@ def health(request: Request) -> dict:
     # B127: same None / [] convention for columns that exist but are too narrow.
     tn = getattr(request.app.state, "schema_too_narrow", [])
     schema_too_narrow = None if tn is None else list(tn)
+    # B131: guard presets referenced by a stored app but no longer defined
+    # (names only, never app ids); same None / [] convention.
+    pm = getattr(request.app.state, "content_guard_presets_missing", [])
     return {"status": "ok", "backend": "litellm",
             "models": models, "unavailable": unavailable,
             "schema_missing": schema_missing,
-            "schema_too_narrow": schema_too_narrow}
+            "schema_too_narrow": schema_too_narrow,
+            "content_guard_presets_missing": None if pm is None else list(pm)}
 
 
 @router.get("/metrics")
@@ -463,8 +467,11 @@ def _content_guard_extra(record: GuardRecord) -> dict | None:
     """`{"content_guard": {layer, categories, rule_ids}}` from the first layer
     whose outcome is `block` or `oversize`. Never raises."""
     try:
-        layer = next((l for l in record.layers if l.outcome in ("block", "oversize")),
-                     None)
+        flagged = [l for l in record.layers if l.outcome in ("block", "oversize")]
+        # B133: name the layer that actually blocked (action `enforce`), not
+        # an earlier monitor-only flag; v1 layers carry no action.
+        layer = next((l for l in flagged if l.action == "enforce"),
+                     flagged[0] if flagged else None)
         if layer is None:
             return {"content_guard": {"layer": None, "categories": [], "rule_ids": []}}
         return {"content_guard": {"layer": layer.layer,

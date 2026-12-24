@@ -166,6 +166,21 @@ def _finished_cost(tasks: list[asyncio.Future]) -> float:
     return cost
 
 
+def _action_categories(cfg: GuardConfig, res: GuardLayerResult) -> list[str]:
+    """The flagged categories a layer's action is computed over (design D8).
+    For the classifier, `block_categories` decides WHETHER it flags, so the
+    action reads only the flagged categories that list names -- unless the
+    list is empty or names none of them (the fail-closed unknown-category
+    flag), when every category counts."""
+    cats = list(res.categories)
+    if res.layer == "classifier" and cfg.classifier is not None \
+            and cfg.classifier.block_categories:
+        named = [c for c in cats if c in cfg.classifier.block_categories]
+        if named:
+            return named
+    return cats
+
+
 class _Stop(Exception):
     """Internal: enforce mode hit a blocking or erroring layer."""
 
@@ -346,8 +361,23 @@ class ContentGuard:
         ContentGuardUnavailable on an enforce error."""
         run = _Run()
         start = time.perf_counter()
-        enforce = cfg.mode == "enforce"
+        # B133 (design D9/D10): every non-allow layer outcome gets an action.
+        # A flagged layer takes the strictest action of its categories
+        # (`cfg.action_for`, unlisted -> mode); an error takes `enforce` when
+        # the guard has ANY enforce obligation (`cfg.fails_closed`). For a v1
+        # config (no `category_actions`) both reduce to `cfg.mode`, so v1
+        # behaviour is unchanged.
+        fails_closed = cfg.fails_closed
+        has_actions = bool(cfg.category_actions)
         layers = run.layers
+        actions: list[str | None] = []
+
+        def action_of(res: GuardLayerResult) -> str | None:
+            if res.outcome == "allow":
+                return None
+            if res.outcome == "error":
+                return "enforce" if fails_closed else "monitor"
+            return cfg.action_for(_action_categories(cfg, res))
 
         def record(verdict: str) -> GuardRecord:
             try:
@@ -362,13 +392,23 @@ class ContentGuard:
                 return _minimal_record(cfg.mode, verdict, step)
 
         def add(res: GuardLayerResult) -> None:
+            action = action_of(res)
+            if has_actions and action is not None:
+                cats = _action_categories(cfg, res) if res.outcome != "error" else []
+                try:
+                    res = res.model_copy(update={
+                        "action": action,
+                        "category_actions": {c: cfg.action_for([c]) for c in cats}})
+                except Exception:  # noqa: BLE001 -- the action still applies
+                    log.warning("content guard action annotation failed")
             layers.append(res)
+            actions.append(action)
             if self._observe is not None:
                 try:
                     self._observe(res.layer, res.outcome, cfg.mode, stage)
                 except Exception:  # noqa: BLE001 -- metrics never decide a request
                     log.warning("content guard observe hook failed (ignored)")
-            if enforce and res.outcome != "allow":
+            if action == "enforce":
                 raise _Stop
 
         run.add = add
@@ -395,16 +435,17 @@ class ContentGuard:
             except Exception:  # noqa: BLE001 -- record() still fails closed
                 log.warning("content guard backstop layer build failed")
             rec = record("error")
-            if enforce:
+            if fails_closed:
                 raise ContentGuardUnavailable(rec) from None
             return rec
 
         if any(l.outcome == "error" for l in layers):
             rec = record("error")
-            if enforce:
+            if fails_closed:
                 raise ContentGuardUnavailable(rec)
             return rec
-        if enforce and any(l.outcome in ("block", "oversize") for l in layers):
+        if any(l.outcome in ("block", "oversize") and a == "enforce"
+               for l, a in zip(layers, actions)):
             return record("block")
         return record("allow")
 

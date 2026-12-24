@@ -46,7 +46,8 @@ from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, parse_mode as parse_ad
                                   resolve_adaptive_routing)
 from app.policy.effective import PROTECTED_ENTITIES
 from app.policy.guard.adapters import GUARD_PROTOCOLS, OUTPUT_CAPABLE_PROTOCOLS
-from app.policy.guard.config import GuardConfigError, parse_guard_config
+from app.policy.guard.config import (GuardConfigError, parse_guard_config,
+                                     resolve_guard_preset)
 from app.policy.enums import (
     PII_MODES,
     POLICY_MODES,
@@ -229,6 +230,15 @@ def _effective_dict(app, settings) -> dict:
         # stored config compiles to a layerless enforce deny: no layers listed.
         "content_guard_mode": eff.protection.content_guard_mode,
         "content_guard_layers": _guard_layers(eff.protection.content_guard),
+        # B131/B133: the rung the mode came from, the preset it resolved
+        # through, the deployment ceiling (a locked minimum in the console),
+        # and the compiled per-category actions (after the ceiling raise).
+        "content_guard_source": eff.protection.sources.get("content_guard", ""),
+        "content_guard_preset": eff.protection.content_guard_preset,
+        "content_guard_required": eff.protection.content_guard_required,
+        "content_guard_category_actions": (
+            dict(eff.protection.content_guard.category_actions)
+            if eff.protection.content_guard is not None else {}),
     }
 
 
@@ -1596,7 +1606,10 @@ async def _validate_guard_refs(raw: dict, settings, session, app_id: str | None)
     would nest a second session), so the check reads the DB as it is now.
     A YAML pool entry is a `chat` model with no app scope."""
     try:
-        cfg = parse_guard_config(raw)
+        # B131: judge the config the app will actually run (preset merged in).
+        merged, _ = resolve_guard_preset(
+            raw, getattr(settings.serving, "content_guard_presets", None))
+        cfg = parse_guard_config(merged)
     except GuardConfigError:
         return
     if cfg is None:
@@ -2033,6 +2046,32 @@ async def delete_onboarded_model(slug: str, request: Request,
         await session.commit()
     await reg.refresh(request.app.state.db)
     return {"ok": True, "slug": slug}
+
+
+@admin_router.get("/content-guard/presets")
+async def list_content_guard_presets(request: Request,
+                                     _: str = Depends(require_admin)) -> dict:
+    """B131: the deployment's guard ceiling, default preset and shared presets
+    (read-only; they live in serving.yaml). Names, modes, layer names and
+    category actions only -- never rule values or a judge policy, like
+    `content_guard_layers` on the effective block."""
+    serving = request.app.state.settings.serving
+    raw = serving.content_guard_presets if isinstance(
+        serving.content_guard_presets, dict) else {}
+    presets = []
+    for name in sorted(raw):
+        try:
+            cfg = parse_guard_config(raw[name])
+        except GuardConfigError:
+            continue                       # unreachable past the boot lint
+        if cfg is None:
+            continue
+        presets.append({"name": name, "mode": cfg.mode, "layers": _guard_layers(cfg),
+                        "category_actions": dict(cfg.category_actions),
+                        "check_output": cfg.check_output})
+    return {"required": serving.content_guard_required,
+            "default_preset": serving.content_guard_default_preset,
+            "presets": presets}
 
 
 @admin_router.get("/infra/models")

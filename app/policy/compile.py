@@ -39,8 +39,10 @@ from typing import TYPE_CHECKING, Callable, Literal, Mapping
 from app.config.schema import Settings
 from app.policy.enums import (PII_MODES, POLICY_MODES, RESIDENCY, STREAM_MODES,
                               TOOL_ARGS_BAR_TYPES_DEFAULT)
-from app.policy.guard.config import (GuardConfig, GuardConfigError, GuardMode,
-                                     parse_guard_config, screen_guard_regexes)
+from app.policy.guard.config import (MODE_RANK, GuardConfig, GuardConfigError,
+                                     GuardMode, canonical_json, parse_guard_config,
+                                     raise_guard_to, resolve_guard_preset,
+                                     screen_guard_regexes)
 from app.policy.trajectory import resolve_trajectory_mode
 
 if TYPE_CHECKING:
@@ -189,6 +191,13 @@ class Protection:
     #: object is interpolated into invariant error messages.
     content_guard_mode: GuardMode = "off"
     content_guard: GuardConfig | None = field(default=None, repr=False)
+    #: B131: the deployment preset the guard config came from (an app's
+    #: `preset` reference, or the default preset an unguarded app inherits
+    #: under a ceiling); None otherwise.
+    content_guard_preset: str | None = None
+    #: B131: the deployment ceiling as compiled (`off` | `monitor` |
+    #: `enforce`); an unparseable ceiling reads `enforce` (it denies).
+    content_guard_required: GuardMode = "off"
 
 
 @dataclass(frozen=True)
@@ -308,6 +317,59 @@ def _resolve(axis: str, app_value, legal: tuple[str, ...],
     if preset is not None:
         return preset, preset_label or _DEFAULT
     return default, _DEFAULT
+
+
+def resolve_guard_ceiling(deployment: Settings) -> str:
+    """B131: the deployment's guard ceiling. Anything that is not one of the
+    three mode strings -- missing, YAML `false`, a typo -- **denies** to
+    `enforce` (design D14, CLAUDE.md rule 5). The boot lint names it."""
+    value = getattr(deployment.serving, "content_guard_required", None)
+    if isinstance(value, str) and value in CONTENT_GUARD_MODES:
+        return value
+    return "enforce"
+
+
+def _guard_preset_in_use(app_policy, deployment: Settings) -> tuple[str | None, object]:
+    """The preset name an app's guard resolves through, and that preset's
+    stored body (None if it does not exist): the app's own `preset`
+    reference, else -- for an app with no guard under a ceiling -- the
+    deployment's default preset. `(None, None)` when no preset applies."""
+    presets = getattr(deployment.serving, "content_guard_presets", None)
+    stored = _get(app_policy, "content_guard")
+    if isinstance(stored, dict) and "preset" in stored:
+        name = stored.get("preset")
+    elif stored is None and resolve_guard_ceiling(deployment) != "off":
+        name = getattr(deployment.serving, "content_guard_default_preset", None)
+    else:
+        return None, None
+    if not isinstance(name, str):
+        return None, None
+    body = presets.get(name) if isinstance(presets, dict) else None
+    return name, body
+
+
+def policy_version(app_policy, deployment: Settings) -> str:
+    """`app_policy_version`: the app row's own hash, with the guard's
+    deployment inputs folded in (B131) -- the ceiling when it is not `off`,
+    and the name and canonical body of the preset the guard resolves through
+    -- so raising the ceiling or editing a preset changes the version of
+    every app it reaches. Neither is folded when absent, so an unguarded app
+    under ceiling `off` hashes exactly as before."""
+    if app_policy is None or not hasattr(app_policy, "version"):
+        return ""
+    base = app_policy.version()
+    ceiling = resolve_guard_ceiling(deployment)
+    name, body = _guard_preset_in_use(app_policy, deployment)
+    if ceiling == "off" and name is None:
+        return base
+    fold = {"base": base, "content_guard_required": ceiling}
+    if name is not None:
+        fold["content_guard_preset"] = name
+        fold["content_guard_preset_body"] = (canonical_json(body, total=True)
+                                            if isinstance(body, dict) else None)
+    import hashlib
+    blob = canonical_json(fold, total=True)
+    return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
 
 def resolve_residency(value) -> tuple[str, bool]:
@@ -595,19 +657,35 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
     bar_types = frozenset(getattr(deployment.serving, "tool_args_bar_types",
                                   TOOL_ARGS_BAR_TYPES_DEFAULT) or ())
 
-    # Content guard (spec §5.2): explicit per-app value, else off. No preset
-    # (`policy_mode` never sets it), no deployment default, no ceiling, and it
-    # reads nothing about placement. Unparseable denies to enforce with no
-    # usable layer, recording only the parser's reason code -- never a rule
-    # value -- so the write is refused and a stored corrupt row fails closed.
+    # Content guard (spec §5.2; B131/B133, design 2026-12-24). Precedence:
+    # ceiling (raise-only) -> explicit app keys -> referenced preset ->
+    # deployment default (the default preset, only for an unguarded app under
+    # a ceiling; else off). Reads nothing about placement. Anything that
+    # cannot be parsed -- the app's config, its preset reference, a missing
+    # default preset -- denies to enforce with no usable layer (a 503 per
+    # request), recording only a reason code, never a rule value.
+    ceiling = resolve_guard_ceiling(deployment)
+    presets = getattr(deployment.serving, "content_guard_presets", None)
     stored_guard = _get(app_policy, "content_guard")
     guard: GuardConfig | None = None
-    guard_mode: str = "off"
-    if stored_guard is None:
+    guard_preset: str | None = None
+    if stored_guard is None and ceiling == "off":
         sources["content_guard"] = _GUARD_UNSET
+    elif stored_guard is None:
+        # D4: inherit the default preset. Missing (lint bypassed) denies.
+        default_name = getattr(deployment.serving, "content_guard_default_preset", None)
+        try:
+            merged, guard_preset = resolve_guard_preset({"preset": default_name},
+                                                        presets)
+            guard = parse_guard_config(merged)
+            sources["content_guard"] = _DEFAULT
+        except Exception:  # noqa: BLE001 -- compile_policy never raises
+            guard, guard_preset = _GUARD_DENY, None
+            sources["content_guard"] = _CEILING
     else:
         try:
-            guard = parse_guard_config(stored_guard)
+            merged, guard_preset = resolve_guard_preset(stored_guard, presets)
+            guard = parse_guard_config(merged)
         except GuardConfigError as exc:
             rejected.append(("content_guard", exc.reason))
         except Exception as exc:            # compile_policy never raises
@@ -616,11 +694,29 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
                          "denying to enforce", type(exc).__name__)
             rejected.append(("content_guard", "bad_shape"))
         if guard is None:
-            guard = _GUARD_DENY
+            guard, guard_preset = _GUARD_DENY, None
             sources["content_guard"] = _CEILING
         else:
-            sources["content_guard"] = _APP
-        guard_mode = guard.mode
+            own_mode = "mode" in stored_guard or guard_preset is None
+            sources["content_guard"] = (_APP if own_mode
+                                        else f"guard_preset:{guard_preset}")
+            # D2: only what the APP ITSELF set below the ceiling is a refusal;
+            # a preset's own value is raised silently (D3).
+            floor = MODE_RANK[ceiling]
+            m = stored_guard.get("mode")
+            if m in MODE_RANK and MODE_RANK[m] < floor:
+                clamped.append(("content_guard", str(m)))
+            own_actions = stored_guard.get("category_actions")
+            if isinstance(own_actions, dict):
+                for cat, action in sorted(own_actions.items(), key=str):
+                    if action in MODE_RANK and MODE_RANK[action] < floor:
+                        clamped.append(("content_guard", f"{cat}:{action}"))
+    if guard is not None and guard is not _GUARD_DENY:
+        raised = raise_guard_to(guard, ceiling)
+        if raised.mode != guard.mode:
+            sources["content_guard"] = _CEILING
+        guard = raised
+    guard_mode: str = guard.mode if guard is not None else "off"
 
     protection = Protection(
         model_input=model_input,
@@ -635,10 +731,12 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
         tool_args_bar_types=bar_types,
         content_guard_mode=guard_mode,
         content_guard=guard,
+        content_guard_preset=guard_preset,
+        content_guard_required=ceiling,
     )
 
     escalate = _get(app_policy, "escalate_residency_on_detection")
-    version = app_policy.version() if hasattr(app_policy, "version") else ""
+    version = policy_version(app_policy, deployment)
 
     # -- P1b app-side data-handling requirements (design §3). Explicit-or-null,
     # read AFTER placement/protection are already decided and never fed back
@@ -832,6 +930,14 @@ def validate_effective(eff: EffectivePolicy, deployment: Settings, *,
                 '["us", "eu"]. Tokens are normalised to lowercase. An empty '
                 'list is refused; to remove the constraint send '
                 'reset: ["allowed_regions"].')
+        if axis == "content_guard" and value == "unknown_preset":
+            names = getattr(deployment.serving, "content_guard_presets", None)
+            names = sorted(names) if isinstance(names, dict) else []
+            raise PolicyViolation(
+                "CONTENT_GUARD_PRESET_UNKNOWN",
+                "CONTENT_GUARD_PRESET_UNKNOWN: content_guard.preset names no "
+                "preset on this deployment (serving.yaml "
+                f"policy.content_guard_presets); defined: {names}.")
         if axis == "content_guard":
             # `value` is the parser's reason code (app/policy/guard/config.py),
             # never the offending rule text.
@@ -860,7 +966,7 @@ def validate_effective(eff: EffectivePolicy, deployment: Settings, *,
     # the clock), so it lives here and never in `compile_policy`, whose answer
     # must not vary with load. Stored patterns are bounded at request time by
     # the per-match timeout.
-    if p.content_guard is not None and p.sources.get("content_guard") == _APP:
+    if p.content_guard is not None:
         try:
             screen_guard_regexes(p.content_guard)
         except GuardConfigError as exc:
@@ -882,6 +988,16 @@ def validate_effective(eff: EffectivePolicy, deployment: Settings, *,
                 "per-app passthrough policy_mode disabled on this deployment "
                 f"(refused {_OPERATOR_NAME[axis]}={value!r}; "
                 "serving.policy.allow_app_passthrough is false).")
+        if axis == "content_guard":
+            # B131 (design D2): the app's own mode or per-category action is
+            # below the deployment's guard ceiling. `value` is a mode or
+            # `<category>:<action>` -- operator vocabulary, never rule text.
+            raise PolicyViolation(
+                "CONTENT_GUARD_BELOW_CEILING",
+                f"CONTENT_GUARD_BELOW_CEILING: refused content_guard {value!r}; "
+                "this deployment requires every app's guard mode and every "
+                f"category action to be at least {p.content_guard_required!r} "
+                "(serving.yaml policy.content_guard_required).")
         if axis == "detection":
             raise PolicyViolation(
                 "PII_DOWNGRADE_FORBIDDEN",

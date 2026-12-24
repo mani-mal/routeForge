@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import regex
@@ -18,6 +18,12 @@ import regex
 from app.policy.recognizers import _REDOS_PROBES
 
 GuardMode = Literal["off", "monitor", "enforce"]
+#: B133: what a flagged category does. No per-category `off` (design D7).
+CategoryAction = Literal["monitor", "enforce"]
+CATEGORY_ACTIONS = ("monitor", "enforce")
+CONTENT_GUARD_MODES_ALL = ("off", "monitor", "enforce")
+#: Strictness order of guard modes and actions; the ceiling raises along it.
+MODE_RANK = {"off": 0, "monitor": 1, "enforce": 2}
 
 MAX_RULES = 50
 MAX_RULE_VALUE = 200
@@ -25,12 +31,16 @@ MAX_POLICY = 4000
 MAX_JUDGE_CATEGORIES = 32
 MAX_BLOCK_CATEGORIES = 64
 MAX_CODE_LEN = 64
+MAX_CATEGORY_ACTIONS = 64
 DEFAULT_MIN_SCORE = 0.5
 REGEX_TIMEOUT_S = 0.05
 
 _SLUG = regex.compile(r"^[a-z0-9_-]{1,64}$")
 _TOP_KEYS = {"mode", "scan", "on_oversize", "deterministic", "classifier", "judge",
-             "check_output"}
+             "check_output", "category_actions"}
+#: B131: the key an app's guard uses to reference a deployment preset. Never a
+#: parser key, so a preset body cannot itself name a preset (no nesting).
+PRESET_KEY = "preset"
 
 
 class GuardConfigError(ValueError):
@@ -73,10 +83,32 @@ class GuardConfig:
     classifier: ClassifierCfg | None
     judge: JudgeCfg | None
     check_output: bool = False
+    #: B133: sorted `(category, action)` pairs. Empty = v1 (every category
+    #: uses `mode`).
+    category_actions: tuple[tuple[str, CategoryAction], ...] = ()
 
     @property
     def has_layers(self) -> bool:
         return bool(self.rules) or self.classifier is not None or self.judge is not None
+
+    def action_for(self, categories) -> str:
+        """The action for a layer that flagged `categories` (design D9): the
+        strictest of their per-category actions, a category the map does not
+        name taking `mode`. No categories at all takes `mode`."""
+        actions = dict(self.category_actions)
+        picked = [actions.get(c, self.mode) for c in categories] or [self.mode]
+        return max(picked, key=MODE_RANK.__getitem__)
+
+    @property
+    def fails_closed(self) -> bool:
+        """Does a guard error refuse the request (design D10)? Yes when the
+        guard has ANY enforce obligation -- `mode` enforce or one enforce
+        category -- since an error cannot tell whether that category is
+        present. `off` never runs, so never fails closed."""
+        if self.mode == "off":
+            return False
+        return self.mode == "enforce" or any(
+            a == "enforce" for _, a in self.category_actions)
 
 
 def canonical_json(raw: dict, *, total: bool = False) -> str:
@@ -180,6 +212,70 @@ def _parse_judge(block: Any) -> JudgeCfg:
     return JudgeCfg(model, policy, tuple(_slug(c) for c in cats))
 
 
+def _parse_category_actions(v: Any) -> tuple[tuple[str, CategoryAction], ...]:
+    if not isinstance(v, dict):
+        raise GuardConfigError("bad_shape")
+    if len(v) > MAX_CATEGORY_ACTIONS:
+        raise GuardConfigError("too_many_categories")
+    out: list[tuple[str, CategoryAction]] = []
+    for cat, action in v.items():
+        if not isinstance(cat, str) or not cat or len(cat) > MAX_CODE_LEN:
+            raise GuardConfigError("bad_category_action")
+        if action not in CATEGORY_ACTIONS:
+            raise GuardConfigError("bad_category_action")
+        out.append((cat, action))
+    return tuple(sorted(out))
+
+
+def resolve_guard_preset(raw: Any, presets: Any) -> tuple[Any, str | None]:
+    """B131: expand an app guard's `preset` reference. Returns the merged
+    config dict and the preset name (None when there is no reference; the
+    value is then returned unchanged, so v1 configs never reach a merge).
+
+    Merge is top-level and shallow (design, precedence rung 2): an app key
+    replaces the preset's key whole. Raises ``GuardConfigError`` with
+    ``bad_preset`` (the name is not a slug) or ``unknown_preset`` (no such
+    preset on this deployment)."""
+    if not isinstance(raw, dict) or PRESET_KEY not in raw:
+        return raw, None
+    name = raw[PRESET_KEY]
+    if not isinstance(name, str) or not _SLUG.fullmatch(name):
+        raise GuardConfigError("bad_preset")
+    if not isinstance(presets, dict) or not isinstance(presets.get(name), dict):
+        raise GuardConfigError("unknown_preset")
+    merged = dict(presets[name])
+    merged.update({k: v for k, v in raw.items() if k != PRESET_KEY})
+    return merged, name
+
+
+def missing_preset_refs(rows, presets: Any) -> dict[str, list[str]]:
+    """B131 startup check (design D5): `{preset_name: [app_id, ...]}` for every
+    stored app guard that references a preset this deployment no longer
+    defines. `rows` is `(app_id, stored content_guard)` pairs. Those apps fail
+    closed per request; this only makes the cause visible."""
+    known = set(presets) if isinstance(presets, dict) else set()
+    out: dict[str, list[str]] = {}
+    for app_id, raw in rows:
+        if not isinstance(raw, dict) or PRESET_KEY not in raw:
+            continue
+        name = raw[PRESET_KEY]
+        if isinstance(name, str) and name in known:
+            continue
+        out.setdefault(str(name), []).append(str(app_id))
+    return {k: sorted(v) for k, v in sorted(out.items())}
+
+
+def raise_guard_to(cfg: GuardConfig, floor: str) -> GuardConfig:
+    """B131: raise `cfg`'s mode and every per-category action to at least
+    `floor` (raise-only, design D11). `off` returns `cfg` itself."""
+    rank = MODE_RANK.get(floor, MODE_RANK["enforce"])
+    if rank == 0:
+        return cfg
+    up = lambda m: m if MODE_RANK[m] >= rank else floor  # noqa: E731
+    return replace(cfg, mode=up(cfg.mode),
+                   category_actions=tuple((c, up(a)) for c, a in cfg.category_actions))
+
+
 def screen_guard_regexes(cfg: GuardConfig) -> None:
     """Timed ReDoS screen of every ``regex`` rule; raises
     ``GuardConfigError("regex_too_slow")``. WRITE PATH ONLY (called from
@@ -250,7 +346,10 @@ def _parse_uncached(raw: Any) -> GuardConfig:
     check_output = raw.get("check_output", False)
     if not isinstance(check_output, bool):
         raise GuardConfigError("bad_shape")
-    cfg = GuardConfig(mode, scan, on_oversize, rules, classifier, judge, check_output)
+    category_actions = (_parse_category_actions(raw["category_actions"])
+                        if raw.get("category_actions") is not None else ())
+    cfg = GuardConfig(mode, scan, on_oversize, rules, classifier, judge, check_output,
+                      category_actions)
     if mode != "off" and not cfg.has_layers:
         raise GuardConfigError("no_layers")
     return cfg

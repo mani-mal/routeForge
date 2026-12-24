@@ -572,6 +572,23 @@ class GuardLayerResult(BaseModel):
     error: str | None = None  # error class name / reason code; never text
     latency_ms: float = 0.0
     cost_usd: float = 0.0
+    # B133: set only when the guard config has `category_actions`. `action` is
+    # what this layer's non-allow outcome did (`enforce` blocks / fails closed,
+    # `monitor` records); `category_actions` maps each flagged category to its
+    # action. Omitted from the serialized record when unset, so a v1 guard's
+    # record (and trace) is unchanged.
+    action: Literal["monitor", "enforce"] | None = None
+    category_actions: dict[str, Literal["monitor", "enforce"]] = {}
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_actions(self, handler):
+        d = handler(self)
+        if isinstance(d, dict):
+            if d.get("action") is None:
+                d.pop("action", None)
+            if not d.get("category_actions"):
+                d.pop("category_actions", None)
+        return d
 
 
 class GuardRecord(BaseModel):
