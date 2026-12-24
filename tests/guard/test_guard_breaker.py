@@ -16,7 +16,7 @@ import pytest
 from app.config.schema import BreakerCfg
 from app.errors import ContentGuardUnavailable
 from app.gateway.breaker import CircuitBreaker
-from app.models import Message
+from app.models import GenerationResult, Message
 from app.obs import metrics
 from app.policy.guard.config import parse_guard_config
 from app.policy.guard.guard import ContentGuard
@@ -107,13 +107,143 @@ def test_timeout_counts_as_failure():
     assert _layer(_eval(g, _ccfg())).error == "circuit_open"
 
 
-def test_unparseable_answer_counts_as_failure():
+# ---- fix round 1: only endpoint unhealth counts (cross-tenant DoS) -------------
+
+class StatusError(Exception):
+    """A backend error carrying an HTTP status, as litellm's do."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"status {status_code}")
+        self.status_code = status_code
+
+
+def _enforce_all_503(g, cfg, n=5):
+    for _ in range(n):
+        with pytest.raises(ContentGuardUnavailable):
+            asyncio.run(g.evaluate(cfg, _ctx(), _msgs(), detector=None))
+
+
+def test_unparseable_answers_never_open_and_still_fail_closed():
     be = FakeBackend(answers={"lg": "???"})
     g = _guard(be)
+    _enforce_all_503(g, _ccfg(), n=5)
+    assert len(be.calls) == 5                     # every request still calls
+    st = g.breaker_state("lg")
+    assert st.state == "closed" and st.consecutive_failures == 0
+
+
+def test_request_caused_error_neither_resets_nor_advances():
+    be = _down()
+    g = _guard(be)
+    _eval(g, _ccfg()); _eval(g, _ccfg())          # 2 unhealth failures
+    be.exc = None
+    be.answers = {"lg": "???"}
     for _ in range(3):
-        lay = _layer(_eval(g, _ccfg()))
-        assert lay.outcome == "error" and lay.error != "circuit_open"
-    assert _layer(_eval(g, _ccfg())).error == "circuit_open"
+        _eval(g, _ccfg())                         # protocol errors: no-op
+    assert g.breaker_state("lg").consecutive_failures == 2
+    be.answers = {}
+    be.exc = httpx.ConnectError("refused")
+    _eval(g, _ccfg())
+    assert g.breaker_state("lg").state == "open"
+
+
+def test_local_type_error_never_opens():
+    be = FakeBackend(exc=TypeError("bad signature"))
+    g = _guard(be)
+    _enforce_all_503(g, _ccfg())
+    assert g.breaker_state("lg").consecutive_failures == 0
+
+
+@pytest.mark.parametrize("status,opens", [(400, False), (404, False), (413, False),
+                                          (422, False), (429, True), (500, True),
+                                          (503, True)])
+def test_chat_path_status_classification(status, opens):
+    be = FakeBackend(exc=StatusError(status))
+    g = _guard(be)
+    _enforce_all_503(g, _ccfg(), n=3)
+    assert g.breaker_state("lg").state == ("open" if opens else "closed")
+
+
+def test_judge_4xx_never_opens_5xx_does():
+    be = FakeBackend(exc={"judge-m": StatusError(400)})
+    g = _guard(be)
+    for _ in range(4):
+        assert _eval(g, _jcfg()).verdict == "error"
+    assert g.breaker_state("judge-m").state == "closed"
+    be.exc = {"judge-m": StatusError(502)}
+    for _ in range(3):
+        _eval(g, _jcfg())
+    assert g.breaker_state("judge-m").state == "open"
+
+
+def _rest_guard(status=None, exc=None):
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        if exc is not None:
+            raise exc
+        return httpx.Response(status, json={"error": "x"})
+    h = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    g = ContentGuard(_settings(), REG, FakeBackend(), http=h, clock=Clock())
+    return g, calls
+
+
+def _rest_eval(g, n):
+    cfg = _ccfg(classifier="jb")
+    for _ in range(n):
+        with pytest.raises(ContentGuardUnavailable) as ei:
+            asyncio.run(g.evaluate(cfg, _ctx(), _msgs(), detector=None))
+        yield ei.value.record
+
+
+@pytest.mark.parametrize("status,opens", [(400, False), (401, False), (413, False),
+                                          (429, True), (500, True), (503, True)])
+def test_rest_classifier_status_classification(status, opens):
+    g, calls = _rest_guard(status)
+    recs = list(_rest_eval(g, 4))
+    assert all(_layer(r).error in ("classifier_http_status", "circuit_open") for r in recs)
+    if opens:
+        assert _layer(recs[-1]).error == "circuit_open"
+        assert len(calls) == 3
+        assert g.breaker_state("jb").state == "open"
+    else:
+        assert len(calls) == 4
+        assert g.breaker_state("jb").state == "closed"
+        assert g.breaker_state("jb").consecutive_failures == 0
+
+
+def test_rest_classifier_connection_error_opens():
+    g, calls = _rest_guard(exc=httpx.ConnectError("down"))
+    recs = list(_rest_eval(g, 4))
+    assert _layer(recs[-1]).error == "circuit_open" and len(calls) == 3
+
+
+class _MixedBackend(FakeBackend):
+    """Per chunk: text with 'B' hangs past the per-call timeout, the rest
+    answers unparseably -- one layer, a protocol error AND a timeout."""
+
+    async def generate(self, model, messages, price, tier, hint, tools=None,
+                       tool_choice=None, params=None):
+        self.calls.append(model)
+        text = "".join(str(m.content) for m in messages)
+        if "B" * 5 in text:
+            await asyncio.sleep(1.0)
+        return GenerationResult(model=model, text="???", tokens_in=1, tokens_out=1,
+                                latency_ms=1.0, cost_usd=0.0)
+
+
+def test_mixed_protocol_error_and_timeout_counts_as_failure():
+    serving = S.serving.model_copy(update={
+        "content_guard_breaker": BreakerCfg(), "content_guard_timeout_ms": 100,
+        "content_guard_max_scan_chars": 40, "content_guard_max_chunks": 8})
+    g = ContentGuard(S.model_copy(update={"serving": serving}), REG, _MixedBackend(),
+                     clock=Clock())
+    msgs = [Message(role="user", content="a" * 60 + "B" * 60)]
+    for _ in range(3):
+        with pytest.raises(ContentGuardUnavailable) as ei:
+            asyncio.run(g.evaluate(_ccfg(), _ctx(), msgs, detector=None))
+    assert g.breaker_state("lg").state == "open"
 
 
 # ---- 2. fail closed: enforce raises, monitor records error ----------------

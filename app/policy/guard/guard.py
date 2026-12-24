@@ -37,6 +37,7 @@ from app.config.schema import BreakerCfg, Settings
 from app.errors import ContentBlocked, ContentGuardUnavailable
 from app.gateway.backends.base import GuardCallBackend
 from app.gateway.breaker import CircuitBreaker, CircuitState
+from app.gateway.gateway import counts_as_endpoint_unhealth
 from app.models import ExecutionPolicyContext, GuardLayerResult, GuardRecord, Message
 from app.obs import metrics
 from app.policy.detector_pool import run_detector_for
@@ -79,6 +80,37 @@ def _error_code(exc: BaseException) -> str:
     if isinstance(exc, httpx.HTTPError):
         return "http_error"
     return type(exc).__name__
+
+
+def _counts_as_guard_unhealth(exc: BaseException) -> bool:
+    """Does this guard-call failure say the ENDPOINT is unhealthy (B132)?
+
+    The guard circuit is shared by every app, so only endpoint unhealth may
+    count -- never something a request can provoke. Defers to the gateway's
+    `counts_as_endpoint_unhealth` (timeouts, transport errors, 5xx, 429 count;
+    other 4xx and local programming errors do not), after two guard-side
+    translations it cannot see:
+      * `GuardProtocolError` never counts (a crafted text can provoke an
+        unparseable answer), unless it carries a REST status, which is then
+        classified like any other status;
+      * `httpx.HTTPStatusError` keeps its status on `.response`, not
+        `.status_code`.
+    """
+    if isinstance(exc, asyncio.CancelledError):
+        return False
+    if isinstance(exc, GuardProtocolError):
+        if exc.status_code is None:
+            return False
+        return _status_is_unhealth(exc.status_code)
+    if isinstance(exc, httpx.HTTPStatusError):
+        return _status_is_unhealth(exc.response.status_code)
+    if not isinstance(exc, Exception):
+        return False
+    return counts_as_endpoint_unhealth(exc)
+
+
+def _status_is_unhealth(code: int) -> bool:
+    return code == 429 or not 400 <= code < 500
 
 
 def _minimal_record(mode: str, verdict: str,
@@ -477,22 +509,30 @@ class ContentGuard:
             # Open circuit: fail closed now, no call (and no observation).
             return done("error", error=CIRCUIT_OPEN)
 
-        res = await self._call_chunks(model, chunks, call, cut_short_cost, done)
-        # One breaker observation per layer evaluation. Cancellation raised
-        # out of _call_chunks above, so it is never observed.
+        res, unhealthy = await self._call_chunks(model, chunks, call,
+                                                 cut_short_cost, done)
+        # One breaker observation per layer evaluation (spec decision 3). A
+        # verdict is a success; an error is a failure only if at least one
+        # chunk error was endpoint unhealth -- a request-caused error records
+        # nothing (neither resets nor advances the count), though the layer is
+        # still `error` and the request still fails closed. Cancellation
+        # raised out of _call_chunks above, so it is never observed.
         try:
-            if res.outcome == "error":
-                self._breaker.record_failure(model, now=self._clock())
-            else:
+            if res.outcome != "error":
                 self._breaker.record_success(model, now=self._clock())
+            elif unhealthy:
+                self._breaker.record_failure(model, now=self._clock())
         except Exception:  # noqa: BLE001 -- breaker bookkeeping never decides a request
             log.warning("content guard breaker update failed (ignored)")
         return res
 
     async def _call_chunks(self, model: str, chunks: list[str], call: _ChunkCall,
                            cut_short_cost: list[float] | None,
-                           done: Callable[..., GuardLayerResult]) -> GuardLayerResult:
-        """Run the chunk calls and fold them into one layer result."""
+                           done: Callable[..., GuardLayerResult]
+                           ) -> tuple[GuardLayerResult, bool]:
+        """Run the chunk calls and fold them into one layer result, plus
+        whether any chunk failed with endpoint unhealth (backstop timeout
+        included) -- read from the real exceptions, not the reason codes."""
         # Chunks run concurrently. Each call has its own timeout; the layer as a
         # whole is bounded at twice that as a backstop. asyncio.wait (not
         # wait_for(gather)) so chunks that finished before the backstop still
@@ -519,6 +559,7 @@ class ContentGuard:
         categories: list[str] = []
         scores: list[float] = []
         errors: list[str] = ["timeout"] if pending else []
+        unhealthy = bool(pending)   # the layer backstop timed out
         for t in tasks:
             if t not in done_set:
                 continue
@@ -527,6 +568,7 @@ class ContentGuard:
                 if isinstance(exc, GuardProtocolError):
                     cost += exc.cost_usd
                 errors.append(_error_code(exc))
+                unhealthy = unhealthy or _counts_as_guard_unhealth(exc)
                 continue
             v, c = t.result()
             cost += c
@@ -540,7 +582,7 @@ class ContentGuard:
         score = max(scores) if scores else None
         # Block wins over error: a definite block is a verdict.
         if blocked:
-            return done("block", categories=categories, score=score, cost=cost)
+            return done("block", categories=categories, score=score, cost=cost), unhealthy
         if errors:
-            return done("error", score=score, error=errors[0], cost=cost)
-        return done("allow", score=score, cost=cost)
+            return done("error", score=score, error=errors[0], cost=cost), unhealthy
+        return done("allow", score=score, cost=cost), unhealthy
