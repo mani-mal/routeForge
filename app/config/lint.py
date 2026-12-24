@@ -5,7 +5,7 @@ import sys
 
 from app.config.loader import load_settings
 from app.config.schema import (
-    QUALITY_FLOOR_MODES, PolicyCfg, PricingCfg, RoutingCfg, ServingCfg, Settings,
+    QUALITY_FLOOR_MODES, BreakerCfg, PolicyCfg, PricingCfg, RoutingCfg, ServingCfg, Settings,
 )
 from app.policy.enums import (
     ONPREM_PROVIDER, POLICY_MODES, RISK_CLASS, SENSITIVITY, TIERS,
@@ -38,6 +38,42 @@ _RESERVED_SESSION_HEADERS = frozenset({
     "content-type", "transfer-encoding", "connection", "cookie", "api-key",
     "x-api-key"})
 
+def _content_guard_breaker_errors(v: object) -> list[str]:
+    """B132: serving.yaml policy.content_guard_breaker. Bounded so a typo can
+    neither trip every guard endpoint on one failure nor hold one open for
+    days. A malformed block reaches here raw (schema.breaker_cfg_or_raw)."""
+    where = "CONTENT_GUARD_LIMIT_OUT_OF_RANGE serving.yaml policy.content_guard_breaker"
+    if not isinstance(v, BreakerCfg):
+        if not isinstance(v, dict):
+            return [f"{where} must be a mapping of enabled, failure_threshold, "
+                    f"cooldown_s, max_cooldown_s; got {v!r}"]
+        unknown = sorted(set(v) - set(BreakerCfg.model_fields))
+        if unknown:
+            return [f"{where} has unknown key(s) {unknown}; allowed: "
+                    f"{sorted(BreakerCfg.model_fields)}"]
+        if "enabled" in v and not isinstance(v["enabled"], bool):
+            return [f"{where}.enabled must be true or false; got {v['enabled']!r}"]
+        ft = v.get("failure_threshold")
+        if "failure_threshold" in v and (not isinstance(ft, int) or isinstance(ft, bool)):
+            return [f"{where}.failure_threshold must be an integer from 1 to 100; "
+                    f"got {ft!r}"]
+        for k in ("cooldown_s", "max_cooldown_s"):
+            if k in v and (isinstance(v[k], bool) or not isinstance(v[k], (int, float))):
+                return [f"{where}.{k} must be a number of seconds; got {v[k]!r}"]
+        return [f"{where} is invalid; got {v!r}"]  # unreachable by construction
+    errs: list[str] = []
+    if not 1 <= v.failure_threshold <= 100:
+        errs.append(f"{where}.failure_threshold must be an integer from 1 to 100; "
+                    f"got {v.failure_threshold!r}")
+    if not 1 <= v.cooldown_s <= 3600:
+        errs.append(f"{where}.cooldown_s must be from 1 to 3600 seconds; "
+                    f"got {v.cooldown_s!r}")
+    if not v.cooldown_s <= v.max_cooldown_s <= 86400:
+        errs.append(f"{where}.max_cooldown_s must be from cooldown_s "
+                    f"({v.cooldown_s!r}) to 86400 seconds; got {v.max_cooldown_s!r}")
+    return errs
+
+
 # One owner per concern (CLAUDE.md "Configuration"): the top-level keys each
 # file owns, computed from the schema models so the table cannot drift from
 # them. serving.yaml's `policy` and `server` sections are flattened by the
@@ -50,6 +86,7 @@ _SERVING_FLATTENED = frozenset({
     "derive_session_id", "tool_args_min_score", "tool_args_bar_types",
     "auth_cache_ttl_s",
     "content_guard_timeout_ms", "content_guard_max_scan_chars", "content_guard_max_chunks",
+    "content_guard_breaker",
     # Not read from serving.yaml at all: SP_SNAPSHOT_FLUSH_S (env) only.
     "snapshot_flush_s",
 })
@@ -375,6 +412,7 @@ def lint_settings(s: Settings) -> list[str]:
             errs.append(
                 f"CONTENT_GUARD_LIMIT_OUT_OF_RANGE serving.yaml policy.{name} "
                 f"must be an integer from {lo} to {hi}; got {v!r}")
+    errs.extend(_content_guard_breaker_errors(s.serving.content_guard_breaker))
     # B69: the types the bar applies to. Each a non-empty string; never a
     # PROTECTED type -- the list can never put US_SSN under the bar (the bar
     # never exempts it anyway; this makes the misconfiguration loud).
