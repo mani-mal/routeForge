@@ -251,15 +251,18 @@ rows**. SQLite does not enforce the length, so tests do not catch it either.
 **To do:** have the schema check compare declared VARCHAR widths for the columns in the
 migration script's `WIDEN` list, and report them as `schema_too_narrow`.
 
-## B128 — Blocked and guard-unavailable requests are missing from request history  🔴 OPEN
+## B128 — Blocked and guard-unavailable requests are missing from request history  ✅ RESOLVED (0.49.0, rejections view)
 
 A `content_blocked` or `content_guard_unavailable` request appears in the live console
 decision stream, in the outcome table and in the failure trace, but **not in request
 history**, which stores served requests only. An operator reviewing yesterday's blocks in
 the console cannot find them.
 
-**To do:** decide whether history should store rejected requests (content-free rows), or
-add a "rejections" view over the outcome rows.
+**Fix:** history still stores served requests only. A rejections view reads the existing
+content-free rows instead: `GET /admin/rejections` (`usage_records` `rejected` rows, plus
+`error` rows with `include_errors=true`, joined to `routing_outcomes.status`; filters,
+paging and `counts_by_reason`) and a "Rejections" section in the console. No new table, no
+migration. Documented in `docs/reference/api-reference.md`.
 
 ## B129 — The UI has no test runner, so the new content-guard helpers have no committed tests  🔴 OPEN
 
