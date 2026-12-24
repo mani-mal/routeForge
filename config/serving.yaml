@@ -95,6 +95,8 @@ policy:
   content_guard_timeout_ms: 2000        # 100-30000, per guard layer call
   content_guard_max_scan_chars: 16000   # 1000-200000, text scanned per request
   content_guard_max_chunks: 8           # 1-64, chunks that scan is split into
+  # Guard endpoint circuit breaker: 3 consecutive failed checks fail that endpoint fast (still closed) for 30 s, doubling to 300 s.
+  content_guard_breaker: {enabled: true, failure_threshold: 3, cooldown_s: 30, max_cooldown_s: 300}
   # The ONLY entity types the bar applies to (the noisy ones seen misfiring on
   # shell text). Every other type is always redacted inside tool arguments --
   # Presidio scores real PII low too (PHONE_NUMBER 0.4 without a context word).

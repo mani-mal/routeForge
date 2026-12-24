@@ -1988,6 +1988,7 @@ async def delete_onboarded_model(slug: str, request: Request,
 async def list_onboarded_models(request: Request,
                                 _: str = Depends(require_admin)) -> list:
     br = getattr(request.app.state, "breaker", None)
+    cg = getattr(request.app.state, "content_guard", None)
     now = time.monotonic()
     async with request.app.state.db.session() as session:
         rows = []
@@ -1996,9 +1997,18 @@ async def list_onboarded_models(request: Request,
         for m in onboarded:
             d = _onboarded_dict(m)
             d["cache_reporting"] = cache.get(m.slug, "unknown")
-            d["circuit"] = (_circuit_dict(br.state(m.slug, now=now), now) if br is not None
+            # B132: a guard row shows the GUARD endpoint's own circuit (separate
+            # instance from the step-7 breaker); every other row, including a
+            # chat model used as a judge, keeps the routing circuit.
+            is_guard = d["role"] == "guard"
+            src = cg if is_guard else br
+            d["circuit"] = (_circuit_dict(
+                                (cg.breaker_state(m.slug, now=now) if is_guard
+                                 else br.state(m.slug, now=now)), now)
+                            if src is not None
                             else {"state": "closed", "consecutive_failures": 0,
                                   "open_until_s": None})
+            d["circuit_scope"] = "guard" if is_guard else "routing"
             rows.append(d)
         return rows
 

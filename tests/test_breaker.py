@@ -194,3 +194,41 @@ def test_each_transition_logs_one_structured_line(caplog):
         "circuit transition model=m from=open to=half_open cooldown_s=-",
         "circuit transition model=m from=half_open to=closed cooldown_s=-",
     ]
+
+
+# ---- B132: optional transition callback and log prefix -------------------------
+
+def test_default_callback_is_the_gateway_metric(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(metrics, "observe_breaker_transition", calls.append)
+    b = CircuitBreaker(CFG)
+    _trip(b)
+    assert calls == ["open"]
+
+
+def test_custom_callback_replaces_gateway_metric(monkeypatch):
+    gw: list[str] = []
+    mine: list[str] = []
+    monkeypatch.setattr(metrics, "observe_breaker_transition", gw.append)
+    b = CircuitBreaker(CFG, on_transition=mine.append)
+    _trip(b)
+    b.record_success("m", now=40.0)
+    assert mine == ["open", "half_open", "closed"]
+    assert gw == []
+
+
+def test_failing_callback_never_breaks_the_state_machine():
+    def boom(_s):
+        raise RuntimeError("metrics down")
+    b = CircuitBreaker(CFG, on_transition=boom)
+    _trip(b)
+    assert b.state("m", now=11.0).state == "open"
+
+
+def test_log_prefix(caplog):
+    import logging
+    b = CircuitBreaker(CFG, log_prefix="guard ")
+    with caplog.at_level(logging.INFO, logger="serving.breaker"):
+        _trip(b)
+    lines = [r.getMessage() for r in caplog.records if r.name == "serving.breaker"]
+    assert lines == ["guard circuit transition model=m from=closed to=open cooldown_s=30"]

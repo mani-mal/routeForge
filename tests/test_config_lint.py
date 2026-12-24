@@ -537,3 +537,82 @@ def test_content_guard_non_numeric_env_is_named_violation(monkeypatch):
     errs = lint_settings(load_settings())
     assert any(e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE") and "timeout_ms" in e
                for e in errs)
+
+
+# ---- B132: content guard circuit breaker limits -------------------------------
+
+def _guard_breaker(**over):
+    base = {"enabled": True, "failure_threshold": 3, "cooldown_s": 30,
+            "max_cooldown_s": 300}
+    base.update(over)
+    return base
+
+
+def test_content_guard_breaker_defaults_lint_clean(tmp_path):
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r["policy"].update(
+        content_guard_breaker=_guard_breaker())})
+    assert lint_settings(load_settings(d)) == []
+
+
+def test_content_guard_breaker_absent_defaults(tmp_path):
+    from app.config.schema import BreakerCfg
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r["policy"].pop(
+        "content_guard_breaker", None)})
+    s = load_settings(d)
+    assert lint_settings(s) == []
+    assert s.serving.content_guard_breaker == BreakerCfg()
+
+
+@pytest.mark.parametrize("over,field", [
+    ({"failure_threshold": 0}, "failure_threshold"),
+    ({"failure_threshold": 101}, "failure_threshold"),
+    ({"failure_threshold": "three"}, "failure_threshold"),
+    ({"failure_threshold": True}, "failure_threshold"),
+    ({"cooldown_s": 0}, "cooldown_s"),
+    ({"cooldown_s": 3601}, "cooldown_s"),
+    ({"cooldown_s": "abc"}, "cooldown_s"),
+    ({"max_cooldown_s": 29}, "max_cooldown_s"),
+    ({"max_cooldown_s": 86401, "cooldown_s": 30}, "max_cooldown_s"),
+    ({"max_cooldown_s": None}, "max_cooldown_s"),
+    ({"enabled": "yes"}, "enabled"),
+])
+def test_content_guard_breaker_out_of_range(tmp_path, over, field):
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r["policy"].update(
+        content_guard_breaker=_guard_breaker(**over))})
+    errs = lint_settings(load_settings(d))
+    hit = [e for e in errs if e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE")]
+    assert hit and f"content_guard_breaker.{field}" in hit[0], errs
+
+
+def test_content_guard_breaker_not_a_mapping(tmp_path):
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r["policy"].update(
+        content_guard_breaker="on")})
+    errs = lint_settings(load_settings(d))
+    assert any(e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE")
+               and "content_guard_breaker" in e for e in errs), errs
+
+
+def test_content_guard_breaker_unknown_key_is_named(tmp_path):
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r["policy"].update(
+        content_guard_breaker=_guard_breaker(cooldown=5))})
+    errs = lint_settings(load_settings(d))
+    assert any(e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE")
+               and "content_guard_breaker" in e for e in errs), errs
+
+
+def test_content_guard_cooldown_below_twice_timeout_is_rejected(tmp_path):
+    def mut(r):
+        r["policy"].update(content_guard_timeout_ms=2000,
+                           content_guard_breaker=_guard_breaker(cooldown_s=3))
+    d = _config_copy(tmp_path, {"serving.yaml": mut})
+    hit = [e for e in lint_settings(load_settings(d))
+           if e.startswith("CONTENT_GUARD_LIMIT_OUT_OF_RANGE")]
+    assert hit and "cooldown_s" in hit[0] and "2000" in hit[0], hit
+
+
+def test_content_guard_cooldown_at_twice_timeout_is_ok(tmp_path):
+    def mut(r):
+        r["policy"].update(content_guard_timeout_ms=2000,
+                           content_guard_breaker=_guard_breaker(cooldown_s=4))
+    d = _config_copy(tmp_path, {"serving.yaml": mut})
+    assert lint_settings(load_settings(d)) == []

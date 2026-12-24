@@ -45,6 +45,15 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   502 `backend_unavailable`, metered `error`. It used to be mislabelled as a 422
   `response_failed_verification`.
 
+## Unreleased - content guard: circuit breaker for guard endpoints (B132)
+
+A dead or overloaded content guard endpoint now trips its own circuit breaker, so requests
+fail fast with `circuit_open` (503 in `enforce`, `error` in `monitor`) instead of waiting the
+full timeout. Only endpoint unhealth counts (timeouts, connection errors, 5xx, 429). The
+console marks guard rows `guard circuit open`. New `serving.yaml` key
+`policy.content_guard_breaker` with defaults (enabled, 3 failures, 30 s cooldown, 300 s cap).
+No migration.
+
 ## 0.48.1 - content guard: warn when a prompt-only classifier reads redacted input (B144)
 
 Saving an app policy now returns an advisory warning when the content guard is `monitor` or

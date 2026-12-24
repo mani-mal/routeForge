@@ -221,6 +221,10 @@ def load_settings(config_dir: str = "config") -> Settings:
         content_guard_max_chunks=_env_or_raw(
             "SP_CONTENT_GUARD_MAX_CHUNKS",
             serving_raw["policy"].get("content_guard_max_chunks", 8)),
+        # B132: absent => BreakerCfg defaults; a malformed value stays raw for
+        # the lint to name (schema.breaker_cfg_or_raw).
+        content_guard_breaker=serving_raw["policy"].get(
+            "content_guard_breaker", {}),
         tool_args_bar_types=serving_raw["policy"].get(
             "tool_args_bar_types", list(TOOL_ARGS_BAR_TYPES_DEFAULT)),
         reject_stream_requests=serving_raw["server"]["reject_stream_requests"],
