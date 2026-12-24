@@ -452,6 +452,26 @@ class SemanticCacheCfg(BaseModel):
     embedding: str = "off"
 
 
+#: B119: the detector executor's default per-lane bound on waiting jobs, and
+#: the range the config lint accepts (DETECTOR_EXECUTOR_INVALID).
+DETECTOR_MAX_QUEUED_DEFAULT = 64
+DETECTOR_MAX_QUEUED_RANGE = (1, 4096)
+
+
+class DetectorExecutorCfg(BaseModel):
+    """B119: the detector executor (app/policy/detector_pool.py). Infra, so
+    serving.yaml owns it. `max_queued` is the per-executor bound on WAITING
+    jobs a request's entry hop (the gate) may join before it is refused
+    fail-closed with a 503 `detector_overloaded`; `stream_lane` gives each
+    stream-capable engine (Presidio) a second lane, with its own engine
+    replica, for `incremental_verify` deltas. Typed Any on purpose, like the
+    content guard limits: a bad value must reach the lint to be named
+    (DETECTOR_EXECUTOR_INVALID), not fail pydantic validation (or be coerced)
+    at load. Defaulted so an older serving.yaml without the block boots."""
+    max_queued: Any = DETECTOR_MAX_QUEUED_DEFAULT
+    stream_lane: Any = True
+
+
 class OutcomesCfg(BaseModel):
     """P2b-2 routing outcome records (app/apps/outcomes.py). Infra switch, so
     serving.yaml owns it. `enabled: false` writes nothing and changes nothing
@@ -536,6 +556,9 @@ class ServingCfg(BaseModel):
     # block, and a required field here would KeyError every existing
     # deployment on upgrade.
     outcomes: OutcomesCfg = OutcomesCfg()
+    # B119: the detector executor's admission bound and stream lane.
+    # Defaulted like `outcomes`: an older serving.yaml has no such block.
+    detector_executor: DetectorExecutorCfg = DetectorExecutorCfg()
     observability: ObservabilityCfg
 
     @field_validator("content_guard_breaker", mode="before")

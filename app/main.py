@@ -42,6 +42,7 @@ from app.memory.store import DeterministicMemoryStore
 from app.obs import metrics
 from app.obs.log_config import configure_logging
 from app.pipeline import Pipeline
+from app.policy import detector_pool
 from app.policy.detectors import make_detector
 from app.policy.gate import Gate
 from app.policy.guard.guard import ContentGuard
@@ -292,6 +293,11 @@ def create_app() -> FastAPI:
     except Exception:  # telemetry must never break serving, not even at boot
         logging.getLogger("serving.obs").exception(
             "init_tracing failed (swallowed); telemetry disabled")
+    # B119: the detector executor's admission bound and stream lane, from
+    # serving.yaml `detector_executor` (already range-checked by `enforce`).
+    detector_pool.configure(
+        max_queued=settings.serving.detector_executor.max_queued,
+        stream_lane=settings.serving.detector_executor.stream_lane)
     detector = make_detector(settings.serving.pii_detection)
     # Force the detector's lazy first-call loading (spaCy pipeline + recognizer
     # registry for Presidio) at boot, so the demo's opening request doesn't pay

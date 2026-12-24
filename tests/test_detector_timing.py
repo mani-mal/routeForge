@@ -31,18 +31,22 @@ class _ExpensiveDetector(RegexDetector):
     exact cheap types run inline), so work for it goes to the executor."""
 
 
-async def _request(label: str, sleep_s: float):
+async def _request(label: str, sleep_s: float, engine):
     """One "request": its own accumulator, one slow executor job."""
     timing = start_request_timing()
-    await run_detector_for(_ExpensiveDetector(), time.sleep, sleep_s, hop_label=label)
+    await run_detector_for(engine, time.sleep, sleep_s, hop_label=label)
     return timing
 
 
 def test_second_request_queue_wait_is_first_requests_run_time():
+    # One engine: its single worker serialises both (B119: one lane per
+    # engine, so two different engines would not queue behind each other).
+    engine = _ExpensiveDetector()
+
     async def main():
-        first = asyncio.create_task(_request("gate", _SLOW_S))
+        first = asyncio.create_task(_request("gate", _SLOW_S, engine))
         await asyncio.sleep(0)            # let the first submit before the second
-        second = asyncio.create_task(_request("gate", _SLOW_S))
+        second = asyncio.create_task(_request("gate", _SLOW_S, engine))
         return await first, await second
 
     first, second = asyncio.run(main())
@@ -131,13 +135,15 @@ def test_hop_label_is_not_passed_to_fn():
 
 
 def test_in_flight_counter_returns_to_zero_after_cancelled_queued_job():
+    engine = _ExpensiveDetector()
+
     async def main():
         start_request_timing()
         blocker = asyncio.create_task(
-            run_detector_for(_ExpensiveDetector(), time.sleep, 0.2, hop_label="gate"))
+            run_detector_for(engine, time.sleep, 0.2, hop_label="gate"))
         await asyncio.sleep(0.02)
         queued = asyncio.create_task(
-            run_detector_for(_ExpensiveDetector(), time.sleep, 0.2, hop_label="gate"))
+            run_detector_for(engine, time.sleep, 0.2, hop_label="gate"))
         await asyncio.sleep(0.02)
         queued.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -145,8 +151,9 @@ def test_in_flight_counter_returns_to_zero_after_cancelled_queued_job():
         await blocker
 
     asyncio.run(main())
-    detector_pool._EXECUTOR.submit(lambda: None).result()   # drain
+    detector_pool.executor_for(engine).submit(lambda: None).result()   # drain
     assert detector_pool._in_flight == 0
+    assert detector_pool.lane_stats(engine) == {"waiting": 0, "in_flight": 0}
 
 
 # --- pipeline-level: every hop gets its label ---------------------------------
@@ -311,15 +318,17 @@ def test_client_cancel_while_queued_still_reaches_histogram_trace_and_log(spans,
     q_sum0 = _hist_sum("routeforge_detector_queue_seconds", "gate", "cancelled_queued")
     wait_s = 0.25
 
+    engine = _ExpensiveDetector()
+
     async def main():
-        # Another request's long pass occupies the single worker.
+        # Another request's long pass occupies the engine's single worker.
         blocker = asyncio.create_task(asyncio.to_thread(
-            detector_pool._EXECUTOR.submit(time.sleep, 0.6).result))
+            detector_pool.executor_for(engine).submit(time.sleep, 0.6).result))
         await asyncio.sleep(0.02)
 
         timing = start_request_timing()
         task = asyncio.create_task(run_detector_for(
-            _ExpensiveDetector(), lambda: None, hop_label="gate"))
+            engine, lambda: None, hop_label="gate"))
         started = time.monotonic()
 
         async def disconnected():
@@ -363,11 +372,12 @@ def test_orphaned_running_job_counts_wait_plus_run_so_far():
     the worker. The request counts its run so far (flagged cancelled); the
     histogram observes the full run, labelled orphaned, when the job ends."""
     r_count0 = _hist_count("routeforge_detector_run_seconds", "verify", "orphaned")
+    engine = _ExpensiveDetector()
 
     async def main():
         timing = start_request_timing()
         task = asyncio.create_task(run_detector_for(
-            _ExpensiveDetector(), time.sleep, 0.4, hop_label="verify"))
+            engine, time.sleep, 0.4, hop_label="verify"))
         await asyncio.sleep(0.15)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -377,7 +387,7 @@ def test_orphaned_running_job_counts_wait_plus_run_so_far():
     timing = asyncio.run(main())
     assert timing.jobs == 1 and timing.jobs_cancelled == 1
     assert 80 < timing.run_ms < 300            # ~150 ms so far, not the full 400
-    detector_pool._EXECUTOR.submit(lambda: None).result()   # let the job end
+    detector_pool.executor_for(engine).submit(lambda: None).result()   # let the job end
     assert _hist_count("routeforge_detector_run_seconds", "verify",
                        "orphaned") == r_count0 + 1
     assert detector_pool._in_flight == 0

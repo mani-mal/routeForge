@@ -166,9 +166,10 @@ async def _with_ticker(coro) -> tuple[object, int]:
     return result, ticks
 
 
-def _occupy_executor(seconds: float) -> threading.Thread:
+def _occupy_executor(seconds: float, det=None) -> threading.Thread:
     """Another request's long detector pass: a background thread puts a
-    `seconds`-long job on the detector executor (and holds it)."""
+    `seconds`-long job on `det`'s engine lane (B119: one executor per engine;
+    the default lane when `det` is None) and holds it."""
     started = threading.Event()
 
     def job() -> None:
@@ -176,7 +177,7 @@ def _occupy_executor(seconds: float) -> threading.Thread:
         time.sleep(seconds)
 
     th = threading.Thread(
-        target=lambda: detector_pool._EXECUTOR.submit(job).result())
+        target=lambda: detector_pool.executor_for(det).submit(job).result())
     th.start()
     assert started.wait(2), "the executor never picked the blocking job up"
     return th
@@ -309,9 +310,11 @@ def test_capture_io_redacted_copies_run_on_detector_executor(monkeypatch):
 
 def test_contention_cache_hit_and_incremental_verify_wait_without_blocking_loop(
         monkeypatch):
-    """Another request's 0.5 s detector pass holds the (single-worker)
-    executor. A cache-hit re-verify and an incremental_verify stream both
-    need it: they must queue behind it -- and the loop must keep turning."""
+    """Another request's 0.5 s detector pass holds the engine's (single-worker)
+    executor. A cache-hit re-verify and an incremental_verify stream on an
+    engine with no stream lane both need it: they must queue behind it -- and
+    the loop must keep turning. (A stream-lane-capable engine's deltas do not
+    wait: tests/test_detector_admission.py.)"""
     from app.api import routes
     from app.apps.policy import AppPolicyView
     from app.apps.privacy import AppPrivacyProfile
@@ -347,7 +350,7 @@ def test_contention_cache_hit_and_incremental_verify_wait_without_blocking_loop(
 
         def get_meta():
             return {"raw_completion": "one two", "trace": [], "model": "local-8b"}
-        get_meta.detector = _RecordingDetector()   # Presidio stand-in
+        get_meta.detector = det   # Presidio stand-in, no stream lane
         get_meta.ctx = None
 
         resp = routes._incremental_verify_response(
@@ -370,7 +373,7 @@ def test_contention_cache_hit_and_incremental_verify_wait_without_blocking_loop(
         return bytes(body)
 
     async def main():
-        holder = _occupy_executor(_SLOW_S)
+        holder = _occupy_executor(_SLOW_S, det)
         t0 = time.monotonic()
         try:
             (hit, body), ticks = await _with_ticker(asyncio.gather(
@@ -580,7 +583,7 @@ def test_raw_model_input_tool_view_skips_executor_hop(monkeypatch, stream: bool)
         # request's long pass is queued behind it (no wait -- we are the
         # worker). Any later hop of THIS request now queues behind that pass.
         out = real_evaluate(*a, **kw)
-        detector_pool._EXECUTOR.submit(time.sleep, _SLOW_S)
+        detector_pool.executor_for(det).submit(time.sleep, _SLOW_S)
         return out
 
     def view(reps, eff):
@@ -603,7 +606,7 @@ def test_raw_model_input_tool_view_skips_executor_hop(monkeypatch, stream: bool)
         return time.monotonic() - t0
 
     elapsed = asyncio.run(main())
-    detector_pool._EXECUTOR.submit(lambda: None).result()    # drain the queued pass
+    detector_pool.executor_for(det).submit(lambda: None).result()    # drain the queued pass
     assert seen, "the tool view was never built"
     assert seen[0] is False, "raw tool view hopped onto the detector executor"
     det.assert_all_on_detector_thread()          # the gate itself still went off-loop

@@ -15,23 +15,43 @@ cache-hit re-verify, the incremental streaming verifier, telemetry/console
   Filtered/Effective layers) runs inline, exactly as cheap as it always was.
   Queueing it behind a 16 s Presidio pass would only add latency.
 
-Why a dedicated executor and not `asyncio.to_thread`: the default executor is
+Why dedicated executors and not `asyncio.to_thread`: the default executor is
 also where the loop resolves DNS (`getaddrinfo`) for httpx/LiteLLM. Presidio
 work queued there -- or parked on the engine lock -- would starve outbound
-connects. One worker, so work runs in FIFO submission order and one engine is
-only ever used by one thread; `PresidioDetector`'s own lock stays as defence
-in depth.
+connects.
 
-Deliberately NOT here yet (backlog B119): a bound on the queue (fail-closed 503
-when full) and a per-engine executor. A caller cancelled while its work is
-still QUEUED does get that work dropped: asyncio cancels the pending
-concurrent future, so it never starts.
+**Lanes (B119).** One single-worker executor ("lane") per detector ENGINE --
+the base detector under the per-app Filtered/Effective layers -- so an app's
+per-mode engine never waits behind the global one, and one engine is only
+ever used by one thread at a time (FIFO, in submission order;
+`PresidioDetector`'s FIFO lock stays as defence in depth). An engine that
+declares `supports_stream_lane` also gets a second lane for the short
+per-delta `incremental_verify` passes (`stream_lane=True`), which uses that
+engine's own replica (see `PresidioDetector._engine`), so a delta is not
+stuck behind another request's 16 s gate pass. Work tied to no engine (a
+cache-miss build) runs on the default lane, `_EXECUTOR`. A lane's thread is
+retired when its engine is garbage-collected.
+
+**Admission bound (B119).** A caller that passes `admit=True` -- a request's
+ENTRY hop: the gate, and the build of its per-app engine just before it -- is
+refused with `DetectorOverloaded` (a `PolicyGateError`, so a fail-closed 503)
+when its lane already has `max_queued` jobs waiting (queued, not yet
+running). Later hops of an already admitted request (tool view, verify,
+egress, export, stream deltas) are never refused: refusing them would waste
+the gate pass, or a backend call already paid for. The bound is per lane;
+`configure()` sets it from serving.yaml `detector_executor.max_queued`.
+
+**Cancelled work.** A job whose awaiter was cancelled while it is still
+QUEUED never runs: asyncio cancels the pending concurrent future (and the
+worker also skips a job marked abandoned, for the window before that cancel
+lands), and its admission slot is released at once. A job already running
+cannot be interrupted; it finishes ("orphaned").
 
 **Timing (B119 step 1, measurement only).** Every call is timed against a
 per-request `DetectorTiming` accumulator held in a `ContextVar`
 (`start_request_timing` installs one at the top of the chat route). For an
 executor job: *queue* = submission (loop) to the worker starting it, *run* =
-the worker's start to finish, and the number of jobs already in flight at
+the worker's start to finish, and the number of jobs already in flight on its lane at
 submission (`queue_depth_max`). Inline (regex/off) work counts as *inline*
 with no queue. The worker only writes two floats on a per-job `_JobClock`;
 the accumulator itself is only ever mutated on the loop thread, when the
@@ -50,25 +70,136 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import itertools
 import json
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.config.schema import DETECTOR_MAX_QUEUED_DEFAULT
+from app.errors import DetectorOverloaded
 from app.obs import metrics
 
+from app.policy import detectors as _detectors
 from app.policy.detectors import NullDetector, RegexDetector
 from app.policy.effective import EffectiveDetector, FilteredDetector
 
-#: Thread-name prefix of the detector worker; tests use it to prove that
-#: detector work ran here and not on the loop or in the default executor.
+#: Thread-name prefix of every detector worker (each lane's thread name
+#: starts with it); tests use it to prove that detector work ran here and not
+#: on the loop or in the default executor.
 THREAD_NAME_PREFIX = "rf-detector"
 
+#: B119: default per-lane bound on WAITING jobs (queued, not yet running) an
+#: entry hop may join; serving.yaml `detector_executor.max_queued` overrides
+#: it via `configure()`. See docs/reference/routing-observability.md §8 for
+#: why 64.
+DEFAULT_MAX_QUEUED = DETECTOR_MAX_QUEUED_DEFAULT
+
+_max_queued = DEFAULT_MAX_QUEUED
+_stream_lane_enabled = True
+
+
+def configure(*, max_queued: int, stream_lane: bool) -> None:
+    """Apply serving.yaml's `detector_executor` block (app startup; tests).
+    Takes effect for the next admission; lanes already built keep running."""
+    global _max_queued, _stream_lane_enabled
+    _max_queued = int(max_queued)
+    _stream_lane_enabled = bool(stream_lane)
+
+
+class _Lane:
+    """One single-worker executor and its admission counters. `waiting` is
+    jobs submitted and not yet started; `in_flight` is jobs submitted and not
+    yet finished (waiting + the running one). Both under `lock`."""
+    __slots__ = ("name", "executor", "stream", "lock", "waiting", "in_flight")
+
+    def __init__(self, name: str, *, stream: bool = False,
+                 executor: ThreadPoolExecutor | None = None) -> None:
+        self.name = name
+        self.stream = stream
+        self.executor = executor or ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f"{THREAD_NAME_PREFIX}-{name}")
+        self.lock = threading.Lock()
+        self.waiting = 0
+        self.in_flight = 0
+
+
+#: The default lane: work tied to no engine (a cache-miss engine build), and
+#: any engine that cannot be weak-referenced. Kept under its B118 name.
 _EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix=THREAD_NAME_PREFIX)
+_DEFAULT_LANE = _Lane("default", executor=_EXECUTOR)
+
+#: `(id(engine), stream) -> (weakref to engine, lane)`. The weakref both
+#: guards against a recycled id and retires the lane (its thread exits) when
+#: the engine is collected.
+_lanes: dict[tuple[int, bool], tuple[weakref.ref, _Lane]] = {}
+_lanes_lock = threading.Lock()
+_lane_ids = itertools.count(1)
+
+
+def _engine_of(detector: object) -> object:
+    """The engine under the per-app Filtered/Effective layers."""
+    while isinstance(detector, (FilteredDetector, EffectiveDetector)):
+        detector = detector._base
+    return detector
+
+
+def _retire_lane(key: tuple[int, bool], lane: _Lane) -> None:
+    with _lanes_lock:
+        entry = _lanes.get(key)
+        if entry is not None and entry[1] is lane:
+            del _lanes[key]
+    lane.executor.shutdown(wait=False)
+
+
+def _lane_for(detector: object, *, stream: bool = False) -> _Lane:
+    """The lane `detector`'s work runs on: its engine's own lane, or that
+    engine's stream lane when `stream` is asked for, the stream lane is
+    switched on, and the engine declares `supports_stream_lane` (anything
+    else keeps every pass on the engine's one worker -- the fail-safe
+    direction for an engine that may not be used from two threads)."""
+    engine = _engine_of(detector)
+    if engine is None:
+        return _DEFAULT_LANE
+    stream = bool(stream and _stream_lane_enabled
+                  and getattr(engine, "supports_stream_lane", False) is True)
+    key = (id(engine), stream)
+    with _lanes_lock:
+        entry = _lanes.get(key)
+        if entry is not None and entry[0]() is engine:
+            return entry[1]
+        try:
+            ref = weakref.ref(engine)
+        except TypeError:
+            return _DEFAULT_LANE
+        lane = _Lane(f"{'stream' if stream else 'engine'}{next(_lane_ids)}",
+                     stream=stream)
+        _lanes[key] = (ref, lane)
+    weakref.finalize(engine, _retire_lane, key, lane)
+    return lane
+
+
+def executor_for(detector: object, *, stream: bool = False) -> ThreadPoolExecutor:
+    """The executor `detector`'s work runs on (tests occupy it)."""
+    return _lane_for(detector, stream=stream).executor
+
+
+def lane_stats(detector: object, *, stream: bool = False) -> dict[str, int]:
+    """`{"waiting", "in_flight"}` of `detector`'s lane (tests)."""
+    lane = _lane_for(detector, stream=stream)
+    with lane.lock:
+        return {"waiting": lane.waiting, "in_flight": lane.in_flight}
+
+
+def lane_count() -> int:
+    """Live per-engine lanes (tests)."""
+    with _lanes_lock:
+        return len(_lanes)
 
 log = logging.getLogger("serving.detector_pool")
 
@@ -157,12 +288,19 @@ def current_timing() -> DetectorTiming | None:
     return _TIMING.get()
 
 
+class JobAbandoned(Exception):
+    """Raised on the worker for a job whose awaiter was cancelled before it
+    started; nobody awaits it, so it only ends the job without running it."""
+
+
 class _JobClock:
-    """`started`/`ended` are written once each by the worker; `orphaned` by
-    the loop when the awaiter is cancelled while the job runs. Plain float /
-    bool attribute stores, read by the loop after the await returns and by
-    the done callback once the job is finished (or cancelled unstarted)."""
-    __slots__ = ("hop", "submitted", "started", "ended", "orphaned")
+    """`started`/`ended` are written once each by the worker; `orphaned` and
+    `abandoned` by the loop when the awaiter is cancelled (while the job runs,
+    or before it starts); `skipped` by the worker when it drops an abandoned
+    job. Plain attribute stores, read by the loop after the await returns and
+    by the done callback once the job is finished (or cancelled unstarted)."""
+    __slots__ = ("hop", "submitted", "started", "ended", "orphaned",
+                 "abandoned", "skipped")
 
     def __init__(self, hop: str) -> None:
         self.hop = hop
@@ -170,49 +308,79 @@ class _JobClock:
         self.started: float | None = None
         self.ended: float | None = None
         self.orphaned = False
+        self.abandoned = False
+        self.skipped = False
 
 
-def _timed_call[T](clock: _JobClock, call: Callable[[], T]) -> T:
+def _timed_call[T](clock: _JobClock, call: Callable[[], T], lane: _Lane) -> T:
     clock.started = time.perf_counter()
+    with lane.lock:
+        lane.waiting -= 1
     try:
+        if clock.abandoned:
+            clock.skipped = True
+            raise JobAbandoned()
         return call()
     finally:
         clock.ended = time.perf_counter()
 
 
 #: Jobs submitted through `run_detector` and not yet finished (queued or
-#: running). Incremented on submission, decremented by the future's done
-#: callback -- which also fires for a job cancelled while still queued.
+#: running), over every lane. Incremented on submission, decremented by the
+#: future's done callback -- which also fires for a job cancelled while still
+#: queued.
 _in_flight = 0
 _in_flight_lock = threading.Lock()
 
 
-def _admit() -> int:
-    """Count a new job in; return how many were in flight ahead of it."""
+def _admit(lane: _Lane, hop: str, admit: bool) -> int:
+    """Count a new job in on `lane`; return how many were in flight on it
+    ahead of this one. With `admit`, refuse (`DetectorOverloaded`) when the
+    lane already has its bound of waiting jobs -- before anything is counted
+    or submitted, so a refused job never runs and holds no slot."""
     global _in_flight
+    with lane.lock:
+        if admit and lane.waiting >= _max_queued:
+            refused = True
+        else:
+            refused = False
+            ahead = lane.in_flight
+            lane.in_flight += 1
+            lane.waiting += 1
+    if refused:
+        try:
+            metrics.observe_detector_rejection(hop, "overloaded")
+        except Exception:
+            log.warning("detector rejection metric failed (ignored)", exc_info=True)
+        # Content-free: a fixed hop label and a count, never request data.
+        raise DetectorOverloaded(
+            f"detector queue full ({_max_queued} waiting; hop={hop})")
     with _in_flight_lock:
-        ahead = _in_flight
         _in_flight += 1
     return ahead
 
 
-def _release(_future: Future | None = None) -> None:
+def _release(lane: _Lane, clock: _JobClock) -> None:
     global _in_flight
+    with lane.lock:
+        lane.in_flight -= 1
+        if clock.started is None:        # cancelled before the worker took it
+            lane.waiting -= 1
     with _in_flight_lock:
         _in_flight -= 1
 
 
-def _on_job_done(clock: _JobClock, _future: Future) -> None:
+def _on_job_done(clock: _JobClock, lane: _Lane, _future: Future) -> None:
     """The concurrent future's done callback: release the in-flight slot and
     observe the histograms. Runs on the worker when the job finishes, or on
     the cancelling thread (the loop) when it is cancelled while queued -- in
     both cases the clock is final."""
-    _release()
+    _release(lane, clock)
     try:
-        if clock.started is None:      # cancelled before the worker took it
+        if clock.started is None or clock.skipped:   # never ran
+            end = clock.started if clock.started is not None else time.perf_counter()
             metrics.observe_detector_job(
-                clock.hop, "cancelled_queued",
-                time.perf_counter() - clock.submitted, None)
+                clock.hop, "cancelled_queued", end - clock.submitted, None)
             return
         ended = clock.ended if clock.ended is not None else time.perf_counter()
         metrics.observe_detector_job(
@@ -244,30 +412,52 @@ def _record_job(clock: _JobClock, depth: int) -> None:
     timing.add_job(clock.hop, queue_ms, max(0.0, ended - started) * 1000.0, depth)
 
 
+def _on_stream_lane[T](fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """Run `fn` with `ENGINE_LANE` = `stream` -- inside the job's own copied
+    context, so nothing outside this one call sees it."""
+    _detectors.ENGINE_LANE.set("stream")
+    return fn(*args, **kwargs)
+
+
 async def run_detector[T](fn: Callable[..., T], /, *args: Any,
-                          hop_label: str = UNLABELLED, **kwargs: Any) -> T:
-    """Run `fn(*args, **kwargs)` on the detector executor and await its result.
+                          hop_label: str = UNLABELLED,
+                          lane: _Lane | None = None, admit: bool = False,
+                          **kwargs: Any) -> T:
+    """Run `fn(*args, **kwargs)` on a detector lane (`lane`, default: the
+    default lane) and await its result.
 
     Same semantics as `asyncio.to_thread`: the caller's contextvars travel with
     the call, and an exception raised by `fn` is re-raised here unchanged, so
     a caller's fail-closed handler sees exactly what it saw before.
 
+    `admit=True` marks a request's entry hop: refused with
+    `DetectorOverloaded` when the lane is at its bound (module docstring).
+
     `hop_label` names the call site for the timing breakdown (B119); it is
     never passed to `fn`. `executor.submit` + `wrap_future` is exactly what
     `loop.run_in_executor` does, spelled out so the job's concurrent future
     can carry the in-flight counter's done callback."""
+    lane = lane or _DEFAULT_LANE
     loop = asyncio.get_running_loop()
-    call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
-    depth = _admit()
+    if lane.stream:
+        call = functools.partial(contextvars.copy_context().run,
+                                 _on_stream_lane, fn, *args, **kwargs)
+    else:
+        call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
+    depth = _admit(lane, hop_label, admit)
     clock = _JobClock(hop_label)
     try:
-        future = _EXECUTOR.submit(_timed_call, clock, call)
+        future = lane.executor.submit(_timed_call, clock, call, lane)
     except BaseException:
-        _release()
+        _release(lane, clock)
         raise
-    future.add_done_callback(functools.partial(_on_job_done, clock))
+    future.add_done_callback(functools.partial(_on_job_done, clock, lane))
     try:
         return await asyncio.wrap_future(future, loop=loop)
+    except asyncio.CancelledError:
+        if clock.started is None:
+            clock.abandoned = True      # the worker must not start it
+        raise
     finally:
         try:
             if clock.started is not None and clock.ended is None:
@@ -288,23 +478,33 @@ def needs_detector_executor(detector: object) -> bool:
     unknown) engine. Unwraps the per-app Filtered/Effective layers -- their own
     work is regex-cheap; what matters is the base underneath. `None` (no
     detector ran) is cheap."""
-    while isinstance(detector, (FilteredDetector, EffectiveDetector)):
-        detector = detector._base
+    detector = _engine_of(detector)
     return detector is not None and type(detector) not in _INLINE_TYPES
 
 
 async def run_detector_for[T](detector: object, fn: Callable[..., T], /,
                               *args: Any, hop_label: str = UNLABELLED,
+                              admit: bool = False, stream_lane: bool = False,
                               **kwargs: Any) -> T:
-    """`fn(*args, **kwargs)` on the detector executor when `detector` needs it
-    (`needs_detector_executor`), inline otherwise. Exceptions propagate
-    unchanged either way.
+    """`fn(*args, **kwargs)` on the lane of `detector`'s engine when it needs
+    an executor (`needs_detector_executor`), inline otherwise. Exceptions
+    propagate unchanged either way.
+
+    `detector` decides the HOP, so pass the detector whose work `fn` will
+    actually do -- or None when `fn` will do no detector work at all (B119:
+    a hop with nothing to scan must not queue behind other requests' passes).
+
+    `admit=True` marks the request's entry hop (bounded admission, module
+    docstring); `stream_lane=True` a short per-delta streaming pass (the
+    engine's stream lane, when it has one). Inline work ignores both.
 
     `hop_label` (never passed to `fn`) names the call site for the B119
     timing breakdown. Inline work is timed as the whole inline call; with
     `detector is None` no detector runs at all and nothing is recorded."""
     if needs_detector_executor(detector):
-        return await run_detector(fn, *args, hop_label=hop_label, **kwargs)
+        return await run_detector(fn, *args, hop_label=hop_label,
+                                  lane=_lane_for(detector, stream=stream_lane),
+                                  admit=admit, **kwargs)
     timing = _TIMING.get() if detector is not None else None
     if timing is None:
         return fn(*args, **kwargs)

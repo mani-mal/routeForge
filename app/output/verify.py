@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from app.models import ExecutionPolicyContext, VerificationRecord
 from app.policy.detectors import Detector, NullDetector
+from app.policy.effective import with_engine
 
 #: Stateless, so one shared instance is safe (it holds nothing and returns no
 #: entities). Used whenever `client_output` is `raw`.
@@ -39,6 +40,24 @@ def egress_detector(detector: Detector, client_output: str) -> Detector:
     is either `redact` or a deliberate `raw`.
     """
     return detector if client_output == "redact" else _NO_REDACTION
+
+
+def verify_detector(detector: Detector, completion_text: str | None) -> Detector:
+    """The detector to hand `verify()` -- and to choose its executor hop by
+    -- for this completion (B119). For the exact empty string (a
+    tool-call-only turn) it is the request's detector with its ENGINE
+    swapped for the NullDetector (`with_engine`): the per-app layers -- custom
+    recognizers, filters -- still run exactly as before, but the engine's
+    pass over nothing is not queued behind other requests' passes. Any other
+    text gets the request's own detector.
+
+    The result is identical: an engine finds no entity in `""` (Presidio,
+    its SSN backstop and the regex patterns all match nothing there), and
+    `verify()`'s verdict and reason read `client_output` and the text, never
+    the detector. Whitespace is not "empty": it is scanned as before."""
+    if completion_text == "":
+        return with_engine(detector, _NO_REDACTION)
+    return detector
 
 
 def verify(detector: Detector, ctx: ExecutionPolicyContext, completion_text: str,
