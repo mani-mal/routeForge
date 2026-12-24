@@ -224,15 +224,18 @@ _AFTER_SEND_CLASSES = frozenset({
     "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
     "JSONDecodeError",
 })
-#: B147: classes that prove the connection was never made (DNS, refused,
-#: connect/pool timeout), so the provider never saw the prompt.
+#: B147: classes that POSITIVELY prove the connection was never made (DNS,
+#: refused, connect/pool timeout), so the provider never saw the prompt. A
+#: generic connection error (litellm's `APIConnectionError` with its original
+#: class lost, a bare `ConnectionError`) proves nothing and is not listed.
 _BEFORE_SEND_CLASSES = frozenset({
     "ConnectTimeout", "PoolTimeout", "ConnectError", "ConnectionRefusedError",
-    "gaierror",
+    "gaierror", "herror",
 })
 #: B147: `classify_backend_error` kinds that mean the provider never took the
-#: prompt: no connection, our own bug before sending, or the provider refused it.
-_NOT_BILLED_KINDS = frozenset({"connect", "local_error", "http_429", "http_4xx",
+#: prompt: our own bug before sending, or the provider refused it. NOT
+#: `connect`: that kind is also given to errors whose cause is unknown.
+_NOT_BILLED_KINDS = frozenset({"local_error", "http_429", "http_4xx",
                                "context_overflow"})
 
 
@@ -247,8 +250,11 @@ def prompt_may_have_been_billed(exc: BaseException) -> bool:
     read/write timeout, read/write error,        True   (the request went out)
     reset, broken pipe, RemoteProtocolError,
     a malformed response (JSONDecodeError)
-    connect error, DNS, refused, connect/pool    False  (never sent)
-    timeout
+    httpx ConnectError / ConnectTimeout /        False  (never sent)
+    PoolTimeout, DNS (gaierror), refused, in
+    the chain
+    a bare connection error (original class      True   (not proven)
+    lost, e.g. litellm APIConnectionError)
     local programming error (before sending)     False
     429, any other 4xx, context overflow         False  (provider refused)
     5xx, a bare timeout, anything unclassified   True

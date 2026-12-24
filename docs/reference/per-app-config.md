@@ -1699,7 +1699,8 @@ whole cause chain read, "after send" first; `app/gateway/gateway.py::prompt_may_
 | Failure before any chunk | Prompt estimate | Why |
 |---|---|---|
 | Read/write timeout, read/write error, reset, broken pipe, `RemoteProtocolError`, malformed response | Kept | The request went out. |
-| Connect error: DNS, refused, connect or pool timeout | Cleared (`0`) | Never sent. |
+| The cause chain names `httpx.ConnectError`, `ConnectTimeout`, `PoolTimeout`, `socket.gaierror` (DNS) or `ConnectionRefusedError` | Cleared (`0`) | Never sent. |
+| A bare connection error whose original class is lost (for example litellm `APIConnectionError` with no cause) | Kept | Not proven unsent (budget-safe). |
 | Local programming error before sending | Cleared | Never sent. |
 | 429, any other 4xx, context overflow | Cleared | The provider refused the prompt. |
 | 5xx, a bare timeout, anything unclassified | Kept | Not proven unbilled (budget-safe). |

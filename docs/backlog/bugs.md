@@ -428,7 +428,8 @@ exception classes in the whole cause chain ("after send" checked first) whether 
 | Failure before any chunk | Prompt estimate |
 |---|---|
 | Read/write timeout, read/write error, reset, broken pipe, `RemoteProtocolError`, `JSONDecodeError` | Kept (sent) |
-| Connect error: DNS, refused, `ConnectTimeout`, `PoolTimeout` (kind `connect`) | Cleared (never sent) |
+| The cause/context chain names `httpx.ConnectError`, `ConnectTimeout`, `PoolTimeout`, `socket.gaierror` (DNS) or `ConnectionRefusedError` | Cleared (never sent) |
+| A bare connection error whose original class is lost (litellm `APIConnectionError` with no cause, a plain `ConnectionError`) | Kept (not proven unsent) |
 | Local programming error raised before sending (kind `local_error`) | Cleared |
 | 429, other 4xx, context overflow (provider refused) | Cleared |
 | 5xx, a bare timeout, `other` | Kept (budget-safe) |
@@ -437,6 +438,8 @@ exception classes in the whole cause chain ("after send" checked first) whether 
 keeps the B146 carry-forward rule: the fallback's single row carries the estimate, so each
 call is metered once. Docs: `docs/reference/per-app-config.md` (tokens and cost). Tests:
 `tests/test_stream_sent_unanswered_b147.py`.
+Fix round 1: kind `connect` alone no longer clears; only a chain that positively names a
+pre-send failure does, so a bare `APIConnectionError` keeps the estimate.
 
 
 **Found 2026-12-24** in the B146 review. The B146 estimate starts on the provider's first

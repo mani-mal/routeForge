@@ -3,7 +3,7 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.49.0).
 
-## Unreleased - B147, B148
+## Unreleased - B147, B148 (0.50.0)
 
 ### Fixed
 
@@ -11,7 +11,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   (`stream_unverified`, `incremental_verify`) now seeds its B146 estimate (prompt at the
   registry price, `cost_estimated: true`) when the backend request is dispatched, not on the
   first chunk. A read timeout, reset or 5xx before any chunk keeps it, so it counts in the
-  daily budget; a connect error, a local error, a 429 or other 4xx clears it to 0. A
+  daily budget, as does a bare connection error whose cause is unknown. A failure the cause chain proves was never sent (connect error, connect/pool timeout, DNS, refused), a local error, a 429 or another 4xx clears it to 0. A
   `stream_unverified` fallback still writes one row with each call metered once. See
   `docs/reference/per-app-config.md`.
 

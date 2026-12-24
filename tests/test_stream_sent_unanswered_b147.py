@@ -10,7 +10,9 @@ proves the provider never took the prompt:
 
     failure before any chunk                     prompt estimate
     -------------------------------------------  ---------------
-    connect error (DNS, refused, ConnectTimeout) cleared  (never sent)
+    connect error (ConnectError, ConnectTimeout,  cleared  (never sent)
+      PoolTimeout, DNS, refused) in the chain
+    bare connection error, original class lost   kept     (not proven)
     local error raised before sending            cleared
     429 / other 4xx / context overflow           cleared  (provider refused)
     read timeout                                 kept     (sent; budget-safe)
@@ -172,6 +174,42 @@ def test_connect_error_then_buffered_fallback_meters_only_the_fallback_b147(
     assert spent == pytest.approx(buffered)
 
 
+# ---- fix round 1: a bare connection error does not prove "never sent" ----------
+
+def _litellm_connection_error(cause: BaseException | None = None):
+    import litellm
+    exc = litellm.APIConnectionError(message="connection error",
+                                     llm_provider="openai", model="m")
+    if cause is not None:
+        exc.__cause__ = cause
+    return exc
+
+
+def test_bare_api_connection_error_keeps_the_estimate_b147(monkeypatch):
+    """A litellm `APIConnectionError` whose original class is lost says
+    nothing about whether the prompt went out: keep it (budget-safe)."""
+    _fake(monkeypatch, _litellm_connection_error())
+    with _client() as c:
+        seen = _spy_routing_tokens(monkeypatch, c)
+        _, rows, spent = _run(c, "b147-bare-apiconn", "incremental_verify")
+        assert len(rows) == 1
+        u = rows[0]
+        cost = _prompt_cost(c, u.model, seen[0])
+    assert (u.status, u.cost_estimated) == ("error", True)
+    assert u.cost_usd == pytest.approx(cost) and cost > 0
+    assert spent == pytest.approx(cost)
+
+
+def test_api_connection_error_caused_by_connect_error_clears_b147(monkeypatch):
+    _fake(monkeypatch, _litellm_connection_error(httpx.ConnectError("refused")))
+    with _client() as c:
+        _, rows, spent = _run(c, "b147-apiconn-connect", "incremental_verify")
+    assert len(rows) == 1
+    u = rows[0]
+    assert u.cost_usd == 0.0 and not u.cost_estimated
+    assert spent == 0.0
+
+
 # ---- the rule itself -----------------------------------------------------------
 
 @pytest.mark.parametrize("exc,sent", [
@@ -191,6 +229,11 @@ def test_connect_error_then_buffered_fallback_meters_only_the_fallback_b147(
     (json.JSONDecodeError("x", "doc", 0), True),
     (_HTTPStatusFailure(500), True),
     (RuntimeError("x"), True),
+    (ConnectionError("x"), True),           # generic: not proven unsent
+    (_litellm_connection_error(), True),
+    (_litellm_connection_error(httpx.ConnectError("x")), False),
+    (_litellm_connection_error(httpx.ConnectTimeout("x")), False),
+    (_litellm_connection_error(__import__("socket").gaierror("x")), False),
 ])
 def test_prompt_may_have_been_billed_table_b147(exc, sent):
     from app.gateway.gateway import prompt_may_have_been_billed
