@@ -37,7 +37,10 @@ boot-time config lint fails otherwise):
   >= 1). The dates are operator-maintained; RouteForge does not verify them. They are part
   of the routing+pricing content hash, so editing a date changes `routing_policy_version`.
 - `config/serving.yaml` — infra switches (`pii_detection`, provider on/off, Langfuse
-  on/off, `reject_stream_requests`, `auth_cache_ttl_s` — see §3). On-prem models are **onboarded at runtime**, not set
+  on/off, `reject_stream_requests`, `auth_cache_ttl_s` — see §3; `detector_executor` —
+  the PII detector executor's admission bound `max_queued` (default `64`, range 1–4096,
+  env `SP_DETECTOR_MAX_QUEUED`) and `stream_lane` (default `true`), see
+  [routing-observability §8](../reference/routing-observability.md#8-detector-queuerun-timings-b119-step-1-2026-11-15)). On-prem models are **onboarded at runtime**, not set
   here — see [`onboarding-models.md`](./onboarding-models.md).
 
 > The **model slugs** live in the `ModelRegistry`: cloud built-ins from `routing.yaml`'s

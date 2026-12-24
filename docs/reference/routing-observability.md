@@ -63,7 +63,7 @@ job).
   `observe_*` call is a no-op, and `/metrics` returns **503**
   (`metrics unavailable: install the observability extra`).
 
-### The nine metric families
+### The ten metric families
 
 Source of truth: `app/obs/metrics.py`.
 
@@ -76,6 +76,7 @@ Source of truth: `app/obs/metrics.py`.
 | `routeforge_breaker_transitions_total` | Counter | `to_state` (`open`\|`half_open`\|`closed`) |
 | `routeforge_detector_queue_seconds` | Histogram | `hop`, `outcome` (§8) |
 | `routeforge_detector_run_seconds` | Histogram | `hop`, `outcome` (§8) |
+| `routeforge_detector_rejections_total` | Counter | `hop` (`gate`\|`warmup`), `reason` (`overloaded`\|`build_failed`) (§8) |
 | `routeforge_content_guard_circuit_transitions_total` | Counter | `to_state` (`open`\|`half_open`\|`closed`) |
 | `routeforge_content_guard_total` | Counter | `layer` (`deterministic`\|`classifier`\|`judge`), `outcome` (`allow`\|`block`\|`error`\|`oversize`), `mode` (`monitor`\|`enforce`) |
 
@@ -757,12 +758,66 @@ the opposite (for example a high-risk request floored above an `efficient` propo
 
 ## 8. Detector queue/run timings (B119 step 1, 2026-11-15)
 
-Measurement only: nothing about where detector work runs, or in what order,
-changed. All Presidio work runs on one shared single-worker FIFO executor
-(`app/policy/detector_pool.py`, B118). These numbers say, per request, how much
-of the gateway's overhead was **waiting** in that queue and how much was
-**running** detector work, so the B119 fix can be chosen from lab data (more
-detector workers if queue-dominated; not if run-dominated).
+Step 1 was measurement only. These numbers say, per request, how much of the
+gateway's overhead was **waiting** for a detector executor and how much was
+**running** detector work. The B119 fix (0.50.0, below) changed where and when
+that work runs; the timings measure it the same way.
+
+### Where detector work runs (B119, 0.50.0)
+
+`app/policy/detector_pool.py`. Presidio work never runs on the event loop
+(B118); regex/off work runs inline.
+
+- **One executor per engine.** Each detector *engine* (the base detector under
+  an app's denylist/threshold/recognizer layers: the global one, and one per
+  per-app `pii_detection` mode) has its own single-worker FIFO executor, its
+  *lane*. An app's engine never waits behind the global one; one engine is
+  still used by one thread at a time. A cache-miss engine build runs on a
+  separate default lane. `PresidioDetector`'s defence-in-depth lock is FIFO.
+- **Bounded admission.** A request's *entry hop* — the gate, and the build of
+  its per-app engine just before it — is refused when its lane already has
+  `detector_executor.max_queued` jobs **waiting** (queued, not running;
+  `config/serving.yaml`, default **64**, range 1–4096, env
+  `SP_DETECTOR_MAX_QUEUED`). The refusal is `DetectorOverloaded`, a gate
+  failure, so it fails closed exactly like one: nothing past the gate runs,
+  the client gets a **503** with code `detector_overloaded`, the request is
+  counted `routeforge_requests_total{status="rejected"}` with a `detector_timing`
+  log line (`outcome: rejected`) and no usage or outcome row (as for any gate
+  error), and `routeforge_detector_rejections_total{hop="gate",reason="overloaded"}`
+  counts it. The bound is always on; there is no unbounded setting. Later hops
+  of an admitted request (tool view, verify, egress, export, stream deltas) are
+  never refused — that would waste the gate pass or a backend call already
+  paid for — so a lane can briefly hold more than the bound, by at most one job
+  per admitted in-flight request.
+  *Why 64:* a lab gate pass runs ~3 s at 40–60k tokens (B120 profile) and
+  ~16 s at 56k worst case, and lab peak concurrency was about 4 Presidio
+  sessions. 64 waiting jobs is 16× that peak, so normal traffic never meets
+  it; a request that would wait behind 64 passes (minutes) has outlived any
+  client timeout, so queueing it only burns detector time for nobody.
+- **Cancelled work.** A queued job whose request was cancelled never runs and
+  frees its slot at once. A running job cannot be interrupted (it ends
+  `orphaned`).
+- **Stream lane.** Under `incremental_verify`, each delta's `feed` (and the
+  final `flush`) runs on the engine's *stream lane* when the engine supports
+  one (Presidio does) and `detector_executor.stream_lane` is `true` (default).
+  The lane uses its own Presidio engine replica — the same default
+  construction, so identical results — built and warmed the first time a
+  stream needs it. Cost: one more spaCy model in memory per Presidio engine
+  that serves such a stream. With `stream_lane: false`, or for an engine that
+  does not declare it, deltas share the engine's one worker (B118 behaviour).
+- **Failed per-app builds** are remembered for 30 s: a request for that mode
+  fails closed (503 `policy_unavailable`) at once, without another multi-second
+  spaCy load, and counts `routeforge_detector_rejections_total{hop="warmup",reason="build_failed"}`.
+  The first request after the window retries the build.
+- **No hop without detector work.** A hop is decided by whether real detector
+  work will happen, not by the detector's type: the `model_input: raw` tool
+  view (B120), egress tool-call redaction when the completion has no
+  `tool_calls`, step-9 verify / cache re-verify over an empty completion (the
+  per-app layers still run inline on it; only the engine's pass over nothing
+  is skipped), the export under a resolved `capture_io: full` whose per-app
+  tracer builds (B118's downgrade to `redacted` still runs on the executor),
+  and a redacted export/display whose values are all empty or already
+  redacted by the gate. Output is identical in every case.
 
 **How it is measured.** The chat route installs a per-request accumulator in a
 `ContextVar` before the pipeline task is created (a task copies the context)
@@ -771,7 +826,8 @@ that inherits it), so every detector hop of the request lands in it, stream
 `feed`/`flush` included.
 For each executor job, *queue* is submission (on the loop) to the worker
 starting it, *run* is start to finish on the worker (`time.perf_counter`),
-and *depth* is the number of jobs already queued or running at submission.
+and *depth* is the number of jobs already queued or running on the same lane at
+submission.
 The worker only stamps two floats on a per-job clock; the accumulator is
 mutated on the loop thread when the awaiting coroutine resumes. Inline work
 (exact `RegexDetector`/`NullDetector`) is counted as *inline*: the wall time
@@ -789,7 +845,7 @@ caller, masks `fn`'s exception, or skips an export.
 build), `tool_view` (the per-message redacted view, `model_input: redact`
 only — the raw view is built inline with no hop, B120), `verify` (step 9),
 `cache_verify` (a semantic-cache hit's re-verify), `egress_redact` (tool-call
-argument redaction), `stream_feed`/`stream_flush` (`incremental_verify`),
+argument redaction; no hop when there are no tool calls), `stream_feed`/`stream_flush` (`incremental_verify`, on the stream lane),
 `export` (the trace export), `display` (the console's redacted copy).
 
 **On the trace** — root span `serving.request`, emitted regardless of
@@ -802,7 +858,7 @@ argument redaction), `stream_feed`/`stream_flush` (`incremental_verify`),
 | `sp.detector_inline_ms` | total inline detector time, ms (int) |
 | `sp.detector_jobs` | executor jobs (including cancelled ones) |
 | `sp.detector_jobs_cancelled` | executor jobs whose awaiter was cancelled (queued or mid-run) |
-| `sp.detector_queue_depth_max` | max jobs in flight ahead of one of this request's jobs |
+| `sp.detector_queue_depth_max` | max jobs in flight on the same lane ahead of one of this request's jobs |
 | `sp.detector_by_hop` | JSON `{"<hop>": [jobs, queue_ms, run_ms, inline_ms]}` |
 
 The attributes are a snapshot taken just before the export hop is submitted,
@@ -831,7 +887,7 @@ the B78 failure-trace helper), or the rejection's outcome status
 `routeforge_detector_run_seconds{hop,outcome}`, observed from each executor
 job's done callback, once its clock is final. `outcome` is bounded:
 `done` (ran to completion, result or exception), `cancelled_queued` (cancelled
-before the worker took it: a queue observation of submission → cancel, and
+before the worker ran it: a queue observation of submission → cancel, and
 no run observation) or `orphaned` (its awaiter was cancelled mid-run: the full
 queue and run, observed when the job ends). Inline work is not observed.
 Buckets run to 80 s, since a queued 56k-token pass waits ~16 s per job ahead
@@ -841,7 +897,7 @@ request.
 ## Quick verification checklist
 
 ```bash
-# ① metrics render with the eight families
+# ① metrics render with the ten families
 curl -s http://<api>/metrics | grep -E '^# TYPE routeforge_'
 
 # ② open any Langfuse trace: root span has sp.routing_policy_version and
