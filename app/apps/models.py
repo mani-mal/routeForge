@@ -319,6 +319,11 @@ class UsageRecord(Base):
     provider: Mapped[str] = mapped_column(String(50), default="?")
     tier: Mapped[str] = mapped_column(String(20), default="?")
 
+    # Token meaning differs by status (B139; docs/reference/per-app-config.md
+    # "Tokens and cost on a usage row"): an `ok` row carries the FINAL answer's
+    # tokens (the wire `usage`); a rejected/error/cancelled row whose request
+    # had already paid a model carries the SUM over every paid backend call, to
+    # match its `cost_usd`. `cost_usd` always covers every paid call.
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
     total_tokens: Mapped[int] = mapped_column(Integer, default=0)

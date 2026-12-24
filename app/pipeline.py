@@ -8,7 +8,7 @@ from typing import AsyncIterator, Callable, TYPE_CHECKING
 from app.apps.outcomes import decision_trace, outcome_context, outcome_trace, reply_shape
 from app.cache.store import CacheEntry, DeterministicSemanticCache
 from app.config.schema import ContextOptimizationCfg, PoolCandidate, Settings
-from app.errors import ContentBlocked, ContentGuardUnavailable, PolicyGateError
+from app.errors import ContentBlocked, ContentGuardUnavailable, PolicyGateError, StreamIncomplete
 from app.gateway.backends.base import count_tokens
 from app.gateway.gateway import Gateway
 from app.gateway.session_forward import session_affinity_key
@@ -1500,8 +1500,6 @@ class Pipeline:
         self._record_advice(request_id, advice, records, internals)
         if internals is not None:
             internals["outcome_ctx"].update(reply_shape(result))
-            # The answer being refused/lost is the one served.
-            served_usage["model"] = result.model
 
         # B118: step-9 verification runs the detector over the whole
         # completion -- a Presidio pass goes off the event loop, like the gate.
@@ -2100,13 +2098,17 @@ class Pipeline:
                 if internals is not None:
                     internals["routing_trace"] = decision_trace(records)
                 raise
+            if result is None:
+                # The backend stream ended without its terminal chunk (no
+                # usage, no final result): a BACKEND fault, not a step-9
+                # verification failure -- metered `error`, wire code
+                # `backend_unavailable`. Raised before `backend_completed` is
+                # set, so the route meters it as the backend failure it is.
+                raise StreamIncomplete("backend stream ended without a final result")
             # The backend stream ended normally: anything raised from here on
             # is a pipeline outcome, not a backend failure (spec §4).
             get_meta.backend_completed = True   # type: ignore[attr-defined]
-            if result is not None:
-                get_meta.finish_reason = result.finish_reason   # type: ignore[attr-defined]
-            if result is None:
-                raise PipelineRejected("stream ended without a final result")
+            get_meta.finish_reason = result.finish_reason   # type: ignore[attr-defined]
             meta.update(self._assemble_stream_meta(
                 request_id, ctx, sanitized, comp, records, result, eff,
                 det, recall.record, tool_mode=tool_mode,

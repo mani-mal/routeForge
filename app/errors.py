@@ -79,6 +79,13 @@ class BackendUnavailable(RuntimeError):
         self.no_failover = no_failover
 
 
+class StreamIncomplete(BackendUnavailable):
+    """A real-token stream whose backend ended without its terminal chunk (no
+    final result, no usage). A backend fault, so it maps like
+    `BackendUnavailable` (502 `backend_unavailable`, metered `error`) --
+    never `response_failed_verification`, which is step 9's refusal."""
+
+
 class ContextWindowExceeded(ValueError):
     """The request (prompt + requested output tokens) is larger than the model's
     context window, so the upstream refused it as a bad request. This is the

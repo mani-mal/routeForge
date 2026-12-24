@@ -145,3 +145,12 @@ def test_health_schema_too_narrow_empty_on_a_current_schema(tmp_path, monkeypatc
     _db_file(tmp_path, monkeypatch)
     with TestClient(create_app()) as c:
         assert c.get("/health").json()["schema_too_narrow"] == []
+
+
+def test_unmigrated_usage_reason_column_is_reported_missing(tmp_path, monkeypatch):
+    """Deploy gate (B135): an image rolled before the migration cannot write
+    usage rows (the ORM names `reason` on every insert, the failure is
+    swallowed, so the daily budget fails open). /health must say so."""
+    _db_file(tmp_path, monkeypatch, drop="usage_records.reason")
+    with TestClient(create_app()) as c:
+        assert "usage_records.reason" in c.get("/health").json()["schema_missing"]

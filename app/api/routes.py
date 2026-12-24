@@ -776,7 +776,8 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
     client disconnect is already metered `cancelled`.
 
     `model` is the last candidate attempted (or the streamed candidate); its
-    tier/provider come from the registry. Tokens and cost are zero --
+    tier/provider come from the registry -- unless a backend call was paid
+    before the failure, when the row names that paid model instead (B139). Tokens and cost are zero --
     nothing was served -- except for what the request already paid: content
     guard spend (spec 5.7, in `guard_cost_usd` too) and, since B139, any
     backend call that returned before the failure (a paid answer whose
@@ -791,20 +792,26 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
     guard_spend = _guard_spend(internals)
     # B139 (security review): a backend call that returned before the request
     # failed -- e.g. a paid answer whose escalation then exhausted failover --
-    # was paid; meter it. The row still names the last model attempted.
+    # was paid; meter it, and attribute the row to THAT model (its provider
+    # and tier), so by-tier spend lands where the money went. The failed
+    # candidates stay named on the `backend_failed` outcome row's attempts.
     served = _served_usage(internals)
     model_cost = float(served.get("cost_usd") or 0.0) if served else 0.0
     p_tok = int(served.get("prompt_tokens") or 0) if served else 0
     c_tok = int(served.get("completion_tokens") or 0) if served else 0
     try:
-        cand = next((c for c in request.app.state.registry.effective_pool()
-                     if c.name == model), None)
+        if served is not None:
+            model_fields = _served_model_fields(request, served)
+        else:
+            cand = next((c for c in request.app.state.registry.effective_pool()
+                         if c.name == model), None)
+            model_fields = {"model": model,
+                            "provider": cand.provider if cand is not None else "-",
+                            "tier": cand.tier if cand is not None else "-"}
         async with request.app.state.db.session() as session:
             await store.record_usage(
                 session, application_id=tenant, request_id=request_id,
-                model=model,
-                provider=cand.provider if cand is not None else "-",
-                tier=cand.tier if cand is not None else "-",
+                **model_fields,
                 prompt_tokens=p_tok, completion_tokens=c_tok,
                 total_tokens=p_tok + c_tok,
                 cost_usd=model_cost + (guard_spend or 0.0), baseline_usd=0.0,
@@ -1013,8 +1020,10 @@ def _usage_reject_reason(exc: BaseException) -> str | None:
     """The `reason` (B135, `USAGE_REASONS`) of the `rejected` usage row a
     serving exception writes: the routing-outcome status for the exits that
     have one, `pinned_model` for a pinned-model refusal, else None (a
-    policy-gate error, anything unmapped). Derived from the exception's TYPE
-    only -- never its message."""
+    policy-gate error, anything unmapped). Derived from the exception's type
+    plus, for `PipelineRejected`, the fixed prefix `_is_pinned_model_rejection`
+    tests to tell a pinned-model refusal from a verification failure. The
+    message itself is never stored: only the enum value is."""
     if _is_pinned_model_rejection(exc):
         return "pinned_model"
     return _outcome_failure_status(exc)

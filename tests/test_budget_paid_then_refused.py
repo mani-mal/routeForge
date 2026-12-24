@@ -192,6 +192,7 @@ def test_verify_failed_meters_the_model_cost_into_the_budget(monkeypatch):
         usage = _usage(c)
         spent = _day_spend(c)
         pool = {m.name: m for m in c.app.state.registry.effective_pool()}
+        prices = {name: c.app.state.registry.price_for(name) for name in pool}
     assert len(usage) == 1, [(u.status, u.cost_usd) for u in usage]
     u = usage[0]
     assert u.status == "rejected"
@@ -200,8 +201,12 @@ def test_verify_failed_meters_the_model_cost_into_the_budget(monkeypatch):
     assert u.prompt_tokens > 0 and u.completion_tokens > 0
     assert u.total_tokens == u.prompt_tokens + u.completion_tokens
     assert u.guard_cost_usd is None
-    assert u.cost_usd > 0
-    assert spent == pytest.approx(u.cost_usd)
+    # Exactly the called model's registry price for the tokens it billed.
+    price = prices[u.model]
+    expected = (u.prompt_tokens * price.input + u.completion_tokens * price.output) / 1e6
+    assert expected > 0
+    assert u.cost_usd == pytest.approx(expected)
+    assert spent == pytest.approx(expected)
 
 
 def test_verify_failed_after_guard_meters_model_plus_guard(monkeypatch):
@@ -398,14 +403,23 @@ def test_paid_call_then_failover_exhaustion_meters_the_paid_call(monkeypatch):
         assert r.json()["error"]["code"] == "backend_unavailable"
         usage = _usage(c)
         spent = _day_spend(c)
+        pool = {m.name: m for m in c.app.state.registry.effective_pool()}
+        prices = {name: c.app.state.registry.price_for(name) for name in pool}
     assert len(calls) >= 2
+    paid = calls[0].split("/")[-1]            # the one call that returned
+    assert paid in pool and pool[paid].tier == "cheap"
     assert len(usage) == 1
     u = usage[0]
     assert u.status == "error"
+    # The row is attributed to the PAID model, not the last failed mid peer,
+    # so by-tier spend lands on the tier that was paid.
+    assert (u.model, u.provider, u.tier) == (paid, pool[paid].provider, "cheap")
     assert (u.prompt_tokens, u.completion_tokens, u.total_tokens) == (40, 20, 60)
-    assert u.cost_usd > 0
+    expected = (40 * prices[paid].input + 20 * prices[paid].output) / 1e6
+    assert expected > 0
+    assert u.cost_usd == pytest.approx(expected)
     assert u.guard_cost_usd is None
-    assert spent == pytest.approx(u.cost_usd)
+    assert spent == pytest.approx(expected)
 
 
 def test_backend_failure_with_no_paid_call_still_meters_nothing(monkeypatch):
@@ -452,3 +466,63 @@ def test_stream_that_dies_mid_stream_meters_no_model_cost_yet_b146(monkeypatch):
         spent = _day_spend(c, "b146-pin")
     assert [(u.status, u.cost_usd, u.total_tokens) for u in rows] == [("error", 0.0, 0)]
     assert spent == 0.0
+
+
+def test_row_names_the_pool_slug_even_if_the_backend_reports_another_name(monkeypatch):
+    """The usage row's model comes from the candidate the gateway CALLED (its
+    registry slug), not from whatever name the backend put on its result --
+    otherwise the provider/tier lookup misses and the row reads `-`."""
+    from app.gateway.backends.litellm_backend import LiteLLMBackend
+
+    real = LiteLLMBackend.generate
+
+    async def renamed(self, *a, **kw):
+        res = await real(self, *a, **kw)
+        return res.model_copy(update={"model": "vendor/served-model-id"})
+    monkeypatch.setattr(LiteLLMBackend, "generate", renamed)
+    _failing_verify(monkeypatch)
+    with _client() as c:
+        assert c.post("/v1/chat/completions", headers=DEMO,
+                      json=QUESTION).status_code == 422
+        usage = _usage(c)
+        pool = {m.name: m for m in c.app.state.registry.effective_pool()}
+    assert len(usage) == 1
+    u = usage[0]
+    assert u.model in pool
+    assert (u.provider, u.tier) == (pool[u.model].provider, pool[u.model].tier)
+
+
+def test_stream_without_a_final_chunk_is_a_backend_failure_not_verify(monkeypatch):
+    """A real-token stream whose backend ends without its terminal chunk is a
+    backend fault: the client's error frame says `backend_unavailable` (never
+    `response_failed_verification`) and the row is `error`, with no reason."""
+    import json as _json
+
+    from app.api.routes import _error_status_detail, _usage_reject_reason
+    from app.errors import BackendUnavailable, StreamIncomplete
+    from app.gateway.backends.base import StreamChunk
+    from app.gateway.backends.litellm_backend import LiteLLMBackend
+    from tests.onboarding.harness import onboard
+
+    exc = StreamIncomplete("x")
+    assert isinstance(exc, BackendUnavailable)
+    assert _error_status_detail(exc)[0] == 502
+    assert _error_status_detail(exc)[2] == "backend_unavailable"
+    assert _usage_reject_reason(exc) is None
+
+    async def no_final(self, *a, **kw):
+        yield StreamChunk(delta="partial ")
+        yield StreamChunk(delta="answer")
+    monkeypatch.setattr(LiteLLMBackend, "generate_stream", no_final)
+    with _client() as c:
+        app = onboard(c, "no-final-chunk", stream_mode="stream_unverified")
+        with c.stream("POST", "/v1/chat/completions", headers=app.headers,
+                      json={**QUESTION, "stream": True}) as r:
+            body = "".join(r.iter_text())
+        rows = [u for u in _usage(c) if u.application_id == "no-final-chunk"]
+    frames = [_json.loads(line[len("data: "):]) for line in body.splitlines()
+              if line.startswith("data: ") and "[DONE]" not in line]
+    errors = [f["error"] for f in frames if "error" in f]
+    assert errors and errors[-1]["code"] == "backend_unavailable", body
+    assert "response_failed_verification" not in body
+    assert [(u.status, u.reason) for u in rows] == [("error", None)]

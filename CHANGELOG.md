@@ -39,7 +39,11 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   that dies or is abandoned before its final usage chunk is still not metered (B146, open).
   The console's spend figures (`/admin/usage`, `/admin/usage/by-application`, the fleet
   overview) count the same total, so a cap the console shows as unspent can no longer refuse
-  requests.
+  requests. Two effects follow. The fleet `cost_intelligence_density` and the savings view now include
+  refused spend. And an app whose answers often fail verification reaches its daily cap
+  sooner than before. A real-token stream whose backend ends without its final chunk is now a
+  502 `backend_unavailable`, metered `error`. It used to be mislabelled as a 422
+  `response_failed_verification`.
 
 ## 0.48.1 - content guard: warn when a prompt-only classifier reads redacted input (B144)
 
