@@ -82,6 +82,11 @@ class AppPolicyView:
     # (rule values are operator patterns, never logged) and out of the hash
     # (a dict is unhashable; equality still compares it).
     content_guard: dict | None = field(default=None, repr=False, hash=False)
+    # B95: the governance narrowings this app's clients may request
+    # (`x-routeforge-governance`). The stored column as-is; None = not opted
+    # in. Resolved (and an unparseable value denied to "not opted in") by
+    # `governance_allowed()`. Out of the hash: a stored list is unhashable.
+    governance_narrowings: object = field(default=None, hash=False)
 
     def alias_target(self, name: str) -> str | None:
         """The slug this app's alias `name` points at, or None if it has none."""
@@ -89,6 +94,13 @@ class AppPolicyView:
             if alias == name:
                 return slug
         return None
+
+    def governance_allowed(self) -> frozenset[str] | None:
+        """B95: the narrowing names this app may request, or None (not opted
+        in). An unparseable stored value denies to None -- every header is
+        refused -- never to "everything allowed"."""
+        from app.policy.governance import resolve_opt_in
+        return resolve_opt_in(self.governance_narrowings)[0]
 
     def version(self) -> str:
         """First 12 hex of sha256 over this app policy's decision-relevant
@@ -172,6 +184,12 @@ class AppPolicyView:
         # `total` so a corrupt stored value can never make version() raise.
         if self.content_guard is not None:
             fields["content_guard"] = canonical_json(self.content_guard, total=True)
+        # B95: which narrowings a client may request changes what a call can
+        # be: same "fold in only when set" rule (an empty opt-in IS set).
+        if self.governance_narrowings is not None:
+            allowed = self.governance_allowed()
+            fields["governance_narrowings"] = (sorted(allowed) if allowed is not None
+                                               else str(self.governance_narrowings))
         blob = json.dumps(fields, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
@@ -230,6 +248,8 @@ def policy_view_from(app: Application) -> AppPolicyView:
         adaptive_routing_sample_rate=p.adaptive_routing_sample_rate,
         # NULL (every pre-guard row) reads as None: guard off.
         content_guard=p.content_guard,
+        # B95: NULL (every pre-B95 row) = not opted in.
+        governance_narrowings=p.governance_narrowings,
     )
 
 

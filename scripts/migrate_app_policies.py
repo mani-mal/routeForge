@@ -98,6 +98,9 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("adaptive_routing_sample_rate", "DOUBLE PRECISION", "FLOAT"),
     # 2026-12-09 content guard -- per-app guard config. NULL = mode off.
     ("content_guard", "JSON", "JSON"),
+    # 2026-12-24 B95 -- governance-hint opt-in. NULL = not opted in (a request
+    # carrying x-routeforge-governance is refused); every existing app is NULL.
+    ("governance_narrowings", "JSON", "JSON"),
 ]
 
 # The endpoint-side half of the same feature: what an operator DECLARED about
@@ -202,6 +205,10 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     ("cached_prompt_tokens", "INTEGER", "INTEGER"),
     # 2026-12-24 B134 -- content guard spend inside cost_usd; NULL = not recorded.
     ("guard_cost_usd", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-24 B95 -- the client's governance state label + narrowings.
+    # NULL = no hint sent (every existing row).
+    ("governance_state", "VARCHAR(64)", "VARCHAR(64)"),
+    ("governance_narrowing", "JSON", "JSON"),
 ]
 
 APPLICATIONS_TABLE = "applications"

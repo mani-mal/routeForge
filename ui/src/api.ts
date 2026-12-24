@@ -381,7 +381,14 @@ export interface AdminPolicy {
   // Content guard (spec 5.1). null = no guard configured (off); a null here
   // goes in `reset` like every other field.
   content_guard?: ContentGuardCfg | null;
+  // B95: which narrowings this app's clients may request through the
+  // x-routeforge-governance header. null = not opted in (a request carrying
+  // the header is refused 422); [] = record the state label only.
+  governance_narrowings?: GovernanceNarrowing[] | null;
 }
+
+export const GOVERNANCE_NARROWINGS = ["placement", "max_tier", "require_verification", "no_cache"] as const;
+export type GovernanceNarrowing = (typeof GOVERNANCE_NARROWINGS)[number];
 
 // --- Content guard config (app/policy/guard/config.py is the schema) --------
 export type GuardMode = "off" | "monitor" | "enforce";

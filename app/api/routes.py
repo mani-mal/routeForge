@@ -21,6 +21,9 @@ from pydantic import BaseModel
 
 from app.api.history import summarize
 from app.policy.trajectory import Trajectory, parse_trajectory_id
+from app.policy.governance import (
+    CODE_NOT_PERMITTED as GOVERNANCE_CODE_NOT_PERMITTED, HEADER as GOVERNANCE_HEADER,
+    GovernanceHintError, parse_governance, permitted_or_raise)
 from app.api.openai_errors import (
     CODE_BACKEND_UNAVAILABLE, CODE_CONTENT_BLOCKED, CODE_CONTENT_GUARD_UNAVAILABLE,
     CODE_CONTEXT_LENGTH_EXCEEDED, CODE_INSUFFICIENT_QUOTA,
@@ -28,6 +31,7 @@ from app.api.openai_errors import (
     CODE_NO_ELIGIBLE_MODEL, CODE_POLICY_UNAVAILABLE, CODE_RATE_LIMIT_EXCEEDED,
     CODE_RESPONSE_FAILED_VERIFICATION, CODE_STREAMING_NOT_SUPPORTED, CODE_UNKNOWN_MODEL_ALIAS, TYPE_INSUFFICIENT_QUOTA,
     CODE_MODEL_NOT_ALLOWED, CODE_WORKLOAD_MISMATCH,
+    CODE_GOVERNANCE_HINT_NOT_PERMITTED, CODE_INVALID_GOVERNANCE_HINT,
     ApiError,
 )
 from app.api.streaming import (
@@ -1433,6 +1437,23 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
     except ApiError:
         metrics.observe_request("-", "forbidden")
         raise
+    # B95: the client's governance hint. Parsed (strictly) and checked against
+    # the app's opt-in HERE, before quotas and before the pipeline: parsing is
+    # pure and sends nothing anywhere, so rule 1's ordering is untouched, and
+    # an off-grammar or unpermitted hint is refused before any work is done.
+    # Never dropped, never ignored -- see app/policy/governance.py.
+    try:
+        governance = parse_governance(request.headers.getlist(GOVERNANCE_HEADER))
+        permitted_or_raise(governance, app_policy.governance_allowed()
+                           if hasattr(app_policy, "governance_allowed") else None)
+    except GovernanceHintError as e:
+        metrics.observe_request("-", "invalid_governance")
+        raise ApiError(422, str(e), code=(
+            CODE_GOVERNANCE_HINT_NOT_PERMITTED if e.code == GOVERNANCE_CODE_NOT_PERMITTED
+            else CODE_INVALID_GOVERNANCE_HINT))
+    # Passed to the pipeline only when a hint was accepted: a no-hint request
+    # makes exactly the pipeline call it made before B95.
+    gov_kw = {"governance": governance} if governance is not None else {}
     stream_mode = _resolve_stream_mode(body, app_policy, s)
     # P2b-2: the client's optional workload tag, for the routing outcome row
     # only. The header wins over `metadata.workload`; an invalid tag is
@@ -1588,7 +1609,7 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
                 deltas, get_meta = await request.app.state.pipeline.run_stream(
                     request_id, tenant, body, app_policy=app_policy, profile=profile,
                     session_id=client_session_id, internals=internals,
-                    workload=workload, trajectory=trajectory)
+                    workload=workload, trajectory=trajectory, **gov_kw)
                 if stream_mode == "stream_unverified":
                     deltas = await _prime_stream(deltas)
             except StreamFallback:
@@ -1623,7 +1644,7 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
             task = asyncio.create_task(request.app.state.pipeline.run(
                 request_id, tenant, body, app_policy=app_policy, profile=profile,
                 session_id=client_session_id, internals=internals,
-                workload=workload, trajectory=trajectory))
+                workload=workload, trajectory=trajectory, **gov_kw))
             keepalive = s.serving.stream_keepalive_s
             done, _ = await _wait_or_cancel_on_shutdown(task, keepalive)
             if not done:
@@ -1639,7 +1660,7 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
             task = asyncio.create_task(request.app.state.pipeline.run(
                 request_id, tenant, body, app_policy=app_policy, profile=profile,
                 session_id=client_session_id, internals=internals,
-                workload=workload, trajectory=trajectory))
+                workload=workload, trajectory=trajectory, **gov_kw))
             resp = await _await_unless_disconnected(
                 task, request.is_disconnected, s.serving.stream_keepalive_s)
     except HTTPException:

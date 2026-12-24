@@ -161,6 +161,12 @@ def outcome_context(ctx, *, max_tokens: int | None = None,
         # the residency it tightened to. Both None when placement did not move.
         "placement_raised_by": sorted(placement_raised_by) if placement_raised_by else None,
         "placement_raised_to": placement_raised_to if placement_raised_by else None,
+        # B95: the client's governance hint -- a validated label and the
+        # canonical narrowings (fixed vocabulary). Added only when a hint was
+        # accepted, so a no-hint context is exactly what it was before.
+        **({"governance_state": ctx.governance_state,
+            "governance_narrowing": list(ctx.governance_narrowing)}
+           if getattr(ctx, "governance_state", None) is not None else {}),
     }
 
 
@@ -475,6 +481,9 @@ def _policy_features(outcome_ctx: dict) -> dict:
         # B71 item 7: None when placement was not tightened by detection.
         "placement_raised_by": outcome_ctx.get("placement_raised_by") or None,
         "placement_raised_to": outcome_ctx.get("placement_raised_to"),
+        # B95: None when no governance hint was sent.
+        "governance_state": outcome_ctx.get("governance_state"),
+        "governance_narrowing": outcome_ctx.get("governance_narrowing"),
         # B71 item 6: absent (None) on a row whose request never got a reply.
         "finish_reason": outcome_ctx.get("finish_reason"),
         "reply_has_text": outcome_ctx.get("reply_has_text"),

@@ -724,6 +724,39 @@ def apply_signals(eff: EffectivePolicy, detected_entity_types: tuple[str, ...],
     )
 
 
+#: B95: the name the governance hint's placement narrowing carries in
+#: `placement.sources` / `cross_axis_rules_fired`.
+GOVERNANCE_PLACEMENT = "governance:placement"
+
+
+def apply_governance(eff: EffectivePolicy, hint) -> EffectivePolicy:
+    """Apply a client's governance hint (B95, `app/policy/governance.py`) to an
+    already-compiled policy -- the second declared cross-axis input, after
+    `apply_signals`.
+
+    **Raise-only, and placement/verification only.** `placement=onprem_only`
+    may tighten `placement.residency` (named in `placement.sources` only when
+    it actually moved it, exactly like a sensitivity rule) and is always named
+    in `cross_axis_rules_fired` when requested; `require_verification` may set
+    `require_verification`. Nothing here touches `protection` -- the property
+    `tests/test_governance_narrowing.py` asserts. `max_tier` / `no_cache` are
+    routing and cache narrowings, carried on the context, not the policy.
+    `None` is the identity."""
+    if hint is None:
+        return eff
+    placement = eff.placement
+    fired = eff.cross_axis_rules_fired
+    if getattr(hint, "onprem_only", False):
+        fired = fired + (GOVERNANCE_PLACEMENT,)
+        if _RESIDENCY_RANK["onprem_only"] > _RESIDENCY_RANK[placement.residency]:
+            placement = Placement(residency="onprem_only",
+                                  sources=placement.sources + (GOVERNANCE_PLACEMENT,))
+    return replace(
+        eff, placement=placement, cross_axis_rules_fired=fired,
+        require_verification=(eff.require_verification
+                              or bool(getattr(hint, "require_verification", False))))
+
+
 # --- validation (design §4: the compatibility contract) ----------------------
 
 class PolicyViolation(Exception):

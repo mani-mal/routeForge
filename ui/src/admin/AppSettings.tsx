@@ -24,7 +24,7 @@
 //     placement are separate axes (CLAUDE.md rule 2a) and are separate steps.
 import { useEffect, useId, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { adminApi, getPrivacy } from "../api";
+import { adminApi, getPrivacy, GOVERNANCE_NARROWINGS } from "../api";
 import type { AdminApp, AdminPolicy, DeploymentEnvelope, LangfuseSummary } from "../api";
 import { BUILTIN_ENTITIES, PrivacyRulesEditor } from "./PrivacyRulesEditor";
 import { TokenReveal } from "./clipboard";
@@ -131,7 +131,8 @@ const STEP_FIELDS: Record<number, (keyof AdminPolicy)[]> = {
   3: ["policy_mode", "pii_detection", "pii_score_threshold", "pii_entity_denylist", "pii_exempt_patterns", "content_guard"],
   4: ["capture_io"],
   5: ["stream_mode", "compression_enabled", "max_rpm", "max_spend_usd_per_day", "monthly_budget_usd", "max_cost_usd_per_request",
-    "quality_floors", "quality_floor_mode", "adaptive_routing", "adaptive_routing_sample_rate"],
+    "quality_floors", "quality_floor_mode", "adaptive_routing", "adaptive_routing_sample_rate",
+    "governance_narrowings"],
 };
 
 // Order-insensitive comparison, so re-toggling a chip back to where it started
@@ -1163,7 +1164,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
       pii_entity_denylist: null, pii_score_threshold: null, pii_exempt_patterns: null,
       quality_floors: null, quality_floor_mode: null,
       adaptive_routing: null, adaptive_routing_sample_rate: null,
-      content_guard: null,
+      content_guard: null, governance_narrowings: null,
     });
   const [modelsText, setModelsText] = useState((app.policy?.allowed_models ?? []).join(", "));
   const [busy, setBusy] = useState(false);
@@ -2002,6 +2003,30 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
             value={p.adaptive_routing_sample_rate ?? ""}
             onChange={(e) => setP({ ...p, adaptive_routing_sample_rate: e.target.value === "" ? null : Number(e.target.value) })}
             className={`${inputCls} w-20`} />
+        </Row>
+
+        <Row label="governance hints" htmlFor={`${uid}-gov`}
+          hint="Lets this app's clients send x-routeforge-governance to NARROW a call (raise-only: it can never widen placement or change protection). Off: a request carrying the header is refused 422. On with nothing ticked: the state label is recorded only.">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-gray-500">
+            <label className="flex items-center gap-1">
+              <input id={`${uid}-gov`} type="checkbox"
+                checked={p.governance_narrowings != null}
+                onChange={(e) => setP({ ...p, governance_narrowings: e.target.checked ? [] : null })} />
+              accept the header
+            </label>
+            {GOVERNANCE_NARROWINGS.map((n) => (
+              <label key={n} className="flex items-center gap-1">
+                <input type="checkbox" disabled={p.governance_narrowings == null}
+                  checked={!!p.governance_narrowings?.includes(n)}
+                  onChange={(e) => {
+                    const cur = p.governance_narrowings ?? [];
+                    const next = e.target.checked ? [...cur, n] : cur.filter((x) => x !== n);
+                    setP({ ...p, governance_narrowings: GOVERNANCE_NARROWINGS.filter((x) => next.includes(x)) });
+                  }} />
+                {n}
+              </label>
+            ))}
+          </div>
         </Row>
 
         {saveFor(5)}

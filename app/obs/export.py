@@ -91,6 +91,20 @@ def _set_evidence(root, policy: dict) -> None:
                            ",".join(str(k) for k in policy.get("backend_error_kinds") or []))
 
 
+def _set_governance(root, policy: dict) -> None:
+    """B95: the client's governance hint, from the SAME policy dict the
+    response carries. Nothing is set when no hint was sent. The state label
+    is charset-checked at parse time and still goes through `redact_value`
+    here -- it is client input."""
+    if policy.get("governance_state") is None:
+        return
+    root.set_attribute("sp.governance_state", redact_value(str(policy["governance_state"])))
+    root.set_attribute("sp.governance_narrowing",
+                       ",".join(str(t) for t in policy.get("governance_narrowing") or []))
+    if policy.get("request_policy_version"):
+        root.set_attribute("sp.request_policy_version", str(policy["request_policy_version"]))
+
+
 def _set_switchyard(root, advice: dict) -> None:
     """Stamp the advisor's content-free record and tags on the root span.
     Emitted regardless of `capture_io`, like `sp.candidates`: every value is
@@ -658,6 +672,7 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                 root.set_attribute("sp.tool_arg_skipped_types",
                                    ",".join(policy.get("tool_arg_skipped_types") or []))
             _set_evidence(root, policy)
+            _set_governance(root, policy)
             checks = policy.get("checks")
             if checks:
                 # sp.checks (design §6): the one per-request proof the

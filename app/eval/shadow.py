@@ -60,6 +60,7 @@ from app.policy.core import (
     REQ_ALLOWED_REGIONS,
     REQ_ALLOWED_TIERS,
     REQ_ENDPOINT_APP_ALLOWLIST,
+    REQ_GOVERNANCE_MAX_TIER,
     REQ_MAX_COST_USD_PER_REQUEST,
     REQ_RAW_SENSITIVE,
     REQ_REQUESTED_MODEL,
@@ -309,7 +310,11 @@ _APPLIES = {
     REQ_RISK_FLOOR: _applies_risk_floor,
 }
 
-_APP_RULE_ORDER = tuple(r for r in REQUIREMENT_ORDER if r != REQ_ENDPOINT_APP_ALLOWLIST)
+# `governance_max_tier` (B95) is excluded too: it is the client's own per-call
+# hint, not operator policy in the config snapshot, so there is nothing here to
+# relax. Forecasting a narrowing is B97's scenario, not a shadow price.
+_APP_RULE_ORDER = tuple(r for r in REQUIREMENT_ORDER
+                        if r not in (REQ_ENDPOINT_APP_ALLOWLIST, REQ_GOVERNANCE_MAX_TIER))
 
 
 def enumerate_relaxations(doc: dict, rows: list[dict], *, cap: int = 50

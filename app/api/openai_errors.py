@@ -51,6 +51,11 @@ CODE_MODEL_NOT_ALLOWED = "model_not_allowed"
 # unavailable check is a fail-closed 503.
 CODE_CONTENT_BLOCKED = "content_blocked"
 CODE_CONTENT_GUARD_UNAVAILABLE = "content_guard_unavailable"
+# B95: the `x-routeforge-governance` hint. Off-grammar -> invalid; a hint (or
+# one of its narrowings) the application has not opted into -> not permitted.
+# Both 422, both fail closed: a hint is never dropped or ignored.
+CODE_INVALID_GOVERNANCE_HINT = "invalid_governance_hint"
+CODE_GOVERNANCE_HINT_NOT_PERMITTED = "governance_hint_not_permitted"
 
 
 def error_type_for_status(status: int) -> str:
