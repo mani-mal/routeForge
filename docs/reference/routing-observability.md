@@ -24,6 +24,8 @@ neither touches the Improvement Plane, neither weakens a privacy invariant.
    `switchyard*` Langfuse trace tags, recorded only (§7).
 8. **Detector queue/run timings** (B119 step 1, 2026-11-15) — `sp.detector_*` on the
    root span, a `detector_timing` log line and two histogram families (§8).
+9. **The answer confidence** (B67 item 1, 2026-12-25) — `sp.answer_confidence` and
+   `sp.answer_confidence_source` on each router hop, recorded only (§9).
 
 > **Superseded 2026-09-17:** this page also documented `routing.stage_signals`, a
 > flag-gated raise-only tier bias derived from the internal agent loop's state.
@@ -901,6 +903,31 @@ queue and run, observed when the job ends). Inline work is not observed.
 Buckets run to 80 s, since a queued 56k-token pass waits ~16 s per job ahead
 of it. Every executor job is observed, whether or not it ran inside a
 request.
+
+## 9. The answer confidence (B67 item 1, 2026-12-25)
+
+The gateway escalates one tier when a served answer's confidence is below
+`routing.confidence_escalation_threshold`. That figure is the backend's:
+`min(1, exp(mean token logprob / confidence_logprob_temperature))` when the provider
+returned logprobs, else a fixed stand-in (`DEFAULT_CONFIDENCE = 0.9`). It used to be read
+once and dropped, so the threshold could not be calibrated on recorded traffic and a real
+0.9 could not be told from the default. It is now recorded, and only recorded: nothing
+reads it back into routing, and the escalation rule is unchanged.
+
+| Where | Field | Value |
+|---|---|---|
+| `step="router"` `DecisionRecord` | `answer_confidence`, `answer_confidence_source` | the figure THIS hop's answer carried, and `logprob` / `default` / `none` |
+| Trace, each router hop's span | `sp.answer_confidence` (float; absent when there is no figure), `sp.answer_confidence_source` | the same two, emitted regardless of `capture_io` |
+| `routing_outcomes` row and the export | `answer_confidence`, `answer_confidence_source` | the SERVED (last) router hop's two (`docs/reference/routing-outcomes.md` §3.2) |
+
+`logprob` is a measurement. `default` is a fixed stand-in, not a measurement: the provider
+sent no logprobs, the bench's simulated backend (always `1.0`), or a backend that did not
+label its figure (never credited as measured). `none` means there is no figure: a streamed
+answer carries no logprobs, so its router hop records `none` with no value. A non-router
+record carries neither field, and serializes as before.
+
+After a confidence escalation the trace holds both answers' figures, one per router hop;
+the outcome row holds the served one's.
 
 ## Quick verification checklist
 

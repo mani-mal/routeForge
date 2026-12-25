@@ -669,6 +669,14 @@ class RoutingOutcome(Base):
     # Content-free. Added after the table shipped:
     # scripts/migrate_app_policies.py.
     cache_miss_cause: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # B67 item 1: the served answer's confidence (`GenerationResult.confidence`,
+    # the figure the escalation rule read) and its source -- "logprob",
+    # "default" (a fixed stand-in such as DEFAULT_CONFIDENCE) or "none" (no
+    # figure: a streamed answer). A number and an enum, content-free. Null with
+    # no served answer and on rows written before the columns existed. Added
+    # after the table shipped: scripts/migrate_app_policies.py adds them.
+    answer_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    answer_confidence_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
 
 class OutcomeFeedback(Base):
