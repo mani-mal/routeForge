@@ -122,6 +122,30 @@ def below_tool_arg_bar(e: Entity, min_score: float,
             and not exempt_from_score_bar(e))
 
 
+def risk_floor_ignored(entities: Iterable[Entity], min_score: float,
+                       bar_types: frozenset[str],
+                       inherited_types: frozenset[str]) -> dict[str, int]:
+    """B122: the entity TYPES (with span counts) the request's RISK FLOOR
+    ignores under the app's `risk_min_score` -- every span of the type sits
+    below the bar by `below_tool_arg_bar`'s own test (so the same exemptions
+    hold: US_SSN, unscored regex matches, custom-recognizer matches and
+    merged clusters containing one are never below it), and the type is not
+    inherited from the trajectory envelope (an inherited type has no score
+    in this request). A type with even one span at or above the bar is kept
+    whole. Empty when `min_score` is 0.0. Counts and types only."""
+    kept: set[str] = set(inherited_types)
+    below: dict[str, int] = {}
+    for e in entities:
+        if below_tool_arg_bar(e, min_score, bar_types):
+            below[e.type] = below.get(e.type, 0) + 1
+        else:
+            kept.add(e.type)
+    return {t: n for t, n in below.items() if t not in kept}
+
+
+_RISK_RANK = {"low": 0, "medium": 1, "high": 2}
+
+
 # Characters a detector span over RAW JSON can swallow around a value (e.g.
 # Presidio's URL recognizer includes the closing quote); stripped before the
 # raw-pass value is looked up inside the decoded leaves.
@@ -661,6 +685,7 @@ class Gate:
         # placement sources and `cross_axis_rules_fired` describe the placement
         # the context actually got.
         rule = match_sensitivity_rule(self._settings, rules, etypes)
+        ctx = self._risk_floor(ctx, entities, eff, rules, inherited_entity_types)
         eff = apply_signals(eff, tuple(sorted(etypes)), rule)
         eff = apply_governance(eff, governance)
         reps = Representations(
@@ -673,3 +698,30 @@ class Gate:
             tool_args_bar_types=eff.protection.tool_args_bar_types,
         )
         return ctx, reps, eff
+
+    def _risk_floor(self, ctx: ExecutionPolicyContext, entities: list[Entity],
+                    eff: EffectivePolicy, rules: list | None,
+                    inherited_entity_types: frozenset[str]) -> ExecutionPolicyContext:
+        """B122: lower the risk class the router's TIER FLOOR reads when the
+        app's `risk_min_score` ignores weak spans of the deployment's noisy
+        types. Runs after `build_context` has settled placement on EVERY
+        detection, and touches only `floor_risk_class` /
+        `risk_ignored_entities` -- residency, `onprem_only`,
+        `allowed_providers`, `sensitivity`, `require_verification` and the
+        context's own `risk_class` are exactly what they were. Lower-only: a
+        rule list ordered oddly can never make the floor STRICTER here."""
+        p = eff.protection
+        ignored = risk_floor_ignored(entities, p.risk_min_score,
+                                     p.tool_args_bar_types, inherited_entity_types)
+        if not ignored:
+            return ctx
+        kept = ({e.type for e in entities} | set(inherited_entity_types)) - set(ignored)
+        floor_rule = match_sensitivity_rule(self._settings, rules, kept)
+        floor_class = floor_rule.risk_class
+        if (floor_class not in _RISK_RANK or ctx.risk_class not in _RISK_RANK
+                or _RISK_RANK[floor_class] > _RISK_RANK[ctx.risk_class]):
+            floor_class = ctx.risk_class
+        return ctx.model_copy(update={
+            "floor_risk_class": floor_class,
+            "risk_ignored_entities": tuple(sorted(ignored.items())),
+        })
