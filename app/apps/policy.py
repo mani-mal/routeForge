@@ -10,8 +10,6 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-import time
-from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
 from sqlalchemy import func, select
@@ -33,6 +31,12 @@ class AppPolicyView:
     max_spend_usd_per_day: float | None = None
     max_cost_usd_per_request: float | None = None  # None = inherit budgets.default_max_spend_usd
     max_rpm: int | None = None
+    # B59: tokens per rolling minute and requests in flight; None = no limit.
+    # Enforced across replicas by app/apps/admission.py.
+    max_tpm: int | None = None
+    max_concurrent: int | None = None
+    # B64: conservative | calibrated; None = conservative (today's estimate).
+    cost_estimate_stance: str | None = None
     compression_enabled: bool | None = None   # None = inherit live global toggle
     capture_io: str | None = None             # None = inherit global capture_io
     # enforced | passthrough. None = inherit serving.policy.default_policy_mode.
@@ -163,6 +167,14 @@ class AppPolicyView:
             fields["quality_floors"] = dict(self.quality_floors)
         if self.quality_floor_mode is not None:
             fields["quality_floor_mode"] = self.quality_floor_mode
+        # B59/B64: admission limits and the cost-estimate stance change which
+        # requests are admitted: same "fold in only when set" rule.
+        if self.max_tpm is not None:
+            fields["max_tpm"] = self.max_tpm
+        if self.max_concurrent is not None:
+            fields["max_concurrent"] = self.max_concurrent
+        if self.cost_estimate_stance is not None:
+            fields["cost_estimate_stance"] = self.cost_estimate_stance
         # B108: the advisor may change which tier serves a request: same rule.
         if self.adaptive_routing is not None:
             fields["adaptive_routing"] = self.adaptive_routing
@@ -207,6 +219,9 @@ def policy_view_from(app: Application) -> AppPolicyView:
         max_spend_usd_per_day=p.max_spend_usd_per_day,
         max_cost_usd_per_request=p.max_cost_usd_per_request,
         max_rpm=p.max_rpm,
+        max_tpm=p.max_tpm,
+        max_concurrent=p.max_concurrent,
+        cost_estimate_stance=p.cost_estimate_stance,
         compression_enabled=p.compression_enabled,
         capture_io=p.capture_io,
         policy_mode=p.policy_mode,
@@ -261,27 +276,3 @@ async def day_spend_usd(session: AsyncSession, app_id: str) -> float:
         UsageRecord.ts >= start,
     )
     return float((await session.execute(stmt)).scalar_one())
-
-
-class RateLimiter:
-    """In-memory per-application sliding-window limiter (requests per minute).
-
-    Process-local — fine for the internal/single-node scale this product
-    targets. A multi-node deployment would move this to Redis (out of scope)."""
-
-    def __init__(self, window_s: float = 60.0) -> None:
-        self._window = window_s
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
-
-    def allow(self, app_id: str, max_rpm: int | None) -> bool:
-        if max_rpm is None:
-            return True
-        now = time.monotonic()
-        q = self._hits[app_id]
-        cutoff = now - self._window
-        while q and q[0] < cutoff:
-            q.popleft()
-        if len(q) >= max_rpm:
-            return False
-        q.append(now)
-        return True

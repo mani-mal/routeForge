@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, StrictInt, field_validator
 
 from app.apps import store
 from app.apps.admin_auth import SESSION_COOKIE, require_admin
@@ -41,6 +41,7 @@ from app.api.routes import _sanitize_session_id
 from app.config.schema import QUALITY_FLOOR_MODES
 from app.policy.compile import (TELEMETRY_IOS, PolicyViolation, check_invariants, compile_policy,
                                 validate_effective)
+from app.routing.calibration import COST_ESTIMATE_STANCES
 from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, parse_mode as parse_adaptive_mode,
                                   parse_sample_rate as parse_adaptive_rate,
                                   resolve_adaptive_routing)
@@ -95,6 +96,8 @@ def _policy_dict(p) -> dict | None:
             "max_spend_usd_per_day": p.max_spend_usd_per_day,
             "monthly_budget_usd": p.monthly_budget_usd,
             "max_cost_usd_per_request": p.max_cost_usd_per_request, "max_rpm": p.max_rpm,
+            "max_tpm": p.max_tpm, "max_concurrent": p.max_concurrent,
+            "cost_estimate_stance": p.cost_estimate_stance,
             "compression_enabled": p.compression_enabled, "capture_io": p.capture_io,
             "pii_detection": p.pii_detection, "stream_mode": p.stream_mode,
             "trajectory_mode": p.trajectory_mode,
@@ -295,6 +298,9 @@ MAX_EXEMPT_PATTERNS = 25
 MAX_EXEMPT_PATTERN_LEN = 200
 
 
+INT32_MAX = 2_147_483_647
+
+
 class PolicyIn(BaseModel):
     allowed_tiers: list[str] | None = None
     allowed_providers: list[str] | None = None
@@ -303,7 +309,13 @@ class PolicyIn(BaseModel):
     max_spend_usd_per_day: float | None = None
     monthly_budget_usd: float | None = None   # display only; never enforced
     max_cost_usd_per_request: float | None = None  # None = inherit budgets.default_max_spend_usd
-    max_rpm: int | None = None
+    # INTEGER columns: a value past int32 is a 422 here, not a DB error (500).
+    max_rpm: int | None = Field(None, le=INT32_MAX)
+    # B59: tokens per rolling minute / requests in flight. None = no limit.
+    max_tpm: StrictInt | None = Field(None, le=INT32_MAX)   # strict: true/"5"/5.0 -> 422
+    max_concurrent: StrictInt | None = Field(None, le=INT32_MAX)
+    # B64: conservative | calibrated. None = conservative.
+    cost_estimate_stance: str | None = None
     compression_enabled: bool | None = None   # None = inherit global Headroom toggle
     capture_io: str | None = None   # None = inherit global; off|redacted|full
     pii_detection: str | None = None   # None = inherit global; off|regex|presidio
@@ -1362,6 +1374,28 @@ async def usage_by_application(request: Request, hours: int | None = None,
     return {"apps": apps, "window_hours": hours}
 
 
+@admin_router.get("/usage/token-ratio")
+async def usage_token_ratio(request: Request, _: str = Depends(require_admin)) -> dict:
+    """B64 (1): RouteForge's own prompt-token count against the
+    backend-reported one, from served rows (`routing_outcomes`): per endpoint
+    across all applications (the admin's aggregate view), and per application
+    per endpoint -- the numbers the `calibrated` stance actually uses (serving
+    calibrates each app from its own rows only). Read-only: the serving
+    snapshot refreshes on its own schedule. Content-free: ids and counts."""
+    from app.routing.calibration import (
+        CALIBRATION_MAX_ROWS, CALIBRATION_MIN_ROUTING_TOKENS, CALIBRATION_MIN_ROWS,
+        CALIBRATION_REFRESH_S, CALIBRATION_WINDOW_DAYS, app_ratio_report, ratio_report)
+    async with request.app.state.db.session() as session:
+        records = await store.load_token_count_records(session)
+    return {"endpoints": ratio_report(records),
+            "applications": app_ratio_report(records),
+            "min_rows": CALIBRATION_MIN_ROWS,
+            "min_routing_tokens": CALIBRATION_MIN_ROUTING_TOKENS,
+            "max_rows_per_endpoint": CALIBRATION_MAX_ROWS,
+            "window_days": CALIBRATION_WINDOW_DAYS,
+            "refresh_interval_s": CALIBRATION_REFRESH_S}
+
+
 # --- rejections view (B128) -------------------------------------------------
 
 _REJECTIONS_DEFAULT_LIMIT = 100
@@ -1585,6 +1619,16 @@ async def _validate_policy_values(body: "PolicyIn", settings, session,
         raise HTTPException(
             422, "max_rpm must be >= 1 (0 rejects every request). Omit it, or reset it, "
             "for no rate limit.")
+    for field in ("max_tpm", "max_concurrent"):
+        if changed(field) and getattr(body, field) < 1:
+            raise HTTPException(
+                422, f"{field} must be a whole number >= 1 (0 rejects every request). "
+                "Omit it, or reset it, for no limit.")
+    if (changed("cost_estimate_stance")
+            and body.cost_estimate_stance not in COST_ESTIMATE_STANCES):
+        raise HTTPException(
+            422, f"cost_estimate_stance must be one of {sorted(COST_ESTIMATE_STANCES)}. "
+            "Omit it, or reset it, for conservative (RouteForge's own token count).")
     if changed("max_spend_usd_per_day") and not body.max_spend_usd_per_day > 0:
         raise HTTPException(
             422, "max_spend_usd_per_day must be > 0 (0 rejects every request). Omit it, "

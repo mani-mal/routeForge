@@ -400,6 +400,12 @@ class ExecutionPolicyContext(BaseModel):
     # Defaults (off, 1.0) keep a hand-built context exactly as before.
     adaptive_routing: str = "off"
     adaptive_routing_sample_rate: float = 1.0
+    # B64: how the router's per-request budget check sizes the prompt --
+    # `conservative` (RouteForge's own count, as before) or `calibrated` (the
+    # endpoint's measured backend/RouteForge ratio, app/routing/calibration.py).
+    # An admission preference only: placement, eligibility and every
+    # protection value are decided without it.
+    cost_estimate_stance: str = "conservative"
     max_cost_usd: float
     max_latency_ms: int
     risk_class: str

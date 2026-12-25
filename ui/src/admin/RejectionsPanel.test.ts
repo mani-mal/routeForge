@@ -6,6 +6,7 @@ describe("reasonLabel", () => {
     expect(reasonLabel("budget")).toBe("Daily budget exhausted");
     expect(reasonLabel("content_blocked")).toBe("Blocked by content guard");
     expect(reasonLabel("no_eligible")).toBe("No eligible model");
+    expect(reasonLabel("rate_limited")).toBe("Rate limited (rpm / tpm / in flight)");
   });
   it("null and 'unknown' read 'Not recorded'", () => {
     expect(reasonLabel(null)).toBe("Not recorded");

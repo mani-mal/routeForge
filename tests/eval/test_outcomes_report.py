@@ -123,7 +123,25 @@ def test_load_export_empty_file_returns_no_records_and_no_warnings(tmp_path):
 
 
 def test_summarize_of_an_empty_export_is_empty_but_well_formed():
-    assert summarize([]) == {"n_records": 0, "registry_versions": {}}
+    assert summarize([]) == {"n_records": 0, "registry_versions": {},
+                             "token_count_ratio": {}}
+
+
+def test_summary_reports_the_token_count_ratio_per_endpoint():
+    """B64 (1): RouteForge's count against the backend's, per served endpoint,
+    pooled across registry versions (a token count does not depend on it)."""
+    rows = [{"status": "ok", "chosen": "ep-a", "routing_tokens": 1000,
+             "prompt_tokens": 650, "endpoint_registry_version": f"v{i % 2}"}
+            for i in range(20)]
+    rows.append({"status": "no_eligible", "chosen": None, "routing_tokens": 900,
+                 "prompt_tokens": 0})
+    out = summarize(rows)["token_count_ratio"]
+    assert list(out) == ["ep-a"]
+    assert out["ep-a"]["rows"] == 20 and out["ep-a"]["calibrated"] is True
+    assert out["ep-a"]["ratio"] == 0.65
+    report = render_report(summarize(rows))
+    assert "## Token count ratio (RouteForge vs backend)" in report
+    assert "| ep-a | 20 | 20 | 0.65 |" in report
 
 
 def test_report_of_an_empty_export_still_starts_with_the_caveat():

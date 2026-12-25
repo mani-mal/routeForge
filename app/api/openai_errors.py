@@ -13,7 +13,7 @@ Codes come in two kinds, and the difference is deliberate:
 * RouteForge's own -- `no_eligible_model`, `response_failed_verification`,
   `streaming_not_supported`, `backend_unavailable`, `policy_unavailable`,
   `internal_error`, `invalid_request`, `content_blocked`,
-  `content_guard_unavailable` -- for conditions OpenAI has no
+  `content_guard_unavailable`, `admission_unavailable` -- for conditions OpenAI has no
   equivalent for.
 
 A code is never invented to impersonate an OpenAI condition that did not
@@ -53,6 +53,9 @@ CODE_MODEL_NOT_ALLOWED = "model_not_allowed"
 # unavailable check is a fail-closed 503.
 CODE_CONTENT_BLOCKED = "content_blocked"
 CODE_CONTENT_GUARD_UNAVAILABLE = "content_guard_unavailable"
+# B59: the admission limiter's store failed; the request is refused (503,
+# fail closed) rather than admitted past the app's limits.
+CODE_ADMISSION_UNAVAILABLE = "admission_unavailable"
 
 
 def error_type_for_status(status: int) -> str:
@@ -101,8 +104,9 @@ class ApiError(HTTPException):
 
     def __init__(self, status_code: int, detail: str, *,
                  code: str | None = None, type: str | None = None,
-                 extra: dict | None = None) -> None:
-        super().__init__(status_code, detail)
+                 extra: dict | None = None,
+                 headers: dict[str, str] | None = None) -> None:
+        super().__init__(status_code, detail, headers=headers)
         self.openai_code = code
         self.openai_type = type
         # Extra keys for the inner `error` object (see `error_payload`).

@@ -350,6 +350,8 @@ export interface AdminToken {
   revoked_at: string | null;
 }
 
+export type CostEstimateStance = "conservative" | "calibrated";
+
 export interface AdminPolicy {
   allowed_tiers: string[] | null;
   allowed_providers: string[] | null;
@@ -359,6 +361,12 @@ export interface AdminPolicy {
   monthly_budget_usd: number | null;   // display only; never enforced
   max_cost_usd_per_request: number | null;
   max_rpm: number | null;
+  // B59: tokens per rolling minute / requests in flight, shared across
+  // replicas; null = no limit. Positive whole numbers only (server-validated).
+  max_tpm?: number | null;
+  max_concurrent?: number | null;
+  // B64: how the admission estimate sizes a prompt; null = conservative.
+  cost_estimate_stance?: CostEstimateStance | null;
   compression_enabled: boolean | null;   // null = inherit global Headroom toggle
   capture_io: string | null;   // null = inherit global capture_io; off|redacted|full
   // --- per-app protection posture + detector overrides (PolicyIn, app/api/admin_routes.py).

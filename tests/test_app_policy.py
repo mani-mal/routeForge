@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from app.apps.bootstrap import seed_demo_apps
 from app.apps.db import Database
 from app.apps.models import AppPolicy
-from app.apps.policy import AppPolicyView, RateLimiter
+from app.apps.policy import AppPolicyView
 from app.config.loader import load_settings
 from app.main import create_app
 from app.policy.context import build_context
@@ -72,15 +72,8 @@ def test_no_app_policy_keeps_default_behavior():
     assert ctx.onprem_only is False
 
 
-# --- rate limiter (unit) ----------------------------------------------------
-
-def test_rate_limiter_allows_up_to_limit_then_denies():
-    rl = RateLimiter(window_s=60.0)
-    assert rl.allow("a", 2) is True
-    assert rl.allow("a", 2) is True
-    assert rl.allow("a", 2) is False        # third within the window
-    assert rl.allow("b", 2) is True         # a different app is independent
-    assert rl.allow("a", None) is True      # None = unlimited
+# The in-memory RateLimiter was replaced by the shared DB-backed limiter
+# (B59); its unit tests are tests/test_admission_limiter.py.
 
 
 # --- HTTP enforcement (integration, file DB so we can pre-insert a policy) ---

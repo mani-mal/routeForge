@@ -416,11 +416,14 @@ Every error the inference endpoint can return:
 | `422` | `response failed verification: <detail>` | `response_failed_verification` | Output leakage / verification failed. |
 | `422` | `unknown score_name: <name>` (`POST /v1/feedback` only) | `invalid_value` | `score_name` is not one of the recognized names. |
 | `422` | `one of trace_id or request_id is required` (`POST /v1/feedback` only) | `invalid_value` | The feedback body names no request. |
-| `429` | `rate limit exceeded for this application` | `rate_limit_exceeded` | Over your `max_rpm`. |
+| `429` | `rate limit exceeded for this application (max_rpm N)` | `rate_limit_exceeded` | Over your `max_rpm`. Carries `Retry-After` (seconds). Limits hold across replicas (B59). |
+| `429` | `token rate limit exceeded for this application (max_tpm N; …)` / `request too large for this application's token rate limit: …` | `rate_limit_exceeded` | Over your `max_tpm`, or this one request's estimate exceeds it (it can never fit; `Retry-After: 60`). Carries `Retry-After`. |
+| `429` | `too many requests in flight for this application (max_concurrent N)` | `rate_limit_exceeded` | Over your `max_concurrent`. `Retry-After: 1`. |
 | `429` | `daily budget exceeded for this application` | `insufficient_quota` | Over your `max_spend_usd_per_day`. |
 | `500` | `internal error` | `internal_error` | Unexpected server-side failure. |
 | `502` | `no backend could serve this request: … (last error: <model>: <ErrorType>: <message>)` | `backend_unavailable` | Every candidate failed upstream; the last upstream error is included. A context-window refusal mixed with any other failure stays `502`. When the request's only eligible endpoint failed, the message adds `; no failover candidate: the only eligible endpoint … failed`; when only candidates below the request's risk or escalation floor remain, it adds `; no failover candidate at or above the request's <risk floor\|escalation floor> (<tier>): …` -- failover never serves a request below that floor (2026-11-11). |
 | `503` | `policy evaluation unavailable` | `policy_unavailable` | **Fail-closed:** the privacy gate itself errored. |
+| `503` | `admission limits could not be checked; the request was refused rather than admitted unchecked` | `admission_unavailable` | **Fail-closed:** your app has a `max_rpm`/`max_tpm`/`max_concurrent` and the limiter's database errored. `Retry-After: 5`. |
 | `503` | `policy evaluation unavailable: detector queue full, retry later` | `detector_overloaded` | **Fail-closed, transient (B119):** the PII detector executor this request's gate needs already has `detector_executor.max_queued` jobs waiting (`config/serving.yaml`, default 64). Nothing past the gate ran; retry with backoff. |
 
 **Which codes are whose.** `context_length_exceeded`, `invalid_api_key`,
@@ -428,8 +431,8 @@ Every error the inference endpoint can return:
 `invalid_value` are **OpenAI's own codes** — the ones a client's existing
 `except openai.BadRequestError` branches already look for. `no_eligible_model`,
 `response_failed_verification`, `streaming_not_supported`,
-`backend_unavailable`, `policy_unavailable`, `detector_overloaded`, `internal_error` and
-`invalid_request` are **routeForge's own** — conditions OpenAI has no
+`backend_unavailable`, `policy_unavailable`, `detector_overloaded`, `admission_unavailable`,
+`internal_error` and `invalid_request` are **routeForge's own** — conditions OpenAI has no
 equivalent for. routeForge
 never reuses an OpenAI code for a condition OpenAI does not have (a policy
 rejection is never dressed up as `insufficient_quota`, for example). An

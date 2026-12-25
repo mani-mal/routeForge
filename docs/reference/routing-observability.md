@@ -63,7 +63,7 @@ job).
   `observe_*` call is a no-op, and `/metrics` returns **503**
   (`metrics unavailable: install the observability extra`).
 
-### The ten metric families
+### The eleven metric families
 
 Source of truth: `app/obs/metrics.py`.
 
@@ -79,6 +79,7 @@ Source of truth: `app/obs/metrics.py`.
 | `routeforge_detector_rejections_total` | Counter | `hop` (`gate`\|`warmup`), `reason` (`overloaded`\|`build_failed`) (§8) |
 | `routeforge_content_guard_circuit_transitions_total` | Counter | `to_state` (`open`\|`half_open`\|`closed`) |
 | `routeforge_content_guard_total` | Counter | `layer` (`deterministic`\|`classifier`\|`judge`), `outcome` (`allow`\|`block`\|`error`\|`oversize`), `mode` (`monitor`\|`enforce`) |
+| `routeforge_admission_rejected_total` | Counter | `limit` (`rpm`\|`tpm`\|`concurrency`\|`unavailable`) -- B59 admission refusals; never the tenant |
 
 - `status` values you'll see: `ok`, `unauthorized`, `rate_limited`,
   `budget_exceeded`, `unknown_model_alias`, `rejected`, `forbidden`, `error`. For pre-routing rejects `model` is `-`.
@@ -904,7 +905,7 @@ request.
 ## Quick verification checklist
 
 ```bash
-# ① metrics render with the ten families
+# ① metrics render with the eleven families
 curl -s http://<api>/metrics | grep -E '^# TYPE routeforge_'
 
 # ② open any Langfuse trace: root span has sp.routing_policy_version and

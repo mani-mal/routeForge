@@ -27,15 +27,20 @@ from app.api.openai_errors import (
     CODE_INTERNAL_ERROR, CODE_INVALID_API_KEY, CODE_INVALID_VALUE, CODE_MODEL_NOT_FOUND,
     CODE_NO_ELIGIBLE_MODEL, CODE_POLICY_UNAVAILABLE, CODE_RATE_LIMIT_EXCEEDED,
     CODE_RESPONSE_FAILED_VERIFICATION, CODE_STREAMING_NOT_SUPPORTED, CODE_UNKNOWN_MODEL_ALIAS, TYPE_INSUFFICIENT_QUOTA,
-    CODE_MODEL_NOT_ALLOWED, CODE_WORKLOAD_MISMATCH,
+    CODE_MODEL_NOT_ALLOWED, CODE_WORKLOAD_MISMATCH, CODE_ADMISSION_UNAVAILABLE,
     ApiError,
 )
+from app.gateway.backends.base import count_tokens
 from app.api.streaming import (
     SSE_DONE, SSE_KEEPALIVE, chunk_text, openai_chunk, sse_error_frame, sse_frame,
     usage_chunk,
     sse_response,
 )
 from app.apps import store
+from app.apps.admission import (
+    ADMISSION_OUTPUT_CAP, UNAVAILABLE_RETRY_AFTER_S, AdmissionLimits, AdmissionRejected, AdmissionTicket,
+    AdmissionUnavailable, release_shielded,
+)
 from app.apps.auth_cache import AuthCache, AuthEntry
 from app.apps.langfuse_provision import load_app_langfuse
 from app.apps.tokens import hash_token
@@ -1413,6 +1418,127 @@ def _stream_finish_reason(get_meta: Callable[[], dict], meta: dict | None,
         completion_tokens=used, max_tokens=client_output_cap(body.generation_params()))
 
 
+def _admission_prompt_tokens(body: ChatRequest) -> int:
+    """B59: RouteForge's own count of the request as received -- message
+    text, replayed tool_call arguments and tool schemas (the tool-turn
+    formula, `Pipeline._tool_turn_compression`). Local arithmetic on the
+    request; nothing leaves the process (rule 1)."""
+    return (sum(count_tokens(m.content) for m in body.messages)
+            + sum(count_tokens(json.dumps(m.tool_calls))
+                  for m in body.messages if m.tool_calls)
+            + (count_tokens(json.dumps(body.tools)) if body.tools else 0))
+
+
+async def _admission_tokens(request: Request, body: ChatRequest,
+                            app_policy: AppPolicyView, tenant: str) -> int:
+    """The TPM charge at admission: a bounded output estimate (the client's
+    own output cap, at most `ADMISSION_OUTPUT_CAP`, else 0) plus the prompt.
+    Prompt, conservative: RouteForge's own count. B64
+    `calibrated`: the endpoint is not chosen yet, so the largest calibrated
+    estimate over every endpoint the request could reach -- the pinned (or
+    aliased) one, else the known pool narrowed by the app's allowlist; any
+    uncalibrated one, or a registry that is not loaded, is the own count."""
+    cap = client_output_cap(body.generation_params())
+    output = min(cap, ADMISSION_OUTPUT_CAP) if cap else 0
+    return output + await _admission_prompt_estimate(request, body, app_policy, tenant)
+
+
+async def _admission_prompt_estimate(request: Request, body: ChatRequest,
+                                     app_policy: AppPolicyView, tenant: str) -> int:
+    rf = _admission_prompt_tokens(body)
+    if app_policy.cost_estimate_stance != "calibrated":
+        return rf
+    if body.model != "auto":
+        slugs = [app_policy.alias_target(body.model) or body.model]
+    else:
+        registry = request.app.state.registry
+        try:
+            await registry.ensure_loaded(request.app.state.db)
+        except Exception:
+            return rf
+        if not registry.loaded:
+            return rf
+        slugs = sorted(registry.known_slugs())
+        if app_policy.allowed_models:
+            slugs = [x for x in slugs if x in app_policy.allowed_models]
+    return request.app.state.cost_calibration.admission_tokens(
+        tenant, slugs, rf, app_policy.cost_estimate_stance)
+
+
+async def _record_rate_limited(request: Request, tenant: str, request_id: str) -> None:
+    """A content-free `rejected` usage row, reason `rate_limited` (B59)."""
+    try:
+        async with request.app.state.db.session() as session:
+            await store.record_usage(
+                session, application_id=tenant, request_id=request_id,
+                model="-", provider="-", tier="-", prompt_tokens=0,
+                completion_tokens=0, total_tokens=0, cost_usd=0.0,
+                baseline_usd=0.0, compression_saved_usd=0.0,
+                routing_saved_usd=0.0, prompt_cache_saved_usd=0.0,
+                semantic_cache_saved_usd=0.0, latency_ms=0.0, sensitivity="-",
+                onprem_only=False, status="rejected", reason="rate_limited")
+            await session.commit()
+    except Exception:
+        logging.getLogger("serving.obs").exception(
+            "rate-limited usage record failed (swallowed)")
+
+
+async def _admit(request: Request, body: ChatRequest, *, tenant: str,
+                 app_policy: AppPolicyView, request_id: str) -> AdmissionTicket | None:
+    """B59 admission: None for an app with no limit (no store access);
+    otherwise a ticket, or a 429 (over a limit, with `Retry-After`) or a 503
+    (the limiter store failed: fail closed, rule 5)."""
+    limits = AdmissionLimits.from_view(app_policy)
+    if not limits.active:
+        return None
+    tokens = (await _admission_tokens(request, body, app_policy, tenant)
+              if limits.max_tpm is not None else 0)
+    try:
+        return await request.app.state.admission.admit(
+            tenant, request_id, limits, tokens=tokens)
+    except AdmissionRejected as e:
+        metrics.observe_request("-", "rate_limited")
+        metrics.observe_admission_rejected(e.limit)
+        await _record_rate_limited(request, tenant, request_id)
+        raise ApiError(429, e.message, code=CODE_RATE_LIMIT_EXCEEDED,
+                       headers={"Retry-After": str(e.retry_after)})
+    except AdmissionUnavailable as e:
+        logging.getLogger("serving.admission").warning(
+            "admission limiter unavailable for %s (%s): refusing (fail closed)",
+            request_id, e)
+        metrics.observe_request("-", "error")
+        metrics.observe_admission_rejected("unavailable")
+        raise ApiError(503, "admission limits could not be checked; the request "
+                       "was refused rather than admitted unchecked",
+                       code=CODE_ADMISSION_UNAVAILABLE,
+                       headers={"Retry-After": str(UNAVAILABLE_RETRY_AFTER_S)})
+
+
+class _ReleasingResponse(Response):
+    """A streaming response that releases its admission ticket when the ASGI
+    call returns -- stream end, client abort, a send error, or a body that
+    was never iterated -- not when the body generator finishes (an unstarted
+    generator never runs its `finally`)."""
+
+    def __init__(self, inner: StreamingResponse, ticket: AdmissionTicket,
+                 pending: set) -> None:
+        self.__dict__.update(inner.__dict__)
+        self._inner = inner
+        self._ticket = ticket
+        self._pending = pending
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await self._inner(scope, receive, send)
+        finally:
+            await release_shielded(self._ticket, self._pending)
+
+
+def _release_when_sent(resp: StreamingResponse, ticket: AdmissionTicket,
+                       pending: set) -> Response:
+    return _ReleasingResponse(resp, ticket, pending)
+
+
 @router.post("/v1/chat/completions", response_model=None)
 async def chat_completions(body: ChatRequest, request: Request) -> dict | StreamingResponse:
     s = request.app.state.settings
@@ -1467,13 +1593,40 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
     trajectory = Trajectory(getattr(request.app.state, "trajectory_store", None),
                             tenant, traj_id, traj_source)
 
-    # Per-application quotas (fail closed). Rate limit first (cheap, in-memory),
-    # then the daily spend cap (one indexed sum). Both reject with 429; the
-    # budget rejection is recorded as a usage row so it shows in the dashboard.
-    if not request.app.state.rate_limiter.allow(tenant, app_policy.max_rpm):
-        metrics.observe_request("-", "rate_limited")
-        raise ApiError(429, "rate limit exceeded for this application",
-                       code=CODE_RATE_LIMIT_EXCEEDED)
+    # Per-application quotas (fail closed). Admission limits first (B59:
+    # max_rpm / max_tpm / max_concurrent, shared across replicas; an app with
+    # none set never touches the limiter), then -- in `_serve_admitted` -- the
+    # daily spend cap (one indexed sum). Both reject with 429 and record a
+    # `rejected` usage row so they show in the dashboard. The concurrency slot
+    # (if any) is released on every exit path below: an exception, a returned
+    # body, or -- for a streaming response -- when the ASGI send finishes,
+    # whatever ended it.
+    ticket = await _admit(request, body, tenant=tenant, app_policy=app_policy,
+                          request_id=request_id)
+    pending = request.app.state.admission_pending
+    try:
+        out = await _serve_admitted(
+            body, request, s=s, request_id=request_id, started=started,
+            started_ns=started_ns, tenant=tenant, app_policy=app_policy,
+            app_langfuse=app_langfuse, stream_mode=stream_mode, workload=workload,
+            outcome_kw=outcome_kw, trajectory=trajectory)
+    except BaseException:
+        await release_shielded(ticket, pending)
+        raise
+    if ticket is None:
+        return out
+    if isinstance(out, StreamingResponse):
+        return _release_when_sent(out, ticket, pending)
+    await release_shielded(ticket, pending)
+    return out
+
+
+async def _serve_admitted(body: ChatRequest, request: Request, *, s, request_id: str,
+                          started: float, started_ns: int, tenant: str,
+                          app_policy: AppPolicyView, app_langfuse, stream_mode: str | None,
+                          workload: str | None, outcome_kw: dict,
+                          trajectory: Trajectory) -> dict | Response:
+    """The rest of `chat_completions` once the request is admitted (B59)."""
     if app_policy.max_spend_usd_per_day is not None:
         try:
             async with request.app.state.db.session() as session:

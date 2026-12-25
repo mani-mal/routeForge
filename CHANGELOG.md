@@ -3,6 +3,43 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.49.0).
 
+## Unreleased - admission limits (B59, B64)
+
+### Added
+
+- **Per-app tokens-per-minute and concurrency limits, shared across replicas (B59).**
+  `app_policies` gains `max_tpm` (prompt + completion tokens per rolling minute: a prompt
+  + capped `max_tokens` estimate at admission, replaced at release by the reconciled count,
+  charged in the minute the request ended) and
+  `max_concurrent` (requests in flight). With `max_rpm` they are enforced in the
+  deployment's own database (`app/apps/admission.py`; new tables `admission_state` and
+  `admission_leases`), so N API replicas enforce one limit and a restart keeps the window.
+  `max_rpm` keeps its semantics but is no longer per process. Over a limit: 429
+  `rate_limit_exceeded` with `Retry-After` (the OpenAI SDK raises `RateLimitError`), a
+  `rejected` usage row with the new reason `rate_limited`, and
+  `routeforge_admission_rejected_total{limit}`. If the limiter's store errors, a limited
+  app's request is refused with 503 `admission_unavailable` (fail closed). Concurrency
+  slots are released on every exit path and are leases that expire within 60 s if a
+  replica dies. Admin API and console policy editor fields; whole numbers >= 1 only.
+- **Calibrated admission cost estimate (B64).** Per-app `cost_estimate_stance:
+  conservative | calibrated` (default conservative = unchanged). Calibrated sizes the
+  prompt from the app's own measured backend/RouteForge token ratio on that endpoint once
+  the app has 20 sizeable served rows there (clamped to 0.5–4×), never below the backend's count on any served row seen; it applies
+  to the per-request budget check and the `max_tpm` charge. The ratio per endpoint is in
+  `GET /admin/usage/token-ratio` and the offline outcome report (`token_count_ratio`).
+
+An app with none of the new settings is admitted exactly as before and never touches the
+limiter.
+
+### Migration
+
+Run `scripts/migrate_app_policies.py` **before rolling the image**: it adds
+`app_policies.max_tpm`, `max_concurrent` (INTEGER) and `cost_estimate_stance`
+(VARCHAR(16)), all nullable (NULL = no limit / conservative). The two limiter tables are
+created by `create_all` at boot; the script also adds `admission_leases.charged_at` to a
+ledger created by an earlier build of this change. `GET /health` `schema_missing` names any column still
+missing.
+
 ## Unreleased - detector executor admission (B119)
 
 ### Fixed

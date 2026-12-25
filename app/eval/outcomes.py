@@ -36,6 +36,8 @@ import json
 import math
 from collections import defaultdict
 
+from app.routing.calibration import ratio_report
+
 _SCHEMA_PREFIX = "routeforge.outcome/"
 _SCHEMA_MAJOR = "v1"
 
@@ -245,6 +247,10 @@ def summarize(records: list[dict]) -> dict:
             version: _summarize_version_group(recs)
             for version, recs in by_version.items()
         },
+        # B64 (1): RouteForge's own prompt count against the backend's, per
+        # served endpoint (`app/routing/calibration.py`). Pooled across
+        # registry versions: a token count does not depend on them.
+        "token_count_ratio": ratio_report(records),
     }
     return _round6(summary)
 
@@ -297,6 +303,23 @@ def render_report(summary: dict) -> str:
             wl = by_w[w]
             row = [w] + [_fmt(wl[col]) for col in _WORKLOAD_COLUMNS]
             lines.append("| " + " | ".join(row) + " |")
+        lines.append("")
+
+    ratios = summary.get("token_count_ratio") or {}
+    if ratios:
+        lines += ["## Token count ratio (RouteForge vs backend)", "",
+                  "Served rows only. `ratio` = backend prompt tokens / RouteForge's "
+                  "own count; `factor` and `overhead` are what the `calibrated` "
+                  "cost-estimate stance would use (n/a = too few rows: "
+                  "conservative).", "",
+                  "| endpoint | rows | calibration rows | ratio | max ratio | factor "
+                  "| overhead | calibrated |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for ep in sorted(ratios):
+            r = ratios[ep]
+            lines.append("| " + " | ".join([ep] + [_fmt(r[k]) for k in (
+                "rows", "calibration_rows", "ratio", "max_ratio", "factor",
+                "overhead_tokens", "calibrated")]) + " |")
         lines.append("")
 
     return "\n".join(lines) + "\n"

@@ -673,7 +673,8 @@ async def update_application(session: AsyncSession, app_id: str, **fields
 POLICY_FIELDS: frozenset[str] = frozenset({
     "allowed_tiers", "allowed_providers", "allowed_models",
     "residency", "max_spend_usd_per_day", "monthly_budget_usd",
-    "max_cost_usd_per_request", "max_rpm",
+    "max_cost_usd_per_request", "max_rpm", "max_tpm", "max_concurrent",
+    "cost_estimate_stance",
     "compression_enabled", "capture_io",
     "policy_mode", "pii_detection", "stream_mode",
     "pii_entity_denylist", "pii_score_threshold", "pii_exempt_patterns",
@@ -1321,3 +1322,33 @@ async def delete_onboarded(session: AsyncSession, slug: str) -> bool:
         return False
     await session.delete(row)
     return True
+
+
+# --- B64: RouteForge's token count vs the backend's, per (app, endpoint) ---
+
+async def load_token_count_records(session: AsyncSession,
+                                   *, now: dt.datetime | None = None) -> list[dict]:
+    """The served rows the token-count calibration is built from: for each
+    (application, `chosen` endpoint), its most recent `CALIBRATION_MAX_ROWS`
+    `ok`, non-cache-hit rows of the last `CALIBRATION_WINDOW_DAYS` that carry
+    both `routing_tokens` and the backend's `prompt_tokens`. A NULL
+    `cache_hit` is not a hit. Content-free: ids, the status and two counts."""
+    from app.routing.calibration import CALIBRATION_MAX_ROWS, CALIBRATION_WINDOW_DAYS
+    since = (now or utcnow()) - dt.timedelta(days=CALIBRATION_WINDOW_DAYS)
+    base = (RoutingOutcome.status == "ok", RoutingOutcome.ts >= since,
+            RoutingOutcome.chosen.is_not(None), RoutingOutcome.cache_hit.is_not(True),
+            RoutingOutcome.routing_tokens > 0, RoutingOutcome.prompt_tokens > 0)
+    keys = (await session.execute(
+        select(RoutingOutcome.application_id, RoutingOutcome.chosen)
+        .where(*base).distinct())).all()
+    records: list[dict] = []
+    for app_id, slug in sorted(keys):
+        rows = (await session.execute(
+            select(RoutingOutcome.routing_tokens, RoutingOutcome.prompt_tokens)
+            .where(*base, RoutingOutcome.application_id == app_id,
+                   RoutingOutcome.chosen == slug)
+            .order_by(RoutingOutcome.ts.desc()).limit(CALIBRATION_MAX_ROWS))).all()
+        records += [{"status": "ok", "cache_hit": False, "application_id": app_id,
+                     "chosen": slug, "routing_tokens": int(rf), "prompt_tokens": int(be)}
+                    for rf, be in rows]
+    return records
