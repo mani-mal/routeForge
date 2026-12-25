@@ -487,15 +487,20 @@ def recorded_floor_class(row: dict, rebuilt_class: str) -> str | None:
 
     The recorded value is the app's `risk_min_score` result (weak spans of a
     noisy type ignored for the floor only). Replay never has the detector
-    scores, so it cannot re-derive that; it takes the recording as given. It
-    is lower-only, like the gate: a recorded class above the class rebuilt
-    from the row's types under THIS scenario's rules (a proposal can lower
-    it), or anything unrecognised, is ignored. A proposal that changes
-    `risk_min_score` itself is not re-evaluated -- a proposal cannot edit
-    that axis today (`app/eval/proposal.py` has no such key), and the
-    recorded floor stands in both arms."""
+    scores, so it takes the recording as given -- but only while the policy
+    under replay did not RAISE the row's class: it applies when the rebuilt
+    class is not above the row's recorded `risk_class`. A proposal that raises
+    a rule (PERSON -> high) replays the rebuilt class, the conservative
+    choice, so a high floor is never masked as low (rule 8). Also lower-only:
+    a recorded floor at or above the rebuilt class applies nothing. A missing
+    or unknown recorded `risk_class` or floor means do not apply. A proposal
+    cannot edit `risk_min_score` today (`app/eval/proposal.py` has no such
+    key), so the recording stands in both arms otherwise."""
     recorded = row.get("floor_risk_class")
-    if (recorded not in _RISK_RANK or rebuilt_class not in _RISK_RANK
+    original = row.get("risk_class")
+    if (recorded not in _RISK_RANK or original not in _RISK_RANK
+            or rebuilt_class not in _RISK_RANK
+            or _RISK_RANK[rebuilt_class] > _RISK_RANK[original]
             or _RISK_RANK[recorded] >= _RISK_RANK[rebuilt_class]):
         return None
     return recorded

@@ -52,3 +52,19 @@ def test_high_risk_is_never_lowered_on_the_row(raised):
     assert row["risk_class"] == "high"
     assert row["floor_risk_class"] == "high"
     assert SSN not in json.dumps(row)
+
+
+def test_columns_are_populated_on_a_stream_request(raised):
+    headers = _app(raised, "floor-stream", risk_min_score=0.5,
+                   stream_mode="verified_then_stream")
+    r = raised.post("/v1/chat/completions", headers=headers, json={
+        "model": "auto", "stream": True,
+        "messages": [{"role": "user", "content": CODE}]})
+    assert r.status_code == 200, r.text
+    ids = {json.loads(ln[6:])["id"] for ln in r.text.splitlines()
+           if ln.startswith("data: {")}
+    assert len(ids) == 1
+    row = _outcome(raised, ids.pop())
+    assert row["risk_class"] == "medium"
+    assert row["floor_risk_class"] == "low"
+    assert row["risk_ignored_entities"] == {"PERSON": 1}
