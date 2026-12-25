@@ -1,9 +1,9 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.49.0).
+(the lab was last deployed at 0.50.0).
 
-## Unreleased - B82 credential cap, endpoint concurrency, cache-miss causes
+## 0.50.0 - B82 credential cap, endpoint concurrency, cache-miss causes
 
 ### Added
 
@@ -53,7 +53,7 @@ no default: every existing token is uncapped, every endpoint unlimited, every ro
 unclassified). The four ledger tables are new and built by `create_all` at boot. `/health`
 lists the columns under `schema_missing` until the script has run.
 
-## Unreleased - B84 roster advisor
+## 0.50.0 - B84 roster advisor
 
 ### Added
 
@@ -65,7 +65,7 @@ lists the columns under `schema_missing` until the script has run.
   and shadow-trial candidates. Recommendations only: it never onboards, disables, promotes
   or edits anything, and reads files only. See `docs/reference/roster-advisor.md`.
 
-## Unreleased - B97 narrowing forecast
+## 0.50.0 - B97 narrowing forecast
 
 ### Added
 
@@ -87,7 +87,7 @@ lists the columns under `schema_missing` until the script has run.
   no hint. Exports with no recorded hint replay byte-for-byte as before; a malformed
   recorded hint is counted under `missing_features`.
 
-## Unreleased - governance narrowing (B95, B96)
+## 0.50.0 - governance narrowing (B95, B96)
 
 > **Migration -- run `scripts/migrate_app_policies.py` BEFORE rolling the image.** It
 > adds three nullable columns: `app_policies.governance_narrowings` (JSON),
@@ -119,7 +119,7 @@ lists the columns under `schema_missing` until the script has run.
   enums and a count, with no text.
 - **Governance interface spec, DRAFT (B94).** `docs/architecture/governance-interface.md`
   is pending owner and harness sign-off.
-## Unreleased - admission limits (B59, B64)
+## 0.50.0 - admission limits (B59, B64)
 
 ### Added
 
@@ -156,7 +156,7 @@ created by `create_all` at boot; the script also adds `admission_leases.charged_
 ledger created by an earlier build of this change. `GET /health` `schema_missing` names any column still
 missing.
 
-## Unreleased - detector executor admission (B119)
+## 0.50.0 - detector executor admission (B119)
 
 ### Fixed
 
@@ -182,7 +182,7 @@ missing.
   export/display with nothing left to scan. Redaction output is unchanged.
   See `docs/reference/routing-observability.md` §8.
 
-## Unreleased - content guard v2 (B131, B133)
+## 0.50.0 - content guard v2 (B131, B133)
 
 ### Added
 
@@ -249,7 +249,7 @@ edit, is refused with `CONTENT_GUARD_BELOW_CEILING` until its guard is raised.
 least the ceiling; otherwise the boot fails (`CONTENT_GUARD_DEFAULT_PRESET_NO_LAYERS`,
 `CONTENT_GUARD_DEFAULT_PRESET_BELOW_CEILING`).
 
-## Unreleased - policy simulator guard spend (B134)
+## 0.50.0 - policy simulator guard spend (B134)
 
 ### Fixed
 
@@ -263,7 +263,7 @@ least the ceiling; otherwise the boot fails (`CONTENT_GUARD_DEFAULT_PRESET_NO_LA
   "unknown", never assumed 0; non-finite values count as unknown and a guard share above the
   recorded total is counted, not hidden.
 
-## Unreleased - UI unit tests (B129)
+## 0.50.0 - UI unit tests (B129)
 
 ### Added
 
@@ -273,7 +273,7 @@ least the ceiling; otherwise the boot fails (`CONTENT_GUARD_DEFAULT_PRESET_NO_LA
   view's `reasonLabel` and offset clamp (the clamp is now the exported `clampedOffset`;
   behaviour unchanged). `ui/Dockerfile` runs `npm test` before `npm run build`.
 
-## Unreleased - B147, B148 (0.50.0)
+## 0.50.0 - B147, B148
 
 ### Fixed
 
