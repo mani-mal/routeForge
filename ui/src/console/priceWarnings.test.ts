@@ -10,6 +10,12 @@ describe("whyNegativeNote", () => {
     expect(whyNegativeNote(0, [W("a")])).toBeNull();
     expect(whyNegativeNote(-5, [])).toBeNull();
   });
+  it("does not say 'priced above' when every warning is a missing cached price", () => {
+    const note = whyNegativeNote(-5, [{ ...W("glm"), kind: "no_cached_price" as const }]);
+    expect(note).not.toContain("priced above");
+    expect(note).toContain("no cached-input price");
+    expect(note).toContain("glm");
+  });
   it("names the models once each", () => {
     expect(whyNegativeNote(-5, [W("glm"), { ...W("glm"), kind: "no_cached_price" as const }])).toBe(
       "Why negative? glm is priced above the baseline — see warnings",

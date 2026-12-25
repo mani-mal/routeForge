@@ -1452,9 +1452,9 @@ async def cache_report_route(app_id: str, request: Request, key: str,
 async def pricing_warnings_route(request: Request,
                                  hours: int = Query(720, ge=1, le=8760),
                                  _: str = Depends(require_admin)) -> dict:
-    """B125: why the console's Saved figure can be negative -- every pool model
-    priced above the savings baseline, and every pool model with no cached-input
-    price that served cached tokens in the window while the baseline has one.
+    """B125: why the console's Saved figure can be negative -- every model that
+    served traffic in the window and is priced above the savings baseline, or has
+    no cached-input price while serving cached tokens and the baseline has one.
     Prices come from the registry and `pricing.yaml`; the only usage read is a
     per-model cached-token sum. Content-free; nothing is stored or changed."""
     settings = request.app.state.settings
@@ -1462,13 +1462,21 @@ async def pricing_warnings_route(request: Request,
     await registry.ensure_loaded(request.app.state.db)
     pricing = settings.pricing
     baseline = pricing.models[pricing.baseline_model]
-    models = {c.name: registry.price_for(c.name) for c in registry.effective_pool()}
     since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
     async with request.app.state.db.session() as session:
         rows = (await session.execute(
             select(UsageRecord.model, func.sum(UsageRecord.cached_prompt_tokens))
             .where(UsageRecord.ts >= since, UsageRecord.status == "ok")
             .group_by(UsageRecord.model))).all()
+    # Only models that served traffic in the window are blamed (an idle model
+    # cannot be why Saved is negative). price_for also resolves a model that has
+    # since been disabled; a slug with no price any more is skipped.
+    models = {}
+    for slug, _n in rows:
+        try:
+            models[slug] = registry.price_for(slug)
+        except KeyError:
+            continue
     cached = {m: int(n or 0) for m, n in rows}
     return {"window_hours": hours,
             "baseline": {"model": pricing.baseline_model, "input": baseline.input,

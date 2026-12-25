@@ -8,7 +8,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 ### Added
 
 - **`GET /admin/pricing-warnings?hours=` (admin).** Why the console's Saved figure can be
-  negative: each pool model priced above the savings baseline's input or output
+  negative: each model that served traffic in the window priced above the savings baseline's input or output
   (`price_above_baseline`), and each model with no cached-input price that served cached
   tokens in the window while the baseline has one (`no_cached_price`). Computed from the
   registry and `pricing.yaml`; content-free; no table or column. The fleet console shows a

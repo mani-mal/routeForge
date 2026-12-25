@@ -739,7 +739,7 @@ function ModelRow({
                 onChange={setFields}
                 apps={apps}
                 lockSlug
-                baseline={baseline}
+                baseline={model.role === "guard" ? null : baseline}
                 cachedInputPrice={model.price_cached_input ?? null}
                 contextWindowSource={model.context_window_source}
                 storedKey={model.api_key_source === "stored" ? { hint: model.api_key_hint ?? null } : null}

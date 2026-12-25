@@ -12,7 +12,11 @@ export function whyNegativeNote(totalSaved: number, warnings: PricingWarning[]):
   if (!(totalSaved < 0) || warnings.length === 0) return null;
   const models = [...new Set(warnings.map((w) => w.model))];
   const names = models.length <= 2 ? models.join(", ") : `${models.slice(0, 2).join(", ")} +${models.length - 2}`;
-  return `Why negative? ${names} ${models.length === 1 ? "is" : "are"} priced above the baseline — see warnings`;
+  const verb = models.length === 1 ? "is" : "are";
+  const reason = warnings.some((w) => w.kind === "price_above_baseline")
+    ? `${verb} priced above the baseline`
+    : "has no cached-input price while the baseline does";
+  return `Why negative? ${names} ${reason} — see warnings`;
 }
 
 /** Hint next to the price fields of the edit-model form, or null. `cachedInput`

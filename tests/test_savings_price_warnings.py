@@ -73,16 +73,78 @@ def test_endpoint_flags_onboarded_model(client):
     assert client.get("/admin/pricing-warnings?hours=0").status_code == 422
 
 
-def test_endpoint_reports_onboarded_model_above_baseline(client, monkeypatch):
+def _onboard(client, monkeypatch, slug, **price):
     from app.apps.probe import ProbeResult
 
     async def ok(*a, **k):
         return ProbeResult(True, "ok")
     monkeypatch.setattr("app.api.admin_routes.probe_endpoint", ok)
-    _login(client)
-    r = client.post("/admin/infra/models", json={
-        "slug": "pricey-mid", "display_name": "P", "tier": "mid",
-        "endpoint": "http://p/v1", "price_input": 10, "price_output": 10})
+    body = {"slug": slug, "display_name": slug, "tier": "mid", "endpoint": "http://p/v1",
+            "price_input": 10, "price_output": 10, **price}
+    r = client.post("/admin/infra/models", json=body)
     assert r.status_code == 200 and r.json()["enabled"] is True
-    ws = client.get("/admin/pricing-warnings").json()["warnings"]
-    assert [(w["model"], w["kind"]) for w in ws] == [("pricey-mid", "price_above_baseline")]
+    return body
+
+
+def _usage(client, model, *, cached=100, status="ok", age_h=1, n=1):
+    import datetime as dt
+    from app.apps.models import UsageRecord
+    from tests.test_admin_usage_by_app import _seed
+    app_id, _tok = _seed(client, f"pw-{model}-{status}-{age_h}", "x")
+    ts = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=age_h)
+
+    async def go():
+        async with client.app.state.db.session() as s:
+            for i in range(n):
+                s.add(UsageRecord(id=f"{model}-{status}-{age_h}-{i}", application_id=app_id,
+                                  request_id=f"pw{model}{status}{age_h}{i}", model=model,
+                                  ts=ts, cached_prompt_tokens=cached, status=status,
+                                  sensitivity="public", onprem_only=False))
+            await s.commit()
+    import asyncio
+    asyncio.run(go())
+
+
+def _kinds_for(client, q=""):
+    ws = client.get(f"/admin/pricing-warnings{q}").json()["warnings"]
+    return sorted((w["model"], w["kind"]) for w in ws)
+
+
+def test_idle_model_is_not_blamed(client, monkeypatch):
+    _login(client)
+    _onboard(client, monkeypatch, "pricey-mid")
+    assert _kinds_for(client) == []
+
+
+def test_served_model_above_baseline_and_no_cached_price(client, monkeypatch):
+    _login(client)
+    _onboard(client, monkeypatch, "pricey-mid")
+    _usage(client, "pricey-mid", cached=5000)
+    assert _kinds_for(client) == [("pricey-mid", "no_cached_price"),
+                                  ("pricey-mid", "price_above_baseline")]
+
+
+def test_cached_warning_ignores_non_ok_rows_and_old_rows(client, monkeypatch):
+    _login(client)
+    _onboard(client, monkeypatch, "cheap-mid", price_input=1, price_output=1)
+    _usage(client, "cheap-mid", cached=500, status="error")
+    _usage(client, "cheap-mid", cached=500, age_h=800)
+    assert _kinds_for(client) == []
+    assert _kinds_for(client, "?hours=1000") == [("cheap-mid", "no_cached_price")]
+    _usage(client, "cheap-mid", cached=500, age_h=2)
+    assert _kinds_for(client) == [("cheap-mid", "no_cached_price")]
+
+
+def test_disabled_model_that_served_traffic_is_still_named(client, monkeypatch):
+    _login(client)
+    body = _onboard(client, monkeypatch, "pricey-mid")
+    _usage(client, "pricey-mid", cached=10)
+    r = client.put("/admin/infra/models/pricey-mid", json={**body, "enabled": False})
+    assert r.status_code == 200
+    assert ("pricey-mid", "price_above_baseline") in _kinds_for(client)
+
+
+def test_unpriced_served_model_is_skipped(client):
+    _login(client)
+    _usage(client, "gone-model", cached=10)
+    assert _kinds_for(client) == []
