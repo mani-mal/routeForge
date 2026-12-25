@@ -81,3 +81,43 @@ def split_savings(*, baseline: PriceCfg, served: PriceCfg | None,
     routing = (b0 - c0) - compression
     return Savings(uncached_baseline_usd=b0, compression_saved_usd=compression,
                    routing_saved_usd=routing, prompt_cache_saved_usd=cache)
+
+
+def savings_price_warnings(baseline_name: str, baseline: PriceCfg,
+                           models: dict[str, PriceCfg],
+                           cached_tokens_served: dict[str, int]) -> list[dict]:
+    """B125: why a Saved figure can be negative, from prices alone (B125 changes
+    no price and no billing math).
+
+    Two reasons, per model other than the baseline itself:
+    * `price_above_baseline` -- its input and/or output price exceeds the
+      baseline's, so the same tokens cost more than the all-frontier baseline;
+    * `no_cached_price` -- the baseline has a cached-input rate, the model has
+      none, and it served cached tokens (`cached_tokens_served`), which
+      `price_call` bills at the full input rate.
+    Content-free: model names, prices and a token count only.
+    """
+    out: list[dict] = []
+    for name in sorted(models):
+        if name == baseline_name:
+            continue
+        p = models[name]
+        fields = [f for f, mine, base in (("input", p.input, baseline.input),
+                                          ("output", p.output, baseline.output))
+                  if mine > base]
+        if fields:
+            detail = "; ".join(
+                f"{f} ${getattr(p, f):g}/M vs baseline ${getattr(baseline, f):g}/M"
+                for f in fields)
+            out.append({"model": name, "kind": "price_above_baseline", "fields": fields,
+                        "message": (f"{name}: {detail}. Its traffic costs more than the "
+                                    f"all-frontier baseline ({baseline_name}), so Saved "
+                                    "reads negative.")})
+        cached = int(cached_tokens_served.get(name) or 0)
+        if baseline.cached_input is not None and p.cached_input is None and cached > 0:
+            out.append({"model": name, "kind": "no_cached_price", "fields": ["cached_input"],
+                        "message": (f"{name}: served {cached:,} cached prompt tokens but has "
+                                    "no cached-input price, so they bill at the full input "
+                                    f"rate, while the baseline ({baseline_name}) bills its "
+                                    f"cache hits at ${baseline.cached_input:g}/M.")})
+    return out

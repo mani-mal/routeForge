@@ -3,6 +3,20 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.50.0).
 
+## Unreleased - B125 negative "Saved" explained
+
+### Added
+
+- **`GET /admin/pricing-warnings?hours=` (admin).** Why the console's Saved figure can be
+  negative: each model that served traffic in the window and is priced above the savings baseline's input or output
+  (`price_above_baseline`), and each model with no cached-input price that served cached
+  tokens in the window while the baseline has one (`no_cached_price`). Computed from the
+  registry and `pricing.yaml`; content-free; no table or column. The fleet console shows a
+  "Why negative?" note under a negative Saved figure linking to a Pricing warnings panel, and
+  Infrastructure → edit model shows the same hint beside the price fields.
+- No price and no billing math changed: a model with no cached price still bills cached
+  tokens at the full input rate (the truthful default).
+
 ## 0.50.0 - B82 credential cap, endpoint concurrency, cache-miss causes
 
 ### Added
