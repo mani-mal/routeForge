@@ -88,9 +88,12 @@ guarantees.
    `capture_io` (`off | redacted | full` — what telemetry stores), `pii_detection`
    (`off | regex | presidio` — which detector), `content_integrity`
    (`transformations_allowed | exact` — whether lossy compression may run),
-   `stream_mode` and `tool_args_min_score` (0–1 — the minimum detector score for
+   `stream_mode`, `tool_args_min_score` (0–1 — the minimum detector score for
    rewriting a span of a deployment-listed noisy type inside tool-call arguments;
-   other types always rewritten; rewriting only, never detection).
+   other types always rewritten; rewriting only, never detection) and
+   `risk_min_score` (0–1, ceiling `max_risk_min_score`, default 0 — below it a span
+   of a deployment-listed noisy type is ignored for the risk floor (tier) only;
+   never placement, detection or redaction).
    `content_guard` (`off | monitor | enforce` — input-side request blocker, step 2; `docs/reference/content-guard.md`).
    `policy_mode` is a **preset**, not an axis: `enforced`
    resolves to `model_input: redact` + `client_output: redact`, `passthrough` to

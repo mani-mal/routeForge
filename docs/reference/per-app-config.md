@@ -3,7 +3,7 @@
 Operator-facing reference for the per-app override knobs — `residency`, `policy_mode`,
 `model_input`, `client_output`, `capture_io`, `pii_detection`, `content_integrity`,
 `escalate_residency_on_detection`, `pii_entity_denylist`, `pii_score_threshold`,
-`pii_exempt_patterns`, `tool_args_min_score` and `stream_mode`. For the *why* (which knobs are safe to expose
+`pii_exempt_patterns`, `tool_args_min_score`, `risk_min_score` and `stream_mode`. For the *why* (which knobs are safe to expose
 per-app and which aren't), read the per-app-config flexibility design note
 first — this page is the how-to. If the question is *"I have a new app, what should I
 set?"* rather than *"what does this field do?"*, start with
@@ -32,7 +32,7 @@ to prevent:
 | | Governs | Fields |
 |---|---|---|
 | **Placement** | *Where compute may run.* Nothing else. | `residency`, and the placement-adjacent `allowed_regions` / `require_no_retention` |
-| **Protection** | *How much is done to the data.* Nothing else. | `model_input`, `client_output`, `capture_io`, `pii_detection`, `content_integrity`, `stream_mode`, `tool_args_min_score` |
+| **Protection** | *How much is done to the data.* Nothing else. | `model_input`, `client_output`, `capture_io`, `pii_detection`, `content_integrity`, `stream_mode`, `tool_args_min_score`, `risk_min_score` |
 
 `allowed_regions` and `require_no_retention` are placement-adjacent **constraints** rather
 than a second placement axis: they can only narrow which endpoints a request may reach,
@@ -75,6 +75,7 @@ true in the compiler *and* in `app/policy/context.py`, which calls the same
 | `content_integrity` | `transformations_allowed` (default) \| `exact` | `exact` disables all lossy compression (Headroom) for the app, so its content survives byte-for-byte. A **data** control, not a privacy control: it never changes placement. |
 | `stream_mode` | `off` \| `verified_then_stream` \| `stream_unverified` \| `incremental_verify` | How `stream: true` is served. No deployment-wide default — `null` means the app never opted in. See [`stream_mode`](#stream_mode) below. |
 | `tool_args_min_score` | float in `[0.0, 1.0]` (deployment default `0.5`) | The **tool-argument bar**: inside tool-call `function.arguments` only, a detected span of a type in the deployment's `tool_args_bar_types` list is rewritten only if its detector score is at least this; every other type is always rewritten. Rewriting only — detection, classification and message text are unchanged. See [`tool_args_min_score`](#tool_args_min_score--the-tool-argument-bar) below. |
+| `risk_min_score` | float in `[0.0, 1.0]` (default `0.0`; capped by the deployment ceiling `max_risk_min_score`, default `0.0`) | The **risk-floor bar**: a detected span of a type in the deployment's `tool_args_bar_types` list that scores below this is ignored when the request's **risk floor** (minimum tier) is derived — and nowhere else. Placement, detection and redaction still see it. Off by default; see [`risk_min_score`](#risk_min_score--the-risk-floor-bar) below. |
 | `escalate_residency_on_detection` | `true` (default when `null`) \| `false` | Whether a declared `sensitivity_rules` entry may **raise** this app's residency. It can only ever prevent a tightening; it can never loosen placement, and `false` does not stop the rule from setting `require_verification` or the sensitivity label. |
 | `content_guard` | `null` (off) \| an object (below) | A **request blocker** in step 2 (and, with `check_output`, an answer blocker in step 9): deterministic rules, a safety classifier and/or an LLM judge, in `monitor` or `enforce` mode. `null` = no guard, no cost, no behaviour change. `policy_mode` presets never set it. The deployment ceiling `content_guard_required` raises it, and an app may reference a shared guard preset (B131). See [`content_guard`](#content_guard----block-disallowed-requests-and-prompt-injection) and [`content-guard.md`](content-guard.md). |
 
@@ -261,6 +262,8 @@ sp.checks: {chosen_in_eligible_set, fallback_in_eligible_set}
 sp.tool_args_min_score, sp.tool_args_bar_types,          # the tool-argument bar, its types
 sp.tool_arg_redactions, sp.tool_arg_skipped,             # and what it did (counts,
 sp.tool_arg_skipped_types                                #   types -- never values)
+sp.risk_min_score, sp.risk_class,                        # B122: only when the app runs the
+sp.floor_risk_class, sp.risk_ignored_entities            #   risk-floor bar (types:counts)
 sp.verification_verdict, sp.failover_attempts,           # B96: the step-9 verdict, failed
 sp.backend_error_kinds                                   #   backend calls, their closed kinds
 sp.governance_state, sp.governance_narrowing,            # B95: only when a governance hint
@@ -871,6 +874,46 @@ string (`TOOL_ARGS_BAR_TYPES_INVALID`), and naming `US_SSN` is a named boot fail
 | **Version** | a set value is folded into `app_policy_version`; `null` leaves the hash exactly as it was before this field existed. |
 
 To go back to the deployment default send `{"reset": ["tool_args_min_score"]}`.
+
+A deployed database needs the column before this field can be set — see
+[Manual DB migration](#manual-db-migration-for-already-deployed-databases).
+
+## `risk_min_score` — the risk-floor bar
+
+**API:** `PUT /admin/applications/{app_id}/policy` with `{"risk_min_score": 0.5}`.
+**Console:** Applications → *app* → Policy → *Risk-floor bar*.
+**Deployment ceiling:** `config/serving.yaml` → `policy.max_risk_min_score` (`0.0` —
+the axis is **off** until the operator raises it).
+
+Presidio tags code identifiers, dates, paths and URLs as `PERSON`, `LOCATION`,
+`DATE_TIME`, `US_DRIVER_LICENSE`, `NRP` and `URL` at low scores. `PERSON` /
+`LOCATION` / `DATE_TIME` match the `confidential` sensitivity rule, whose `risk_class`
+is `medium`, and the `medium` risk floor sends the request to the `mid` tier — so a
+coding assistant's ordinary traffic never reaches the cheap tier (B122). This axis lets
+an app opt out of **that one effect**.
+
+When the app's `risk_min_score` is above `0.0`, the gate looks at every detected span
+of a type in the deployment's `tool_args_bar_types` list (the same list the
+[tool-argument bar](#tool_args_min_score--the-tool-argument-bar) uses — never `US_SSN`).
+If **every** span of a type scores below the bar, that type is left out when the gate
+picks the sensitivity rule that sets the **risk floor**. A type with even one span at or
+above the bar counts as usual.
+
+| | |
+|---|---|
+| **Values** | a number from `0.0` to the ceiling, or `null` (= `0.0`, ignore nothing). Outside `[0, 1]` is a 422 (`risk_min_score … out of range`); a stored value that cannot be parsed denies to `0.0` (`RISK_MIN_SCORE_INVALID`). |
+| **Ceiling** | `serving.yaml` `policy.max_risk_min_score`, default `0.0`. An app value **above** it is refused with a 422 that names the ceiling (`RISK_MIN_SCORE_ABOVE_CEILING`) — never silently clamped at write time. A row stored before the ceiling was lowered runs at the ceiling, and the ceiling is then folded into its `app_policy_version`. A ceiling outside `[0, 1]` is a named boot failure (`MAX_RISK_MIN_SCORE_OUT_OF_RANGE`) and denies to `0.0`. |
+| **Changes** | only the risk class the router's **risk floor** reads (`floor_risk_class`). Lower-only: it can never raise a floor. |
+| **Does not change** | placement — residency, `onprem_only`, the `sensitivity_rules` escalation and `allowed_providers` still see every detection (CLAUDE.md rules 2a/3). Detection and redaction — the spans are still redacted for the model, the client and telemetry. The request's `sensitivity` label, `require_verification` and `risk_class` (which the compression and memory bypasses read). |
+| **Never exempts** | `US_SSN` (cannot be in the list, and the bar never exempts it); every **unscored** match (all `pii_detection: regex` matches); every **custom-recognizer** match; any type inherited from the trajectory envelope (it has no score in this request). |
+| **Never silent** | when the axis is above `0.0`, every response's `policy` block carries `risk_min_score`, `risk_class` (what every detection implies), `floor_risk_class` (what the floor used) and `risk_ignored_entities` (`{TYPE: span count}` — types and counts, never values); the trace carries `sp.risk_min_score`, `sp.risk_class`, `sp.floor_risk_class` and `sp.risk_ignored_entities` (`"PERSON:2,URL:1"`). With the axis unset the policy block is byte-for-byte what it was. |
+| **Version** | a set value is folded into `app_policy_version`; `null` leaves the hash exactly as it was before this field existed. |
+
+To clear it send `{"reset": ["risk_min_score"]}`.
+
+**Not reproduced by the policy simulator.** The outcome row stores entity types, not
+detector scores, so `scripts/policy_simulate.py` cannot tell which spans this axis
+ignored; it replays the risk floor from every recorded type.
 
 A deployed database needs the column before this field can be set — see
 [Manual DB migration](#manual-db-migration-for-already-deployed-databases).
@@ -1942,6 +1985,7 @@ ALTER TABLE app_policies ADD COLUMN allowed_regions JSON;          -- 2026-09-19
 ALTER TABLE app_policies ADD COLUMN require_no_retention BOOLEAN;  -- 2026-09-19 (P1b)
 ALTER TABLE app_policies ADD COLUMN monthly_budget_usd FLOAT;      -- 2026-11-05 (metrics slice 4)
 ALTER TABLE app_policies ADD COLUMN tool_args_min_score FLOAT;     -- 2026-11-11 (B69)
+ALTER TABLE app_policies ADD COLUMN risk_min_score FLOAT;          -- unreleased (B122)
 ALTER TABLE app_policies ADD COLUMN adaptive_routing VARCHAR(16);  -- 2026-11-13 (B108)
 ALTER TABLE app_policies ADD COLUMN adaptive_routing_sample_rate FLOAT; -- 2026-11-13 (B108)
 ALTER TABLE app_policies ADD COLUMN max_tpm INTEGER;               -- 0.50.0 (B59)

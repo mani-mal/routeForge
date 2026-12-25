@@ -3,6 +3,25 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.50.0).
 
+## Unreleased - B122
+
+### Added
+
+- **Per-app risk-floor bar `risk_min_score` (B122).** Presidio's weak matches on source code
+  (identifiers, dates, paths, URLs as `PERSON` / `LOCATION` / `DATE_TIME` / …) made code
+  traffic `confidential` / risk `medium`, so the medium floor sent it to the mid tier. An app
+  may now set `risk_min_score` (0–1, default `0.0`): a span of a `policy.tool_args_bar_types`
+  type scoring below it is ignored when the request's **risk floor** (minimum tier) is
+  derived — nothing else. Placement, detection, redaction, `sensitivity` and
+  `require_verification` still see every span; `US_SSN`, regex and custom-recognizer matches
+  are never ignored. Capped by the new deployment ceiling `serving.yaml`
+  `policy.max_risk_min_score`, **default `0.0` (axis off)**; above it is a 422 naming the
+  ceiling. When on, the response `policy` block and trace carry `risk_min_score`,
+  `risk_class`, `floor_risk_class` and `risk_ignored_entities` (types + counts). Admin API
+  and console Policy editor. **Deploy:** add `app_policies.risk_min_score`
+  (`scripts/migrate_app_policies.py`, or `ALTER TABLE app_policies ADD COLUMN
+  risk_min_score FLOAT;`) before rolling the image.
+
 ## 0.50.0 - B82 credential cap, endpoint concurrency, cache-miss causes
 
 ### Added
