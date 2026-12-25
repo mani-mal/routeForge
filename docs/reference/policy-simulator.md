@@ -147,8 +147,9 @@ never silently simulate "no change" (`app/eval/proposal.py::_validate_keys`).
 }
 ```
 
-**`routing.quality_floors`** (B80) is the one thing a proposal may change under `routing`;
-any other `routing` key is an unknown-key load error. It takes `mode` (`off | shadow |
+**`routing.quality_floors`** (B80) and **`routing.reasoning_effort_routing`** (B81 step 2a,
+below) are the only things a proposal may change under `routing`; any other `routing` key
+is an unknown-key load error. `quality_floors` takes `mode` (`off | shadow |
 enforce`) and `workloads` (`{workload: floor in (0, 1]}`), merged over the snapshot's own
 `settings.routing.quality_floors` (a key you omit keeps its value, and `workloads`
 replaces the whole map). The result is validated with the config lint, so a bad mode,
@@ -162,6 +163,27 @@ effect of a floor change. It uses the lower bounds in the snapshot (`quality.bou
 below). A model with no bound never qualifies, so a floor on a workload with no applied
 calibration falls back to the length-tier path in the replay, as it would live.
 
+**`routing.reasoning_effort_routing`** (B81 step 2a) takes the `routing.yaml` block's own
+keys — `mode` (`off | shadow | enforce`, the deployment ceiling), `levels` (`{min, max}`),
+`default` (a level or `null`), `workloads` (`{workload: level}`) and
+`escalate_effort_first` (bool) — merged over the snapshot's
+`settings.routing.reasoning_effort_routing` (an omitted key keeps its value; `levels`
+merges per bound; `workloads` replaces the whole map). The result goes through the same
+`effort_config_errors` the boot lint runs, so a bad mode (`"on"`), an unknown or
+out-of-range level, or an inverted range is a load error naming
+`routing.reasoning_effort_routing`. Effort is chosen **after** model selection and never
+moves a route, so a proposal of only this block predicts `route_changed == 0` everywhere;
+what it moves is the completion count a changed row is priced at (§6).
+
+**`apps.<id>.reasoning_effort_routing`, `.reasoning_effort_sample_rate`,
+`.reasoning_effort_workloads`** (B81 step 2a) are checked by the admin API's own
+`effort_app_field_errors`, against the **proposed** deployment `levels` (so one proposal
+may widen the range and use the new level). A refused value — a mode outside
+`off | shadow | enforce`, a sample rate that is not a number in `[0, 1]` (`true` and
+`"0.5"` included), a workload map that is not a non-empty map of slug to an in-range
+level — is a load error naming `apps.<application_id>`. `null` resets the field to
+inherit, as on the admin path.
+
 An empty proposal — `{"schema": "routeforge.policy-proposal/v1"}` — is valid and must
 predict zero change in every row (spec §9.1).
 
@@ -172,7 +194,7 @@ predict zero change in every row (spec §9.1).
 anything is applied — loading is all-or-nothing.
 
 **Top level (`_TOP_KEYS`):** `schema`, `title`, `apps`, `providers`, `endpoints`, `prices`,
-`workload`, `capacity`. Every container must be the documented type — `apps`, `providers`,
+`workload`, `capacity`, `routing`. Every container must be the documented type — `apps`, `providers`,
 `prices`, `endpoints`, `endpoints.update`, `workload`, `workload.apps`, `capacity` and each
 `capacity.<slug>` objects; `endpoints.add` a
 list of objects; `remove`/`disable`/`enable` lists of slug strings — or loading fails naming
@@ -196,6 +218,7 @@ is never refused.
 | `allowed_regions`, `allowed_tiers`, `allowed_providers`, `allowed_models` | Must be a list of strings or `null`. `allowed_tiers`, `allowed_providers` and `allowed_models` may not be an empty list (the store reads `[]` as "no restriction"; use `null` to clear). `allowed_tiers` entries must be canonical tiers (`cheap`, `mid`, `frontier`); `allowed_providers` entries must be declared in the snapshot's `settings.providers`; `allowed_models` entries must be a YAML pool model, an onboarded row in the snapshot, or a slug this same proposal's `endpoints.add` onboards. `allowed_regions` must be non-empty with non-blank tokens (refused by `compile_policy`, as `ALLOWED_REGIONS_INVALID` is on the admin path). |
 | `require_no_retention`, `escalate_residency_on_detection` | Must be a bool or `null`. |
 | `max_cost_usd_per_request` | Must be a finite number `> 0`, or `null`. |
+| `reasoning_effort_routing`, `reasoning_effort_sample_rate`, `reasoning_effort_workloads` | B81 step 2a: `effort_app_field_errors`, against the proposed `levels` (§2); a refusal names `apps.<application_id>`. |
 | `sensitivity_rules` | A list; each rule needs `entities` (list of strings), `sensitivity` (a value in the deployment's sensitivity scale), `residency` (parseable), `risk_class` (a configured risk class) and `require_verification` (bool). |
 
 **`providers.<name>`** — `{"enabled": bool}` only; the provider must already be declared in
@@ -322,8 +345,8 @@ the export window).
 | `simulation_id` | first 16 hex characters of the sha256 over the canonical `inputs` block |
 | `inputs` | `export_sha256`, `snapshot_sha256`, `proposal_sha256`, `proposal_title`, `routing_policy_version`, `registry_version`, `snapshot_generated_at`, `serving_policy` (the four posture values every app was compiled under — the snapshot's), `window` (`{start, end}` over the simulated rows' `ts`, or `null`), `since` (the `--since` cut as an ISO string, or `null`). With `--uncertainty` only: `uncertainty` (§10.7); the key is absent otherwise. With a stated capacity only: `capacity` (§11.8); absent otherwise |
 | `edits` | the proposal, minus `schema`/`title`, keys sorted — exactly what was asked for |
-| `rows` | `simulated` (count), `estimated_tokens` (simulated rows with no backend token count, sized and priced from `routing_tokens` — §6) and `excluded` (count per reason, first match wins: `before_since`, `cache_hit`, `unknown_status`, `unknown_app`, `missing_features`, `missing_routing_tokens`). `missing_routing_tokens` counts a well-formed row that records no size: not `ok`, no `routing_tokens`, and `prompt_tokens` zero — a rejected or failed row from before B60. A mistyped `routing_tokens` (anything but an integer ≥ 0 or null) is `missing_features`. `missing_features` counts a row whose `request_id`, `complexity`, `prompt_tokens` (numeric), `completion_tokens` (numeric or null), `detected_entity_types` (list of strings or null; the key must be present), `workload`, `attempts` or `ts` is missing or mistyped, or whose `requested_model` (non-empty string or null) or `max_tokens` (integer > 0 or null) is mistyped — these two may be absent (an older export) — a malformed row is counted, never a crash. A non-object export line is a skipped-line warning. |
-| `baseline` | the fidelity check (§5). Model agreement: `rows_compared`, `agreement`, `warning`, `by_app`, `top_disagreements`, `overflow_contradicted`. Breaker-diverted rows (B70 item 5, §5.1), informational and **included** in model agreement: `breaker_diverted` (compared rows whose first decision recorded an open circuit), `breaker_diverted_by_app` (`{app: count}`, apps with none omitted), `breaker_diverted_reproduced` (how many of them agree). Recorded endpoint state and cost (B71 item 3, §5.1): `recorded_failure_rows` (simulated rows whose attempt chain records a failure, which replay honours whenever an arm picks that endpoint), `cost_usd` (`{recorded, replayed, recorded_total, guard, guard_unknown_rows}` over every simulated row — the rows' recorded routing cost (`cost_usd` minus `guard_cost_usd`, B134) beside the `current` arm's replayed cost) and `cost_by_app.<id>` (same shape). Outcome agreement: `outcome_rows_compared`, `outcome_agreement`, `outcome_warning`, `recorded_rejected`, `recorded_rejected_but_routed`, `recorded_routed_but_rejected`, and `outcome_by_app.<id>` (`rows`, `agreement` and the same three counts) |
+| `rows` | `simulated` (count), `estimated_tokens` (simulated rows with no backend token count, sized and priced from `routing_tokens` — §6), and — B81 step 2a, both written only when either is non-zero — `effort_estimated` (rows where an arm's reasoning effort differs from the record and is priced at the observed median completion count of that model at that level) and `effort_unpriced` (rows where it differs but could not be priced, so the recorded count stands; §6), and `excluded` (count per reason, first match wins: `before_since`, `cache_hit`, `unknown_status`, `unknown_app`, `missing_features`, `missing_routing_tokens`). `missing_routing_tokens` counts a well-formed row that records no size: not `ok`, no `routing_tokens`, and `prompt_tokens` zero — a rejected or failed row from before B60. A mistyped `routing_tokens` (anything but an integer ≥ 0 or null) is `missing_features`. `missing_features` counts a row whose `request_id`, `complexity`, `prompt_tokens` (numeric), `completion_tokens` (numeric or null), `detected_entity_types` (list of strings or null; the key must be present), `workload`, `attempts` or `ts` is missing or mistyped, or whose `requested_model` (non-empty string or null) or `max_tokens` (integer > 0 or null) is mistyped — these two may be absent (an older export) — a malformed row is counted, never a crash. A non-object export line is a skipped-line warning. |
+| `baseline` | the fidelity check (§5). Model agreement: `rows_compared`, `agreement`, `warning`, `by_app`, `top_disagreements`, `overflow_contradicted`. Breaker-diverted rows (B70 item 5, §5.1), informational and **included** in model agreement: `breaker_diverted` (compared rows whose first decision recorded an open circuit), `breaker_diverted_by_app` (`{app: count}`, apps with none omitted), `breaker_diverted_reproduced` (how many of them agree). Recorded endpoint state and cost (B71 item 3, §5.1): `recorded_failure_rows` (simulated rows whose attempt chain records a failure, which replay honours whenever an arm picks that endpoint), `cost_usd` (`{recorded, replayed, recorded_total, guard, guard_unknown_rows}` over every simulated row — the rows' recorded routing cost (`cost_usd` minus `guard_cost_usd`, B134) beside the `current` arm's replayed cost) and `cost_by_app.<id>` (same shape). Outcome agreement: `outcome_rows_compared`, `outcome_agreement`, `outcome_warning`, `recorded_rejected`, `recorded_rejected_but_routed`, `recorded_routed_but_rejected`, and `outcome_by_app.<id>` (`rows`, `agreement` and the same three counts). Reasoning-effort agreement (B81 step 2a, §5), both keys present only when at least one row was compared: `effort_agreement`, `effort_rows_compared` |
 | `totals`, `by_app.<id>`, `by_workload.<label>` | each the same block: `requests`, `route_changed`, `newly_rejected`, `newly_served`, `cost_usd` (`{current, proposed, delta}` — each arm's routed rows), `cost_usd_both_routed` (same shape, over only the rows routed in **both** arms), `latency_ms.p50`/`.p95` (same shape), `quality_mean` (same shape), `onprem_share` (`{current, proposed}`), `overflow_hops` (`{current, proposed}`) |
 | `moves` | top 20 `{from, to, count}` model-pair moves; `(rejected)` is a legal `from`/`to` value |
 | `new_rejections` | `{by_app: {...}, by_code: {...}, by_core: {...}}` — rows that were `routed` under `current` and `rejected` under `proposed`. A row whose every proposed pick failed as the row records (§5.1) has code `backend_failed` and `by_core` key `"(backend_failed)"`, as a context-window rejection has `"(context_window)"`. `by_core` (P3b) groups by the `proposed` arm's minimal conflicting core: requirement ids joined with `+` (e.g. `"residency+requested_model"`), in `REQUIREMENT_ORDER`; when the core itself is empty it falls back to `"(state:" + ",".join(core_state) + ")"`; when both are empty (the router's own core computation failed) it is `"(unknown)"`. See `docs/reference/conflicting-core.md`. |
@@ -424,6 +447,19 @@ Both must be computable: with no served row, nothing vouches for which model rep
 however well the outcomes agree. Outcome agreement is taken over all simulated rows, so it is
 diluted as described above; `--min-agreement 1.0` refuses any disagreement.
 
+**Reasoning-effort agreement (B81 step 2a).** Over the compared rows that record an
+effort source (`reasoning_effort_source` not null — rows from step 2a on) **and** whose
+model agrees, the `current` arm's replayed effort is compared with the level the record
+says was sent: the client's own `reasoning_effort` when it set one (never changed, so it is
+what was sent), else `reasoning_effort_sent` (null: the model's default). Replay recomputes
+the choice through the real `Router.select`, with the row's recorded `max_tokens` as the
+client cap (no recorded cap replays uncapped, so the level is clamped to `medium`, as live)
+and the same deterministic request-id sample split. A model disagreement is left to model
+agreement: the effort for a different model is a different question. `effort_agreement`
+and `effort_rows_compared` are written only when a row was compared, and the report's
+agreement line names them then. When present, **`--min-agreement` gates on the lowest of
+the three**; a window with no effort records is gated on two, exactly as before.
+
 **What lowers it:**
 
 - **Drift since the export window** — onboarding, price or signal changes between when the
@@ -481,6 +517,11 @@ http_status, kind}` per failed attempt, in the order of `attempts`; null when no
   "context_overflow"`**: a size refusal depends on the request's size, which a
   `workload.token_scale` assumption changes, so replay keeps predicting it from the declared
   `context_window` (§6) instead of replaying it.
+- **A failed effort-first re-send is not a failure to replay (B81 step 2a).** It re-sent to
+  the model that had just served, and that answer was kept, so its `backend_errors` entry
+  names the row's **served** model. The live failover never re-tries a model that failed,
+  so on an `ok` row an entry for the served model can only be that re-send: it is not
+  honoured as a failure (the model did serve), and the row replays as served by it.
 - A row from **before B117** honours failures only when it is `backend_failed`: nothing was
   served, so every attempt is read as failed. Its `backend_errors` is null (the admin export
   writes every column, so a pre-B117 row exports the key as null) or absent; a post-B117
@@ -626,6 +667,21 @@ From spec §2, plus what the build settled during P3a:
   window.** The row now carries its size (`routing_tokens`), so a declared `context_window`
   it exceeds rejects it in replay too. An undeclared window never overflows, so the row
   replays as routed and is counted in `recorded_rejected_but_routed` (§5).
+- **A changed reasoning effort is priced from observation, and only its cost is
+  simulated (B81 step 2a).** Effort is chosen after selection, so it never moves a route.
+  When an arm's replayed effort differs from the level the record says was sent (§5), the
+  row's completion count is the median (`median_low`, a recorded value) `completion_tokens`
+  of `ok` rows served by that model on a single attempt at that level — the effort being
+  the client's value if set, else `reasoning_effort_sent`, null the model default — when at
+  least **20** such rows are in the window (`EFFORT_MIN_SAMPLES`). The row is counted in
+  `rows.effort_estimated`: an estimate, not a bill. With fewer than 20, the row keeps its
+  recorded completion count and is counted in `rows.effort_unpriced`. The report prints
+  both counts whenever either is non-zero. A row with no backend token count is already
+  priced at the output estimate and is not re-priced. **Quality is not simulated**: a lower
+  effort's answers may be worse, and nothing here says how much. The prompt count, latency
+  and everything else are unchanged, and effort-first escalation is not replayed (no
+  escalation is). A row from before step 2a records no effort source and, under a snapshot
+  whose block is off or absent, replays and serialises exactly as before.
 - **Cached tokens are an assumption, not a record.** Outcome rows do not record cached
   prompt tokens. Both arms price none as cached unless a proposal sets `workload.cached_share`.
 - **Pinned-model rejections are not in the input.** A pin the app may not use is a

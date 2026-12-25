@@ -460,3 +460,39 @@ def test_planned_low_on_cloud_candidate_stores_nothing(tmp_path, monkeypatch):
         assert _router_hops(r.json())[-1]["reasoning_effort_reason"] == "cloud_candidate"
         assert "effort_mismatch" in _cache_rec(r.json())["bypass_reason"]
         assert c.app.state.cache.size == 0
+
+
+def test_failed_effort_resend_is_not_a_failover(tmp_path, monkeypatch):
+    """Task 7 carried item: the failed re-send's gateway record stays in the
+    trace and in `backend_errors`, but it is not a failover -- the served
+    answer was kept. The row's `route_reason` is what it would be without the
+    re-send, and the response certificate's `failover_attempts` is 0."""
+    import json as _json
+    _overlay(tmp_path, monkeypatch, first=True)
+    with conformance_client() as c:
+        app = _escalating_app(c, "b81s2-k-nofo")
+        CALLS.clear()
+
+        async def second_fails(**kwargs):
+            CALLS.append(kwargs)
+            if len(CALLS) == 2:
+                raise RuntimeError("upstream connection reset")
+            return _UNSURE
+
+        monkeypatch.setattr(litellm_backend, "acompletion", second_fails)
+        r = _post(app, max_tokens=400)
+        assert r.status_code == 200, r.text
+        assert [_slug(k) for k in CALLS] == ["eff-k-cheap", "eff-k-cheap"]
+        assert [k.get("reasoning_effort") for k in CALLS] == ["low", "medium"]
+        exp = c.get("/admin/outcomes/export", params={"application_id": "b81s2-k-nofo"})
+        assert exp.status_code == 200, exp.text
+        rows = [_json.loads(ln)["outcome"] for ln in exp.text.splitlines() if ln.strip()]
+    policy = r.json()["policy"]
+    assert policy["failover_attempts"] == 0
+    row = next(x for x in rows if x.get("application_id") == "b81s2-k-nofo")
+    assert row["status"] == "ok"
+    # Two cheap on-prem candidates, cheap length tier: the reason the same
+    # request reads with no re-send at all.
+    assert row["route_reason"] == "length_tier"
+    assert row["attempts"] == ["eff-k-cheap", "eff-k-cheap"]
+    assert [e["model"] for e in row["backend_errors"]] == ["eff-k-cheap"]

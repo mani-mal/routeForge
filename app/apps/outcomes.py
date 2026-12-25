@@ -267,6 +267,17 @@ def _router_hops(trace: list[dict]) -> list[dict]:
     return [e for e in trace if e.get("step") == "router"]
 
 
+def _is_effort_resend_failure(e: dict) -> bool:
+    """B81 step 2a: the failed effort-first RE-SEND -- a failed gateway hop at
+    the router's `escalated` level. It re-sent to the model that had just
+    served, and the gateway kept that answer (`_keep_served`), so it is no
+    failover: it is excluded from the failover count and from `route_reason`,
+    and stays on the trace and in `backend_errors`. Only the re-send carries
+    `escalated` (`escalate_effort`); a first attempt never does."""
+    return (e.get("step") == "gateway" and e.get("chosen") is None
+            and e.get("reasoning_effort_reason") == "escalated")
+
+
 def _is_failed_decision_hop(e: dict) -> bool:
     """A failed gateway hop: the router picked a candidate (its `scoring` is
     real) but the backend call failed, so nothing was served."""
@@ -365,15 +376,22 @@ def response_evidence(trace: list[dict]) -> dict:
     `policy` block -- the step-9 verdict (`VERIFY_MODES`, via the same
     `_verify_mode` the outcome row's `verify_mode` uses), how many backend
     calls failed on this request, and each failure's closed `kind` in attempt
-    order (via the same `backend_errors` the row's column uses). Enums and an
+    order (via the same `backend_errors` the row's column uses). B81 step 2a:
+    a failed effort-first re-send is in the kinds but not in
+    `failover_attempts` -- the served answer was kept. Enums and an
     int only: never a reason string, class name, status or model text, so the
     block stays content-free and the row and response cannot disagree."""
     verify = next((e for e in trace if isinstance(e, dict)
                    and e.get("step") == "verify"), None)
     errors = backend_errors([e for e in trace if isinstance(e, dict)]) or []
+    # B81 step 2a: a failed effort-first re-send failed, but nothing failed
+    # OVER -- the served answer was kept. It stays in `backend_error_kinds`.
+    resends = sum(1 for e in trace if isinstance(e, dict)
+                  and isinstance(e.get("backend_error"), dict)
+                  and _is_effort_resend_failure(e))
     return {
         "verification_verdict": _verify_mode(verify),
-        "failover_attempts": len(errors),
+        "failover_attempts": len(errors) - resends,
         "backend_error_kinds": [e.get("kind") or "other" for e in errors],
     }
 
@@ -574,7 +592,10 @@ def trace_features(trace: list[dict], complexity_tier: str | None = None,
         "eligible": eligible,
         "rejected": _rejected_rows(full_rejected),
         "route_reason": derive_route_reason(
-            cache_hit=cache_hit, attempts=attempts, chosen_tier=chosen_tier,
+            cache_hit=cache_hit,
+            # B81 step 2a: a failed effort-first re-send is not a failover.
+            attempts=_attempts([e for e in trace if not _is_effort_resend_failure(e)]),
+            chosen_tier=chosen_tier,
             tier_target=tier_target,
             # B108: an applied advisor tier is the soft target in place of
             # the length tier, so the reason is read against it.

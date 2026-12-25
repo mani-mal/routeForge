@@ -161,7 +161,9 @@ Notes:
   the step-9 verdict (the same vocabulary as `routing_outcomes.verify_mode`), how many
   backend calls failed before the served one, and each failure's closed kind (`timeout`,
   `connect`, `http_429`, `http_4xx`, `http_5xx`, `context_overflow`, `local_error`,
-  `other`). They are on every response shape, the console record of a stream included, and
+  `other`). A failed effort-first re-send (B81 step 2a) is one of the kinds but not a
+  failover attempt: it re-sent to the model that had already served, and that answer was
+  kept. They are on every response shape, the console record of a stream included, and
   on the trace as `sp.verification_verdict` / `sp.failover_attempts` /
   `sp.backend_error_kinds`. A live SSE stream does not carry the `policy` block.
 - **Router-chosen reasoning effort (B81 step 2a).** `policy.reasoning_effort` (the level
