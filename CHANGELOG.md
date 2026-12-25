@@ -12,8 +12,10 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   issue. Before dispatch a capped request reserves its worst case -- (1 +
   `max_failover_attempts` + `max_escalations`) calls × (prompt estimate × highest reachable
   input price + output cap, else 32 768 tokens, × highest output price) -- and settles to
-  the meter on every exit path (failed-after-dispatch calls keep one prompt's cost; a
-  served row with no tokens keeps the reservation). Held in the deployment's DB
+  the meter on every exit path (a call cancelled in flight or failed after sending keeps
+  one full attempt -- prompt + output cap; a call that never connected or was refused keeps
+  one prompt; a served row with no tokens keeps the reservation; with both
+  `max_tokens` and `max_completion_tokens` sent, the larger bounds the output). Held in the deployment's DB
   (`credential_spend`, `credential_reservations`; B59's lock-row, DB-clock and lease
   machinery), so concurrent requests on one token never overshoot it on any replica.
   Refusal: 429 `insufficient_quota` (`x-should-retry: false` when permanent, else
@@ -35,6 +37,13 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   (input, cached, re-sent tokens, realised saving vs. estimated uncached cost, misses by
   cause, provider prompt cache / self-hosted prefix cache / semantic cache kept apart); new
   `cache_counts_stopped` page alert beside the existing `cache_regression` status.
+
+### Changed
+
+- **B59's prompt estimate counts every client field sent upstream.** The `max_tpm`
+  admission charge (and B82's worst case, which shares it) now also counts message `name`
+  and `tool_call_id`, `tool_choice`, and the serialized `response_format` and `stop`. A
+  request carrying a large JSON schema in `response_format` is charged for it.
 
 ### Migration
 

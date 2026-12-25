@@ -438,6 +438,7 @@ class Gateway:
                   advisor_tier: str | None = None,
                   spend: dict | None = None,
                   failed_dispatches: list[str] | None = None,
+                  refused_dispatches: list[str] | None = None,
                   ) -> tuple[GenerationResult, list[DecisionRecord]]:
         """`attempt_log`, when given, receives each candidate's name as its call
         starts, so a caller whose task is cancelled mid-call (a client
@@ -452,10 +453,14 @@ class Gateway:
         Content-free: a name and numbers.
 
         `failed_dispatches` (B82), when given, receives the name of every
-        backend call that raised after the provider may have billed its prompt
-        (`prompt_may_have_been_billed`) -- calls `spend` never sees, because
-        only a call that returns is metered. A capped credential's settlement
-        keeps one attempt's floor for each.
+        backend call whose output cost is unknown: cancelled while in flight
+        (a client disconnect), or raised after the provider may have taken the
+        request (`prompt_may_have_been_billed`). `refused_dispatches` receives
+        every call whose failure shows nothing was generated (never connected,
+        a 4xx refusal). `spend` never sees either, because only a call that
+        returns is metered. A capped credential's settlement keeps one full
+        attempt (prompt + output cap) for each failed call and the prompt-only
+        floor for each refused one.
 
         `advisor_tier` (B108) is handed unchanged to EVERY `select` of this
         request -- the first one, each failover re-select and each
@@ -535,12 +540,19 @@ class Gateway:
                 # B82: free the slot before any failover acquires the next.
                 await release_shielded(slot)
                 if not isinstance(exc, Exception):
+                    # Cancelled mid-call: the provider may be generating, so
+                    # the output cost is unknown -- record it before leaving.
+                    if failed_dispatches is not None:
+                        failed_dispatches.append(cand.name)
                     raise
 
                 last_error = _format_upstream_error(cand.name, exc)
                 backend_error = classify_backend_error(exc)
-                if failed_dispatches is not None and prompt_may_have_been_billed(exc):
-                    failed_dispatches.append(cand.name)
+                if prompt_may_have_been_billed(exc):
+                    if failed_dispatches is not None:
+                        failed_dispatches.append(cand.name)
+                elif refused_dispatches is not None:
+                    refused_dispatches.append(cand.name)
                 if self._signals is not None and counts_as_endpoint_unhealth(exc):
                     # This hop's model failed -- observe THAT model, not the
                     # peer that succeeds on the next iteration.

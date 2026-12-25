@@ -1683,10 +1683,13 @@ chat-template flags, others); whether quality calibration is per pair from the s
 >   service credential, console), fixed at issue. Worst case reserved before dispatch --
 >   (1 + `max_failover_attempts` + `max_escalations`) × (prompt estimate × highest
 >   reachable input price + output cap [else 32 768] × highest output price) -- and settled
->   to the meter on every exit path (served with tokens: metered + one prompt floor per
->   failed-after-dispatch call; served with 0 tokens and not a semantic-cache hit: the
->   reservation; pre-dispatch refusal: metered; failure: max(metered + floors, floor);
->   lapsed lease: the reservation). DB-held (`credential_spend`,
+>   to the meter on every exit path (served with tokens: metered + one full attempt per
+>   call cancelled in flight or failed after sending + one prompt floor per call that
+>   never connected or was refused; served with 0 tokens and not a semantic-cache hit:
+>   the reservation; pre-dispatch refusal: metered; failure: max(metered + unmetered
+>   calls, floor); lapsed lease: the reservation). Output bound = the larger of
+>   `max_tokens` / `max_completion_tokens`; the shared B59 prompt estimate now counts
+>   `name`, `tool_call_id`, `tool_choice`, `response_format`, `stop`. DB-held (`credential_spend`,
 >   `credential_reservations`, B59 machinery), atomic across replicas. 429
 >   `insufficient_quota` (`x-should-retry: false` when permanent, `Retry-After: 5` when
 >   held by in-flight requests), usage reason `credential_cap`, metric label

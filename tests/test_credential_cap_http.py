@@ -224,7 +224,11 @@ class _Req:
 
 @pytest.mark.parametrize("params,output", [
     ({"max_tokens": 300}, 300),
-    ({"max_completion_tokens": 120, "max_tokens": 900}, 120),
+    # Both sent: the LARGER, so the bound covers whichever one the backend
+    # honours (a parser differential must never shrink the reservation).
+    ({"max_completion_tokens": 120, "max_tokens": 900}, 900),
+    ({"max_completion_tokens": 900, "max_tokens": 120}, 900),
+    ({"max_completion_tokens": 700}, 700),
     ({}, CREDENTIAL_OUTPUT_BOUND),
 ])
 def test_worst_case_is_every_attempt_at_the_highest_reachable_price(params, output):
@@ -235,12 +239,13 @@ def test_worst_case_is_every_attempt_at_the_highest_reachable_price(params, outp
         add_model(c, "capm-mid", tier="mid", price_input=3.0, price_output=0.5)
         body = ChatRequest(**{**_HI, **params})
         view = c.portal.call(lambda: _policy_view(c, "cap-wc"))
-        amount, floor = c.portal.call(
+        amount, floor, attempt = c.portal.call(
             routes._credential_worst_case, _Req(c.app), body, view, "cap-wc")
         s = c.app.state.settings.routing
     n = 1 + s.max_failover_attempts + s.max_escalations
     p = routes._admission_prompt_tokens(body)
-    assert amount == pytest.approx(n * (p * 3.0 + output * 2.0) / 1e6)
+    assert attempt == pytest.approx((p * 3.0 + output * 2.0) / 1e6)
+    assert amount == pytest.approx(n * attempt)
     assert floor == pytest.approx(p * 3.0 / 1e6)
 
 
@@ -252,7 +257,7 @@ def test_worst_case_only_prices_what_the_app_can_reach():
         add_model(c, "capm-pricey", tier="mid", price_input=50.0, price_output=90.0)
         body = ChatRequest(**{**_HI, "max_tokens": 10})
         view = c.portal.call(lambda: _policy_view(c, "cap-scope"))
-        amount, _floor = c.portal.call(
+        amount, _floor, _attempt = c.portal.call(
             routes._credential_worst_case, _Req(c.app), body, view, "cap-scope")
         s = c.app.state.settings.routing
     n = 1 + s.max_failover_attempts + s.max_escalations
@@ -275,26 +280,68 @@ def _settled(c, app_id, tid):
     return _token_row(c, app_id, tid)["spent_usd"]
 
 
-def test_settles_after_a_backend_failure_to_at_least_the_floor(monkeypatch):
+def _attempt_usd(body: dict, price_in=1.0, price_out=2.0) -> float:
+    from app.models import ChatRequest
+    req = ChatRequest(**body)
+    return (routes._admission_prompt_tokens(req) * price_in
+            + routes._credential_output_tokens(req) * price_out) / 1e6
+
+
+def _floor_usd(body: dict, price_in=1.0) -> float:
+    from app.models import ChatRequest
+    return routes._admission_prompt_tokens(ChatRequest(**body)) * price_in / 1e6
+
+
+def _failed_calls(c, app_id) -> int:
+    from app.apps.models import RoutingOutcome
+    return sum(len(o.backend_errors or []) for o in _rows(c, RoutingOutcome,
+                                                          application_id=app_id))
+
+
+def test_a_call_that_fails_after_sending_keeps_its_full_attempt(monkeypatch):
+    """A 5xx after the request went out: output cost unknown, so each failed
+    call keeps prompt + output cap at the highest reachable prices."""
     async def boom(**kw):
         raise RuntimeError("backend exploded")
     monkeypatch.setattr(litellm_backend, "acompletion", boom)
+    body = {**_HI, "max_tokens": 4000}
     with conformance_client() as c:
         onboard(c, "cap-502")
         _priced(c)
         app, tid = _issue(c, "cap-502", 5.0)
-        r = app.chat({**_HI, "max_tokens": 10})
+        r = app.chat(body)
         assert r.status_code >= 500
         spent = _settled(c, "cap-502", tid)
-    p = routes._admission_prompt_tokens(
-        __import__("app.models", fromlist=["ChatRequest"]).ChatRequest(**_HI))
-    assert spent == pytest.approx(p * 1.0 / 1e6)
+        failed = _failed_calls(c, "cap-502")
+    assert failed >= 1
+    assert spent == pytest.approx(failed * _attempt_usd(body))
 
 
-def test_a_failed_attempt_before_the_served_one_keeps_its_floor(monkeypatch):
-    """Failover: the first endpoint takes the prompt and fails (a 5xx, never
+def test_a_connect_error_keeps_only_the_prompt_floor(monkeypatch):
+    """A failure that proves nothing was generated (never connected: B147)
+    keeps the prompt-only floor per call, not the output part."""
+    import httpx
+
+    async def refused(**kw):
+        raise httpx.ConnectError("connection refused")
+    monkeypatch.setattr(litellm_backend, "acompletion", refused)
+    body = {**_HI, "max_tokens": 4000}
+    with conformance_client() as c:
+        onboard(c, "cap-conn")
+        _priced(c)
+        app, tid = _issue(c, "cap-conn", 5.0)
+        assert app.chat(body).status_code >= 500
+        spent = _settled(c, "cap-conn", tid)
+        failed = _failed_calls(c, "cap-conn")
+    assert failed >= 1
+    assert spent == pytest.approx(max(failed, 1) * _floor_usd(body))
+    assert spent < _attempt_usd(body)
+
+
+def test_a_failed_attempt_before_the_served_one_keeps_its_full_attempt(monkeypatch):
+    """Failover: the first endpoint takes the request and fails (a 5xx, never
     metered), the second serves. The credential is charged the served call's
-    metered cost plus one attempt's floor for the failed call."""
+    metered cost plus one full attempt for the failed call."""
     from tests._litellm_fake import make_response
 
     class Upstream500(Exception):
@@ -305,7 +352,7 @@ def test_a_failed_attempt_before_the_served_one_keeps_its_floor(monkeypatch):
             raise Upstream500("upstream fell over")
         return make_response(content="ok")
     monkeypatch.setattr(litellm_backend, "acompletion", flaky)
-    from app.models import ChatRequest
+    body = {**_HI, "max_tokens": 10}
     with conformance_client() as c:
         onboard(c, "cap-fo")
         _priced(c)
@@ -314,16 +361,14 @@ def test_a_failed_attempt_before_the_served_one_keeps_its_floor(monkeypatch):
         # The router may pick the peer first on some requests; over four
         # requests the flaky endpoint is tried (asserted below).
         for _ in range(4):
-            r = app.chat({**_HI, "max_tokens": 10})
+            r = app.chat(body)
             assert r.status_code == 200, r.text
         usage = _rows(c, UsageRecord, application_id="cap-fo", status="ok")
         spent = _settled(c, "cap-fo", tid)
-        from app.apps.models import RoutingOutcome
-        outs = _rows(c, RoutingOutcome, application_id="cap-fo")
-    floor = routes._admission_prompt_tokens(ChatRequest(**_HI)) * 1.0 / 1e6
-    failed = sum(len(o.backend_errors or []) for o in outs)
+        failed = _failed_calls(c, "cap-fo")
     assert failed >= 1, "the flaky endpoint was never tried"
-    assert spent == pytest.approx(sum(u.cost_usd for u in usage) + failed * floor)
+    assert spent == pytest.approx(sum(u.cost_usd for u in usage)
+                                  + failed * _attempt_usd(body))
 
 
 def test_settles_to_zero_after_a_policy_rejection():
@@ -362,6 +407,68 @@ def test_settles_after_a_client_disconnect(monkeypatch):
         app, tid = _issue(c, "cap-499", 5.0)
         assert app.chat(_HI).status_code == 499
         _settled(c, "cap-499", tid)
+
+
+def test_a_disconnect_mid_call_keeps_the_output_part_of_the_reservation(monkeypatch):
+    """The client leaves while the backend call is in flight, with a large
+    `max_tokens`: the provider may already be generating, so the dispatched
+    call keeps its full attempt (prompt + 20 000 output tokens), not the
+    prompt-only floor."""
+    import asyncio
+
+    in_flight = []
+
+    async def slow(**kw):
+        in_flight.append(True)
+        await asyncio.sleep(5)
+        raise AssertionError("never returns")
+    monkeypatch.setattr(litellm_backend, "acompletion", slow)
+
+    async def gone(task, *_a, **_kw):
+        for _ in range(500):              # until the backend call is in flight
+            if in_flight:
+                break
+            await asyncio.sleep(0.01)
+        assert in_flight
+        task.cancel()
+        try:
+            await task
+        except BaseException:
+            pass
+        raise routes.ClientDisconnected()
+    monkeypatch.setattr(routes, "_await_unless_disconnected", gone)
+    body = {**_HI, "max_tokens": 20_000}   # under the default per-request cap
+    with conformance_client() as c:
+        onboard(c, "cap-499-big")
+        _priced(c)
+        app, tid = _issue(c, "cap-499-big", 5.0)
+        assert app.chat(body).status_code == 499
+        spent = _settled(c, "cap-499-big", tid)
+    assert spent == pytest.approx(_attempt_usd(body))
+    assert spent > 20_000 * 2.0 / 1e6
+
+
+def test_the_prompt_estimate_counts_every_client_field_sent_upstream():
+    """`response_format`, `tool_choice`, `stop`, and a message's `name` and
+    `tool_call_id` are client-controlled text the backend is sent (and bills):
+    the worst-case prompt -- shared with B59's TPM charge -- counts them."""
+    from app.models import ChatRequest
+    base = ChatRequest(**_HI)
+    schema = {"type": "json_schema", "json_schema": {
+        "name": "big", "schema": {"type": "object", "description": "d " * 2000}}}
+    grown = [
+        ChatRequest(**{**_HI, "response_format": schema}),
+        ChatRequest(**{**_HI, "tool_choice": {"type": "function",
+                                              "function": {"name": "f" * 400}}}),
+        ChatRequest(**{**_HI, "stop": ["s" * 400]}),
+        ChatRequest(model="auto", messages=[
+            {"role": "tool", "content": "hi", "tool_call_id": "c" * 400}]),
+        ChatRequest(model="auto", messages=[
+            {"role": "user", "content": "hi", "name": "n" * 400}]),
+    ]
+    p0 = routes._admission_prompt_tokens(base)
+    for req in grown:
+        assert routes._admission_prompt_tokens(req) >= p0 + 90, req
 
 
 def test_an_app_admission_refusal_leaves_no_reservation():

@@ -1644,7 +1644,7 @@ one). `0`, a negative number, a fraction, `true` or a string is a 422. Each is f
 **What `max_tpm` counts.** Each admitted request has one charge, at one instant:
 
 1. **At admission** it is charged an estimate: the prompt (RouteForge's own count of the
-   message text + replayed tool-call arguments + tool schemas, or the calibrated estimate,
+   message text and `name` / `tool_call_id` + replayed tool-call arguments + tool schemas + `tool_choice` + serialized `response_format` and `stop` (B82), or the calibrated estimate,
    see `cost_estimate_stance`) **plus** an output estimate: the request's own
    `max_completion_tokens` (else `max_tokens`), capped at **8192**, else 0. While the
    request is in flight (not released, lease not expired) its estimate counts **for as
@@ -1693,7 +1693,7 @@ most real completions; release reconciles to the truth either way.
   daily budget, the gate, the router). Its TPM charge follows the rules above.
 - **Where it runs.** After the token is authenticated and scoped, before the daily budget,
   alias resolution and the gate. The admission estimate is RouteForge's own count of the
-  request as received (message text + replayed tool-call arguments + tool schemas): local
+  request as received (message text and `name` / `tool_call_id` + replayed tool-call arguments + tool schemas + `tool_choice` + serialized `response_format` and `stop`): local
   arithmetic, nothing leaves the process (CLAUDE.md rule 1).
 - **Concurrency slots are leases.** A slot is released on every exit path -- a served
   answer, any error, a client disconnect, the end of a stream however it ends. As a
@@ -1726,8 +1726,11 @@ budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
   `N × (P × max_input_price + O × max_output_price) / 1e6`, where
   `N = 1 + routing.max_failover_attempts + routing.max_escalations` (every backend call one
   request can make; 4 by default), `P` the admission prompt estimate (RouteForge's own
-  count, or the calibrated one under `cost_estimate_stance: calibrated`), `O` the client's
-  `max_completion_tokens` / `max_tokens`, else **32 768**, and the prices the highest over
+  count of every client field sent upstream -- message text and `name` / `tool_call_id`,
+  replayed tool calls, tool schemas, `tool_choice`, serialized `response_format` and
+  `stop` -- or the calibrated one under `cost_estimate_stance: calibrated`), `O` the
+  **larger** of the client's `max_completion_tokens` and `max_tokens` when both are sent
+  (either may be the one the backend honours), else **32 768**, and the prices the highest over
   the endpoints the request could reach (the pinned model, else the pool narrowed by the
   app's allowed models/providers/tiers and `onprem_only`). The request is admitted only if
   settled spend + every in-flight reservation of the token + this worst case fits the cap,
@@ -1736,16 +1739,20 @@ budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
 
   | the request | keeps |
   |---|---|
-  | served, with tokens | its metered `cost_usd` (a $0 endpoint stays free) + one *floor* per backend call that failed after dispatch before the served one |
+  | served, with tokens | its metered `cost_usd` (a $0 endpoint stays free) + the unmetered calls before the served one (below) |
   | served, 0 tokens, not a semantic-cache hit | the full reservation (the meter's stash failed: a served call is never free) |
   | a semantic-cache hit | its metered cost (normally $0) |
   | refused before any dispatch | its metered cost (normally $0; a content-guard call is kept) |
-  | failed / cancelled / refused after a backend call | max(metered + one floor per failed call, one floor) |
+  | failed / cancelled / refused after a backend call | max(metered + the unmetered calls, one floor) |
   | no usage row although a backend call started | the full reservation |
 
-  *Floor* = one attempt's prompt at the highest reachable input price
-  (`P × max_input_price / 1e6`). A reservation whose replica died is settled at its full
-  amount when its 60 s lease lapses.
+  **Unmetered calls** (the gateway meters only a call that returns): a call cancelled in
+  flight (client disconnect) or that failed after the request went out (5xx, read
+  timeout, anything unproven) has an unknown output cost and keeps one full **attempt**,
+  `(P × max_input_price + O × max_output_price) / 1e6`; a call whose failure shows nothing
+  was generated (never connected, a 4xx refusal -- B147's classification) keeps the
+  **floor**, `P × max_input_price / 1e6`. A reservation whose replica died is settled at
+  its full amount when its 60 s lease lapses.
 - **Refusal.** 429 `insufficient_quota` (`type: insufficient_quota`; the OpenAI SDK raises
   `RateLimitError`). When waiting cannot help (the cap is spent, or this request's worst
   case alone exceeds what is left -- send a smaller `max_tokens`) the response carries

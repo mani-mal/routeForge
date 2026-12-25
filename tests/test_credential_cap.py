@@ -170,27 +170,50 @@ def test_no_usage_row_and_nothing_dispatched_settles_to_zero():
     assert settled_cost(0.5, 0.05, [], dispatched=True) == 0.5
 
 
-def test_failed_attempts_before_a_served_one_keep_their_estimate():
-    """Two attempts reached a backend and failed (unmetered) before the third
-    served: each keeps the one-attempt floor on top of the meter."""
+def test_failed_attempts_before_a_served_one_keep_their_full_attempt_worst_case():
+    """Two attempts reached a backend and failed after sending (unmetered,
+    output unknown) before the third served: each keeps one attempt's full
+    worst case -- prompt plus output cap -- on top of the meter."""
     rows = [("ok", None, 0.02, 30, 0.0)]
-    assert settled_cost(0.5, 0.05, rows, failed_attempts=2) == pytest.approx(0.12)
+    assert settled_cost(0.5, 0.05, rows, failed_attempts=2, attempt=0.1) == pytest.approx(0.22)
+
+
+def test_refused_attempts_keep_only_the_prompt_floor():
+    """A failure that shows no output was generated (a connect error, a 4xx
+    refusal: B147's `prompt_may_have_been_billed` false) keeps the prompt-only
+    floor."""
+    rows = [("ok", None, 0.02, 30, 0.0)]
+    assert settled_cost(0.5, 0.05, rows, refused_attempts=2, attempt=0.1) == pytest.approx(0.12)
 
 
 def test_failed_attempts_on_an_errored_request_add_up():
     rows = [("error", None, 0.0, 0, 0.0)]
-    assert settled_cost(0.5, 0.05, rows, failed_attempts=3) == pytest.approx(0.15)
+    assert settled_cost(0.5, 0.05, rows, failed_attempts=3, attempt=0.1) == pytest.approx(0.3)
+    assert settled_cost(0.5, 0.05, rows, refused_attempts=3, attempt=0.1) == pytest.approx(0.15)
 
 
-def test_settlement_reads_the_failed_attempts_hook(url):
+def test_a_cancelled_dispatched_call_keeps_its_output_part():
+    """A call dispatched and then cancelled (client disconnect): its output
+    cost is unknown, so it keeps the full attempt, not the prompt floor."""
+    rows = [("cancelled", None, 0.0, 0, 0.0)]
+    assert settled_cost(0.5, 0.05, rows, failed_attempts=1, attempt=0.125) == pytest.approx(0.125)
+
+
+def test_an_unknown_attempt_cost_defaults_to_the_reservation():
+    rows = [("error", None, 0.0, 0, 0.0)]
+    assert settled_cost(0.5, 0.05, rows, failed_attempts=1) == pytest.approx(0.5)
+
+
+def test_settlement_reads_the_attempt_hooks(url):
     async def go():
         db, tok = await _db(url)
         led = CredentialLedger(db, "r1")
-        res = await led.reserve(tok, _rid(), cap=1.0, amount=0.5, floor=0.05)
+        res = await led.reserve(tok, _rid(), cap=1.0, amount=0.5, floor=0.05, attempt=0.1)
         res.failed_attempts = lambda: 2
+        res.refused_attempts = lambda: 1
         await _usage(db, res.request_id, cost=0.02)
         await res.release()
-        assert (await led.spend([tok]))[tok][0] == pytest.approx(0.12)
+        assert (await led.spend([tok]))[tok][0] == pytest.approx(0.02 + 0.2 + 0.05)
     run(go())
 
 

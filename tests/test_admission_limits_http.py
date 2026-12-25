@@ -83,6 +83,20 @@ def test_tpm_429_has_retry_after_and_names_the_limit():
     assert r.headers["retry-after"] == "60"
 
 
+def test_tpm_counts_a_large_response_format_schema():
+    """B59 via B82's review: a short message with a huge `response_format`
+    schema is still a large prompt upstream -- it must not slip under
+    `max_tpm`."""
+    schema = {"type": "json_schema", "json_schema": {
+        "name": "big", "schema": {"type": "object", "description": "word " * 400}}}
+    with conformance_client() as c:
+        app = onboard(c, "adm-tpm-rf", max_tpm=50)
+        r = app.chat({**_HI, "response_format": schema})
+    assert r.status_code == 429, r.text
+    assert "max_tpm" in v1_error(r)["message"]
+    assert r.headers["retry-after"] == "60"
+
+
 def test_max_rpm_still_429s_with_retry_after():
     with conformance_client() as c:
         app = onboard(c, "adm-rpm", max_rpm=1)

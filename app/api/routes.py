@@ -1447,13 +1447,38 @@ def _stream_finish_reason(get_meta: Callable[[], dict], meta: dict | None,
 
 def _admission_prompt_tokens(body: ChatRequest) -> int:
     """B59: RouteForge's own count of the request as received -- message
-    text, replayed tool_call arguments and tool schemas (the tool-turn
-    formula, `Pipeline._tool_turn_compression`). Local arithmetic on the
+    text, replayed tool_call arguments, message `name` / `tool_call_id`, tool
+    schemas, `tool_choice`, and the serialized `response_format` / `stop`
+    (B82 review: every client-controlled field sent upstream). Shared by the
+    TPM charge and the credential worst case. Local arithmetic on the
     request; nothing leaves the process (rule 1)."""
     return (sum(count_tokens(m.content) for m in body.messages)
             + sum(count_tokens(json.dumps(m.tool_calls))
                   for m in body.messages if m.tool_calls)
-            + (count_tokens(json.dumps(body.tools)) if body.tools else 0))
+            + sum(count_tokens(m.name) for m in body.messages if m.name)
+            + sum(count_tokens(m.tool_call_id) for m in body.messages if m.tool_call_id)
+            + (count_tokens(json.dumps(body.tools)) if body.tools else 0)
+            + _serialized_tokens(body.tool_choice)
+            + sum(_serialized_tokens(v) for k, v in body.generation_params().items()
+                  if k in _COUNTED_PARAMS))
+
+
+# B82 review: client-controlled generation parameters the backend is sent and
+# bills as prompt (a JSON schema, stop strings), counted serialized.
+_COUNTED_PARAMS = ("response_format", "stop")
+
+
+def _serialized_tokens(value) -> int:
+    """Tokens of a client-supplied value as sent upstream (a string as-is,
+    anything else as JSON); 0 for nothing."""
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return count_tokens(value)
+    try:
+        return count_tokens(json.dumps(value, ensure_ascii=False, default=str))
+    except (TypeError, ValueError):
+        return count_tokens(str(value))
 
 
 async def _admission_tokens(request: Request, body: ChatRequest,
@@ -1577,31 +1602,42 @@ def _credential_prices(request: Request, body: ChatRequest,
 
 async def _credential_worst_case(request: Request, body: ChatRequest,
                                  app_policy: AppPolicyView, tenant: str
-                                 ) -> tuple[float, float]:
-    """B82: (worst case, floor) in USD for a capped credential's request
+                                 ) -> tuple[float, float, float]:
+    """B82: (worst case, floor, one attempt) in USD for a capped credential's request
     (design R3/R4). Worst case = N x (P x max input + O x max output) / 1e6,
     N = 1 + max_failover_attempts + max_escalations (every backend call the
     gateway can make for one request), P = the admission prompt estimate, O =
     the client's output cap else `CREDENTIAL_OUTPUT_BOUND`, prices the highest
     over `_credential_prices`. Floor = one attempt's prompt at the highest
-    input price: what a call that failed after dispatch keeps. Raises when the
-    registry cannot be read (fail closed)."""
+    input price: what a call whose failure shows nothing was generated keeps.
+    One attempt = P x max input + O x max output: what a call cancelled in
+    flight or failed after sending keeps. Raises when the registry cannot be
+    read (fail closed)."""
     registry = request.app.state.registry
     await registry.ensure_loaded(request.app.state.db)
     if not registry.loaded:
         raise RuntimeError("model registry not loaded")
     prices = _credential_prices(request, body, app_policy, tenant)
     if not prices:
-        return 0.0, 0.0   # nothing reachable: refused before any dispatch
+        return 0.0, 0.0, 0.0   # nothing reachable: refused before any dispatch
     max_in = max(float(p.input) for p in prices)
     max_out = max(float(p.output) for p in prices)
     prompt = await _admission_prompt_estimate(request, body, app_policy, tenant)
-    cap = client_output_cap(body.generation_params())
-    output = cap if cap else CREDENTIAL_OUTPUT_BOUND
+    output = _credential_output_tokens(body)
     routing = request.app.state.settings.routing
     calls = 1 + int(routing.max_failover_attempts) + int(routing.max_escalations)
-    return (calls * (prompt * max_in + output * max_out) / 1e6,
-            prompt * max_in / 1e6)
+    attempt = (prompt * max_in + output * max_out) / 1e6
+    return calls * attempt, prompt * max_in / 1e6, attempt
+
+
+def _credential_output_tokens(body: ChatRequest) -> int:
+    """B82: the output bound of a capped credential's worst case: the LARGER
+    of `max_tokens` and `max_completion_tokens` when both are sent (the
+    reservation must cover whichever one the backend honours -- never the
+    router's preference order, a parser differential), else
+    `CREDENTIAL_OUTPUT_BOUND`."""
+    caps = [v for v in (body.max_tokens, body.max_completion_tokens) if v]
+    return max(int(v) for v in caps) if caps else CREDENTIAL_OUTPUT_BOUND
 
 
 async def _reserve_credential(request: Request, body: ChatRequest, *, tenant: str,
@@ -1614,10 +1650,11 @@ async def _reserve_credential(request: Request, body: ChatRequest, *, tenant: st
     if scope.max_spend_usd is None or scope.token_id is None:
         return None
     try:
-        amount, floor = await _credential_worst_case(request, body, app_policy, tenant)
+        amount, floor, attempt = await _credential_worst_case(
+            request, body, app_policy, tenant)
         return await request.app.state.credential_ledger.reserve(
             scope.token_id, request_id, cap=float(scope.max_spend_usd),
-            amount=amount, floor=floor)
+            amount=amount, floor=floor, attempt=attempt)
     except CapExhausted as e:
         metrics.observe_request("-", "budget_exceeded")
         metrics.observe_admission_rejected("credential_spend")
@@ -1770,6 +1807,8 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
     if reservation is not None:
         reservation.failed_attempts = lambda: len(
             (meter.get("internals") or {}).get("failed_dispatches") or ())
+        reservation.refused_attempts = lambda: len(
+            (meter.get("internals") or {}).get("refused_dispatches") or ())
         reservation.dispatched = lambda: bool(
             (meter.get("internals") or {}).get("attempted"))
     slots = request.app.state.endpoint_slots.request_handle(request_id)
