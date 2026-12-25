@@ -33,7 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from app.policy.enums import TIERS
 
@@ -52,6 +52,10 @@ _LABEL = re.compile(r"[A-Za-z][A-Za-z0-9._:-]{0,63}")
 # year, too few for an SSN, a phone number, a card or an account number. A
 # label is a state NAME, never an identifier.
 MAX_LABEL_DIGITS = 4
+# The recorded label's width: `routing_outcomes.governance_state` is
+# VARCHAR(64), and a redaction placeholder (`<CUSTOMER_NUMBER_1>`) can make
+# the redacted label longer than the 64 characters the grammar admits.
+MAX_RECORDED_LEN = 64
 _KEY = re.compile(r"[a-z][a-z0-9_]*")
 _VALUED = {"state", "placement", "max_tier"}
 _FLAGS = {"require_verification", "no_cache"}
@@ -74,6 +78,11 @@ class GovernanceHint:
     max_tier: str | None = None
     require_verification: bool = False
     no_cache: bool = False
+    # The label as every sink records it, set once by the gate
+    # (`recorded_with`). None = no detector ran for this request: the label is
+    # then recorded as the grammar admitted it (client metadata). Not part of
+    # equality -- two hints that asked for the same thing are the same hint.
+    recorded: str | None = field(default=None, compare=False)
 
     @property
     def narrowing(self) -> tuple[str, ...]:
@@ -99,13 +108,27 @@ class GovernanceHint:
 
     @property
     def recorded_state(self) -> str:
-        """The label as every sink records it -- the response block, the
-        outcome row and the trace: passed through the SAME egress
-        `redact_value` the trace exporter uses, so all three agree and none
-        holds a value the detector flags. `state` itself stays as sent (it is
-        what `render()` round-trips)."""
-        from app.obs.redact import redact_value
-        return redact_value(self.state)
+        """The ONE label value the response block, the outcome row, the trace
+        and `version()` all carry: the gate's redaction (`recorded_with`) when
+        a detector ran, else the grammar-checked label as sent."""
+        return self.recorded if self.recorded is not None else self.state
+
+    def recorded_with(self, detector) -> "GovernanceHint":
+        """This hint with its label redacted by the request's OWN effective
+        detector -- the detector the gate just ran, the app's custom
+        recognizers included -- through the same `redacted_copy` path the
+        trace exporter uses for request content, then cut to the column width.
+
+        Called inside `Gate.evaluate`, which the pipeline already runs on the
+        detector executor when the detector needs it -- never on the event
+        loop for a Presidio detector. When no detector ran (the NullDetector:
+        detection off and no consumer needs one) the label stays as the
+        grammar admitted it: letter-first, at most 4 digits."""
+        from app.obs.redact import redacted_copy
+        from app.policy.detectors import detection_ran
+        if detector is None or not detection_ran(detector):
+            return replace(self, recorded=None)
+        return replace(self, recorded=redacted_copy(self.state, detector)[:MAX_RECORDED_LEN])
 
     def render(self) -> str:
         """The canonical header value (re-parses to an equal hint)."""

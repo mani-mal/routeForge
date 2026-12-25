@@ -368,25 +368,24 @@ def test_state_only_hint_records_without_narrowing(monkeypatch):
         assert _post(app, "state=S, no_cache").status_code == 422
 
 
-def test_a_flagged_label_is_redacted_identically_in_all_three_sinks(monkeypatch):
-    """M1: a label that passes the grammar but that the egress detector flags
-    reaches the response block, the outcome row and the trace in ONE
-    redacted form -- never raw in any of them."""
-    from app.obs import export, redact as redact_mod
-    from app.policy.detectors import Entity
+def test_a_custom_recognizer_match_in_the_label_is_redacted_in_all_four_places(monkeypatch):
+    """M1 / security review: the label is redacted with the request's OWN
+    effective detector -- the app's custom recognizers included -- once, in
+    the gate, and that single value is what the response block, the outcome
+    row, the trace and `request_policy_version` all carry. A REAL recognizer
+    configured on the app through the admin API; nothing is monkeypatched."""
+    from app.obs import export
+    from app.policy.governance import GovernanceHint
 
-    class _FlagsZelda:
-        def analyze(self, text):
-            i = text.find("Zelda")
-            return [] if i < 0 else [Entity(type="PERSON", start=i, end=i + 5,
-                                           score=1.0, value="Zelda")]
-
-    monkeypatch.setattr(redact_mod, "_detector", _FlagsZelda())
     with _client(monkeypatch) as c:
         app = _app(c, "gov-redact")
-        r = _post(app, "state=ward.Zelda, placement=onprem_only")
+        put = c.put("/admin/applications/gov-redact/privacy", json={
+            "recognizers": [{"name": "CUSTNO", "regex": r"CX\d{3}", "score": 0.9}],
+            "rules": []})
+        assert put.status_code == 200, put.text
+        r = _post(app, "state=ward.CX123, placement=onprem_only")
         assert r.status_code == 200, r.text
-        on_response = r.json()["policy"]["governance_state"]
+        policy = r.json()["policy"]
         row = next(o for o in _outcomes(c) if o.request_id == r.json()["id"])
 
     class _Span:
@@ -397,11 +396,41 @@ def test_a_flagged_label_is_redacted_identically_in_all_three_sinks(monkeypatch)
             self.attrs[k] = v
 
     root = _Span()
-    export._set_governance(root, r.json()["policy"])
-    assert on_response == "ward.<PERSON>"
-    assert row.governance_state == on_response
-    assert root.attrs["sp.governance_state"] == on_response
-    assert "Zelda" not in r.text
+    export._set_governance(root, policy)
+    recorded = policy["governance_state"]
+    assert recorded == "ward.<CUSTNO_1>"                      # 1. response block
+    assert row.governance_state == recorded                   # 2. outcome row
+    assert root.attrs["sp.governance_state"] == recorded      # 3. trace
+    hint = GovernanceHint(state="ward.CX123", onprem_only=True, recorded=recorded)
+    assert policy["request_policy_version"] == hint.version(  # 4. version()
+        policy["app_policy_version"])
+    assert policy["request_policy_version"] != GovernanceHint(
+        state="ward.CX123", onprem_only=True).version(policy["app_policy_version"])
+    assert "CX123" not in r.text
+
+
+def test_label_is_grammar_only_client_metadata_when_no_detector_runs(monkeypatch):
+    """An app in a raw/raw posture with detection off and no consumer of a
+    detector scans nothing; the label is then recorded as the grammar admits
+    it (letter-first, at most 4 digits) -- client metadata, not scanned."""
+    with _client(monkeypatch) as c:
+        app = _app(c, "gov-raw", policy_mode="passthrough", capture_io="off",
+                   escalate_residency_on_detection=False)
+        r = _post(app, "state=ward.CX123")
+        assert r.status_code == 200, r.text
+        assert r.json()["policy"]["detection_mode"] == "off"
+        assert r.json()["policy"]["governance_state"] == "ward.CX123"
+
+
+def test_recorded_label_is_truncated_to_the_column_width():
+    from app.policy.governance import GovernanceHint, MAX_RECORDED_LEN
+    from app.policy.recognizers import CustomRecognizer
+    from app.policy.effective import EffectiveDetector
+    from app.policy.detectors import RegexDetector
+    det = EffectiveDetector(RegexDetector(), [CustomRecognizer("A_VERY_LONG_ENTITY_TYPE", r"x", 0.9)])
+    hint = GovernanceHint(state="a" + "x" * 40).recorded_with(det)
+    assert len(hint.recorded_state) == MAX_RECORDED_LEN == 64
+    assert "<A_VERY_LONG_ENTITY_TYPE_1>" in hint.recorded_state
 
 
 def test_trace_attributes():

@@ -632,6 +632,11 @@ class Gate:
         # match (placement, sensitivity, verification). They never join
         # redaction: there is no text of theirs in this request to redact.
         etypes = {e.type for e in entities} | set(inherited_entity_types)
+        # B95 / M1: the client's state label, redacted ONCE with this request's
+        # own detector (custom recognizers included), here on the gate's
+        # thread; every sink then reads `governance.recorded_state`.
+        if governance is not None:
+            governance = governance.recorded_with(det)
         ctx = build_context(self._settings, request_id, tenant_id, entities, map_id,
                             app_policy=app_policy, app_rules=rules,
                             registry=self._registry,

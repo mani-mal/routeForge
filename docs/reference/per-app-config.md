@@ -1139,8 +1139,7 @@ x-routeforge-governance: state=M, placement=onprem_only, max_tier=mid, require_v
 - **RouteForge records the state, it does not verify it.** It is a label for the
   controller's own state, such as `M` or `regulated`: 1–64 characters, starting with a
   letter, using `A–Z a–z 0–9 . _ : -`, with at most 4 digits in total (so no SSN, phone
-  or card number fits). It passes through the egress redactor before it is recorded, so
-  the response, the outcome row and the trace hold the same value. **Do not put personal data in it.**
+  or card number fits). It is redacted once, in the gate, with the request's own detector (the app's custom recognizers included) and cut to 64 characters; the response, the outcome row, the trace and `request_policy_version` carry that one value. When no detector runs for the app (detection off and nothing needs one) it is recorded as the grammar admits it -- client metadata, not scanned. **Do not put personal data in it.**
 - There is no "hold" narrowing. A task the harness has stopped simply does not call.
 
 See [`docs/architecture/governance-interface.md`](../architecture/governance-interface.md)

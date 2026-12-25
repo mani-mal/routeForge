@@ -412,7 +412,7 @@ x-routeforge-governance: state=M, placement=onprem_only, max_tier=mid, require_v
 
 - Members are comma-separated, with optional spaces. `state=<label>` is **required**. The
   label is 1–64 characters, starts with a letter, uses `A–Z a–z 0–9 . _ : -`, and has at
-  most 4 digits in total. It is recorded after the egress redactor, identically everywhere.
+  most 4 digits in total. It is redacted once, in the gate, with the request's own detector (the app's custom recognizers included) and cut to 64 characters; the response, the outcome row, the trace and `request_policy_version` carry that one value. When no detector runs for the app (detection off and nothing needs one) it is recorded as the grammar admits it -- client metadata, not scanned.
   RouteForge records it and does not verify it. **Do not put personal data in it.**
 - The narrowings come from a fixed vocabulary. Each is optional and appears at most once:
   `placement=onprem_only`, `max_tier=cheap|mid|frontier`, `require_verification`,

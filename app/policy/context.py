@@ -350,7 +350,7 @@ def _governance_fields(governance: "GovernanceHint | None",
         return {}
     app_version = app_policy.version() if app_policy is not None else ""
     return {
-        "governance_state": governance.recorded_state,   # M1: redacted once, here
+        "governance_state": governance.recorded_state,   # M1: the gate's one redaction
         "governance_narrowing": governance.narrowing,
         "governance_onprem": governance.onprem_only,
         "governance_max_tier": governance.max_tier,

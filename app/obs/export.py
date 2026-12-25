@@ -96,11 +96,13 @@ def _set_evidence(root, policy: dict) -> None:
 def _set_governance(root, policy: dict) -> None:
     """B95: the client's governance hint, from the SAME policy dict the
     response carries. Nothing is set when no hint was sent. The state label
-    is charset-checked at parse time and still goes through `redact_value`
-    here -- it is client input."""
+    is the gate's single redaction of the client label (the request's own
+    detector, custom recognizers included; `GovernanceHint.recorded_with`),
+    emitted as-is so the trace, the response block, the outcome row and
+    `request_policy_version` carry one identical value."""
     if policy.get("governance_state") is None:
         return
-    root.set_attribute("sp.governance_state", redact_value(str(policy["governance_state"])))
+    root.set_attribute("sp.governance_state", str(policy["governance_state"]))
     root.set_attribute("sp.governance_narrowing",
                        ",".join(str(t) for t in policy.get("governance_narrowing") or []))
     if policy.get("request_policy_version"):

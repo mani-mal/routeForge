@@ -41,7 +41,7 @@ x-routeforge-governance: state=<label>[, <narrowing>]*
 
 | member | required | values |
 |---|---|---|
-| `state=<label>` | yes | 1-64 chars, first a letter, then `A-Z a-z 0-9 . _ : -`, **at most 4 digits in total** (a state name, never an identifier). Recorded after the egress redactor, identically on the response, the outcome row and the trace. The controller's own state name. RouteForge **records it and does not verify it.** Do not put personal data in it. |
+| `state=<label>` | yes | 1-64 chars, first a letter, then `A-Z a-z 0-9 . _ : -`, **at most 4 digits in total** (a state name, never an identifier). Recorded after being redacted once, in the gate, with the request's own detector (the app's custom recognizers included) and cut to 64 characters; the response, the outcome row, the trace and `request_policy_version` carry that one value. When no detector runs for the app (detection off and nothing needs one) it is recorded as the grammar admits it -- client metadata, not scanned. The controller's own state name. RouteForge **records it and does not verify it.** Do not put personal data in it. |
 | `placement=onprem_only` | no | The only accepted value: the call runs on an on-prem endpoint or is rejected. |
 | `max_tier=<tier>` | no | `cheap`, `mid` or `frontier`. No candidate above this tier. |
 | `require_verification` | no | A flag. Step 9 verifies the complete answer, and streams are floored to `verified_then_stream`. |
