@@ -604,7 +604,29 @@ def trace_features(trace: list[dict], complexity_tier: str | None = None,
         "answer_confidence": chosen_hops[0].get("answer_confidence") if chosen_hops else None,
         "answer_confidence_source": (chosen_hops[0].get("answer_confidence_source")
                                      if chosen_hops else None),
+        # B81 step 2a: the router-chosen effort, read off the FIRST served hop
+        # (the first decision hop when nothing served: a failed request).
+        # Closed enums, content-free. A hop without the field (ceiling off)
+        # reads source "none" and leaves the other four NULL.
+        **_effort_columns(chosen_hops[0] if chosen_hops
+                          else (decision_hops[0] if decision_hops else None)),
     }
+
+
+_EFFORT_KEYS = ("reasoning_effort_sent", "reasoning_effort_source",
+                "reasoning_effort_reason", "reasoning_effort_shadow",
+                "reasoning_effort_arm")
+
+
+def _effort_columns(hop: dict | None) -> dict:
+    """The five effort columns from one hop. No hop -> all NULL; a hop with no
+    effort field (feature off at the ceiling) -> source `none`, rest NULL."""
+    if hop is None:
+        return {k: None for k in _EFFORT_KEYS}
+    out = {k: hop.get(k) for k in _EFFORT_KEYS}
+    if out["reasoning_effort_source"] is None:
+        out["reasoning_effort_source"] = "none"
+    return out
 
 
 def build_failure_outcome(*, status: str, request_id: str, application_id: str,
@@ -705,13 +727,14 @@ def build_failure_outcome(*, status: str, request_id: str, application_id: str,
         "backend_errors": None,
         "answer_confidence": None,
         "answer_confidence_source": None,
+        **{k: None for k in _EFFORT_KEYS},
     }
     if trace is None and routing_trace:
         f = trace_features(routing_trace, outcome_ctx.get("complexity_tier"),
                            applied_advisor_tier(outcome_ctx))
         row.update({k: f[k] for k in ("tier_target", "eligible", "rejected",
                                       "scoring", "circuit_bypass",
-                                      "backend_errors")})
+                                      "backend_errors", *_EFFORT_KEYS)})
         if not row["attempts"]:
             row["attempts"] = f["attempts"]
     if no_failover and trace is None:

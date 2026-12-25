@@ -206,9 +206,46 @@ def test_streaming_parity(tmp_path, monkeypatch):
         r = _post(app, stream=True, max_tokens=400)
         assert r.status_code == 200, r.text
         assert "[DONE]" in r.text
+        # The streamed wire carries no policy block; the request snapshot (the
+        # UI's record of the response) does, and it carries the stamp.
+        rid = r.text.split('"id": "', 1)[1].split('"', 1)[0]
+        snap = c.get(f"/api/requests/{rid}")
+        assert snap.status_code == 200, snap.text
     assert CALLS[-1]["stream"] is True
     assert CALLS[-1]["reasoning_effort"] == "low"
     assert CALLS[-1]["allowed_openai_params"] == ["reasoning_effort"]
+    pol = snap.json()["policy"]
+    assert pol["reasoning_effort"] == "low"
+    assert pol["reasoning_effort_source"] == "router"
+
+
+def test_failover_onprem_to_onprem_stamps_the_served_hop(tmp_path, monkeypatch):
+    _overlay(tmp_path, monkeypatch)
+    with _client(monkeypatch) as c:
+        disable_seeded_models(c)
+        add_model(c, "eff-r-fa", tier="cheap", price_input=0.01, price_output=0.01,
+                  reasoning_efforts=["low"])
+        add_model(c, "eff-r-fb", tier="cheap", price_input=0.5, price_output=0.5,
+                  reasoning_efforts=["medium"])
+        app = onboard(c, "b81s2-fo2", reasoning_effort_routing="enforce")
+        CALLS.clear()
+
+        async def first_fails(**kwargs):
+            CALLS.append(kwargs)
+            if len(CALLS) == 1:
+                raise RuntimeError("upstream connection reset")
+            return make_response(content="ok")
+
+        monkeypatch.setattr(litellm_backend, "acompletion", first_fails)
+        r = _post(app, max_tokens=400)
+        assert r.status_code == 200, r.text
+    assert len(CALLS) == 2
+    assert CALLS[0]["reasoning_effort"] == "low"
+    # B declares only `medium`: the router rounds the target UP to it.
+    assert CALLS[1]["reasoning_effort"] == "medium"
+    body = r.json()
+    assert body["policy"]["reasoning_effort"] == "medium"
+    assert body["policy"]["reasoning_effort_source"] == "router"
 
 
 def test_non_opted_app_is_unaffected(effort_served):

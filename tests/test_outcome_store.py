@@ -310,7 +310,13 @@ def test_schema_is_content_free():
     # trip the "reason" substring below and neither can carry text.
     allowed = {"prompt_tokens", "prompt_tokens_bucket", "completion_tokens",
                "finish_reason", "reasoning_tokens", "route_reason",
-               "backend_errors", "reasoning_effort"}
+               "backend_errors", "reasoning_effort",
+               "reasoning_effort_sent", "reasoning_effort_source",
+               "reasoning_effort_reason", "reasoning_effort_shadow",
+               "reasoning_effort_arm"}
+    # The five `reasoning_effort_*` columns (B81 step 2a) are closed enums (an
+    # effort level, router|client|none, the effort.py reason codes,
+    # treatment|control); "reasoning" only trips the "reason" substring.
     # `reasoning_effort` (B81) is a closed enum: the client's level, and any
     # value outside app/models.py::REASONING_EFFORTS is refused with a 422 at
     # the API before a row can be written -- so, like `finish_reason`, it trips

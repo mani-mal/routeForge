@@ -243,6 +243,12 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     # (logprob | default | none). NULL = not recorded (every existing row).
     ("answer_confidence", "DOUBLE PRECISION", "FLOAT"),
     ("answer_confidence_source", "VARCHAR(16)", "VARCHAR(16)"),
+    # 2026-12-25 B81 step 2a -- NULL = before the feature
+    ("reasoning_effort_sent", "VARCHAR(16)", "VARCHAR(16)"),
+    ("reasoning_effort_source", "VARCHAR(8)", "VARCHAR(8)"),
+    ("reasoning_effort_reason", "VARCHAR(24)", "VARCHAR(24)"),
+    ("reasoning_effort_shadow", "VARCHAR(16)", "VARCHAR(16)"),
+    ("reasoning_effort_arm", "VARCHAR(10)", "VARCHAR(10)"),
 ]
 
 APPLICATIONS_TABLE = "applications"

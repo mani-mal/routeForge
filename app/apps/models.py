@@ -701,6 +701,16 @@ class RoutingOutcome(Base):
     # after the table shipped: scripts/migrate_app_policies.py adds them.
     answer_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
     answer_confidence_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # B81 step 2a: the router-chosen reasoning effort, read off the first
+    # served hop (the first decision hop on a failed request). Closed enums,
+    # content-free: `sent` is an effort level, `source` router|client|none,
+    # `reason` / `arm` closed vocabularies (app/routing/effort.py), `shadow`
+    # what the table would have chosen. NULL = before the feature.
+    reasoning_effort_sent: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    reasoning_effort_source: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    reasoning_effort_reason: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    reasoning_effort_shadow: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    reasoning_effort_arm: Mapped[str | None] = mapped_column(String(10), nullable=True)
 
 
 class OutcomeFeedback(Base):

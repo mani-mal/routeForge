@@ -218,6 +218,21 @@ ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS answer_confidence_source V
 (SQLite: `FLOAT` / `VARCHAR(16)`, without `IF NOT EXISTS`. `scripts/migrate_app_policies.py`
 adds both.)
 
+**Upgrade: the router-chosen reasoning effort (B81 step 2a, 2026-12-25).** Five nullable
+columns (§3.2). **Release note: run these ALTERs before rolling this image**, as for
+`cached_prompt_tokens`. They are read from the request's **first served hop** (the first
+decision hop when nothing served), the same hop `answer_confidence` reads (§3.5).
+
+```sql
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_sent VARCHAR(16);
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_source VARCHAR(8);
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_reason VARCHAR(24);
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_shadow VARCHAR(16);
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_arm VARCHAR(10);
+```
+
+(SQLite: without `IF NOT EXISTS`. `scripts/migrate_app_policies.py` adds all five.)
+
 **Upgrade: tool-argument bar counts (B69, 2026-11-11).** Three nullable columns record what
 the tool-argument bar did — `tool_arg_redactions`, `tool_arg_skipped` and
 `tool_arg_skipped_types` (§3.2). Null on older rows. Same failure mode as above if the
@@ -441,6 +456,11 @@ filled on it exactly as on an `ok` row.
 | `reasoning_effort` | string, nullable | The client's requested `reasoning_effort` (B81): one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (a closed enum; any other value was a `422` and wrote no row). Null when the request sent none -- distinct from the real level `none`. Written on served and failed rows alike, so the policy simulator replays the request's feasible-set exclusion (a model declared without the level is ineligible). Exported by `GET /admin/outcomes/export`. Added 2026-12-25. |
 | `answer_confidence` | float, nullable | The FIRST answer's confidence (B67 item 1): `GenerationResult.confidence`, the figure the gateway's escalation rule compared with `routing.confidence_escalation_threshold` -- `min(1, exp(mean token logprob / confidence_logprob_temperature))` when the provider returned logprobs, else the backend's fixed stand-in (`DEFAULT_CONFIDENCE = 0.9`). Read off the FIRST router hop that served an answer: the figure compared against the threshold, so after a confidence escalation it is the triggering (below-threshold) figure -- what calibrating the threshold needs -- and with no escalation it is the served answer's own. The escalated answer's figure is on its own hop in the trace (`sp.answer_confidence`); `route_reason: escalation` marks such a row. Null with no served answer (failures, cache hits), on a streamed answer (no logprobs) and on rows written before the column. Recorded only: nothing reads it back into routing. Included in `GET /admin/outcomes/export`. Added 2026-12-25. |
 | `answer_confidence_source` | enum, nullable | Where `answer_confidence` came from: `logprob` (derived from the provider's token logprobs -- a measurement), `default` (a fixed stand-in, not a measurement: the provider sent no logprobs, the bench's simulated backend, or a backend that did not label its figure) or `none` (no figure at all: a streamed answer). Null exactly when the row has no served router hop. A `0.9` that is a real measurement reads `logprob`; the default reads `default`. Added 2026-12-25. |
+| `reasoning_effort_sent` | enum, nullable | The effort level the FIRST served hop actually sent to its backend (B81 step 2a): a client's own value or one the router chose; one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Null when no level was sent (the request sent none and the router abstained or was in the control arm), with no served hop, and on rows written before the column. Added 2026-12-25. |
+| `reasoning_effort_source` | enum, nullable | Who set `reasoning_effort_sent`: `router`, `client`, or `none` (nobody; also what a row reads when the deployment ceiling is `off`, where the hop carries no effort fields at all). Null only with no hop to read and on older rows. Added 2026-12-25. |
+| `reasoning_effort_reason` | enum, nullable | Why the router chose or abstained (closed set): `risk_floor`, `cloud_candidate`, `undeclared`, `no_entry`, `level_not_declared`, `quality_floor`, `sample_out`, `workload_table`, `default`, `uncapped_clamp`, `escalated`, `mode_off`. Null when the ceiling is `off` and on older rows. Added 2026-12-25. |
+| `reasoning_effort_shadow` | enum, nullable | The level the table WOULD have sent, recorded in shadow mode and in the control arm where nothing was sent (same closed enum as `reasoning_effort_sent`). Null when there is none. Added 2026-12-25. |
+| `reasoning_effort_arm` | enum, nullable | The randomised arm: `treatment` or `control` (per-request sampling at the app's `reasoning_effort_sample_rate`). Null when the app is not sampled. Added 2026-12-25. |
 | `conflicting_core` | JSON, nullable | A `no_eligible` row's minimal conflicting core (P3b): `ConflictingCore.to_record()` — requirement ids/`security`/`source`/`detail`, endpoint state, `candidates_considered`; no `label`, no `hints`. Content-free. Null on every other status, and null when the router's own core computation failed (`core=None`). See `docs/reference/conflicting-core.md`. Added 2026-09-25 (P3b). |
 
 **`verify_mode`** is derived from the `verify` record, checking the reason first:
@@ -733,5 +753,12 @@ from outcomes, and the report never prints it. Comparing endpoints across reques
 confounded by the router's own choices: the router sends different kinds of request to
 different endpoints. The router is deterministic, so there are no propensities to correct
 for that either. Treat any per-endpoint figure as descriptive, not causal.
+
+**The one exception is the reasoning-effort control arm (B81 step 2a).** When an app sets
+`reasoning_effort_sample_rate`, the router assigns each request to `treatment` or `control`
+at random, independently of the request, and records it in `reasoning_effort_arm`. Within
+one app, comparing the two arms is a randomised comparison, so a difference in cost, latency
+or quality between them is causal for the effort level. It says nothing about any other
+column, and nothing across apps or without the arm.
 FeasibleRouteBench (the offline sweep of every eligible endpoint) is the tool for
 counterfactual comparisons; exploration within the feasible set is P2b-3.

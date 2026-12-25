@@ -908,6 +908,25 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                             sp.set_attribute("sp.reasoning_effort",
                                              redact_value(str(rec.get("reasoning_effort")
                                                               or "unset")))
+                        if step in ("router", "gateway") and (
+                                step == "router"
+                                or rec.get("reasoning_effort_source") is not None):
+                            # B81 step 2a: the router-chosen effort -- closed
+                            # enums, content-free, regardless of `capture_io`.
+                            # A hop without the field (ceiling off) reads "none".
+                            sp.set_attribute(
+                                "sp.reasoning_effort_source",
+                                redact_value(str(rec.get("reasoning_effort_source")
+                                                 or "none")))
+                            sp.set_attribute(
+                                "sp.reasoning_effort_sent",
+                                redact_value(str(rec.get("reasoning_effort_sent")
+                                                 or "unset")))
+                            for _k in ("reason", "shadow", "arm"):
+                                _v = rec.get(f"reasoning_effort_{_k}")
+                                if _v is not None:
+                                    sp.set_attribute(f"sp.reasoning_effort_{_k}",
+                                                     redact_value(str(_v)))
                         if i in router_hop_idxs:
                             # EVERY router hop that chose a model is a
                             # generation, not just the one that served the
