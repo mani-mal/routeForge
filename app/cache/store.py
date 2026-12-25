@@ -38,6 +38,12 @@ from app.api.history import _LOCAL_PROVIDERS
 # must never return an answer generated at a different level. `None` (the
 # client sent none) is its own partition, distinct from the real level
 # "none" -- and it is the partition every entry stored before B81 sits in.
+#
+# B81 step 2a: the effort member is the level the answer was PRODUCED at, not
+# only the client's. The pipeline looks up by the client's value, else the
+# router's planned level (`app/routing/effort.py::planned_effort`), and
+# stores by the level the served hop actually sent -- only when the two are
+# equal (otherwise `effort_mismatch`, nothing stored). See app/pipeline.py.
 CachePartition = tuple[str, bool, frozenset[str], str | None]
 
 _WHITESPACE_RUN = re.compile(r"\s+")

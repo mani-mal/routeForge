@@ -34,6 +34,7 @@ from app.policy.gate import (Gate, Representations, ToolArgStats,
 from app.config.schema import PriceCfg
 from app.routing.pricing import Savings, price_call, split_savings
 from app.routing.adaptive import sampled
+from app.routing.effort import planned_effort
 from app.routing.router import client_output_cap, complexity_tier
 from app.routing.switchyard import AdvisorResult
 from app.apps.privacy import AppPrivacyProfile, effective_rules
@@ -1189,7 +1190,8 @@ class Pipeline:
                                 det: Detector, client_output: str,
                                 check_latency_ms: float,
                                 eff: EffectivePolicy,
-                                guard: GuardRecord | None = None) -> dict | None:
+                                guard: GuardRecord | None = None, *,
+                                planned_effort: str | None = None) -> dict | None:
         """C4 keystone: re-verify the cached text against the CURRENT
         request's per-app detector + ctx before ever serving it -- this is
         the step-9 verification for the served response; compress/gateway/
@@ -1198,6 +1200,11 @@ class Pipeline:
         falls through to the normal flow -- the cached text is never served
         un-re-verified (see docs/architecture/specs/semantic-cache-residency-spec.md
         C4).
+
+        `planned_effort` (B81 step 2a) is the router's planned level when it,
+        not the client, keyed the lookup. The entry was stored only by a hop
+        that SENT exactly that level, so the answer was produced at it, and
+        the `policy` block names it as router-set (owner decision 4).
 
         `client_output` is threaded through for the same reason the detector
         is: a cache hit is a SERVED response, so it must obey the egress axis
@@ -1315,6 +1322,9 @@ class Pipeline:
                        # decided this answer.
                        "quality_floor": None,
                        **self._adaptive_stamp(ctx),
+                       **({"reasoning_effort": planned_effort,
+                           "reasoning_effort_source": "router"}
+                          if planned_effort is not None else {}),
                        # B96: the step-9 verdict, failover count and backend
                        # error kinds, read off this response's own trace.
                        **response_evidence(trace),
@@ -1545,6 +1555,17 @@ class Pipeline:
              else self._cache_bypass_reason(sc_cfg, ctx, session_id))
             if cache_active else None)
         cache_record: CacheRecord | None = None
+        # B81 step 2a (design §8.1, D-14): the cache keys on the effort level
+        # an answer is produced at. Lookup: the client's value, else the level
+        # the router PLANS to send (`planned_effort`; None outside enforce's
+        # treatment arm or on a hard abstain). Store: the level the served hop
+        # actually sent -- and only when it equals the lookup key, so no entry
+        # ever sits under a level it was not produced at.
+        planned = (planned_effort(
+            ctx.effort_policy, ctx,
+            output_capped=client_output_cap(request.generation_params()) is not None)
+            if cache_active and ctx.reasoning_effort is None else None)
+        effort_key = ctx.reasoning_effort if ctx.reasoning_effort is not None else planned
         if cache_active:
             if cache_bypass_reason is not None:
                 cache_record = CacheRecord(
@@ -1559,7 +1580,7 @@ class Pipeline:
                         tenant_id=tenant_id, onprem_only=ctx.onprem_only,
                         allowed_providers=ctx.allowed_providers, query=model_text,
                         # B81: an answer made at another level is never served.
-                        reasoning_effort=ctx.reasoning_effort)
+                        reasoning_effort=effort_key)
                 except Exception:
                     # Fail-safe (CLAUDE.md rule 5 spirit): a cache error must
                     # never crash a served request -- skip the cache and serve
@@ -1589,7 +1610,8 @@ class Pipeline:
                     # through to compress/gateway/verify), never served.
                     hit_resp = await self._serve_from_cache(
                         request_id, ctx, sanitized, model_text, entry, det,
-                        client_output, check_latency_ms, eff, guard)
+                        client_output, check_latency_ms, eff, guard,
+                        planned_effort=planned)
                     if hit_resp is not None:
                         return hit_resp
                 # `refused` is recorded on the trace but deliberately NOT
@@ -1808,7 +1830,21 @@ class Pipeline:
             prior = cache_record.bypass_reason
             cache_record = cache_record.model_copy(update={
                 "bypass_reason": f"{prior},truncated" if prior else "truncated"})
-        if cache_active and cache_bypass_reason is None and not store_skipped:
+        # B81 step 2a (D-14): the store key is the level the SERVED hop sent
+        # (a client value is sent unchanged). When it differs from the lookup
+        # key -- the candidate was cloud or undeclared, the level was rounded
+        # up, or effort-first escalation re-sent it higher -- nothing is
+        # stored, and the skip is named (`effort_mismatch`, an enum value).
+        sent_key = (ctx.reasoning_effort if ctx.reasoning_effort is not None
+                    else self._effort_stamp(records).get("reasoning_effort"))
+        effort_mismatch = (cache_active and cache_bypass_reason is None
+                           and not store_skipped and sent_key != effort_key)
+        if effort_mismatch and cache_record is not None:
+            prior = cache_record.bypass_reason
+            cache_record = cache_record.model_copy(update={
+                "bypass_reason": f"{prior},effort_mismatch" if prior else "effort_mismatch"})
+        if (cache_active and cache_bypass_reason is None and not store_skipped
+                and not effort_mismatch):
             try:
                 provider = next(
                     (c.provider for c in self._pool() if c.name == result.model), "?")
@@ -1816,7 +1852,7 @@ class Pipeline:
                     tenant_id=tenant_id, onprem_only=ctx.onprem_only,
                     allowed_providers=ctx.allowed_providers, query=model_text,
                     response_text=text, model=result.model, provider=provider,
-                    reasoning_effort=ctx.reasoning_effort)
+                    reasoning_effort=sent_key)
             except Exception:
                 # Fail-safe: a cache write must never crash a served request.
                 log.exception("semantic cache store failed (swallowed)")

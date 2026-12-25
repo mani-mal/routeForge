@@ -283,9 +283,7 @@ def choose_effort(policy: EffortPolicy, ctx: "ExecutionPolicyContext",
     if policy.level is None:
         return EffortChoice(source="none", reason="no_entry")
     # 7. Clamp, then round UP within [target, upper].
-    levels_max = policy.levels_max
-    upper = (levels_max if output_capped
-             else min(levels_max, UNCAPPED_MAX, key=level_rank))
+    upper = _upper(policy.levels_max, output_capped)
     target = min(policy.level, upper, key=level_rank)
     reason = ("uncapped_clamp" if level_rank(target) < level_rank(policy.level)
               else policy.level_source)
@@ -324,9 +322,62 @@ def attempt_params(params: dict | None, choice: EffortChoice | None) -> dict | N
     return {**(params or {}), "reasoning_effort": choice.sent}
 
 
+def _upper(levels_max: str, output_capped: bool) -> str:
+    """The highest level the router may send (D-10): `levels.max`, and no
+    higher than `medium` when the client set no output cap."""
+    return levels_max if output_capped else min(levels_max, UNCAPPED_MAX, key=level_rank)
+
+
+def planned_effort(policy: EffortPolicy, ctx: "ExecutionPolicyContext", *,
+                   output_capped: bool) -> str | None:
+    """The level the router PLANS to send, before any candidate is known --
+    the semantic-cache lookup key when the client sent none (design §8.1,
+    D-14). Set only in `enforce`, in the treatment arm, and when the request
+    is not a hard abstain (§4.3); clamped by the uncapped rule. Never rounded:
+    rounding up needs a candidate, and a request whose served hop sends
+    anything else stores nothing (`effort_mismatch`), so the planned key can
+    only ever hold answers produced at exactly that level.
+
+    A met `enforce` quality floor abstains in `choose_effort`, and which model
+    the floor picks is not known here, so an app under an enforced floor
+    plans nothing: its lookup stays on the absent key, and a router-sent
+    answer is then a mismatch and never stored -- conservative, never a leak."""
+    if ctx.reasoning_effort is not None or policy.mode != "enforce":
+        return None
+    if (ctx.require_verification or ctx.risk_class == "high"
+            or ctx.risk_class_for_floor == "high"):
+        return None
+    if policy.level is None or ctx.quality_floor_mode == "enforce":
+        return None
+    if not sampled(ctx.request_id, policy.sample_rate):
+        return None
+    return min(policy.level, _upper(policy.levels_max, output_capped), key=level_rank)
+
+
+def escalate_effort(choice: EffortChoice, declared: tuple[str, ...] | None,
+                    levels_max: str, *, output_capped: bool) -> EffortChoice | None:
+    """Effort-first escalation (design §7, D-11): the next level the SAME
+    candidate declared above `choice.sent`, within the upper bound, as a
+    router choice with reason `escalated`. None when there is none -- the
+    caller then tier-escalates exactly as before. Only a router-sent choice
+    escalates; a client value is never changed."""
+    if choice.source != "router" or choice.sent not in _LEVEL_RANK or not declared:
+        return None
+    upper = _upper(levels_max, output_capped)
+    above = sorted((lvl for lvl in declared
+                    if lvl in _LEVEL_RANK
+                    and level_rank(choice.sent) < level_rank(lvl) <= level_rank(upper)),
+                   key=level_rank)
+    if not above:
+        return None
+    return EffortChoice("router", sent=above[0], reason="escalated",
+                        shadow=choice.shadow, arm=choice.arm)
+
+
 __all__ = [
     "EFFORT_ARMS", "attempt_params", "EFFORT_REASONS", "EFFORT_SOURCES", "UNCAPPED_MAX",
-    "EffortChoice", "choose_effort", "onprem_openai_path",
+    "EffortChoice", "choose_effort", "escalate_effort", "onprem_openai_path",
+    "planned_effort",
     "effort_app_field_errors", "effort_config_errors", "level_rank",
     "parse_effort_workloads", "resolve_effort_policy", "sampled", "workload_map",
 ]

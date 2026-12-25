@@ -118,3 +118,33 @@ def test_trace_attributes(monkeypatch):
     c = _spans_for(monkeypatch, {})
     assert c["sp.reasoning_effort_source"] == "none"
     assert c["sp.reasoning_effort_sent"] == "unset"
+
+
+def test_failover_row_names_the_served_hop(tmp_path, monkeypatch):
+    """On-prem -> on-prem failover: A (sent `low`) fails, B serves at `medium`
+    (it declares only that). The row's effort columns name B, not A."""
+    from tests.onboarding.harness import disable_seeded_models
+    _overlay(tmp_path, monkeypatch)
+    with _client(monkeypatch) as c:
+        disable_seeded_models(c)
+        add_model(c, "eff-rec-fa", tier="cheap", price_input=0.01, price_output=0.01,
+                  reasoning_efforts=["low"])
+        add_model(c, "eff-rec-fb", tier="cheap", price_input=0.5, price_output=0.5,
+                  reasoning_efforts=["medium"])
+        app = onboard(c, "b81s2-rec-fo", reasoning_effort_routing="enforce")
+        CALLS.clear()
+
+        async def first_fails(**kwargs):
+            CALLS.append(kwargs)
+            if len(CALLS) == 1:
+                raise RuntimeError("upstream connection reset")
+            return make_response(content="ok")
+
+        monkeypatch.setattr(litellm_backend, "acompletion", first_fails)
+        assert _post(app, max_tokens=400).status_code == 200
+        assert [k.get("reasoning_effort") for k in CALLS] == ["low", "medium"]
+        row = _rows(c, "b81s2-rec-fo")[0]
+    assert row["reasoning_effort_sent"] == "medium"
+    assert row["reasoning_effort_source"] == "router"
+    assert row["reasoning_effort_reason"] == "default"
+    assert row["reasoning_effort_shadow"] == "medium"

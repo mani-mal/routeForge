@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import re
 import time
@@ -22,8 +23,9 @@ from app.models import DecisionRecord, ExecutionPolicyContext, GenerationResult,
 from app.obs import metrics
 from app.obs.redact import redact_value
 from app.routing.pricing import price_call
-from app.routing.effort import attempt_params
-from app.routing.router import Router, client_output_cap, expected_output_tokens
+from app.routing.effort import attempt_params, escalate_effort
+from app.routing.router import (Router, RoutingDecision, client_output_cap,
+                                expected_output_tokens)
 from app.routing.signals import SignalStore
 
 if TYPE_CHECKING:
@@ -519,36 +521,47 @@ class Gateway:
         # capacity never relaxes eligibility. Not a failover attempt.
         at_capacity: set[str] = set()
 
+        # B81 step 2a (design §7, D-11): an effort-first escalation re-sends
+        # to the SAME candidate at the next declared level without a new
+        # `select`. `pending` carries that decision into the next iteration
+        # and is consumed before any select; at most once per request.
+        effort_first = self._s.routing.reasoning_effort_routing.escalate_effort_first
+        effort_escalated = False
+        pending: RoutingDecision | None = None
+
         while True:
-            try:
-                with metrics.time_routing():
-                    decision = self._router.select(
-                        ctx, tokens_after, complexity, min_tier,
-                        exclude=frozenset(failed_models | at_capacity),
-                        output_tokens=out_tokens,
-                        open_circuits=self._open_circuits(),
-                        advisor_tier=advisor_tier,
-                        output_capped=output_capped)
-            except NoEligibleCandidate as exc:
-                # A confidence escalation found nothing eligible at the higher
-                # tier (e.g. it is over the per-request budget the served answer
-                # fell back under). Keep the answer already served -- and its
-                # cost, which is metered from `records` -- and say why.
-                if result is not None and escalations > 0 and min_tier is not None:
-                    records.append(DecisionRecord(
-                        step="gateway", chosen=None,
-                        reason=f"escalation skipped: no eligible candidate at {min_tier} ({exc})",
-                        latency_ms=0.0, hop_index=len(records)))
-                    break
-                # Every reachable candidate has now been excluded by prior
-                # failures -> exhausted, not a genuine no-candidate reject.
-                if failed_models:
-                    raise _exhausted(
-                        last_error, overflow_errors, failover_attempts, attempted,
-                        records, no_candidate=exc) from exc
-                if at_capacity:
-                    raise _capacity_exhausted(at_capacity, records) from exc
-                raise
+            if pending is not None:
+                decision, pending = pending, None
+            else:
+                try:
+                    with metrics.time_routing():
+                        decision = self._router.select(
+                            ctx, tokens_after, complexity, min_tier,
+                            exclude=frozenset(failed_models | at_capacity),
+                            output_tokens=out_tokens,
+                            open_circuits=self._open_circuits(),
+                            advisor_tier=advisor_tier,
+                            output_capped=output_capped)
+                except NoEligibleCandidate as exc:
+                    # A confidence escalation found nothing eligible at the higher
+                    # tier (e.g. it is over the per-request budget the served answer
+                    # fell back under). Keep the answer already served -- and its
+                    # cost, which is metered from `records` -- and say why.
+                    if result is not None and escalations > 0 and min_tier is not None:
+                        records.append(DecisionRecord(
+                            step="gateway", chosen=None,
+                            reason=f"escalation skipped: no eligible candidate at {min_tier} ({exc})",
+                            latency_ms=0.0, hop_index=len(records)))
+                        break
+                    # Every reachable candidate has now been excluded by prior
+                    # failures -> exhausted, not a genuine no-candidate reject.
+                    if failed_models:
+                        raise _exhausted(
+                            last_error, overflow_errors, failover_attempts, attempted,
+                            records, no_candidate=exc) from exc
+                    if at_capacity:
+                        raise _capacity_exhausted(at_capacity, records) from exc
+                    raise
             _label_capacity(decision, at_capacity)
             cand = decision.chosen
             limited, slot = await self._acquire_slot(cand.name, ctx.request_id)
@@ -673,6 +686,26 @@ class Gateway:
             # For onprem_only requests the router clamps an out-of-reach tier back
             # down, so an escalation may re-issue the same tier — bounded by
             # max_escalations, never reaching cloud.
+            if result.confidence < threshold and escalations < max_esc:
+                # Effort-first (behind the flag; logprob only; once per
+                # request; it spends the same `max_escalations` budget, so the
+                # call bound is today's). Same candidate, next declared level.
+                nxt = None
+                effort = getattr(decision, "effort", None)
+                if (effort_first and not effort_escalated
+                        and effort is not None
+                        and effort.source == "router"
+                        and effort.reason != "escalated"
+                        and answer_confidence_source(result) == "logprob"):
+                    nxt = escalate_effort(
+                        effort, cand.reasoning_efforts,
+                        ctx.effort_policy.levels_max, output_capped=output_capped)
+                if nxt is not None:
+                    escalations += 1
+                    effort_escalated = True
+                    pending = dataclasses.replace(decision, effort=nxt)
+                    hint = {k: v for k, v in hint.items() if k != "mock_confidence"}
+                    continue
             if (result.confidence < threshold and escalations < max_esc
                     and _NEXT[cand.tier] is not None):
                 escalations += 1

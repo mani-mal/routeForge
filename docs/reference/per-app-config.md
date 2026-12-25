@@ -1268,6 +1268,31 @@ Entries stored before this change are keyed as "absent", so they can still serve
 that send no effort and never serve one that names a level. Apps that vary the effort per
 call get a lower hit rate.
 
+**With router-chosen effort (B81 step 2a), the key is the level the answer was produced
+at.** The cache lookup runs before routing, so no candidate is known yet:
+
+- **Lookup key:** the client's value if it sent one; otherwise the router's **planned**
+  level (`app/routing/effort.py::planned_effort`). A level is planned only in `enforce`, in
+  the treatment arm, for a request that is not a hard abstain (high risk,
+  `require_verification`) and whose app has no enforced quality floor. It is the workload's
+  level clamped to `medium` on an uncapped request, never rounded. Every other request keys
+  on "absent", as before.
+- **Store key:** the level the **served** hop actually sent (a client value is sent
+  unchanged).
+- **When they differ, nothing is stored.** That happens when the candidate was cloud or
+  undeclared, when the router rounded the level up to the endpoint's smallest declared one,
+  or when an effort-first escalation re-sent the answer at a higher level. The trace's
+  cache record names the skip with `bypass_reason` `effort_mismatch`. No entry ever sits
+  under a level it was not produced at.
+
+So a router-sent `low` answer is never served to a request keyed "absent" (a control-arm
+request, an app that does not opt in, a workload with no level), and an absent-keyed entry
+is never served to a request planned at `low`. `none` is a real level and its own key.
+**The key is the level, not who chose it:** a client that sends `low` and a router that
+planned `low` share entries, because both answers were produced at `low`. A hit whose key
+came from the plan stamps the response `policy` with `reasoning_effort` and
+`reasoning_effort_source: "router"`; a hit keyed by the client's value does not.
+
 ## `model_aliases` -- stable names for pinned models
 
 `model_aliases` is a per-application map `{alias -> model slug}`. A client sends the alias
@@ -1513,6 +1538,18 @@ three keeps its hash.
 {"reasoning_effort_routing": "enforce", "reasoning_effort_sample_rate": 0.8,
  "reasoning_effort_workloads": {"claims": "low"}}
 ```
+
+**Effort-first escalation (opt-in).** With
+`reasoning_effort_routing.escalate_effort_first: true` (default `false`), a low-confidence
+answer whose effort the router set is first re-sent to the **same model** at the next level
+that model declared, capped by `levels.max` (and by `medium` when the client set no output
+cap). The re-sent hop records reason `escalated`. It applies only when the confidence came
+from logprobs (`answer_confidence_source: logprob`; a default figure never triggers it), at
+most once per request, and it spends the same `routing.max_escalations` budget as a tier
+escalation, so a request never makes more calls than it would without it. With no higher
+declared level, a client-set effort, or the flag off, escalation moves up a tier exactly as
+before, and that higher-tier call carries no router-chosen effort (an escalation floor is a
+hard abstain).
 
 **Deploy.** Three nullable columns on `app_policies`; run the `ALTER`s in
 [Manual DB migration](#manual-db-migration-for-already-deployed-databases) (or
