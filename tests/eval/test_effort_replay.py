@@ -453,3 +453,50 @@ def test_governance_require_verification_row_abstains_with_risk_floor():
     results, _e, _s = _run([row], _snap(ceiling=_effort_block()), _NOOP)
     arm = results[0].current
     assert arm.effort_sent is None and arm.effort_reason == "risk_floor"
+
+
+# --- Task 8 carried item: the other replay callers price effort too ---------
+
+def _drift_snap() -> dict:
+    # app-a's NULL-recorded rows replay under enforce: the current arm sends
+    # `low`, which differs from the record (model default).
+    return _snap(ceiling=_effort_block(), app_mode="enforce",
+                 extra_apps=[app_entry("app-b", reasoning_effort_routing="enforce")])
+
+
+def test_narrowing_forecast_prices_effort_and_says_so():
+    from app.eval.narrowing import forecast, forecast_doc, parse_scenario, render_forecast
+    scn = parse_scenario({"schema": "routeforge.narrowing-scenario/v1",
+                          "match": {"app": "app-a"}, "narrowing": ["max_tier=cheap"]})
+    results, excluded, matched = asyncio.run(
+        forecast(_priced_window(25), _drift_snap(), scn, base=BASE_SETTINGS))
+    null_rows = [r for r in results if r.row.get("reasoning_effort_source") is None]
+    assert null_rows and all(r.current.effort_estimated for r in null_rows)
+    assert all(r.current.completion_tokens == 100 for r in null_rows)
+    doc = forecast_doc(results, excluded, matched, scn, inputs={})
+    assert doc["rows"]["effort_estimated"]["current"] == 25
+    assert "25 row(s) had their reasoning effort changed" in render_forecast(doc)
+
+
+def test_advisor_report_prices_effort_and_says_so():
+    from app.eval.advisor_report import advisor_report, render_advisor_report
+    doc = asyncio.run(advisor_report(_priced_window(25), _drift_snap(),
+                                     base=BASE_SETTINGS, inputs={}))
+    assert doc["rows"]["effort_changed"] == 25
+    assert doc["rows"]["effort_estimated"]["current"] == 25
+    report = render_advisor_report(doc)
+    assert "25 row(s) had their reasoning effort changed" in report
+    assert "baseline 25" in report
+
+
+def test_shadow_prices_price_effort_and_say_so():
+    from app.eval.shadow import render_shadow_section, shadow_prices
+    block = asyncio.run(shadow_prices(_priced_window(25), _drift_snap(),
+                                      base=BASE_SETTINGS))
+    assert block["effort"]["estimated"] >= 25
+    assert "Reasoning effort:" in render_shadow_section(block)
+    # A window where no effort changes carries no `effort` key at all.
+    quiet = asyncio.run(shadow_prices([_row(i) for i in range(5)],
+                                      _snap(ceiling=None, app_mode=None),
+                                      base=BASE_SETTINGS))
+    assert "effort" not in quiet

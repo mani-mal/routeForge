@@ -41,7 +41,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -109,7 +109,7 @@ from app.eval.strategies import (
 from app.gateway.backends.base import count_tokens
 from app.gateway.backends.factory import make_backend
 from app.gateway.gateway import Gateway, counts_as_endpoint_unhealth
-from app.models import ChatRequest, Message
+from app.models import REASONING_EFFORTS, ChatRequest, Message
 from app.pipeline import Pipeline
 from app.policy.detectors import make_detector
 from app.policy.feasible import feasible_set
@@ -212,6 +212,8 @@ class RunResult:
     metrics: dict
     groups: dict | None = None    # the `groups.json` document, when asked for
     check: dict | None = None     # the `check.json` document, when asked for
+    # B81 step 2a: the `--efforts` sweep's rows (empty without `efforts`).
+    effort_rows: list[MatrixRow] = field(default_factory=list)
 
 
 class _CountingBackend:
@@ -378,7 +380,8 @@ def _backend_exception(exc: BaseException) -> BaseException | None:
 
 
 async def _sweep_one(pipeline: Pipeline, backend: _CountingBackend, case: Case,
-                     endpoint: str, app_policy, index: int, *, keep_text: bool
+                     endpoint: str, app_policy, index: int, *, keep_text: bool,
+                     effort: str | None = None
                      ) -> tuple[MatrixRow, dict, str | None, int | None]:
     """One pinned call. Returns `(row, jsonl_row, served, tokens_after)` --
     `served` is `None` when the call raised (nothing was served).
@@ -390,15 +393,20 @@ async def _sweep_one(pipeline: Pipeline, backend: _CountingBackend, case: Case,
 
     `index` is the case's 0-based position in the suite (spec §3): the
     simulated backend's outage spans are indexed by suite order, not wall
-    time."""
+    time.
+
+    `effort` (B81 step 2a, `--efforts`) is sent as the CLIENT's
+    `reasoning_effort`: forwarded verbatim, never changed, and never a
+    router choice. None sends none -- the ordinary sweep."""
     backend.set_case(case, index)
     calls_before = backend.calls.get(case.id, 0)
     request = ChatRequest(
-        model=endpoint, messages=[Message.model_validate(m) for m in case.messages])
+        model=endpoint, messages=[Message.model_validate(m) for m in case.messages],
+        **({"reasoning_effort": effort} if effort is not None else {}))
     served: str | None = None
     tokens_after: int | None = None
     text: str | None = None
-    prompt_tokens = cached_tokens = None
+    prompt_tokens = cached_tokens = completion_tokens = None
     counts_unhealth: bool | None = None
     failure_latency_ms: float | None = None
     error_class: str | None = None
@@ -423,6 +431,7 @@ async def _sweep_one(pipeline: Pipeline, backend: _CountingBackend, case: Case,
         usage = resp.get("usage", {})
         prompt_tokens = usage.get("prompt_tokens")
         cached_tokens = usage.get("cached_prompt_tokens")
+        completion_tokens = usage.get("completion_tokens")
         comp = _trace_step(resp, "compression")
         tokens_after = comp[-1]["tokens_after"] if comp else None
         if served != endpoint:
@@ -448,7 +457,7 @@ async def _sweep_one(pipeline: Pipeline, backend: _CountingBackend, case: Case,
                     cost_usd=cost, latency_ms=latency, error=error,
                     counts_unhealth=counts_unhealth,
                     failure_latency_ms=failure_latency_ms,
-                    error_class=error_class)
+                    error_class=error_class, effort=effort)
     line = {
         "case_id": case.id, "endpoint": endpoint, "served": served,
         "quality": row.quality, "passed": row.passed, "cost_usd": row.cost_usd,
@@ -458,6 +467,8 @@ async def _sweep_one(pipeline: Pipeline, backend: _CountingBackend, case: Case,
         "counts_unhealth": row.counts_unhealth,
         "failure_latency_ms": row.failure_latency_ms,
     }
+    if effort is not None:   # only then: the ordinary matrix.jsonl keeps its keys
+        line.update(effort=effort, completion_tokens=completion_tokens)
     if keep_text:
         line["text"] = text
     return row, line, served, tokens_after
@@ -479,7 +490,8 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
                     floor_bounds_path: str | None = None,
                     floor_split: str | None = None,
                     split_seed: int | None = None,
-                    floor_allow_unsplit: bool = False) -> RunResult:
+                    floor_allow_unsplit: bool = False,
+                    efforts: tuple[str, ...] = ()) -> RunResult:
     """Run the benchmark end to end. Load/usage errors print to stderr and
     return exit code 1 before `out_dir` is touched.
 
@@ -507,7 +519,18 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
     `seed` and must equal it. Bounds without `floor_split="heldout"` are
     refused unless `floor_allow_unsplit` (then a warning goes to stderr and
     into the section), and so is a bounds file not fitted on this suite
-    (`suite_hash`). Without `floor_bounds_path` no output changes."""
+    (`suite_hash`). Without `floor_bounds_path` no output changes.
+
+    `efforts` (B81 step 2a, design §9.3) names reasoning-effort levels from
+    `app.models.REASONING_EFFORTS`. After the ordinary sweep of a case, each
+    eligible endpoint is called once more per level, the level sent as the
+    client's own `reasoning_effort`, with the harness's single-shot settings
+    (escalation 0, failover 0, caches off). Those calls run on a SEPARATE
+    pipeline, gateway and call counter, and their rows are never in the
+    matrix any strategy reads, so every other output is unchanged. They go
+    to `efforts.jsonl`, `efforts.json` (per endpoint x level: graded
+    quality, pass rate, completion tokens, cost, latency) and
+    `RunResult.effort_rows`. Without `efforts` no output changes."""
     args = {"suite": suite_path, "endpoints": endpoints_path, "seed": seed,
             "live": live, "keep_text": keep_text, "variants": variants_path,
             "parity_tol": parity_tol, "fixed": fixed,
@@ -519,8 +542,15 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
     if floor_bounds_path is not None:  # only then: keeps an unflagged run's keys
         args.update(floor_bounds=floor_bounds_path, floor_split=floor_split,
                     split_seed=split_seed, floor_allow_unsplit=floor_allow_unsplit)
+    efforts = tuple(efforts)
+    if efforts:   # only then: keeps an unflagged run's keys
+        args.update(efforts=list(efforts))
     started = _now()
     try:
+        unknown = [e for e in efforts if e not in REASONING_EFFORTS]
+        if unknown or len(set(efforts)) != len(efforts):
+            raise BenchError(f"efforts must be distinct levels from "
+                             f"{list(REASONING_EFFORTS)}; got {list(efforts)}")
         if (isinstance(min_group_size, bool) or not isinstance(min_group_size, int)
                 or min_group_size < 1):
             raise BenchError(f"min_group_size must be an int >= 1; got {min_group_size!r}")
@@ -597,6 +627,7 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
                 live=live, keep_text=keep_text, parity_tol=parity_tol, fixed=fixed,
                 group_report=group_report, min_group_size=min_group_size,
                 candidate=candidate, check_plan=check_plan, floor_plan=floor_plan,
+                efforts=efforts,
                 stamp={"suite_hash": suite_hash, "endpoints_hash": endpoints_hash,
                        "args": args, "started_at": started})
         except LeakageError as exc:
@@ -615,21 +646,19 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                       variant_cfgs, max_attempts, seconds_per_case,
                       out_dir, seed, live, keep_text, parity_tol, fixed,
                       group_report, min_group_size, candidate, check_plan,
-                      stamp, floor_plan=None) -> RunResult:
+                      stamp, floor_plan=None, efforts: tuple[str, ...] = ()) -> RunResult:
     inner = make_backend(settings, registry) if live else SimulatedBackend(specs, seed)
     backend = _CountingBackend(inner)
     gate = Gate(settings, detector, registry=registry)
-    # The pipeline's OWN signal store: fed by the sweep's pinned calls, never
-    # handed to a strategy (every router arm builds its own).
-    pipeline_signals = SignalStore(settings.routing.signals)
-    gateway = Gateway(settings, backend,
-                      Router(settings, registry=registry, signals=pipeline_signals),
-                      registry, signals=pipeline_signals)
-    co_cfg = settings.serving.context_optimization
-    pipeline = Pipeline(settings, gate, detector, gateway,
-                        co_cfg_provider=lambda: co_cfg,
-                        ccr=CCRStore(ttl_seconds=co_cfg.ccr.ttl_hours * 3600),
-                        registry=registry)
+    pipeline = _sweep_pipeline(settings, registry, detector, gate, backend)
+    # B81 step 2a: the `--efforts` calls get their own pipeline (its own
+    # signal store and breaker) and their own call counter, so they can
+    # never change what the ordinary sweep -- and so any strategy -- sees.
+    effort_backend = _CountingBackend(inner) if efforts else None
+    effort_pipeline = (_sweep_pipeline(settings, registry, detector, gate, effort_backend)
+                       if efforts else None)
+    effort_rows: list[MatrixRow] = []
+    effort_mismatches = 0
 
     # Every router arm is built on the HARNESS `settings` (ruling C): its
     # emptied model_pool keeps stock models out of the candidate set. The
@@ -690,7 +719,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     for stale in ("metrics.json", "report.md", "run.json", "groups.json", "groups.md",
-                  "check.json", "check.md"):
+                  "check.json", "check.md", "efforts.jsonl", "efforts.json"):
         (out / stale).unlink(missing_ok=True)
 
     case_infos: list[CaseInfo] = []
@@ -701,6 +730,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     rows: list[MatrixRow] = []
     choices: list[Choice] = []
     sweep_served: list[tuple[str, str]] = []
+    effort_lines: list[dict] = []
     pinned_mismatches = 0
     generate_mismatches = 0
     widened = 0
@@ -765,6 +795,15 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                     generate_mismatches += 1
                 if tokens_seen is None and tokens_after is not None:
                     tokens_seen = tokens_after
+                for effort in efforts:
+                    e_row, e_line, _e_served, _e_tokens = await _sweep_one(
+                        effort_pipeline, effort_backend, case, endpoint, app_policy,
+                        index, keep_text=keep_text, effort=effort)
+                    effort_rows.append(e_row)
+                    effort_lines.append(e_line)
+                    if (e_row.error is not None
+                            and e_row.error.startswith(GENERATE_COUNT_MISMATCH)):
+                        effort_mismatches += 1
 
             # An empty case is not swept, but the REAL pipeline must be seen
             # to refuse it: one unpinned probe. It must raise (fail closed,
@@ -949,10 +988,73 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         (out / "groups.json").write_text(_dump(groups_doc), encoding="utf-8")
         (out / "groups.md").write_text(
             render_group_report(groups_doc, detail=HEADLINE_ROUTER), encoding="utf-8")
+    if efforts:
+        with open(out / "efforts.jsonl", "w", encoding="utf-8") as f:
+            for line in effort_lines:
+                f.write(json.dumps(line, sort_keys=True) + "\n")
+        (out / "efforts.json").write_text(_dump(_effort_doc(
+            effort_lines, efforts, mode=run_stamp["mode"],
+            generate_mismatches=effort_mismatches)), encoding="utf-8")
     (out / "run.json").write_text(_dump(run_stamp), encoding="utf-8")
     (out / "report.md").write_text(_report(metrics, run_stamp), encoding="utf-8")
     return RunResult(exit_code=exit_code, out_dir=str(out), metrics=metrics,
-                     groups=groups_doc, check=check_doc)
+                     groups=groups_doc, check=check_doc, effort_rows=effort_rows)
+
+
+def _sweep_pipeline(settings, registry, detector, gate, backend) -> Pipeline:
+    """A pipeline for pinned sweep calls, with its OWN signal store: fed by
+    those calls, never handed to a strategy (every router arm builds its
+    own)."""
+    signals = SignalStore(settings.routing.signals)
+    gateway = Gateway(settings, backend,
+                      Router(settings, registry=registry, signals=signals),
+                      registry, signals=signals)
+    co_cfg = settings.serving.context_optimization
+    return Pipeline(settings, gate, detector, gateway,
+                    co_cfg_provider=lambda: co_cfg,
+                    ccr=CCRStore(ttl_seconds=co_cfg.ccr.ttl_hours * 3600),
+                    registry=registry)
+
+
+#: `efforts.json`'s note in a simulated run (B81 step 2a).
+EFFORT_SIM_NOTE = (
+    "Simulated run: the simulated backend has no effort model, so every level gets the "
+    "same answer, tokens and cost. This checks the sweep's plumbing only; measure with "
+    "--live (lab traffic follows the DevFoundry coordination rule).")
+EFFORT_LIVE_NOTE = (
+    "Each level was sent as the client's own reasoning_effort, single-shot (escalation 0, "
+    "caches off). An endpoint that does not support a level answers with an error row.")
+
+
+def _effort_doc(lines: list[dict], efforts: tuple[str, ...], *, mode: str,
+                generate_mismatches: int) -> dict:
+    """`efforts.json`: one entry per (endpoint, level) over the graded
+    `--efforts` rows. Means are over the rows that did not error."""
+    by: dict[tuple[str, str], list[dict]] = {}
+    for line in lines:
+        by.setdefault((line["endpoint"], line["effort"]), []).append(line)
+    entries = []
+    for (endpoint, effort) in sorted(by, key=lambda k: (k[0], efforts.index(k[1]))):
+        rows = by[(endpoint, effort)]
+        ok = [r for r in rows if r["error"] is None]
+
+        def mean(key: str, ok=ok) -> float | None:
+            values = [r[key] for r in ok if r.get(key) is not None]
+            return sum(values) / len(values) if values else None
+
+        entries.append({
+            "endpoint": endpoint, "effort": effort, "cases": len(rows),
+            "errors": len(rows) - len(ok),
+            "pass_rate": (sum(1 for r in ok if r["passed"]) / len(rows)) if rows else None,
+            "quality_mean": mean("quality"),
+            "completion_tokens_mean": mean("completion_tokens"),
+            "cost_mean_usd": mean("cost_usd"),
+            "latency_ms_mean": mean("latency_ms"),
+        })
+    return {"efforts": list(efforts), "mode": mode,
+            "note": EFFORT_SIM_NOTE if mode == "simulated" else EFFORT_LIVE_NOTE,
+            "generate_mismatches": generate_mismatches,
+            "by_endpoint_effort": entries}
 
 
 async def run_check_seeds(suite_path: str, endpoints_path: str, *, out_dir: str,

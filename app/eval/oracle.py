@@ -67,6 +67,10 @@ class MatrixRow:
     counts_unhealth: bool | None = None    # None on success (spec §4)
     failure_latency_ms: float | None = None  # None on success or when unknown
     error_class: str | None = None  # the classified backend exception's class name
+    # B81 step 2a: the reasoning effort this row's call sent as the client's
+    # own value (`--efforts` sweep). None = no `reasoning_effort` sent: every
+    # row of the ordinary sweep, which is all any strategy ever reads.
+    effort: str | None = None
 
 @dataclass(frozen=True)
 class CaseInfo:

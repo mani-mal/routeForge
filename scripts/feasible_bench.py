@@ -36,6 +36,14 @@ runs the check at every simulation seed from A to B (each into
 `seeds.md`: when the seeds disagree the verdict is inconclusive (exit 4),
 never a pass; a hard failure at any seed exits 2. Not with `--seed` or `--live`.
 
+`--efforts low,medium,high` (B81 step 2a) also sweeps every case x endpoint
+once per reasoning-effort level, sent as the client's own `reasoning_effort`,
+single-shot (escalation 0, caches off), on a separate pipeline: it writes
+`efforts.jsonl` and `efforts.json` (per endpoint x level: graded quality,
+pass rate, completion tokens, cost) and changes no other output. Simulated,
+every level gets the same answer -- the simulated backend has no effort
+model. An unknown level exits 2, like any other argument error, naming it.
+
 Exit codes: 0 ok; 1 load/usage error (or a declined live run); 2 policy
 violation, empty-set mismatch, post-gate widening or pinned-served mismatch
 (with `--candidate`: also any ineligible choice by the candidate, whatever the
@@ -67,6 +75,7 @@ from app.eval.endpoints import EndpointFileError, load_endpoints  # noqa: E402
 from app.eval.groups import DEFAULT_MIN_GROUP_SIZE  # noqa: E402
 from app.eval.runner import run_bench, run_check_seeds  # noqa: E402
 from app.eval.strategies import DEFAULT_SECONDS_PER_CASE  # noqa: E402
+from app.models import REASONING_EFFORTS  # noqa: E402
 from app.eval.version_check import (  # noqa: E402
     CHECK_METRICS,
     CheckPlan,
@@ -148,16 +157,38 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--split-seed", type=int, default=None,
                    help="with --floor-split: the split seed (default and required "
                         "value: the bounds file's seed)")
+    p.add_argument("--efforts", default=None, metavar="L1,L2,...",
+                   help="B81: also sweep each case x endpoint once per reasoning-effort "
+                        "level, sent as the client's reasoning_effort (levels: "
+                        f"{','.join(REASONING_EFFORTS)}); writes efforts.jsonl and "
+                        "efforts.json and changes no other output")
     return p
 
 
-def _confirm_live(suite: str, endpoints: str, assume_yes: bool) -> bool:
+def parse_efforts(text: str) -> tuple[str, ...]:
+    """`--efforts low,medium,high` -> `("low", "medium", "high")`, in the
+    order given. An unknown level, an empty item or a repeat is a
+    `ValueError` naming it."""
+    levels = tuple(item.strip() for item in text.split(","))
+    for level in levels:
+        if level not in REASONING_EFFORTS:
+            raise ValueError(f"--efforts: unknown reasoning effort level {level!r} "
+                             f"(levels: {', '.join(REASONING_EFFORTS)})")
+    repeated = sorted({lv for lv in levels if levels.count(lv) > 1})
+    if repeated:
+        raise ValueError(f"--efforts: level(s) given twice: {', '.join(repeated)}")
+    return levels
+
+
+def _confirm_live(suite: str, endpoints: str, assume_yes: bool, n_efforts: int = 0) -> bool:
     """Print the live call budget and endpoint list; ask unless `--yes`.
     Load errors here raise, exactly as they would inside the run."""
     cases, _ = load_suite(suite)
     specs, _ = load_endpoints(endpoints, live=True, tiers=load_settings().routing.tiers)
     n, m = len(cases), len(specs)
-    print(f"LIVE run: {n} cases × {m} endpoints ≤ {n * m} calls")
+    k = 1 + n_efforts
+    per = f" × {k} (default + {n_efforts} effort level(s))" if n_efforts else ""
+    print(f"LIVE run: {n} cases × {m} endpoints{per} ≤ {n * m * k} calls")
     for spec in specs:
         print(f"  - {spec.slug} ({spec.provider}/{spec.tier}) -> {spec.live.endpoint}")
     if assume_yes:
@@ -171,6 +202,13 @@ def _confirm_live(suite: str, endpoints: str, assume_yes: bool) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    efforts: tuple[str, ...] = ()
+    if args.efforts is not None:
+        try:
+            efforts = parse_efforts(args.efforts)
+        except ValueError as exc:
+            print(f"feasible_bench: usage error: {exc}", file=sys.stderr)
+            return 2
     # A flag that would silently do nothing is a usage error.
     if args.min_group_size is not None and not (args.group_report or args.candidate):
         print("feasible_bench: load error: --min-group-size needs --group-report "
@@ -222,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.live:
         try:
-            if not _confirm_live(args.suite, args.endpoints, args.yes):
+            if not _confirm_live(args.suite, args.endpoints, args.yes, len(efforts)):
                 print("feasible_bench: live run declined; no calls made", file=sys.stderr)
                 return 1
         except (SuiteError, EndpointFileError, OSError, ValueError) as exc:
@@ -239,7 +277,8 @@ def main(argv: list[str] | None = None) -> int:
                         else args.min_group_size),
         candidate_path=args.candidate, check_plan=check_plan,
         floor_bounds_path=args.floor_bounds, floor_split=args.floor_split,
-        split_seed=args.split_seed, floor_allow_unsplit=args.floor_allow_unsplit)
+        split_seed=args.split_seed, floor_allow_unsplit=args.floor_allow_unsplit,
+        efforts=efforts)
     if seeds is not None:
         result = asyncio.run(run_check_seeds(
             args.suite, args.endpoints, out_dir=out, seeds=seeds, **common))

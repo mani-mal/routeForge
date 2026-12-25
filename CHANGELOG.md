@@ -3,6 +3,99 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.51.0).
 
+## Unreleased - B81 step 2a
+
+**Ships OFF.** The `reasoning_effort_routing` block in `config/routing.yaml` is shipped
+commented out, so the mode is `off`, the shipped `routing_policy_version` is unchanged on
+upgrade, and an app that does not opt in is byte-identical to step 1: same decisions,
+wire bodies, trace attributes, outcome rows and cache keys. A client-sent
+`reasoning_effort` is never changed, on any path.
+
+### Added
+
+- **The router can choose a reasoning effort for an opted-in app (B81 step 2a).** When a
+  client sends no `reasoning_effort`, an app on `enforce` can be sent a level taken from
+  an operator table. Reference: `docs/reference/per-app-config.md`.
+  - **Ceiling and per-app fields.** The deployment ceiling is
+    `routing.yaml` `reasoning_effort_routing.mode` (`off | shadow | enforce`, default
+    `off`). Per app: `reasoning_effort_routing` (`off | shadow | enforce`, null inherits
+    the ceiling capped at `shadow`), `reasoning_effort_sample_rate` (0-1) and
+    `reasoning_effort_workloads` (workload -> level). The effective mode is
+    `min(ceiling, app)`. An unparseable stored value denies the app to `off`; the admin
+    API refuses it with a 422.
+  - **The operator table and level range.** `reasoning_effort_routing.workloads`
+    (workload -> level), a `default` level (null = abstain with `no_entry`) and
+    `levels: {min, max}` (default `low`..`high`). The router rounds **up** to the
+    smallest declared level within range, never down; with no client output cap the
+    upper bound is `min(levels.max, medium)` (`uncapped_clamp`).
+  - **Chosen after model selection, on declared on-prem endpoints only.** `choose_effort`
+    runs at the end of every `Router.select`, so each failover or escalation re-select
+    recomputes it. Ranking, candidate names, `sp.scoring`, the conflicting core and
+    eligibility are untouched. A router-chosen level is sent only to an `onprem` model
+    reached as `openai/<slug>` that has **declared** `reasoning_efforts`; never to a cloud
+    candidate (`cloud_candidate`) or an undeclared one (`undeclared`).
+  - **Hard abstain.** A high-risk request, `require_verification`, or a set escalation
+    floor (`min_tier`) is never sent a router-chosen level (`risk_floor`), with no
+    override. The other reasons are closed enums: `no_entry`, `level_not_declared`,
+    `quality_floor`, `sample_out`, `workload_table`, `default`, `uncapped_clamp`,
+    `escalated`, `mode_off`.
+  - **Records and the response stamp.** `DecisionRecord`, `sp.reasoning_effort_*` and
+    five `routing_outcomes` columns carry what was sent, its source (`router | client |
+    none`), the reason, the shadow choice and the arm. All are content-free closed enums;
+    no Prometheus label is added. The response `policy` block names the level
+    (`reasoning_effort`, `reasoning_effort_source: router`) only when the router sent it.
+  - **Cache keying.** The semantic cache keys on the planned level and stores only when
+    the level actually sent matches it (`effort_mismatch` otherwise), so a router-chosen
+    answer is never served to a request planned at another level, and the `none`
+    partition never meets the absent (model default) one.
+  - **The simulator replays the choice.** `scripts/policy_simulate.py` recomputes the
+    effort per row, reports an effort agreement (the `--min-agreement` gate takes the
+    lowest of model, outcome and effort), and prices a changed level at the observed
+    median completion tokens of (model, level) with at least 20 recorded rows. That cost
+    is an **estimate**, and the report prints how many rows were estimated and how many
+    could not be priced. The shadow-prices section, the narrowing forecast and the
+    Switchyard advisor report price a changed level the same way and print the same
+    counts.
+  - **Sampled arms and the effort report.** Under `enforce`,
+    `reasoning_effort_sample_rate` assigns each eligible request by a hash of its request
+    id: `treatment` is sent the level, `control` is sent nothing and records the shadow
+    choice. New `scripts/effort_report.py` (`app/eval/effort_report.py`) reads
+    `GET /admin/outcomes/export` and compares the arms per (app, workload, model, level):
+    cost, completion and reasoning tokens, p50/p95 latency, a projected monthly saving
+    labelled as an estimate, and a separate verdict per quality signal (`feedback`,
+    `verify_passed`, `escalation`, `length_rate`, `empty_reply_rate`): `no_loss_detected |
+    loss_detected | insufficient_data`, by bootstrap and Holm's correction (B67), never
+    blended. Too few rows per arm (default 30) is warned about and every verdict is
+    `insufficient_data`; rows with no arm (pre-2a) are excluded and counted.
+  - **`--efforts` bench sweep.** `scripts/feasible_bench.py --efforts low,medium,high`
+    also runs each case at each level, sent as the client's value, single-shot
+    (escalation 0, caches off), on a separate pipeline; it writes `efforts.jsonl` and
+    `efforts.json` and changes no other output. An unknown level exits 2.
+  - **Effort-first escalation (off).** With `escalate_effort_first: true`, a low-confidence
+    router-sent hop is re-sent once to the same model at the next declared level before
+    any tier escalation, only where a tier escalation would run today. It shares
+    `max_escalations`, so a request never makes more calls than before. A failed re-send
+    keeps the served answer and is marked `effort_escalation` in `backend_errors`.
+
+### Migration
+
+Apply these `ALTER`s **before** rolling the image: the policy row is read on every
+request. Then check `/health` `schema_missing`. `scripts/migrate_app_policies.py` adds the
+same columns.
+
+```sql
+-- app_policies (3)
+ALTER TABLE app_policies ADD COLUMN IF NOT EXISTS reasoning_effort_routing VARCHAR(8);
+ALTER TABLE app_policies ADD COLUMN IF NOT EXISTS reasoning_effort_sample_rate DOUBLE PRECISION;
+ALTER TABLE app_policies ADD COLUMN IF NOT EXISTS reasoning_effort_workloads JSON;
+-- routing_outcomes (5)
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_sent VARCHAR(16);
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_source VARCHAR(8);
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_reason VARCHAR(24);
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_shadow VARCHAR(16);
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_arm VARCHAR(10);
+```
+
 ## Unreleased - B149
 
 ### Fixed

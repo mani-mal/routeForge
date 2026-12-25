@@ -1572,17 +1572,29 @@ def _fidelity_notes(baseline: dict, rows: dict) -> list[str]:
             "response, or served by a backend that reported no usage). Replay sizes and "
             "prices them from RouteForge's own routing token count and output-token "
             "estimate -- an estimate, not a bill.")
-    if "effort_changed" in rows:
-        est, unp = rows["effort_estimated"], rows["effort_unpriced"]
-        notes.append(
-            f"{rows['effort_changed']} row(s) had their reasoning effort changed by replay "
-            f"in at least one arm. Priced at the observed median completion tokens of that "
-            f"model at that level (an estimate, not a bill): current {est['current']}, "
-            f"proposed {est['proposed']}. Could not be priced (fewer than "
-            f"{EFFORT_MIN_SAMPLES} recorded rows of the pair), so their recorded tokens "
-            f"stand: current {unp['current']}, proposed {unp['proposed']}. The route never "
-            "changes with the effort; quality is not simulated.")
+    note = effort_note(rows)
+    if note:
+        notes.append(note)
     return notes
+
+
+def effort_note(rows: dict, arms: tuple[str, str] = ("current", "proposed")) -> str | None:
+    """B81 step 2a: the one line that says how many rows had their reasoning
+    effort changed by replay and how each arm priced them, or None when no
+    row's effort changed (`rows_block`). `arms` names the two arms as the
+    caller's report calls them."""
+    if "effort_changed" not in rows:
+        return None
+    est, unp = rows["effort_estimated"], rows["effort_unpriced"]
+    a, b = arms
+    return (
+        f"{rows['effort_changed']} row(s) had their reasoning effort changed by replay "
+        f"in at least one arm. Priced at the observed median completion tokens of that "
+        f"model at that level (an estimate, not a bill): {a} {est['current']}, "
+        f"{b} {est['proposed']}. Could not be priced (fewer than "
+        f"{EFFORT_MIN_SAMPLES} recorded rows of the pair), so their recorded tokens "
+        f"stand: {a} {unp['current']}, {b} {unp['proposed']}. The route never "
+        "changes with the effort; quality is not simulated.")
 
 
 def render_report(sim: dict) -> str:
