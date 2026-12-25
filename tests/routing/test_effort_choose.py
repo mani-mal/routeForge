@@ -68,10 +68,16 @@ def test_high_risk_abstains():
     assert ch == EffortChoice(source="none", reason="risk_floor")
 
 
-def test_floor_risk_class_lowered_is_not_high():
-    # B122: the floor reads `risk_class_for_floor`, so does this gate.
+def test_floor_risk_class_lowered_still_abstains():
+    # Owner decision 3: a high-risk request never gets a router-chosen effort,
+    # whatever B122's `risk_min_score` did to the floor's risk class.
     ch = _choose(_pol(), _ctx(risk_class="high", floor_risk_class="low"))
-    assert ch.source == "router"
+    assert ch == EffortChoice(source="none", reason="risk_floor")
+
+
+def test_floor_risk_class_raised_abstains():
+    ch = _choose(_pol(), _ctx(risk_class="low", floor_risk_class="high"))
+    assert ch == EffortChoice(source="none", reason="risk_floor")
 
 
 def test_require_verification_abstains():
@@ -95,6 +101,14 @@ def test_undeclared_abstains():
     cand = PoolCandidate(name="m", provider="onprem", tier="cheap")
     ch = _choose(_pol(), cand=cand)
     assert ch == EffortChoice(source="none", reason="undeclared")
+
+
+def test_empty_declaration_is_level_not_declared():
+    # `()` is a declaration ("supports no level"), not the absence of one.
+    cand = PoolCandidate(name="m", provider="onprem", tier="cheap",
+                         reasoning_efforts=())
+    ch = _choose(_pol(), cand=cand)
+    assert ch == EffortChoice(source="none", reason="level_not_declared")
 
 
 def test_no_entry():
@@ -183,15 +197,18 @@ def test_record_keys():
 # --- rule 8 property (design §10.5) ------------------------------------------
 
 def test_rule8_property():
-    for risk, onprem, verify, level, mode in itertools.product(
-            ("low", "medium", "high"), (True, False), (True, False),
-            ("low", "medium", "high"), ("shadow", "enforce")):
-        ctx = _ctx(risk_class=risk, onprem_only=onprem, require_verification=verify)
+    for risk, floor_risk, onprem, verify, level, mode in itertools.product(
+            ("low", "medium", "high"), (None, "low", "high"), (True, False),
+            (True, False), ("low", "medium", "high"), ("shadow", "enforce")):
+        ctx = _ctx(risk_class=risk, floor_risk_class=floor_risk,
+                   onprem_only=onprem, require_verification=verify)
         for capped in (True, False):
             ch = _choose(_pol(mode=mode, level=level), ctx, output_capped=capped)
-            if risk == "high" or verify:
+            if risk == "high" or floor_risk == "high" or verify:
                 assert ch.source != "router"
                 assert ch.sent is None and ch.reason == "risk_floor"
+            else:
+                assert ch.reason != "risk_floor"
 
 
 def test_arm_is_deterministic():
@@ -315,3 +332,43 @@ def test_select_client_value_untouched():
         update={"reasoning_effort": "high"})
     d = router.select(ctx, tokens_after=20, complexity=0.1)
     assert d.effort == EffortChoice(source="client", sent="high")
+
+
+# --- B80 floor: abstain only when the floor CHOSE the model -------------------
+
+def _floor_router(lowers):
+    from app.routing.quality import QualityResolver
+    from tests.routing.test_floor_select import _Lowers
+    reg = _declaring_registry()
+    q = _Lowers(QualityResolver(S, registry=reg), lowers)
+    return Router(S, registry=reg, quality_resolver=q)
+
+
+def _floor_ctx(mode):
+    on = EffortPolicy(ceiling="enforce", mode="enforce", level="low",
+                      level_source="default")
+    return _router_ctx({"onprem"}, onprem=True, policy=on).model_copy(
+        update={"workload": "claims", "quality_floor": 0.8, "quality_floor_mode": mode})
+
+
+def test_floor_chose_abstains():
+    d = _floor_router({"local-8b": 0.9, "local-32b": 0.9}).select(
+        _floor_ctx("enforce"), tokens_after=20, complexity=0.1, output_capped=True)
+    assert d.quality_floor["status"] == "met"
+    assert d.effort == EffortChoice(source="none", reason="quality_floor")
+
+
+def test_floor_unmet_tier_routing_chose_sends():
+    # Nothing qualifies: the floor falls through and TIER ROUTING picks, so
+    # the floor is not the reason to abstain.
+    d = _floor_router({}).select(
+        _floor_ctx("enforce"), tokens_after=20, complexity=0.1, output_capped=True)
+    assert d.quality_floor["status"] != "met"
+    assert d.effort.source == "router" and d.effort.sent == "low"
+
+
+def test_shadow_floor_met_tier_routing_chose_sends():
+    d = _floor_router({"local-8b": 0.9, "local-32b": 0.9}).select(
+        _floor_ctx("shadow"), tokens_after=20, complexity=0.1, output_capped=True)
+    assert d.quality_floor["status"] == "shadow_met"
+    assert d.effort.source == "router" and d.effort.sent == "low"

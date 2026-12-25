@@ -1000,6 +1000,9 @@ class Router:
                 rejected=rejected,
                 quality_score=scored.quality.value, quality_source=scored.quality.source,
                 scoring=result, circuit_bypass=bypass, tier_target=chosen.tier,
+                # The ONLY "met" record: the floor chose. `choose_effort`
+                # keys its `quality_floor` abstain on this; the tier fall-
+                # through below never writes "met".
                 quality_floor=record(chosen.name, "met"))
 
         # `advisor_tier` is always None here in floor `enforce` (`_select`).

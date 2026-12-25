@@ -267,14 +267,16 @@ def choose_effort(policy: EffortPolicy, ctx: "ExecutionPolicyContext",
             return EffortChoice(source="none")
         return EffortChoice(source="none", reason="mode_off")
     # 3. Rule 8 / owner decision 3: never on high-risk, verified or
-    #    escalation-floored requests.
-    if (ctx.require_verification or ctx.risk_class_for_floor == "high"
-            or min_tier is not None):
+    #    escalation-floored requests. Both risk classes are read: a B122
+    #    `risk_min_score` may lower the FLOOR's class, never this abstain.
+    if (ctx.require_verification or ctx.risk_class == "high"
+            or ctx.risk_class_for_floor == "high" or min_tier is not None):
         return EffortChoice(source="none", reason="risk_floor")
     # 4. Owner decision 1: never for a cloud candidate.
     if not onprem_openai:
         return EffortChoice(source="none", reason="cloud_candidate")
-    # 5. The endpoint must declare what it accepts.
+    # 5. The endpoint must declare what it accepts. `()` is a declaration
+    #    ("supports no level") and falls to `level_not_declared` below.
     if chosen.reasoning_efforts is None:
         return EffortChoice(source="none", reason="undeclared")
     # 6. No table entry and no default.
@@ -294,7 +296,10 @@ def choose_effort(policy: EffortPolicy, ctx: "ExecutionPolicyContext",
     if not declared:
         return EffortChoice(source="none", reason="level_not_declared")
     level = declared[0]
-    # 8. B80 decided: a met enforce floor already chose for quality.
+    # 8. B80 decided: abstain only when the floor itself CHOSE the model. The
+    #    router writes status `met` only on that return; when tier routing
+    #    picks (unmet enforce, or any shadow floor) the record says
+    #    `unmet_*` / `shadow_*`, and the floor is not the reason.
     if (floor_record is not None and floor_record.get("mode") == "enforce"
             and floor_record.get("status") == "met"):
         return EffortChoice(source="none", reason="quality_floor")
