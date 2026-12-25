@@ -49,6 +49,11 @@ defaulting to a shared partition.
 tuple every `store`/`lookup` call computes; there is no code path that looks up across
 partitions.
 
+**B81:** the partition also carries the client's requested `reasoning_effort` (`None` when
+the request sent none — its own partition, distinct from the level `"none"`), so a hit
+never returns an answer generated at a different level. Entries from before B81 sit in the
+`None` ("absent") partition.
+
 ## C3 — residency partition (load-bearing, design gate)
 
 This is the guarantee this task exists to get right. The partition includes not just

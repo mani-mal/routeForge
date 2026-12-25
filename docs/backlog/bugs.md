@@ -1794,7 +1794,8 @@ proposal's "uncertainty-aware routing". Add to its scope:
 >   vLLM/NIM chat-template flags (e.g. `enable_thinking`) and Bedrock/Anthropic thinking
 >   budgets need a per-endpoint mapping, which would be the first time RouteForge rewrites
 >   a client field.
-> - Whether the semantic cache should key on effort (today it does not, like temperature).
+> - (Settled in step 1: the semantic cache keys on the requested effort; absent is its own
+>   key, distinct from `none`.)
 
 
 **Why.** Artificial Analysis reports one model (Opus 5.5) at about $1 per agentic task at

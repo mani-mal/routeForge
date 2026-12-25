@@ -33,6 +33,9 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   `routing_outcomes.reasoning_effort` column (run the ALTER in
   `docs/reference/routing-outcomes.md` before rolling), in the export; the policy simulator
   replays it.
+- **The semantic cache keys on the requested `reasoning_effort`.** Same prompt at a different
+  level is a miss; "absent" is its own key, distinct from `none`. Cache entries made before
+  this change are keyed as "absent" (they serve only requests that send no effort).
 - Step 2 (routing over (endpoint, model, effort)) stays open.
 
 ## Unreleased - B66 (part)
