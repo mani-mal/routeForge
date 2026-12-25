@@ -44,6 +44,7 @@ from app.routing.floor_select import (
 from app.routing.pricing import price_call
 from app.routing.quality import QualityResolver
 from app.routing.calibration import CostCalibration
+from app.routing.effort import EffortChoice, choose_effort, onprem_openai_path
 from app.routing.signals import SignalStore
 from app.routing.strategy import RoutingStrategy, build_strategy
 
@@ -218,6 +219,12 @@ class RoutingDecision:
     # `Router.select`). None otherwise.
     # Content-free: tier names and a fixed cause enum.
     tier_downgrade: dict | None = None
+    # B81 step 2a: the reasoning effort for THIS decision's candidate, chosen
+    # after selection by `choose_effort` (app/routing/effort.py). Set on every
+    # `Router.select` return, so each failover/escalation re-select recomputes
+    # it for its own candidate. Read by nothing in ranking: it is NOT part of
+    # `scoring_record()`, and the chosen model is identical with it on or off.
+    effort: EffortChoice | None = None
 
     def scoring_record(self) -> dict | None:
         """`scoring.to_record()`, plus `quality_floor` and `tier_downgrade`
@@ -301,7 +308,8 @@ class Router:
                exclude: frozenset[str] = frozenset(),
                output_tokens: int | None = None,
                open_circuits: frozenset[str] = frozenset(),
-               advisor_tier: str | None = None) -> RoutingDecision:
+               advisor_tier: str | None = None,
+               output_capped: bool = False) -> RoutingDecision:
         """Choose a candidate for this call. `exclude` are models already tried
         and failed on this request (lateral failover); `open_circuits` are
         models the step-7 breaker currently holds open.
@@ -353,9 +361,20 @@ class Router:
         A value outside the canonical tiers is ignored and logged, never
         raised. Under a live B80 quality floor in `enforce` mode the floor
         path decides and the advisor is ignored. `None` (the default) is
-        today's decision, byte for byte."""
-        return self._select(ctx, tokens_after, complexity, min_tier, exclude,
-                            output_tokens, open_circuits, advisor_tier)
+        today's decision, byte for byte.
+
+        **`output_capped` (B81 step 2a)** says whether the client set an
+        output-token cap. It feeds only `choose_effort`, which runs on the
+        FINAL decision and never changes it: without a cap the router's level
+        is clamped to `medium` (D-10). `False`, the default, is the
+        conservative side -- it clamps."""
+        decision = self._select(ctx, tokens_after, complexity, min_tier, exclude,
+                                output_tokens, open_circuits, advisor_tier)
+        decision.effort = choose_effort(
+            ctx.effort_policy, ctx, decision.chosen, min_tier, decision.quality_floor,
+            onprem_openai=onprem_openai_path(self._s, decision.chosen),
+            output_capped=output_capped)
+        return decision
 
     # --- P3b: the minimal conflicting core (app/policy/core.py) --------------
     #

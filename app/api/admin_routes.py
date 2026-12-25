@@ -1237,6 +1237,8 @@ async def set_policy(app_id: str, body: PolicyIn, request: Request,
         # `residency` alone falls back to the APPLICATION's default, which is
         # not a policy column: a null policy residency inherits
         # `app.default_residency`, exactly as `policy_view_from` resolves it.
+        # The three `reasoning_effort_*` fields are omitted, as `adaptive_routing`
+        # is: none is a compiled axis (validated by `effort_app_field_errors`).
         post_write = AppPolicyView(
             residency=_merged("residency") or app.default_residency,
             capture_io=_merged("capture_io"),

@@ -113,6 +113,11 @@ def test_version_folds_only_when_set():
     assert AppPolicyView(residency="any", reasoning_effort_routing=None,
                          reasoning_effort_sample_rate=None,
                          reasoning_effort_workloads=None).version() == v0
+    # By value: computed on 6da33f0 (before the three fields existed), so a
+    # fold that leaks into apps that set none of them is caught.
+    assert v0 == "39260c5ee1ad"
+    assert AppPolicyView(residency="onprem_only", policy_mode="passthrough",
+                         adaptive_routing="shadow").version() == "d71a0be55f4e"
     seen = {v0}
     for f, v in (("reasoning_effort_routing", "enforce"),
                  ("reasoning_effort_sample_rate", 0.8),

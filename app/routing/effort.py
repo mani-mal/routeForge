@@ -22,6 +22,7 @@ hand-edited row or a range the operator narrowed later.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from app.models import REASONING_EFFORTS, EffortPolicy
@@ -31,7 +32,8 @@ from app.routing.adaptive import sampled  # re-exported (see __all__) for choose
 
 if TYPE_CHECKING:
     from app.apps.policy import AppPolicyView
-    from app.config.schema import ReasoningEffortRoutingCfg, Settings
+    from app.config.schema import PoolCandidate, ReasoningEffortRoutingCfg, Settings
+    from app.models import ExecutionPolicyContext
 
 #: Who set the request's `reasoning_effort`.
 EFFORT_SOURCES: tuple[str, ...] = ("client", "router", "none")
@@ -205,8 +207,109 @@ def resolve_effort_policy(settings: "Settings", app_policy: "AppPolicyView | Non
                         sample_rate=rate, levels_max=levels_max)
 
 
+@dataclass(frozen=True)
+class EffortChoice:
+    """What `choose_effort` decided for ONE selected candidate (design §4.2).
+
+    `source` is who set the wire value: `client`, `router`, or `none` (nothing
+    is sent). `sent` is the value on the wire, only for `client`/`router`.
+    `reason` names why the router chose or abstained (`EFFORT_REASONS`);
+    `shadow` the level it would send (shadow mode, both enforce arms);
+    `arm` the randomised arm under `enforce`. Every field is a closed enum --
+    content-free."""
+    source: str
+    sent: str | None = None
+    reason: str | None = None
+    shadow: str | None = None
+    arm: str | None = None
+
+    def record(self) -> dict:
+        return {"reasoning_effort_sent": self.sent,
+                "reasoning_effort_source": self.source,
+                "reasoning_effort_reason": self.reason,
+                "reasoning_effort_shadow": self.shadow,
+                "reasoning_effort_arm": self.arm}
+
+
+def onprem_openai_path(settings: "Settings", cand: "PoolCandidate") -> bool:
+    """Is `cand` an onboarded `onprem` model reached as `openai/<slug>`? The
+    same predicate as `LiteLLMBackend._onprem_openai`, evaluated on the
+    candidate itself -- the only path a router-chosen level may be sent on."""
+    if cand.provider != "onprem":
+        return False
+    pcfg = settings.serving.providers.get("onprem")
+    prefix = pcfg.litellm_prefix if pcfg is not None else None
+    litellm_model = cand.litellm_model or f"{prefix}/{cand.name}"
+    return litellm_model.startswith("openai/")
+
+
+def choose_effort(policy: EffortPolicy, ctx: "ExecutionPolicyContext",
+                  chosen: "PoolCandidate", min_tier: str | None,
+                  floor_record: dict | None, *, onprem_openai: bool,
+                  output_capped: bool) -> EffortChoice:
+    """The reasoning effort for `chosen`, AFTER model selection. Pure: it reads
+    the already-made routing decision and never feeds back into it, so the
+    chosen model is the same with effort routing on or off.
+
+    Order (design §4.2; the first failing check names the abstain reason):
+    client value (always wins, never changed) -> mode off -> high risk /
+    `require_verification` / escalation floor (rule 8: hard abstain) -> cloud
+    or non-`openai/` path (owner decision 1) -> candidate declares no efforts
+    -> no level for this workload -> round UP to the smallest declared level
+    in [target, upper] (never down) -> a met `enforce` B80 floor -> shadow /
+    enforce arm."""
+    # 1. The client's explicit value always wins, on every path.
+    if ctx.reasoning_effort is not None:
+        return EffortChoice(source="client", sent=ctx.reasoning_effort)
+    # 2. Off. Under an off ceiling there is nothing to explain (§4.1).
+    if policy.mode == "off":
+        if policy.ceiling == "off":
+            return EffortChoice(source="none")
+        return EffortChoice(source="none", reason="mode_off")
+    # 3. Rule 8 / owner decision 3: never on high-risk, verified or
+    #    escalation-floored requests.
+    if (ctx.require_verification or ctx.risk_class_for_floor == "high"
+            or min_tier is not None):
+        return EffortChoice(source="none", reason="risk_floor")
+    # 4. Owner decision 1: never for a cloud candidate.
+    if not onprem_openai:
+        return EffortChoice(source="none", reason="cloud_candidate")
+    # 5. The endpoint must declare what it accepts.
+    if chosen.reasoning_efforts is None:
+        return EffortChoice(source="none", reason="undeclared")
+    # 6. No table entry and no default.
+    if policy.level is None:
+        return EffortChoice(source="none", reason="no_entry")
+    # 7. Clamp, then round UP within [target, upper].
+    levels_max = policy.levels_max
+    upper = (levels_max if output_capped
+             else min(levels_max, UNCAPPED_MAX, key=level_rank))
+    target = min(policy.level, upper, key=level_rank)
+    reason = ("uncapped_clamp" if level_rank(target) < level_rank(policy.level)
+              else policy.level_source)
+    declared = sorted((lvl for lvl in chosen.reasoning_efforts
+                       if lvl in _LEVEL_RANK
+                       and level_rank(target) <= level_rank(lvl) <= level_rank(upper)),
+                      key=level_rank)
+    if not declared:
+        return EffortChoice(source="none", reason="level_not_declared")
+    level = declared[0]
+    # 8. B80 decided: a met enforce floor already chose for quality.
+    if (floor_record is not None and floor_record.get("mode") == "enforce"
+            and floor_record.get("status") == "met"):
+        return EffortChoice(source="none", reason="quality_floor")
+    # 9. Shadow records; enforce splits treatment / control deterministically.
+    if policy.mode == "shadow":
+        return EffortChoice(source="none", reason=reason, shadow=level)
+    if sampled(ctx.request_id, policy.sample_rate):
+        return EffortChoice(source="router", sent=level, reason=reason,
+                            shadow=level, arm="treatment")
+    return EffortChoice(source="none", reason="sample_out", shadow=level, arm="control")
+
+
 __all__ = [
     "EFFORT_ARMS", "EFFORT_REASONS", "EFFORT_SOURCES", "UNCAPPED_MAX",
+    "EffortChoice", "choose_effort", "onprem_openai_path",
     "effort_app_field_errors", "effort_config_errors", "level_rank",
     "parse_effort_workloads", "resolve_effort_policy", "sampled", "workload_map",
 ]
