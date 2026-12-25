@@ -133,3 +133,16 @@ def test_cli_check_holm_records_the_correction(tmp_path):
     doc = json.loads((out / "check.json").read_text())
     assert doc["plan"]["correction"] == "holm"
     assert "Holm family-wise correction" in proc.stdout
+
+
+def test_cli_judge_compiled_groups_is_recorded_and_needs_a_candidate(tmp_path):
+    suite, eps = _write_inputs(tmp_path)
+    proc = _cli("--suite", suite, "--endpoints", eps, "--out", str(tmp_path / "x"),
+                "--judge-compiled-groups")
+    assert proc.returncode == 1 and "--judge-compiled-groups needs --candidate" in proc.stderr
+    out = tmp_path / "o"
+    proc = _cli("--suite", suite, "--endpoints", eps, "--out", str(out),
+                "--candidate", _candidate(tmp_path, SAME), "--tolerance", "pass_rate=0",
+                "--judge-compiled-groups")
+    assert proc.returncode in (0, 4), proc.stderr
+    assert json.loads((out / "check.json").read_text())["plan"]["judge_compiled_groups"]

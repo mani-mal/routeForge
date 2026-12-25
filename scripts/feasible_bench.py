@@ -126,6 +126,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--check-holm", action="store_true",
                    help="with --candidate: correct the regression calls for the number "
                         "of figures judged (Holm's step-down, family-wise)")
+    p.add_argument("--judge-compiled-groups", action="store_true",
+                   help="with --candidate: also judge the compiled-policy groups "
+                        "(compiled_placement, compiled_protection); by default they are "
+                        "shown, not judged")
     p.add_argument("--check-seeds", default=None, metavar="A-B",
                    help="with --candidate: run the check at every simulation seed from "
                         "A to B and report the spread of verdicts; seeds that disagree "
@@ -175,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     check_flags = {"--tolerance": args.tolerance, "--check-replicates": args.check_replicates,
                    "--check-interval": args.check_interval, "--check-seed": args.check_seed,
                    "--check-holm": args.check_holm or None,
+                   "--judge-compiled-groups": args.judge_compiled_groups or None,
                    "--check-seeds": args.check_seeds}
     given = [flag for flag, value in check_flags.items() if value is not None]
     if given and args.candidate is None:
@@ -207,7 +212,8 @@ def main(argv: list[str] | None = None) -> int:
                 interval=(defaults.interval if args.check_interval is None
                           else args.check_interval),
                 seed=defaults.seed if args.check_seed is None else args.check_seed,
-                correction="holm" if args.check_holm else defaults.correction)
+                correction="holm" if args.check_holm else defaults.correction,
+                judge_compiled_groups=args.judge_compiled_groups)
         except ValueError as exc:
             print(f"feasible_bench: load error: {exc}", file=sys.stderr)
             return 1

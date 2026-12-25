@@ -592,12 +592,14 @@ def trace_features(trace: list[dict], complexity_tier: str | None = None,
         "verify_passed": verify_entry.get("passed") if verify_entry else None,
         "verify_mode": _verify_mode(verify_entry),
         "backend_errors": backend_errors(trace),
-        # B67 item 1: the SERVED answer's confidence and its source (the last
-        # router hop with a `chosen`). An escalated-past answer's figure is on
-        # its own hop in the trace. Null with no served hop or on a trace
+        # B67 item 1: the FIRST answer's confidence and its source (the first
+        # router hop with a `chosen`) -- the figure compared against the
+        # escalation threshold, which is what calibrating it needs. With no
+        # escalation it is the served answer's. Later hops' figures are on
+        # their own hops in the trace. Null with no served hop or on a trace
         # written before the fields existed.
-        "answer_confidence": chosen_hops[-1].get("answer_confidence") if chosen_hops else None,
-        "answer_confidence_source": (chosen_hops[-1].get("answer_confidence_source")
+        "answer_confidence": chosen_hops[0].get("answer_confidence") if chosen_hops else None,
+        "answer_confidence_source": (chosen_hops[0].get("answer_confidence_source")
                                      if chosen_hops else None),
     }
 

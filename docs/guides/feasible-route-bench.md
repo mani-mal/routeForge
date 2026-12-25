@@ -191,6 +191,7 @@ the gateway is built to protect, so decide where `results/` lives before you kee
 | `--candidate FILE` | the offline router-version check: scores a candidate routing overlay beside the current routing config and writes `check.json` and `check.md` (§6.3). **It applies nothing** |
 | `--tolerance METRIC=VALUE` | with `--candidate`, repeatable: the most a metric may worsen, in its own units (§6.3) |
 | `--check-replicates N`, `--check-interval X`, `--check-seed N` | with `--candidate`: the resamples behind each range (default 1000), its level (default 0.90) and the resampling seed (default 0) |
+| `--judge-compiled-groups` | with `--candidate`: also JUDGE the compiled-policy groups (§6.3); by default they are shown, not judged |
 | `--check-holm` | with `--candidate`: correct the regression calls for the number of figures judged (Holm's step-down, family-wise; §6.3) |
 | `--check-seeds A-B` | with `--candidate`: run the check at every **simulation** seed from A to B and report the spread of verdicts (§6.4). Not with `--seed` or `--live`. Not the same as `--check-seed`, the resampling seed |
 
@@ -492,10 +493,14 @@ exits non-zero. Holm never adds a regression. `within_tolerance` is not correcte
 `plan` gains `correction: "holm"` and `judged` gains `holm_demoted`; without it the
 document is unchanged.
 
-**Compiled groups in the check.** The check also judges the two compiled dimensions
-(§6.2). A compiled group holding exactly the cases of a group judged before it (the usual
-case when the tags match the policy) is listed as `same cases as <scope>` and not judged
-again, so a well-tagged suite does not double its figures.
+**Compiled groups in the check.** The check also shows the two compiled dimensions
+(§6.2): each group's figures with no tolerance applied (`not_checked`, `"judged": false` in
+`check.json`). **By default they are not judged**, so adding them changes no existing
+check's verdict, exit code or figure count. `--judge-compiled-groups` judges them like the
+tag groups (`plan.judge_compiled_groups: true`); then a compiled group holding exactly the
+cases of a group judged before it (the usual case when the tags match the policy) is listed
+as `same cases as <scope>` and not judged again, so a well-tagged suite does not double its
+figures.
 
 The same figures are judged in every group with at least `--min-group-size` cases. A
 candidate that is unchanged overall and worse for one workload is `regressed`.

@@ -155,3 +155,45 @@ def test_holm_demotes_regression_calls_whose_evidence_is_thin():
     assert set(demoted) <= inconclusive
     assert "(holm-demoted)" in render_check(holm)
     assert "Holm correction across them: 3 regression call(s) demoted" in render_check(holm)
+
+
+# --- compiled groups are shown by default, judged only on request -----------------
+
+def _differing():
+    """Compiled groups that differ from every tag group, and a candidate that
+    regresses pass_rate only on the compiled `onprem_only` cases."""
+    ids = _ids(20)
+    onprem = set(ids[:6])
+    keys = _compiled_keys(ids, lambda i: "onprem_only" if i in onprem else "any")
+    base = [_score(i) for i in ids]
+    cand = [_score(i, passed=0.0 if i in onprem else 1.0) for i in ids]
+    return ids, keys, base, cand
+
+
+def test_by_default_compiled_groups_are_shown_not_judged():
+    ids, keys, base, cand = _differing()
+    tag_only = _run(base, cand, _keys(ids), tolerances={"pass_rate": 0.05})
+    doc = _run(base, cand, keys, tolerances={"pass_rate": 0.05})
+    assert doc["verdict"] == tag_only["verdict"]
+    assert doc["exit_code"] == tag_only["exit_code"]
+    assert doc["judged"] == tag_only["judged"]
+    assert doc["regressed"] == tag_only["regressed"]
+    assert doc["inconclusive"] == tag_only["inconclusive"]
+    assert "judge_compiled_groups" not in doc["plan"]
+    block = doc["groups"]["compiled_placement"]["onprem_only"]
+    assert block["judged"] is False
+    assert block["metrics"]["pass_rate"]["state"] == "not_checked"
+    assert block["metrics"]["pass_rate"]["worsening"] == pytest.approx(1.0)
+    assert "shown, not judged" in render_check(doc)
+
+
+def test_the_flag_judges_the_compiled_groups():
+    ids, keys, base, cand = _differing()
+    plain = _run(base, cand, keys, tolerances={"pass_rate": 0.05})
+    flagged = _run(base, cand, keys, tolerances={"pass_rate": 0.05},
+                   judge_compiled_groups=True)
+    assert flagged["plan"]["judge_compiled_groups"] is True
+    assert flagged["judged"]["figures"] > plain["judged"]["figures"]
+    assert {"scope": "compiled_placement=onprem_only", "metric": "pass_rate",
+            "state": "regressed"} in flagged["regressed"]
+    assert "judged" not in flagged["groups"]["compiled_placement"]["onprem_only"]

@@ -918,7 +918,7 @@ reads it back into routing, and the escalation rule is unchanged.
 |---|---|---|
 | `step="router"` `DecisionRecord` | `answer_confidence`, `answer_confidence_source` | the figure THIS hop's answer carried, and `logprob` / `default` / `none` |
 | Trace, each router hop's span | `sp.answer_confidence` (float; absent when there is no figure), `sp.answer_confidence_source` | the same two, emitted regardless of `capture_io` |
-| `routing_outcomes` row and the export | `answer_confidence`, `answer_confidence_source` | the SERVED (last) router hop's two (`docs/reference/routing-outcomes.md` §3.2) |
+| `routing_outcomes` row and the export | `answer_confidence`, `answer_confidence_source` | the FIRST answering router hop's two -- the figure the threshold was compared with (`docs/reference/routing-outcomes.md` §3.2) |
 
 `logprob` is a measurement. `default` is a fixed stand-in, not a measurement: the provider
 sent no logprobs, the bench's simulated backend (always `1.0`), or a backend that did not
@@ -927,7 +927,8 @@ answer carries no logprobs, so its router hop records `none` with no value. A no
 record carries neither field, and serializes as before.
 
 After a confidence escalation the trace holds both answers' figures, one per router hop;
-the outcome row holds the served one's.
+the outcome row holds the first one's -- the figure that triggered the escalation (with no
+escalation, the served answer's).
 
 ## Quick verification checklist
 

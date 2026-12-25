@@ -12,7 +12,8 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   `answer_confidence_source` -- `logprob` (from the provider's token logprobs), `default`
   (a fixed stand-in such as `DEFAULT_CONFIDENCE = 0.9`) or `none` (a streamed answer).
   The hop span carries `sp.answer_confidence` / `sp.answer_confidence_source`, and
-  `routing_outcomes` (and `GET /admin/outcomes/export`) the served hop's pair. Recording
+  `routing_outcomes` (and `GET /admin/outcomes/export`) the first answer's pair -- the
+  figure compared against the escalation threshold. Recording
   only: escalation is unchanged. **Release note: run the two ALTERs in
   `docs/reference/routing-outcomes.md` (or `scripts/migrate_app_policies.py`) before
   rolling the image.**
@@ -20,7 +21,9 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   also group by `compiled_placement` and `compiled_protection` -- the residency and
   protection each case ran under after the gate -- beside the author tags, and list every
   case whose tag disagrees (`label_mismatches`, cause `gate_raised` or `tag_differs`). The
-  check does not judge a compiled group that holds the same cases as one already judged.
+  check shows the compiled groups but judges them only with `--judge-compiled-groups`, so
+  no existing verdict changes; then it skips a compiled group holding the same cases as one
+  already judged.
 - **`--check-seeds A-B` (B67 item 3).** The check at every simulation seed in the range,
   each seed exactly its single run, with `seeds.json` / `seeds.md`. Seeds that disagree
   are `inconclusive` (exit 4), never a pass; a hard failure at any seed exits 2.
@@ -34,8 +37,8 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 - `--seed` now defaults to unset (still 0 when not given) so `--check-seeds` can refuse it.
   A plain run is byte-identical (the bench golden is unchanged).
 - `groups.json` / `groups.md` from a run now carry the two compiled dimensions, the
-  `label_mismatches` list and one more caveat; a check over a suite whose compiled groups
-  differ from its tag groups judges more figures than before (stated by the count line).
+  `label_mismatches` list and one more caveat; `check.json` shows the compiled groups,
+  unjudged.
 
 ## Unreleased - B125 negative "Saved" explained
 

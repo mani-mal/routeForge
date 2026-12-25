@@ -135,7 +135,7 @@ def test_high_confidence_does_not_escalate():
 
 # --- the outcome row -----------------------------------------------------------------
 
-def test_trace_features_reads_the_served_hop():
+def test_trace_features_reads_the_first_answer():
     trace = [
         {"step": "router", "chosen": "a", "chosen_tier": "cheap",
          "answer_confidence": 0.4, "answer_confidence_source": "logprob"},
@@ -143,8 +143,25 @@ def test_trace_features_reads_the_served_hop():
          "answer_confidence": 0.9, "answer_confidence_source": "default"},
     ]
     f = trace_features(trace)
-    assert f["answer_confidence"] == 0.9
-    assert f["answer_confidence_source"] == "default"
+    # The FIRST answer -- the one compared against the escalation threshold.
+    assert f["answer_confidence"] == 0.4
+    assert f["answer_confidence_source"] == "logprob"
+
+
+def test_an_escalated_request_records_the_triggering_figure():
+    """Through the real gateway: a low first answer escalates; the outcome
+    row's figure is that first answer's, not the escalated answer's."""
+    gw = _gateway()
+    low = gw._s.routing.confidence_escalation_threshold - 0.2
+    _, records = asyncio.run(gw.run(
+        _ctx(), [Message(role="user", content="hi")], 10, 0.1,
+        {"mock_confidence": low}))
+    trace = [r.model_dump() for r in records]
+    assert sum(1 for r in trace if r["step"] == "router") == 2   # it escalated
+    f = trace_features(trace)
+    assert f["answer_confidence"] == pytest.approx(low)
+    assert f["answer_confidence"] < gw._s.routing.confidence_escalation_threshold
+    assert f["route_reason"] == "escalation"
 
 
 def test_trace_features_null_without_a_served_hop():

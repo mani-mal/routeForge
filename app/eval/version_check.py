@@ -62,7 +62,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from app.eval.groups import (COMPILED_DIMENSIONS, DIMENSIONS, INSUFFICIENT,
                              bench_caveats, dimensions_of, partition)
@@ -140,6 +140,10 @@ class CheckPlan:
     min_group_size: int = 5
     #: B67 item 4: "none" (default) or "holm" (`--check-holm`).
     correction: str = "none"
+    #: B67 item 2: judge the compiled-policy groups too
+    #: (`--judge-compiled-groups`). By default they are shown, not judged, so
+    #: an existing check never changes verdict because they were added.
+    judge_compiled_groups: bool = False
 
     def __post_init__(self) -> None:
         if self.correction not in CORRECTIONS:
@@ -427,6 +431,12 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
                 block["same_cases_as"] = same
             elif len(members) < plan.min_group_size:
                 block["state"] = INSUFFICIENT
+            elif dim in COMPILED_DIMENSIONS and not plan.judge_compiled_groups:
+                # Shown, not judged: the figures with no tolerance applied.
+                block["metrics"] = compare([by_base[i] for i in members],
+                                           [by_cand[i] for i in members], scope,
+                                           replace(plan, tolerances={}))
+                block["judged"] = False
             else:
                 block["metrics"] = compare([by_base[i] for i in members],
                                            [by_cand[i] for i in members], scope, plan,
@@ -483,6 +493,8 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
     extra: dict = {}
     if dimensions_of(keys) != DIMENSIONS:   # B67 item 2: compiled groups present
         extra["label_mismatches"] = list(mismatches or [])
+    if plan.judge_compiled_groups:
+        plan_doc["judge_compiled_groups"] = True
     if plan.correction != "none":      # the default document keeps its keys
         plan_doc["correction"] = plan.correction
         judged_doc["holm_demoted"] = demoted
@@ -604,9 +616,14 @@ def render_check(doc: dict) -> str:
               "is worse.", "", *header]
     lines += [_figure_row("overall", m, doc["overall"][m]) for m in CHECK_METRICS]
     named = [m for m in CHECK_METRICS if m in plan["tolerances"]]
+    compiled_shown = any(b.get("judged") is False for blocks in doc["groups"].values()
+                         for b in blocks.values())
     lines += ["", "## Groups", "",
               "Only the metrics a tolerance was named for; `check.json` holds every "
-              "metric for every group.", "", *header]
+              "metric for every group."
+              + (" The compiled_* groups are shown, not judged (`not_checked`): "
+                 "`--judge-compiled-groups` judges them." if compiled_shown else ""),
+              "", *header]
     for dim, blocks in doc["groups"].items():
         for label, block in blocks.items():
             scope = f"{dim}={label}"
