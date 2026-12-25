@@ -1328,7 +1328,12 @@ class Pipeline:
                 inherited_entity_types=inherited,
                 # B95: passed only when a hint was accepted, so a no-hint call
                 # is the exact call it was before the feature existed.
-                **({"governance": governance} if governance is not None else {}),
+                # The app's recognizers go with it, for the label's
+                # redaction (the same set the exporter redacts telemetry with).
+                **({"governance": governance,
+                    "governance_recognizers": (list(profile.recognizers)
+                                               if profile is not None else None)}
+                   if governance is not None else {}),
                 hop_label="gate", admit=True)
             if trajectory is not None:
                 await trajectory.observe(eff.trajectory_mode, ctx.request_entities)
@@ -2007,7 +2012,12 @@ class Pipeline:
                 inherited_entity_types=inherited,
                 # B95: passed only when a hint was accepted, so a no-hint call
                 # is the exact call it was before the feature existed.
-                **({"governance": governance} if governance is not None else {}),
+                # The app's recognizers go with it, for the label's
+                # redaction (the same set the exporter redacts telemetry with).
+                **({"governance": governance,
+                    "governance_recognizers": (list(profile.recognizers)
+                                               if profile is not None else None)}
+                   if governance is not None else {}),
                 hop_label="gate", admit=True)
             if trajectory is not None:
                 await trajectory.observe(eff.trajectory_mode, ctx.request_entities)

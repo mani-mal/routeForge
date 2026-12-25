@@ -409,6 +409,40 @@ def test_a_custom_recognizer_match_in_the_label_is_redacted_in_all_four_places(m
     assert "CX123" not in r.text
 
 
+def test_a_type_exempted_at_intake_is_still_redacted_in_the_label(monkeypatch):
+    """The label is redacted at least as strictly as telemetry: the app's
+    recognizers are passed to `redacted_copy` the way the exporter passes
+    them, so a custom type the app exempts at intake (denylist) still comes
+    out as a placeholder in the recorded label."""
+    with _client(monkeypatch) as c:
+        app = _app(c, "gov-exempt", pii_entity_denylist=["CUSTNO"])
+        put = c.put("/admin/applications/gov-exempt/privacy", json={
+            "recognizers": [{"name": "CUSTNO", "regex": r"CX\d{3}", "score": 0.9}],
+            "rules": []})
+        assert put.status_code == 200, put.text
+        r = _post(app, "state=ward.CX123")
+        assert r.status_code == 200, r.text
+        recorded = r.json()["policy"]["governance_state"]
+        row = next(o for o in _outcomes(c) if o.request_id == r.json()["id"])
+    assert "CX123" not in recorded and "<CUSTNO" in recorded
+    assert row.governance_state == recorded
+
+
+def test_recorded_with_applies_the_recognizers_even_if_the_detector_exempts_the_type():
+    """Unit form of the above, with a detector that DOES drop the custom type
+    (a filter outside the recognizer layer): the recognizers argument -- what
+    the exporter passes -- still redacts it."""
+    from app.policy.detectors import RegexDetector
+    from app.policy.effective import EffectiveDetector, FilteredDetector
+    from app.policy.governance import GovernanceHint
+    from app.policy.recognizers import CustomRecognizer
+    rec = CustomRecognizer("CUSTNO", r"CX\d{3}", 0.9)
+    det = FilteredDetector(EffectiveDetector(RegexDetector(), [rec]), denylist=["CUSTNO"])
+    assert det.analyze("ward.CX123") == []                     # exempted at intake
+    hint = GovernanceHint(state="ward.CX123").recorded_with(det, [rec])
+    assert "CX123" not in hint.recorded_state and "<CUSTNO" in hint.recorded_state
+
+
 def test_label_is_grammar_only_client_metadata_when_no_detector_runs(monkeypatch):
     """An app in a raw/raw posture with detection off and no consumer of a
     detector scans nothing; the label is then recorded as the grammar admits

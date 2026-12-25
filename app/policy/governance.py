@@ -113,7 +113,7 @@ class GovernanceHint:
         a detector ran, else the grammar-checked label as sent."""
         return self.recorded if self.recorded is not None else self.state
 
-    def recorded_with(self, detector) -> "GovernanceHint":
+    def recorded_with(self, detector, recognizers=None) -> "GovernanceHint":
         """This hint with its label redacted by the request's OWN effective
         detector -- the detector the gate just ran, the app's custom
         recognizers included -- through the same `redacted_copy` path the
@@ -123,12 +123,17 @@ class GovernanceHint:
         detector executor when the detector needs it -- never on the event
         loop for a Presidio detector. When no detector ran (the NullDetector:
         detection off and no consumer needs one) the label stays as the
-        grammar admitted it: letter-first, at most 4 digits."""
+        grammar admitted it: letter-first, at most 4 digits.
+
+        `recognizers` are the app's custom recognizers, passed to
+        `redacted_copy` exactly as the exporter passes them, so a type the
+        app exempts at intake is still redacted here: the label is never
+        redacted less strictly than telemetry."""
         from app.obs.redact import redacted_copy
         from app.policy.detectors import detection_ran
         if detector is None or not detection_ran(detector):
             return replace(self, recorded=None)
-        return replace(self, recorded=redacted_copy(self.state, detector)[:MAX_RECORDED_LEN])
+        return replace(self, recorded=redacted_copy(self.state, detector, recognizers)[:MAX_RECORDED_LEN])
 
     def render(self) -> str:
         """The canonical header value (re-parses to an equal hint)."""

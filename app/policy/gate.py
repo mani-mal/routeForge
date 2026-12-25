@@ -570,6 +570,7 @@ class Gate:
                  workload: str | None = None,
                  inherited_entity_types: frozenset[str] = frozenset(),
                  governance=None,
+                 governance_recognizers: list | None = None,
                  ) -> tuple[ExecutionPolicyContext, Representations, EffectivePolicy]:
         """Step 2. Returns `(ctx, reps, eff)`:
 
@@ -636,7 +637,7 @@ class Gate:
         # own detector (custom recognizers included), here on the gate's
         # thread; every sink then reads `governance.recorded_state`.
         if governance is not None:
-            governance = governance.recorded_with(det)
+            governance = governance.recorded_with(det, governance_recognizers)
         ctx = build_context(self._settings, request_id, tenant_id, entities, map_id,
                             app_policy=app_policy, app_rules=rules,
                             registry=self._registry,
