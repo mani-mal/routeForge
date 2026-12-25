@@ -136,6 +136,11 @@ class ArmResult:
     effort_source: str | None = None
     effort_estimated: bool = False
     effort_unpriced: bool = False
+    # The decision's effort reason code (`EFFORT_REASONS`), None when the arm
+    # rejected the row or the ceiling is off; and whether the arm's level
+    # differs from `recorded_effort(row)` (False when the arm rejected).
+    effort_reason: str | None = None
+    effort_changed: bool = False
 
     @property
     def overflow_hops(self) -> int:
@@ -435,16 +440,15 @@ def recorded_failures(row: dict) -> frozenset[str]:
       Only a failure the row states is honoured; none is inferred."""
     errors = row.get("backend_errors")
     if isinstance(errors, list):
-        # B81 step 2a: the live failover always excludes a failed model, so a
-        # failure on the model an `ok` row was SERVED by can only be the
-        # effort-first re-send to that same model -- which failed after it
-        # answered, and whose answer was kept. It is no failover, and the
-        # model did serve: never replayed as failing.
-        served = row.get("chosen") if row.get("status") == "ok" else None
+        # B81 step 2a: an entry marked `effort_escalation` is the failed
+        # effort-first re-send to the model that had just served -- whose
+        # answer was kept. It is no failover, and that model did serve: never
+        # replayed as failing. Only the explicit marker counts; an unmarked
+        # entry (every row from before step 2a) is honoured as before.
         return frozenset(e["model"] for e in errors
                          if isinstance(e, dict) and isinstance(e.get("model"), str)
                          and e["model"] and e.get("kind") != "context_overflow"
-                         and e["model"] != served)
+                         and e.get("effort_escalation") is not True)
     if errors is None and row.get("status") == "backend_failed":
         attempts = row.get("attempts")
         return frozenset(attempts) if _is_str_list(attempts) else frozenset()
@@ -702,8 +706,10 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
     effort = getattr(decision, "effort", None)
     effort_sent = effort.sent if effort is not None else None
     effort_source = effort.source if effort is not None else None
+    effort_reason = effort.reason if effort is not None else None
+    effort_changed = effort_sent != recorded_effort(row)
     effort_estimated = effort_unpriced = False
-    if not estimated_tokens and effort_sent != recorded_effort(row):
+    if not estimated_tokens and effort_changed:
         observed_tokens = (effort_tokens or {}).get((pick.name, effort_sent))
         if observed_tokens is not None:
             completion_tokens, effort_estimated = observed_tokens, True
@@ -737,7 +743,8 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
                      prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                      failed=tuple(failed),
                      effort_sent=effort_sent, effort_source=effort_source,
-                     effort_estimated=effort_estimated, effort_unpriced=effort_unpriced)
+                     effort_estimated=effort_estimated, effort_unpriced=effort_unpriced,
+                     effort_reason=effort_reason, effort_changed=effort_changed)
 
 
 def arm_results(records: list[dict], scn: Scenario, *,
@@ -1270,23 +1277,29 @@ def rows_block(rows: list[dict], excluded: dict[str, int],
     from RouteForge's own routing token count: an estimate. Shared by the
     proposal run and the shadow-prices-only run (B63).
 
-    B81 step 2a, with `results`: `effort_estimated` counts the rows where
-    either arm's reasoning effort differs from the record and was priced at
-    the observed p50 completion count of (model, level); `effort_unpriced`
-    the rows where it differs and could not be (too few recorded rows of
-    the pair -- the recorded count stands). Both are written when either is
-    non-zero, and neither otherwise, so a window where no effort changed
+    B81 step 2a, with `results`: `effort_changed` counts each row ONCE whose
+    replayed reasoning effort differs from the record's (`recorded_effort`)
+    in either arm. `effort_estimated` and `effort_unpriced` are PER ARM
+    (`{"current": n, "proposed": n}`): the rows that arm priced at the
+    observed median completion count of (model, level), and the rows it
+    could not (too few recorded rows of the pair -- the recorded count
+    stands). A changed row with no backend token count is in neither: it is
+    already priced at the output estimate. All three are written only when
+    `effort_changed` is non-zero, so a window where no effort changed
     serialises exactly as before."""
     block = {"simulated": len(rows), "excluded": dict(excluded),
              "estimated_tokens": sum(1 for r in rows if replay_tokens(r)[2])}
     if results:
-        estimated = sum(1 for r in results
-                        if r.current.effort_estimated or r.proposed.effort_estimated)
-        unpriced = sum(1 for r in results
-                       if r.current.effort_unpriced or r.proposed.effort_unpriced)
-        if estimated or unpriced:
-            block["effort_estimated"] = estimated
-            block["effort_unpriced"] = unpriced
+        changed = sum(1 for r in results
+                      if r.current.effort_changed or r.proposed.effort_changed)
+        if changed:
+            block["effort_changed"] = changed
+            block["effort_estimated"] = {
+                arm: sum(1 for r in results if getattr(r, arm).effort_estimated)
+                for arm in ("current", "proposed")}
+            block["effort_unpriced"] = {
+                arm: sum(1 for r in results if getattr(r, arm).effort_unpriced)
+                for arm in ("current", "proposed")}
     return block
 
 
@@ -1559,15 +1572,16 @@ def _fidelity_notes(baseline: dict, rows: dict) -> list[str]:
             "response, or served by a backend that reported no usage). Replay sizes and "
             "prices them from RouteForge's own routing token count and output-token "
             "estimate -- an estimate, not a bill.")
-    if "effort_estimated" in rows:
-        changed = rows["effort_estimated"] + rows["effort_unpriced"]
+    if "effort_changed" in rows:
+        est, unp = rows["effort_estimated"], rows["effort_unpriced"]
         notes.append(
-            f"{changed} row(s) had their reasoning effort changed by replay: "
-            f"{rows['effort_estimated']} priced at the observed median completion tokens "
-            f"of that model at that level (an estimate, not a bill), and "
-            f"{rows['effort_unpriced']} could not be priced (fewer than "
+            f"{rows['effort_changed']} row(s) had their reasoning effort changed by replay "
+            f"in at least one arm. Priced at the observed median completion tokens of that "
+            f"model at that level (an estimate, not a bill): current {est['current']}, "
+            f"proposed {est['proposed']}. Could not be priced (fewer than "
             f"{EFFORT_MIN_SAMPLES} recorded rows of the pair), so their recorded tokens "
-            "stand. The route never changes with the effort; quality is not simulated.")
+            f"stand: current {unp['current']}, proposed {unp['proposed']}. The route never "
+            "changes with the effort; quality is not simulated.")
     return notes
 
 

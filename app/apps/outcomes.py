@@ -326,16 +326,22 @@ def backend_errors(trace: list[dict]) -> list[dict] | None:
     hop order (the order of `attempts`), read from the `backend_error` the
     gateway put on each failed hop (a failed gateway hop, or a streamed
     request's router hop). Only the four whitelisted keys are copied, so
-    nothing else a hand-built trace carries can ride along. None when no
-    attempt failed."""
+    nothing else a hand-built trace carries can ride along -- plus, B81 step
+    2a, `effort_escalation: true` on the failed effort-first re-send
+    (`_is_effort_resend_failure`), absent otherwise. None when no attempt
+    failed."""
     found: list[tuple[int, dict]] = []
     for e in trace:
         be = e.get("backend_error")
         if not isinstance(be, dict):
             continue
         model = e.get("attempted") or e.get("chosen")
-        found.append((e.get("hop_index", 0),
-                      {"model": model, **{k: be.get(k) for k in _ERROR_KEYS}}))
+        entry = {"model": model, **{k: be.get(k) for k in _ERROR_KEYS}}
+        if _is_effort_resend_failure(e):
+            # B81 step 2a: the failed effort-first re-send, marked so a reader
+            # (the policy simulator) never has to infer it. A closed bool.
+            entry["effort_escalation"] = True
+        found.append((e.get("hop_index", 0), entry))
     found.sort(key=lambda pair: pair[0])
     return [entry for _, entry in found] or None
 

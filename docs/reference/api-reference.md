@@ -163,7 +163,8 @@ Notes:
   `connect`, `http_429`, `http_4xx`, `http_5xx`, `context_overflow`, `local_error`,
   `other`). A failed effort-first re-send (B81 step 2a) is one of the kinds but not a
   failover attempt: it re-sent to the model that had already served, and that answer was
-  kept. They are on every response shape, the console record of a stream included, and
+  kept. Its `routing_outcomes.backend_errors` entry carries `"effort_escalation": true`.
+  They are on every response shape, the console record of a stream included, and
   on the trace as `sp.verification_verdict` / `sp.failover_attempts` /
   `sp.backend_error_kinds`. A live SSE stream does not carry the `policy` block.
 - **Router-chosen reasoning effort (B81 step 2a).** `policy.reasoning_effort` (the level

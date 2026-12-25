@@ -199,8 +199,9 @@ def test_estimated_cost():
         assert r.proposed.completion_tokens == 100
         assert r.current.completion_tokens == 400
         assert r.proposed.cost_usd < r.current.cost_usd
-    assert sim["rows"]["effort_estimated"] == 25
-    assert sim["rows"]["effort_unpriced"] == 0
+    assert sim["rows"]["effort_changed"] == 25
+    assert sim["rows"]["effort_estimated"] == {"current": 0, "proposed": 25}
+    assert sim["rows"]["effort_unpriced"] == {"current": 0, "proposed": 0}
     # The recorded-low rows replay exactly in both arms: not re-priced.
     assert all(not (r.current.effort_estimated or r.proposed.effort_estimated)
                for r in results if r.row["application_id"] == "app-b")
@@ -213,8 +214,9 @@ def test_estimated_cost():
         assert r.proposed.effort_unpriced and not r.proposed.effort_estimated
         assert r.proposed.completion_tokens == 400
         assert r.proposed.cost_usd == r.current.cost_usd
-    assert sim["rows"]["effort_unpriced"] == 25
-    assert sim["rows"]["effort_estimated"] == 0
+    assert sim["rows"]["effort_changed"] == 25
+    assert sim["rows"]["effort_unpriced"] == {"current": 0, "proposed": 25}
+    assert sim["rows"]["effort_estimated"] == {"current": 0, "proposed": 0}
 
 
 def test_report_prints_both_effort_counts():
@@ -222,7 +224,8 @@ def test_report_prints_both_effort_counts():
     _r, _e, sim = _run(_priced_window(25), _priced_snap(), _TURN_ON)
     report = render_report(sim)
     assert "25 row(s) had their reasoning effort changed" in report
-    assert "0 could not be priced" in report
+    assert "an estimate, not a bill): current 0, proposed 25." in report
+    assert "recorded tokens stand: current 0, proposed 0." in report
     assert "quality is not simulated" in report
 
 
@@ -239,7 +242,7 @@ def test_pre_change_rows_are_unchanged():
     assert sim["baseline"].get("effort_rows_compared", 0) == 0
     for key in ("effort_agreement", "effort_rows_compared"):
         assert key not in sim["baseline"]
-    for key in ("effort_estimated", "effort_unpriced"):
+    for key in ("effort_changed", "effort_estimated", "effort_unpriced"):
         assert key not in sim["rows"]
 
 
@@ -266,10 +269,11 @@ def test_pre_change_golden_replays_byte_identical():
 
 def test_failed_effort_resend_is_not_a_recorded_failure():
     # Served by local-cheap, then the effort re-send to local-cheap failed and
-    # the first answer was kept: `backend_errors` names the served model.
+    # the first answer was kept: `backend_errors` marks that entry.
     row = _router_row(0, attempts=["local-cheap", "local-cheap"], chosen="local-cheap",
                       backend_errors=[{"model": "local-cheap", "type": "RuntimeError",
-                                       "http_status": None, "kind": "other"}])
+                                       "http_status": None, "kind": "other",
+                                       "effort_escalation": True}])
     assert recorded_failures(row) == frozenset()
     snap = _snap(ceiling=_effort_block())
     results, _e, sim = _run([row], snap, _NOOP)
@@ -365,3 +369,87 @@ def test_agreement_line_names_the_effort_agreement():
     assert "Reasoning effort 100.0% over 4 rows that record one." in render_report(sim)
     _r, _e, plain = _run([_row(i) for i in range(4)], _snap(ceiling=None, app_mode=None), _NOOP)
     assert "Reasoning effort" not in render_report(plain)
+
+
+# --- review round 1 ---------------------------------------------------------
+
+def _same_model_failure(**marker) -> dict:
+    return {"model": "local-cheap", "type": "RuntimeError", "http_status": None,
+            "kind": "other", **marker}
+
+
+def test_unmarked_same_model_failure_is_kept_marked_one_is_excluded():
+    """The re-send is identified by its explicit `effort_escalation` marker,
+    never inferred from `model == chosen`: an unmarked failure on the served
+    model (a pre-2a row, or any future path) is honoured as recorded."""
+    unmarked = _row(0, attempts=["local-cheap", "local-cheap"], chosen="local-cheap",
+                    backend_errors=[_same_model_failure()])
+    assert recorded_failures(unmarked) == frozenset({"local-cheap"})
+    marked = _row(1, attempts=["local-cheap", "local-cheap"], chosen="local-cheap",
+                  backend_errors=[_same_model_failure(effort_escalation=True)])
+    assert recorded_failures(marked) == frozenset()
+    results, _e, _s = _run([unmarked, marked], _snap(ceiling=_effort_block()), _NOOP)
+    by_id = {r.row["request_id"]: r.current for r in results}
+    assert by_id["r000"].failed == ("local-cheap",)
+    assert by_id["r001"].failed == () and by_id["r001"].model == "local-cheap"
+
+
+def test_backend_errors_marks_the_effort_resend():
+    from app.apps.outcomes import backend_errors
+    err = {"type": "RuntimeError", "http_status": None, "kind": "other"}
+    trace = [{"step": "router", "chosen": "m", "hop_index": 0},
+             {"step": "gateway", "chosen": None, "attempted": "m", "hop_index": 1,
+              "reasoning_effort_reason": "escalated", "backend_error": err},
+             {"step": "gateway", "chosen": None, "attempted": "n", "hop_index": 2,
+              "reasoning_effort_reason": "default", "backend_error": err}]
+    entries = backend_errors(trace)
+    assert entries[0]["effort_escalation"] is True
+    assert "effort_escalation" not in entries[1]
+
+
+def test_a_row_changed_in_both_arms_counts_once():
+    """Drift: the current arm (app-a inherits shadow) sends nothing where the
+    record says `low`; the proposal sends `high`. One changed row, priced per
+    arm: current estimated from (model, None), proposed unpriced."""
+    defaults = [_row(100 + i, application_id="app-b", completion_tokens=400)
+                for i in range(EFFORT_MIN_SAMPLES)]
+    target = _router_row(0, completion_tokens=100)
+    snap = _snap(ceiling=_effort_block(), app_mode=None, extra_apps=[app_entry("app-b")])
+    prop = {"schema": P, "routing": {"reasoning_effort_routing": {"default": "high"}},
+            "apps": {"app-a": {"reasoning_effort_routing": "enforce"}}}
+    results, _e, sim = _run([target, *defaults], snap, prop)
+    r = next(x for x in results if x.row["request_id"] == "r000")
+    assert r.current.effort_sent is None and r.current.effort_estimated
+    assert r.proposed.effort_sent == "high" and r.proposed.effort_unpriced
+    rows = sim["rows"]
+    assert rows["effort_changed"] == 1
+    assert rows["effort_estimated"] == {"current": 1, "proposed": 0}
+    assert rows["effort_unpriced"] == {"current": 0, "proposed": 1}
+    from app.eval.simulate import render_report
+    assert "1 row(s) had their reasoning effort changed" in render_report(sim)
+
+
+_HIGH_RULE = {"entities": ["US_SSN"], "sensitivity": "restricted", "risk_class": "high",
+              "residency": "any", "require_verification": False}
+
+
+def test_high_risk_entity_row_abstains_with_risk_floor():
+    snap = _snap(ceiling=_effort_block())
+    snap["apps"][0]["sensitivity_rules"] = [_HIGH_RULE]
+    row = _row(0, detected_entity_types=["US_SSN"], attempts=["local-big"],
+               chosen="local-big")
+    results, _e, _s = _run([row], snap, _NOOP)
+    arm = results[0].current
+    assert arm.outcome == "routed"
+    assert arm.effort_sent is None and arm.effort_source == "none"
+    assert arm.effort_reason == "risk_floor"
+
+
+def test_governance_require_verification_row_abstains_with_risk_floor():
+    """Governance has no `min_tier` narrowing (`NARROWINGS`); the escalation
+    floor `min_tier` is never applied by replay. The governance path to the
+    hard abstain is `require_verification`."""
+    row = _row(0, governance_state="degraded", governance_narrowing=["require_verification"])
+    results, _e, _s = _run([row], _snap(ceiling=_effort_block()), _NOOP)
+    arm = results[0].current
+    assert arm.effort_sent is None and arm.effort_reason == "risk_floor"

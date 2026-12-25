@@ -496,3 +496,4 @@ def test_failed_effort_resend_is_not_a_failover(tmp_path, monkeypatch):
     assert row["route_reason"] == "length_tier"
     assert row["attempts"] == ["eff-k-cheap", "eff-k-cheap"]
     assert [e["model"] for e in row["backend_errors"]] == ["eff-k-cheap"]
+    assert row["backend_errors"][0]["effort_escalation"] is True
