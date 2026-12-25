@@ -14,7 +14,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.eval.uncertainty import UncertaintyPlan, estimate_seconds, results_block  # noqa: E402
-from tests.eval.test_uncertainty import _arm, _result, REJECTED  # noqa: E402
+try:
+    from tests.eval.test_uncertainty import _arm, _result, REJECTED  # noqa: E402
+except ImportError as exc:  # run from a checkout with the tests/ tree
+    raise SystemExit(f"needs the repo's tests/eval helpers (run from a full checkout): {exc}")
 
 GRID = [(r, a) for r in (1_000, 10_000, 50_000) for a in (1, 10, 1000)]
 # Replicate counts per shape: enough that the slope is not noise.

@@ -517,7 +517,7 @@ def run_bootstrap(results: list[RowResult], plan: UncertaintyPlan, *,
 ROW_SECONDS = 0.2e-6          # per replicate, per row drawn
 STRATUM_SECONDS = 24e-6       # per replicate, per stratum drawn: a seeded generator and its figures
 SETUP_ROW_SECONDS = 12e-6     # once per pass, per row: building the strata and the class table
-#: Worst `actual / estimate` over the measured grid is 1.21 (and 0.83 the other
+#: Worst `actual / estimate` over the measured grid is 1.19 (and 0.81 the other
 #: way); 1.5 leaves room for run-to-run noise (the same shape varied by about 1.5x).
 RANGE_FACTOR = 1.5
 
@@ -558,12 +558,15 @@ def estimate_range(plan: UncertaintyPlan, passes: list[list[int]]) -> tuple[floa
 
 def _duration(low: float, high: float) -> str:
     """`low`-`high` seconds in words: "under 1 s" when even `high` is, else
-    "about A-B s" (or minutes from 2 min up, judged on `high`)."""
+    "about A-B s", or minutes from 120 s up -- the unit is chosen from the
+    point estimate (the geometric mean of the ends), so 80 s reads "55-120 s".
+    When both rounded ends are equal the single value is printed."""
     if high < 1:
         return "under 1 s"
-    if high < 120:
-        return f"about {low:.0f}\u2013{high:.0f} s"
-    return f"about {low / 60:.0f}\u2013{high / 60:.0f} min"
+    minutes = (low * high) ** 0.5 >= 120
+    div, unit = (60, "min") if minutes else (1, "s")
+    a, b = round(low / div), round(high / div)
+    return f"about {a} {unit}" if a == b else f"about {a}\u2013{b} {unit}"
 
 
 def cost_line(plan: UncertaintyPlan, passes: list[list[int]], *,

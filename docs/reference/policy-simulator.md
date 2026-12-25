@@ -1245,7 +1245,7 @@ costs (`c_row` 0.2 µs, `c_stratum` 24 µs, `c_setup` 12 µs once per row —
 unit costs were fitted to the grid below on one laptop core and are **rough**: another
 machine can be several times faster or slower, and `c_row` varies with how many of an
 application's four cost columns differ. The factor covers the fit's worst error on the grid
-(actual/estimate 0.83 to 1.21) plus run-to-run noise (the same shape varied by about 1.5×);
+(actual/estimate 0.81 to 1.19) plus run-to-run noise (the same shape varied by about 1.5×);
 it does not cover a different machine.
 
 Fit grid (B65 item 3; `scripts/measure_bootstrap_cost.py`, best of 3, per-resample slope and
@@ -1253,9 +1253,9 @@ setup from two replicate counts; "measured" is setup + 1000 × slope):
 
 | rows × apps | measured at 1000 resamples | estimate |
 |---|---|---|
-| 1,000 × 1 / 10 / 1,000 | 0.24 / 0.39 / 0.24 s | 0.23 / 0.44 / 0.23 s |
-| 10,000 × 1 / 10 / 1,000 | 1.74 / 2.20 / 1.99 s | 2.11 / 2.32 / 2.11 s |
-| 50,000 × 1 / 10 / 1,000 | 12.6 / 11.1 / 37.5 s | 10.4 / 10.7 / 34.0 s |
+| 1,000 × 1 / 10 / 1,000 | 0.24 / 0.39 / 0.24 s | 0.24 / 0.45 / 0.24 s |
+| 10,000 × 1 / 10 / 1,000 | 1.74 / 2.20 / 1.99 s | 2.14 / 2.36 / 2.14 s |
+| 50,000 × 1 / 10 / 1,000 | 12.6 / 11.1 / 37.5 s | 10.6 / 10.8 / 34.6 s |
 
 (Apps are even splits; with the default `--min-rows` 30, 1,000 apps are one pooled stratum
 up to 10,000 rows and 1,000 strata at 50,000.) The earlier two-term fit (0.4 µs, 30 µs)

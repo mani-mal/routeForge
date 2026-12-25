@@ -75,7 +75,7 @@ MEASURED_GRID = [
 def test_b65_the_printed_range_covers_the_measured_figure(rows, apps, measured):
     low, high = unc.estimate_range(PLAN, [_sz(rows, apps)])
     assert low <= measured <= high
-    # ...and the point estimate is within the fit's own error (worst grid ratio 1.21).
+    # ...and the point estimate is within the fit's own error (worst actual/estimate 1.19).
     assert 1 / 1.3 <= unc.estimate_seconds(PLAN, [_sz(rows, apps)]) / measured <= 1.3
 
 
@@ -111,9 +111,11 @@ def test_f4_cost_line_wording():
 
 
 @pytest.mark.parametrize("low,high,text", [
-    (0.0, 0.0, "under 1 s"), (0.2, 0.6, "under 1 s"), (0.7, 1.4, "about 1\u20131 s"),
-    (10.0, 22.0, "about 10\u201322 s"), (80.0, 119.9, "about 80\u2013120 s"),
-    (90.0, 120.0, "about 2\u20132 min"), (1200.0, 4500.0, "about 20\u201375 min")])
+    (0.0, 0.0, "under 1 s"), (0.2, 0.6, "under 1 s"), (0.7, 1.4, "about 1 s"),
+    (10.0, 22.0, "about 10\u201322 s"), (53.3, 120.0, "about 53\u2013120 s"),
+    (80 / 1.5, 80 * 1.5, "about 53\u2013120 s"), (90.0, 120.0, "about 90\u2013120 s"),
+    (100.0, 400.0, "about 2\u20137 min"), (1200.0, 4500.0, "about 20\u201375 min"),
+    (7200.0, 7230.0, "about 120 min")])
 def test_f4_duration_text(low, high, text):
     assert unc._duration(low, high) == text
 
