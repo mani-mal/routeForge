@@ -521,6 +521,9 @@ async def build_scenario(doc: dict, *, base: Settings) -> Scenario:
                     prompt_retention=row["prompt_retention"],
                     accepts_raw_sensitive=row["accepts_raw_sensitive"],
                     context_window=row["context_window"],
+                    # B81: optional -- a snapshot from before B81 lacks it
+                    # (= not declared, as live).
+                    reasoning_efforts=row.get("reasoning_efforts"),
                 )
             await session.commit()
 

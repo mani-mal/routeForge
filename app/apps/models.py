@@ -856,6 +856,12 @@ class OnboardedModel(Base):
     declared_requests_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
     declared_tokens_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
     declared_output_tokens_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # B81: the reasoning-effort levels the operator DECLARES this endpoint
+    # supports (a list from app/models.py::REASONING_EFFORTS). NULL = not
+    # declared = unknown: eligible for every request. Enforced as a
+    # feasible-set exclusion (app/policy/feasible.py). Added after the
+    # table's first release: scripts/migrate_app_policies.py.
+    reasoning_efforts: Mapped[list | None] = mapped_column(JSON, nullable=True)
     probe_status: Mapped[str] = mapped_column(String(16), default="unknown")
     probe_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)

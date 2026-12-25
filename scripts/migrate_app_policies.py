@@ -146,6 +146,9 @@ MODEL_COLUMNS: list[tuple[str, str, str]] = [
     ("declared_requests_per_minute", "DOUBLE PRECISION", "FLOAT"),
     ("declared_tokens_per_minute", "DOUBLE PRECISION", "FLOAT"),
     ("declared_output_tokens_per_minute", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-25 B81 -- declared reasoning-effort levels. NULL = not declared:
+    # every existing endpoint stays eligible for every request.
+    ("reasoning_efforts", "JSON", "JSON"),
 ]
 
 # 2026-09-19 P2a cached-token accounting. Nullable with no default: an existing
