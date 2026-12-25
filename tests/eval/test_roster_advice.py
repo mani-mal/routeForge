@@ -114,13 +114,13 @@ def test_quality_blocks_dominance_when_calibrated():
     assert _dominated(_advise(rows, snap)) == {}
     snap["quality"]["calibrated"][0]["score"] = 0.95
     d = _dominated(_advise(rows, snap))[("ep-b", "chat")]
-    assert d["evidence"]["measures_not_compared"] == []
+    assert d["evidence"]["measures_not_compared"] == ["p95 not compared (n<200)"]
 
 
 def test_quality_not_compared_is_stated():
     rows = _served("a", "ep-a", 60, lat=100) + _served("b", "ep-b", 60, lat=300)
     d = _dominated(_advise(rows, _snap()))[("ep-b", "chat")]
-    assert d["evidence"]["measures_not_compared"] == ["quality"]
+    assert d["evidence"]["measures_not_compared"] == ["quality", "p95 not compared (n<200)"]
 
 
 def test_dominated_everywhere_rollup():
@@ -181,7 +181,8 @@ def test_price_staleness_and_realized_price_drift():
 
 CANDS = {"schema": "routeforge.roster-candidates/v1", "candidates": [
     {"model": "new-cheap", "price_input": 0.05, "price_output": 0.1, "region": "onprem",
-     "prompt_retention": "none", "provider": "onprem", "note": "SECRET FREE TEXT"},
+     "prompt_retention": "none", "provider": "onprem", "accepts_raw_sensitive": True,
+     "note": "SECRET FREE TEXT"},
     {"model": "new-cloud", "price_input": 0.01, "price_output": 0.02, "region": "us",
      "prompt_retention": "none", "provider": "cloud"},
     {"model": "ep-a", "price_input": 0.01, "price_output": 0.01, "region": "onprem",
@@ -308,3 +309,153 @@ def test_cli_does_not_load_state_mutating_modules():
             "print('LOADED', bad)" % str(SCRIPT))
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=ROOT)
     assert "LOADED []" in proc.stdout, proc.stdout + proc.stderr
+
+
+# ---- review fix wave -------------------------------------------------------------------
+
+def test_error_point_gap_blocks_dominance():
+    # ep-a fails 6 of its 56 attempts (10.7%); ep-b none. Wilson intervals overlap, but the
+    # point gap is over 2 points, so ep-a must not be said to dominate ep-b.
+    rows = (_served("a", "ep-a", 50, lat=100)
+            + [make_row(f"x{i}", "app-a", workload="chat", chosen="ep-b", attempts=["ep-a", "ep-b"],
+                        eligible=["ep-a", "ep-b"], latency_ms=300.0, prompt_tokens=200,
+                        completion_tokens=100, ts=BASE_TS.format(day=2)) for i in range(6)]
+            + _served("b", "ep-b", 50, lat=300))
+    rep = _advise(rows, _snap())
+    assert ("ep-b", "chat") not in _dominated(rep)
+    ea = ra.wilson(6, 56)
+    assert ea[0] <= ra.wilson(0, 56)[1]          # the old rule alone would have passed
+
+
+def test_p95_needs_200_rows_and_is_reported_as_not_compared():
+    rows = _served("a", "ep-a", 60, lat=100) + _served("b", "ep-b", 60, lat=300)
+    d = _dominated(_advise(rows, _snap()))[("ep-b", "chat")]
+    assert d["evidence"]["latency_p95_ms"] is None
+    assert "p95 not compared (n<200)" in d["evidence"]["measures_not_compared"]
+    rows = _served("a", "ep-a", 200, lat=100) + _served("b", "ep-b", 200, lat=300)
+    d = _dominated(_advise(rows, _snap()))[("ep-b", "chat")]
+    assert d["evidence"]["latency_p95_ms"]["dominator"]["hi"] < d["evidence"]["latency_p95_ms"]["dominated"]["lo"]
+    assert "p95 not compared (n<200)" not in d["evidence"]["measures_not_compared"]
+
+
+def test_p95_interval_is_order_statistic_and_wide_at_small_n():
+    vals = [float(i) for i in range(1, 51)]
+    ci = ra.quantile_ci(vals, 95)
+    assert ci["hi"] == 50.0 and ci["lo"] < ci["point"]      # n=50: upper rank is off the end
+    vals = [float(i) for i in range(1, 1001)]
+    ci = ra.quantile_ci(vals, 95)
+    assert 925 <= ci["lo"] <= 945 and 955 <= ci["hi"] <= 975
+
+
+def _write(tmp_path, name, text):
+    p = tmp_path / name
+    p.write_text(text)
+    return str(p)
+
+
+def _line(**o):
+    base = {"request_id": "r", "ts": "2026-10-01T00:00:00+00:00", "status": "ok", "chosen": "ep-a",
+            "attempts": ["ep-a"], "eligible": ["ep-a"], "prompt_tokens": 1, "completion_tokens": 1,
+            "cost_usd": 0.0, "latency_ms": 1.0, "workload": "chat"}
+    base.update(o)
+    return json.dumps({"schema": "routeforge.outcome/v1", "outcome": base, "feedback": []})
+
+
+@pytest.mark.parametrize("line,needle", [
+    (json.dumps({"schema": "routeforge.outcome/v1", "outcome": "x"}), "outcome"),
+    (_line(ts=None), "ts"),
+    (_line(ts="not a date"), "ts"),
+    (_line(prompt_tokens="many"), "prompt_tokens"),
+    (_line(cost_usd="free"), "cost_usd"),
+    (_line(eligible="ep-a"), "eligible"),
+    (_line(attempts=[1]), "attempts"),
+])
+def test_export_validation_fails_naming_line_and_field(tmp_path, line, needle):
+    path = _write(tmp_path, "e.ndjson", _line() + "\n" + line + "\n")
+    with pytest.raises(ra.AdvisorError) as exc:
+        ra.load_export(path)
+    assert "line 2" in str(exc.value) and needle in str(exc.value)
+
+
+def test_skip_malformed_counts_instead_of_failing(tmp_path):
+    path = _write(tmp_path, "e.ndjson", _line() + "\n" + _line(ts=None) + "\n" + _line() + "\n")
+    rows, skipped = ra.load_export(path, skip_malformed=True)
+    assert len(rows) == 2 and skipped == 1
+    rep = ra.advise(rows, _snap(), skipped={"outcomes": skipped, "observations": 0})
+    assert rep["inputs"]["skipped_malformed"] == {"outcomes": 1, "observations": 0}
+
+
+def test_observation_validation(tmp_path):
+    good = {"ts": "2026-10-01T00:00:00Z", "model": "ep-a", "outcome": "ok", "latency_ms": 3}
+    for bad in ({**good, "model": None}, {**good, "outcome": "maybe"}, {**good, "ts": "x"},
+                {**good, "latency_ms": "slow"}, {k: v for k, v in good.items() if k != "ts"}):
+        path = _write(tmp_path, "o.ndjson", json.dumps(good) + "\n" + json.dumps(bad) + "\n")
+        with pytest.raises(ra.AdvisorError) as exc:
+            ra.load_observations(path)
+        assert "line 2" in str(exc.value)
+
+
+def test_snapshot_validation(tmp_path):
+    snap = _snap()
+    for mutate, needle in (
+            (lambda s: s["settings"].pop("pricing"), "pricing"),
+            (lambda s: s.pop("settings"), "settings"),
+            (lambda s: s.__setitem__("onboarded", "x"), "onboarded"),
+            (lambda s: s["settings"]["pricing"]["models"]["azure-gpt-mid"].__setitem__("as_of", "last week"), "as_of")):
+        s = json.loads(json.dumps(snap))
+        mutate(s)
+        with pytest.raises(ra.AdvisorError) as exc:
+            ra.load_snapshot(_write(tmp_path, "s.json", json.dumps(s)))
+        assert needle in str(exc.value)
+
+
+def test_cli_malformed_input_exits_2_without_traceback(tmp_path):
+    proc = _cli(tmp_path, [make_row("r", "app-a", ts=None)], _snap())
+    assert proc.returncode == 2 and "Traceback" not in proc.stderr and "ts" in proc.stderr
+    proc = _cli(tmp_path, [make_row("r", "app-a", ts=None)], _snap(), "--skip-malformed")
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads((tmp_path / "out" / "roster_advice.json").read_text())["inputs"][
+        "skipped_malformed"]["outcomes"] == 1
+
+
+def test_labels_not_matching_the_slug_pattern_are_dropped_and_counted():
+    rows = (_served("a", "ep-a", 60, lat=100) + _served("b", "ep-b", 60, lat=300)
+            + _served("c", "ep-a", 5, workload="TOP SECRET workload!")
+            + _served("d", "ep a!", 5))
+    rep = _advise(rows, _snap())
+    assert "TOP SECRET" not in json.dumps(rep) and "ep a!" not in json.dumps(rep)
+    assert rep["inputs"]["dropped_labels"] >= 10
+
+
+def test_unknown_is_never_an_equal_class():
+    rows = _served("a", "ep-a", 60, lat=100) + _served("b", "ep-b", 60, lat=300)
+    snap = make_snapshot(onboarded=[
+        onboarded_row("ep-a", "cheap", price_input=0.1, price_output=0.2, region="unknown"),
+        onboarded_row("ep-b", "cheap", price_input=0.5, price_output=1.0, region="unknown")])
+    assert _dominated(_advise(rows, snap)) == {}
+
+
+def test_shadow_candidate_with_undeclared_raw_flag_never_matches():
+    c = json.loads(json.dumps(CANDS))
+    for x in c["candidates"]:
+        x.pop("accepts_raw_sensitive", None)
+    rows = _served("a", "ep-a", 60, lat=100) + _served("b", "ep-b", 60, lat=300)
+    assert _advise(rows, _snap(), candidates=ra.parse_candidates(c))["shadow_trials"]["by_workload"] == []
+
+
+def test_dominated_everywhere_says_unassessed_workloads_were_not_judged():
+    rows = (_served("a", "ep-a", 60, lat=100) + _served("b", "ep-b", 60, lat=300)
+            + _served("c", "ep-b", 10, workload="rare"))
+    rep = _advise(rows, _snap())
+    e = rep["dominated"]["endpoints"]["ep-b"]
+    assert e["unassessed_workloads"] == ["rare"]
+    assert "not assessed" in ra.render_markdown(rep)
+
+
+def test_non_ok_status_counts_as_error_for_the_chosen_hop():
+    rows = _served("a", "ep-a", 60, lat=100)
+    bad = [make_row(f"e{i}", "app-a", workload="chat", chosen="ep-a", attempts=["ep-a"],
+                    status="upstream_error", ts=BASE_TS.format(day=2)) for i in range(10)]
+    rep = _advise(rows + bad + _served("b", "ep-b", 60, lat=300), _snap())
+    # ep-a: 10 errors in 70 attempts (14%) -> clearly worse than ep-b's 0: no dominance
+    assert _dominated(rep) == {}

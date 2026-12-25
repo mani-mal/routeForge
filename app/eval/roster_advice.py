@@ -47,7 +47,8 @@ CANDIDATES_SCHEMA = "routeforge.roster-candidates/v1"
 
 UNTAGGED = "(untagged)"
 BOOTSTRAP_REPLICATES = 1000
-BOOTSTRAP_CAP = 2000          # rows beyond this are strided down for interval estimation only
+P95_MIN_SAMPLES = 200         # below this p95 is not used in a dominance claim
+ERROR_POINT_MARGIN = 0.02     # A's error rate may exceed B's by at most this
 Z95 = 1.959964
 ELIGIBLE_COVERAGE = 0.95
 _SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\-]{0,99}$")
@@ -94,22 +95,114 @@ def _read_text(path: str) -> str:
         raise AdvisorError(f"{path}: cannot read ({exc})") from exc
 
 
-def load_export(path: str) -> list[dict]:
-    """Outcome records from the NDJSON export (outcome dict per line)."""
+def _parse_ts_strict(v) -> bool:
+    return _parse_ts(v) is not None
+
+
+def _check(cond: bool, where: str, field: str, what: str) -> None:
+    if not cond:
+        raise AdvisorError(f"{where}: `{field}` {what}")
+
+
+def _opt(v, kind) -> bool:
+    if v is None:
+        return True
+    if kind == "int":
+        return isinstance(v, int) and not isinstance(v, bool)
+    if kind == "num":
+        return _num(v)
+    if kind == "str":
+        return isinstance(v, str)
+    if kind == "strlist":
+        return isinstance(v, list) and all(isinstance(x, str) for x in v)
+    if kind == "bool":
+        return isinstance(v, bool)
+    return False
+
+
+_OUTCOME_FIELDS = (("status", "str"), ("chosen", "str"), ("workload", "str"), ("prompt_tokens", "int"),
+                   ("completion_tokens", "int"), ("cost_usd", "num"), ("latency_ms", "num"),
+                   ("eligible", "strlist"), ("attempts", "strlist"), ("cache_hit", "bool"))
+
+
+def validate_outcome(rec, where: str) -> None:
+    _check(isinstance(rec, dict), where, "outcome", "must be an object")
+    _check(_parse_ts_strict(rec.get("ts")) and isinstance(rec.get("ts"), str), where, "ts",
+           "is missing or not an ISO timestamp")
+    for key, kind in _OUTCOME_FIELDS:
+        _check(_opt(rec.get(key), kind), where, key, f"has the wrong type (expected {kind})")
+
+
+def validate_observation(rec, where: str) -> None:
+    _check(isinstance(rec, dict), where, "observation", "must be an object")
+    _check(_parse_ts_strict(rec.get("ts")), where, "ts", "is missing or not a timestamp")
+    _check(isinstance(rec.get("model"), str) and rec["model"], where, "model", "is missing or not a string")
+    _check(rec.get("outcome") in ("ok", "error"), where, "outcome", "must be 'ok' or 'error'")
+    _check(_opt(rec.get("latency_ms"), "num"), where, "latency_ms", "must be a number")
+
+
+def load_export(path: str, *, skip_malformed: bool = False) -> tuple[list[dict], int]:
+    """Outcome records from the NDJSON export, and the count of malformed lines
+    skipped. A malformed record fails with its line and field unless
+    `skip_malformed` is set."""
     out: list[dict] = []
+    skipped = 0
     for n, line in enumerate(_read_text(path).splitlines(), 1):
         if not line.strip():
             continue
+        where = f"{path}: line {n}"
         try:
-            obj = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise AdvisorError(f"{path}: line {n}: invalid JSON ({exc})") from exc
-        schema = obj.get("schema") if isinstance(obj, dict) else None
-        if not isinstance(schema, str) or not schema.startswith("routeforge.outcome/v1"):
-            raise AdvisorError(f"{path}: line {n}: unrecognized schema {schema!r}")
-        if isinstance(obj.get("outcome"), dict):
-            out.append(obj["outcome"])
-    return out
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise AdvisorError(f"{where}: invalid JSON ({exc})") from exc
+            schema = obj.get("schema") if isinstance(obj, dict) else None
+            if not isinstance(schema, str) or not schema.startswith("routeforge.outcome/v1"):
+                raise AdvisorError(f"{where}: unrecognized schema {schema!r}")
+            validate_outcome(obj.get("outcome"), where)
+        except AdvisorError:
+            if not skip_malformed:
+                raise
+            skipped += 1
+            continue
+        out.append(obj["outcome"])
+    return out, skipped
+
+
+def validate_snapshot(snap, where: str = "snapshot") -> None:
+    _check(isinstance(snap, dict) and snap.get("schema") == "routeforge.config-snapshot/v1",
+           where, "schema", "must be routeforge.config-snapshot/v1")
+    st = snap.get("settings")
+    _check(isinstance(st, dict), where, "settings", "is missing or not an object")
+    for key in ("pricing", "routing"):
+        _check(isinstance(st.get(key), dict), where, f"settings.{key}", "is missing or not an object")
+    _check(isinstance(st["pricing"].get("models"), dict), where, "settings.pricing.models",
+           "is missing or not an object")
+    _check(isinstance(st["routing"].get("model_pool", []), list), where, "settings.routing.model_pool",
+           "must be a list")
+    _check(isinstance(st.get("providers", {}), dict), where, "settings.providers", "must be an object")
+    _check(isinstance(snap.get("onboarded"), list) and all(
+        isinstance(r, dict) and isinstance(r.get("slug"), str) for r in snap["onboarded"]),
+        where, "onboarded", "must be a list of objects with a slug")
+    _check(isinstance(snap.get("quality", {}), dict), where, "quality", "must be an object")
+    for name, m in st["pricing"]["models"].items():
+        _check(isinstance(m, dict), where, f"settings.pricing.models.{name}", "must be an object")
+        _valid_date(m.get("as_of"), where, f"settings.pricing.models.{name}.as_of")
+    _valid_date(st["pricing"].get("baseline_as_of"), where, "settings.pricing.baseline_as_of")
+    days = st["pricing"].get("pricing_stale_days", 30)
+    _check(isinstance(days, int) and not isinstance(days, bool) and days >= 1, where,
+           "settings.pricing.pricing_stale_days", "must be an integer >= 1")
+    _check(snap.get("generated_at") is None or _parse_ts(snap["generated_at"]) is not None,
+           where, "generated_at", "is not a timestamp")
+
+
+def _valid_date(v, where: str, field: str) -> None:
+    if v is None:
+        return
+    try:
+        dt.date.fromisoformat(str(v))
+    except ValueError:
+        raise AdvisorError(f"{where}: `{field}` is not an ISO date ({str(v)[:40]!r})") from None
 
 
 def load_snapshot(path: str) -> dict:
@@ -117,24 +210,34 @@ def load_snapshot(path: str) -> dict:
         snap = json.loads(_read_text(path))
     except json.JSONDecodeError as exc:
         raise AdvisorError(f"{path}: invalid JSON ({exc})") from exc
-    if not isinstance(snap, dict) or snap.get("schema") != "routeforge.config-snapshot/v1":
-        raise AdvisorError(f"{path}: not a routeforge.config-snapshot/v1 document")
+    validate_snapshot(snap, path)
     return snap
 
 
-def load_observations(path: str) -> list[dict]:
+def load_observations(path: str, *, skip_malformed: bool = False) -> tuple[list[dict], int]:
     """Endpoint observations: a JSON array or NDJSON of `{ts, model, outcome,
     latency_ms}` (a dump of the `endpoint_observations` table). Only those four
     fields are read."""
     text = _read_text(path).strip()
+    raw: list[tuple[int, object]] = []
     try:
-        items = json.loads(text) if text.startswith("[") else [
-            json.loads(ln) for ln in text.splitlines() if ln.strip()]
+        if text.startswith("["):
+            raw = list(enumerate(json.loads(text), 1))
+        else:
+            raw = [(n, json.loads(ln)) for n, ln in enumerate(text.splitlines(), 1) if ln.strip()]
     except json.JSONDecodeError as exc:
         raise AdvisorError(f"{path}: invalid JSON ({exc})") from exc
-    if not all(isinstance(i, dict) for i in items):
-        raise AdvisorError(f"{path}: every observation must be an object")
-    return items
+    out, skipped = [], 0
+    for n, rec in raw:
+        try:
+            validate_observation(rec, f"{path}: line {n}")
+        except AdvisorError:
+            if not skip_malformed:
+                raise
+            skipped += 1
+            continue
+        out.append(rec)
+    return out, skipped
 
 
 def load_candidates(path: str) -> list[dict]:
@@ -233,6 +336,24 @@ def wilson(k: int, n: int) -> tuple[float, float]:
     return (max(0.0, c - h), min(1.0, c + h))
 
 
+def quantile_ci(values: list[float], p: float) -> dict[str, float]:
+    """Point estimate and 95% distribution-free (order-statistic, binomial)
+    interval for the p-th percentile. Where n is too small for the rank to
+    exist (p95 below n=59) the missing end is the sample extreme, so the
+    interval is conservative rather than falsely tight."""
+    vals = sorted(values)
+    n, q = len(vals), p / 100
+    point = _pct(vals, p)
+    # cdf[k] = P(Bin(n, q) <= k)
+    cdf, acc = [], 0.0
+    for k in range(n + 1):
+        acc += math.comb(n, k) * q ** k * (1 - q) ** (n - k)
+        cdf.append(min(acc, 1.0))
+    lo_rank = max([r for r in range(1, n + 1) if cdf[r - 1] <= 0.025], default=1)
+    hi_rank = min([r for r in range(1, n + 1) if cdf[r - 1] >= 0.975], default=n)
+    return {"point": point, "lo": min(vals[lo_rank - 1], point), "hi": max(vals[hi_rank - 1], point)}
+
+
 def bootstrap_percentile(values: list[float], p: float, *, seed: str, replicates: int
                          ) -> dict[str, float]:
     """Point estimate and 95% percentile-bootstrap interval of the p-th
@@ -241,9 +362,6 @@ def bootstrap_percentile(values: list[float], p: float, *, seed: str, replicates
     point = _pct(vals, p)
     if len(vals) < 2:
         return {"point": point, "lo": point, "hi": point}
-    if len(values) > BOOTSTRAP_CAP:
-        stride = math.ceil(len(vals) / BOOTSTRAP_CAP)
-        vals = vals[::stride]
     rng = random.Random(seed)
     n = len(vals)
     stats = sorted(_pct(sorted(rng.choices(vals, k=n)), p) for _ in range(replicates))
@@ -314,25 +432,47 @@ def _quality_for(qmap, model, workload):
 
 # --------------------------------------------------------------------------- collection
 
+def _label_ok(v) -> bool:
+    return isinstance(v, str) and bool(_SLUG.match(v))
+
+
 def _collect(records: list[dict]):
     """Per (endpoint, workload): served rows and attempt/error counts; per
-    endpoint: a time-stamped history for drift."""
+    endpoint: a time-stamped history for drift. Labels that are not plain slugs
+    are dropped (a row with a bad workload label is dropped whole) and counted."""
     served = defaultdict(list)      # (ep, wl) -> [row dicts]
     attempts = defaultdict(lambda: [0, 0])          # (ep, wl) -> [attempts, errors]
     history = defaultdict(list)     # ep -> [(ts, ok, latency|None, cost, tokens)]
-    bad_ts = 0
+    bad_ts = dropped = 0
     for r in records:
         if r.get("cache_hit") is True:
             continue
-        wl = r.get("workload") if isinstance(r.get("workload"), str) and r.get("workload") else UNTAGGED
-        chosen = r.get("chosen") if isinstance(r.get("chosen"), str) else None
+        wl = r.get("workload")
+        if wl in (None, ""):
+            wl = UNTAGGED
+        elif not _label_ok(wl):
+            dropped += 1
+            continue
+        chosen = r.get("chosen")
+        if chosen is not None and not _label_ok(chosen):
+            dropped += 1
+            chosen = None
         ok = r.get("status") == "ok" and chosen is not None
         ts = _parse_ts(r.get("ts"))
         if ts is None:
             bad_ts += 1
+        tried = []
+        for a in r.get("attempts") or []:
+            if _label_ok(a):
+                tried.append(a)
+            else:
+                dropped += 1
+        # A non-ok row's chosen hop is an error for that hop even when it was not listed.
+        if chosen is not None and chosen not in tried and not ok:
+            tried.append(chosen)
         seen_chosen = False
-        for ep in (a for a in (r.get("attempts") or []) if isinstance(a, str)):
-            is_success = ep == chosen and not seen_chosen
+        for ep in tried:
+            is_success = ok and ep == chosen and not seen_chosen
             seen_chosen = seen_chosen or ep == chosen
             attempts[(ep, wl)][0] += 1
             attempts[(ep, wl)][1] += 0 if is_success else 1
@@ -343,15 +483,14 @@ def _collect(records: list[dict]):
             pt, ct = r.get("prompt_tokens") or 0, r.get("completion_tokens") or 0
             cost = r.get("cost_usd") or 0.0
             if _num(lat) and lat >= 0:
-                elig = r.get("eligible")
                 served[(chosen, wl)].append({
                     "lat": float(lat), "pt": int(pt), "ct": int(ct),
-                    "elig": frozenset(e for e in (elig or []) if isinstance(e, str))})
+                    "elig": frozenset(e for e in (r.get("eligible") or []) if _label_ok(e))})
                 if ts is not None:
                     history[chosen].append((ts, True, float(lat), float(cost), int(pt) + int(ct)))
-            if chosen not in {a for a in (r.get("attempts") or [])}:
+            if chosen not in tried:
                 attempts[(chosen, wl)][0] += 1      # served without a recorded attempt
-    return served, attempts, history, bad_ts
+    return served, attempts, history, bad_ts, dropped
 
 
 # --------------------------------------------------------------------------- dominance
@@ -376,8 +515,9 @@ class _Stats:
         key = (ep, wl, p)
         if key not in self._cache:
             vals = [r["lat"] for r in self.served[(ep, wl)]]
-            self._cache[key] = bootstrap_percentile(
-                vals, p, seed=f"{self.cfg.seed}:{ep}:{wl}:p{p}", replicates=self.cfg.replicates)
+            self._cache[key] = (
+                quantile_ci(vals, p) if p >= 90 else bootstrap_percentile(
+                    vals, p, seed=f"{self.cfg.seed}:{ep}:{wl}:p{p}", replicates=self.cfg.replicates))
         return self._cache[key]
 
     def error(self, ep, wl) -> dict:
@@ -397,8 +537,9 @@ def _mix(stats: _Stats, wl: str) -> float:
 
 
 def _same_class(a: dict, b: dict) -> bool:
-    return all(a[k] == b[k] for k in ("placement", "region", "prompt_retention",
-                                      "accepts_raw_sensitive"))
+    # `unknown` is never an equal class: an undeclared value says nothing about eligibility.
+    return all(a[k] == b[k] != "unknown" for k in ("placement", "region", "prompt_retention",
+                                                    "accepts_raw_sensitive"))
 
 
 def _compare(stats: _Stats, table, qmap, a: str, b: str, wl: str, mix: float) -> dict | None:
@@ -410,23 +551,25 @@ def _compare(stats: _Stats, table, qmap, a: str, b: str, wl: str, mix: float) ->
     coverage = sum(1 for r in rows_b if a in r["elig"]) / len(rows_b)
     if coverage < ELIGIBLE_COVERAGE:
         return None
-    lat = {}
-    for p in (50, 95):
+    lat: dict = {50: None, 95: None}
+    use_p95 = stats.n(a, wl) >= P95_MIN_SAMPLES and stats.n(b, wl) >= P95_MIN_SAMPLES
+    for p in (50, 95) if use_p95 else (50,):
         la, lb = stats.latency(a, wl, p), stats.latency(b, wl, p)
         if not la["hi"] < lb["lo"]:
             return None
         lat[p] = {"dominator": la, "dominated": lb}
     ea, eb = stats.error(a, wl), stats.error(b, wl)
-    if ea["lo"] > eb["hi"]:                  # clearly worse error rate
+    # Both: not clearly worse (Wilson) AND no more than 2 points worse at the point estimate.
+    if ea["lo"] > eb["hi"] or ea["point"] > eb["point"] + ERROR_POINT_MARGIN:
         return None
-    not_compared = ["quality"]
+    not_compared = ["quality"] + ([] if use_p95 else ["p95 not compared (n<200)"])
     qa, qb = _quality_for(qmap, a, wl), _quality_for(qmap, b, wl)
     quality = None
     if qa and qb:
         a_low = qa["lower"] if qa["lower"] is not None else qa["score"]
         if a_low < qb["score"]:
             return None
-        not_compared = []
+        not_compared = [m for m in not_compared if m != "quality"]
         quality = {"dominator": qa["score"], "dominator_lower": a_low, "dominated": qb["score"]}
     return {"n_dominator": stats.n(a, wl), "n_dominated": stats.n(b, wl),
             "cost_per_1m": {"dominator": ca, "dominated": cb},
@@ -472,14 +615,19 @@ def dominated_endpoints(stats: _Stats, table, qmap) -> dict:
                     "recommendation": (
                         f"Recommend reviewing whether '{b}' is still needed for workload "
                         f"'{wl}': '{a}' (same eligibility class) was no more expensive and "
-                        f"its p50 and p95 latency were lower with the 95% intervals "
-                        f"separated (n={ev['n_dominator']} vs {ev['n_dominated']}); error rate "
-                        f"was not clearly worse. RouteForge has changed nothing.")})
+                        f"its {'p50 and p95' if ev['latency_p95_ms'] else 'p50'} latency was lower "
+                        f"with the 95% intervals separated (n={ev['n_dominator']} vs "
+                        f"{ev['n_dominated']}); error rate was not clearly worse and within "
+                        f"2 points. RouteForge has changed nothing.")})
     dominated_in = defaultdict(set)
     for d in by_wl:
         dominated_in[d["endpoint"]].add(d["workload"])
+    thin = defaultdict(set)
+    for d in insufficient:
+        thin[d["endpoint"]].add(d["workload"])
     endpoints = {ep: {"dominated_in": sorted(w),
                       "sampled_in": sorted(sampled[ep]),
+                      "unassessed_workloads": sorted(thin[ep]),
                       "dominated_everywhere": sampled[ep] == w}
                  for ep, w in sorted(dominated_in.items())}
     by_wl.sort(key=lambda d: (d["endpoint"], d["workload"]))
@@ -526,7 +674,7 @@ def drift(history: dict, observations: list[dict] | None, table, snap, cfg: Advi
     obs_hist = defaultdict(list)
     for o in observations or []:
         ts, model = _parse_ts(o.get("ts")), o.get("model")
-        if ts is None or not isinstance(model, str) or o.get("outcome") not in ("ok", "error"):
+        if ts is None or not _label_ok(model) or o.get("outcome") not in ("ok", "error"):
             continue
         lat = o.get("latency_ms")
         obs_hist[model].append((ts, o["outcome"] == "ok", float(lat) if _num(lat) else None, 0.0, 0))
@@ -628,6 +776,8 @@ def shadow_trials(stats: _Stats, table, dom: dict, candidates: list[dict], serve
             classes.setdefault((c["placement"], c["region"], c["prompt_retention"],
                                 c["accepts_raw_sensitive"]), []).append(ep)
         for ckey, members in sorted(classes.items()):
+            if "unknown" in ckey:
+                continue
             live = [e for e in members if (e, wl) not in dominated]
             if not live:
                 continue
@@ -636,9 +786,8 @@ def shadow_trials(stats: _Stats, table, dom: dict, candidates: list[dict], serve
             if ref_cost is None:
                 continue
             for c in cands:
-                if (c["placement"], c["region"], c["prompt_retention"]) != ckey[:3]:
-                    continue
-                if c["accepts_raw_sensitive"] not in (None, ckey[3]) and ckey[3] != "unknown":
+                if (c["placement"], c["region"], c["prompt_retention"],
+                        c["accepts_raw_sensitive"] or "unknown") != ckey:
                     continue
                 cc = mix * c["price_input"] + (1 - mix) * c["price_output"]
                 saving = 1 - cc / ref_cost if ref_cost > 0 else 0.0
@@ -672,13 +821,15 @@ def shadow_trials(stats: _Stats, table, dom: dict, candidates: list[dict], serve
 
 def advise(records: list[dict], snapshot: dict, *, observations: list[dict] | None = None,
            candidates: list[dict] | None = None, min_samples: int | None = None,
-           now: dt.date | None = None, config: AdviceConfig | None = None) -> dict:
+           now: dt.date | None = None, config: AdviceConfig | None = None,
+           skipped: dict | None = None) -> dict:
     cfg = config or AdviceConfig()
     if min_samples is not None:
         cfg = AdviceConfig(**{**cfg.__dict__, "min_samples": min_samples})
+    validate_snapshot(snapshot)
     table = endpoint_table(snapshot)
     qmap = _quality(snapshot)
-    served, attempts, history, bad_ts = _collect(records)
+    served, attempts, history, bad_ts, dropped = _collect(records)
     stats = _Stats(served, attempts, cfg)
     ref = now
     if ref is None:
@@ -705,7 +856,9 @@ def advise(records: list[dict], snapshot: dict, *, observations: list[dict] | No
                    "eligible_coverage": ELIGIBLE_COVERAGE},
         "inputs": {"outcome_rows": len(records), "served_rows": sum(len(v) for v in served.values()),
                    "observations": len(observations or []), "candidates": len(candidates or []),
-                   "rows_with_unparseable_ts": bad_ts, "unpriced_or_unknown_endpoints": unpriced},
+                   "rows_with_unparseable_ts": bad_ts, "dropped_labels": dropped,
+                   "skipped_malformed": {"outcomes": (skipped or {}).get("outcomes", 0),
+                                         "observations": (skipped or {}).get("observations", 0)}, "unpriced_or_unknown_endpoints": unpriced},
         "limits": list(LIMITS),
         "dominated": dom,
         "drift": drf,
@@ -746,8 +899,10 @@ def render_markdown(rep: dict) -> str:
               f"not compared: {', '.join(e['measures_not_compared']) or 'none'}."]
     for ep, v in dom["endpoints"].items():
         if v["dominated_everywhere"]:
+            note = (f"; workloads with too few samples were not assessed "
+                    f"({', '.join(v['unassessed_workloads'])})" if v["unassessed_workloads"] else "")
             L.append(f"- `{ep}` is dominated in every workload it has enough samples for "
-                     f"({', '.join(v['dominated_in'])}).")
+                     f"({', '.join(v['dominated_in'])}){note}.")
     if dom["insufficient_samples"]:
         L += ["", "Too few samples to judge: " + ", ".join(
             f"`{d['endpoint']}`/{d['workload']} (n={d['n']})" for d in dom["insufficient_samples"])]

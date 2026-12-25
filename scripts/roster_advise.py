@@ -36,19 +36,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--candidates", help="routeforge.roster-candidates/v1 file")
     p.add_argument("--min-samples", type=int, default=50)
     p.add_argument("--now", help="reference date YYYY-MM-DD (default: the snapshot's generated_at)")
+    p.add_argument("--skip-malformed", action="store_true",
+                   help="count and skip malformed export/observation records instead of failing")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
     try:
         if args.min_samples < 1:
             raise ra.AdvisorError("--min-samples must be >= 1")
         now = dt.date.fromisoformat(args.now) if args.now else None
-        records = ra.load_export(args.export)
+        records, skipped_o = ra.load_export(args.export, skip_malformed=args.skip_malformed)
         snapshot = ra.load_snapshot(args.snapshot)
-        obs = ra.load_observations(args.observations) if args.observations else None
+        obs, skipped_b = (ra.load_observations(args.observations, skip_malformed=args.skip_malformed)
+                          if args.observations else (None, 0))
         cands = ra.load_candidates(args.candidates) if args.candidates else None
         cfg = ra.AdviceConfig(min_samples=args.min_samples, seed=args.seed)
         report = ra.advise(records, snapshot, observations=obs, candidates=cands,
-                           now=now, config=cfg)
+                           now=now, config=cfg,
+                           skipped={"outcomes": skipped_o, "observations": skipped_b})
     except (ra.AdvisorError, ValueError) as exc:
         print(f"roster_advise: {exc}", file=sys.stderr)
         return 2

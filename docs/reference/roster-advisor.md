@@ -39,15 +39,29 @@ RouteForge never fetches anything about a candidate.
   (so policy, residency and per-app restrictions would have let A serve B's traffic);
 - has at least `--min-samples` served rows, as does B;
 - costs no more per 1M tokens (list price at the workload's pooled prompt/completion mix);
-- has p50 **and** p95 latency whose 95% bootstrap interval upper bound is below B's lower
-  bound (a point-estimate win with overlapping intervals is not flagged);
+- has p50 latency whose 95% bootstrap interval upper bound is below B's lower bound (a
+  point-estimate win with overlapping intervals is not flagged), and, when both have at
+  least 200 rows, the same for p95 using a distribution-free order-statistic interval.
+  Below 200 rows p95 is not used and the evidence says `p95 not compared (n<200)`;
 - has an error rate that is not clearly worse (Wilson 95%: A's lower bound is not above B's
-  upper bound); and
+  upper bound) **and** at most 2 points above B's at the point estimate; and
 - where both carry a calibrated quality for the workload, A's lower bound is at least B's
   score. Otherwise `quality` is listed under `measures_not_compared`.
 
 `dominated.endpoints` rolls up which endpoints are dominated in every workload they have
-enough samples for. Workload/endpoint pairs below the minimum are listed under
+enough samples for. Workloads with too few samples were not assessed and are named under
+`unassessed_workloads`.
+
+`unknown` is never an equal class: an endpoint (or candidate) whose region, retention or
+raw-sensitive declaration is unknown is not compared with anything.
+
+**Validation.** A malformed export or observation record (non-object outcome, missing or
+bad `ts`/`model`/`outcome`, wrong-typed `prompt_tokens`, `cost_usd`, `eligible`, ...) or
+snapshot section (missing keys, invalid `as_of`) fails with the line and field, exit 2.
+`--skip-malformed` skips and counts bad records instead (`inputs.skipped_malformed`).
+Endpoint and workload labels that are not plain slugs are dropped and counted
+(`inputs.dropped_labels`). A row whose status is not `ok` counts as an error for its
+chosen hop. Workload/endpoint pairs below the minimum are listed under
 `insufficient_samples`.
 
 **Drift** (first third of the window vs the last third, by time):
@@ -71,9 +85,12 @@ construction; a trial establishes it.
 
 | Ruling | Why | Cost if wrong |
 |---|---|---|
-| Minimum 50 served rows per (endpoint, workload), `--min-samples` to change | p95 from fewer rows is one or two points; bootstrap intervals at 50 are wide but honest | Too low: noisy flags (the intervals still guard them). Too high: real dominance goes unreported on thin workloads. Both are visible under `insufficient_samples`. |
+| Minimum 50 served rows per (endpoint, workload), `--min-samples` to change | Enough for a p50 interval; thinner than that the interval says little | Too low: noisy flags. Too high: real dominance goes unreported on thin workloads. Both are visible under `insufficient_samples`. |
+| p95 joins a dominance claim only with 200+ rows each, using an order-statistic interval | At n=50 the p95 is the 3rd-largest value and a bootstrap of it is anti-conservative; the order-statistic interval widens to the sample maximum instead | Dominance on thin workloads rests on p50 alone (stated as `p95 not compared (n<200)`), so a tail-latency regression can be missed |
 | Dominance holds at the interval for latency (A's upper < B's lower) | The brief: not at the point | Misses real but small latency gaps |
-| Error rate uses non-inferiority, not separation | A 0-error endpoint can never be robustly better than another at n=50 (Wilson upper is about 0.07), so demanding it would make every healthy roster undominatable | May flag B when A's error rate is merely similar. A is still required to be cheaper and clearly faster. |
+| Error rate: not clearly worse (Wilson) AND at most 2 points above B at the point estimate | A 0-error endpoint can never be robustly better than another at n=50, so separation would make every healthy roster undominatable; the point margin stops a visibly worse endpoint passing on wide intervals | May miss a dominance where A is slightly less reliable but far cheaper and faster |
+| Malformed input fails (exit 2); `--skip-malformed` opts in to counting | A silently skipped record biases every figure | With the flag, skipped records are only counted, not re-examined |
+| `unknown` never equals `unknown` for a class | An undeclared value proves nothing about eligibility | Endpoints that never declared region/retention are never compared or recommended against |
 | Same class means all four declared fields equal | Safest reading of "same eligibility class" | Misses a cross-class dominance where a stricter-class endpoint is cheaper than a looser one. A lost recommendation, never a privacy breach. |
 | Cost is list price at the workload's pooled token mix | Deterministic, comparable across endpoints, no sampling noise | Ignores cached-input discounts and billed-vs-list differences |
 | Quality compared only when both endpoints are calibrated for the workload | No counterfactual quality otherwise | A dominated-looking endpoint may be better on quality; the report says quality was not compared |
