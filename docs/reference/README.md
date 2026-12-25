@@ -13,6 +13,7 @@ the walkthrough.
 | [`content-guard.md`](content-guard.md) | The per-app content guard (step 2): the three layers, `monitor`/`enforce`, placement, fail-closed behaviour, classifier protocols, cost accounting, response shapes, worked configs. |
 | [`routing-observability.md`](routing-observability.md) | `/metrics` Prometheus exporter and the `sp.candidates` / `sp.routing_policy_version` trace attributes. |
 | [`routing-outcomes.md`](routing-outcomes.md) | The `routing_outcomes` / `outcome_feedback` tables (P2b-2): content-free per-request outcome rows + local feedback scores: statuses, columns, workload tagging, feedback linkage, `GET /admin/outcomes/export`, retention, and the `outcomes:` config switch. |
+| [`roster-advisor.md`](roster-advisor.md) | The offline model-roster advisor (B84): dominated endpoints within an eligibility class, price/latency/error drift, shadow-trial candidates. Recommendations only; inputs, rulings, limits. |
 | [`switchyard-integration.md`](switchyard-integration.md) | The optional NVIDIA Switchyard dependency contract (B100): ownership boundary, separation rule, install, the `switchyard:` routing config block, `SWITCHYARD_*` lint codes, supported versions, upgrade playbook. |
 | [`quality-calibration.md`](quality-calibration.md) | Offline, human-approved quality calibration (P2b-3): the estimator, the replay diff, `scripts/quality_recommend.py`, the `recommendation.json` format, the `/admin/quality/calibrations` API, precedence and refresh, and the served-arm/no-exploration caveats. |
 

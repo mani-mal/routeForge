@@ -1773,7 +1773,7 @@ saving shown can be overstated by about that much, with nothing on screen to say
 beside the savings figure; a boot-time and console warning past a configurable age.
 Prices stay operator-owned. Nothing is fetched at runtime.
 
-## B84 — FEATURE: model roster advisor (recommendations only)  🔴 OPEN
+## B84 — FEATURE: model roster advisor (recommendations only)  ✅ RESOLVED (0.50.0)
 
 **Why.** New models arrive monthly and open-weights models trail the leaders by 3–9 months
 (Artificial Analysis). Recent work finds larger rosters give diminishing returns. Choosing
@@ -1784,6 +1784,14 @@ optional B73 snapshot. It flags endpoints that another eligible endpoint beats o
 measure (for the same workload), price or latency drift, and external models worth a
 shadow trial. It never onboards, disables or promotes anything. Onboarding stays the only
 way a model enters.
+
+**Resolved (0.50.0, branch `feat/b84-roster-advisor`).** `scripts/roster_advise.py`
+(module `app/eval/roster_advice.py`) reads an outcome export, an optional
+endpoint-observations dump, a config snapshot and an optional operator-written candidates
+file, and writes `roster_advice.json` + `report.md`: dominated endpoints (per workload,
+within one eligibility class, interval-based, minimum 50 samples), price/latency/error
+drift, and shadow-trial candidates. It imports nothing that writes or reaches out and
+changes nothing. Rulings and limits: `docs/reference/roster-advisor.md`.
 
 ## B86 — Request path spends most of its own time in database round trips (key lookup, snapshot write)  ✅ RESOLVED (2026-11-11, perf/b86-request-db-roundtrips)
 

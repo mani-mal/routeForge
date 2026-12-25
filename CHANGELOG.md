@@ -3,6 +3,18 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.49.0).
 
+## Unreleased - B84 roster advisor
+
+### Added
+
+- **Offline roster advisor (B84).** `scripts/roster_advise.py` reads an outcome export, a
+  config snapshot, and optionally an endpoint-observations dump and an operator-written
+  candidates file, and reports endpoints another eligible endpoint beats on cost, p50/p95
+  latency and error rate (per workload, within one eligibility class, only when it holds at
+  the 95% interval and with at least 50 samples), price and latency drift, error-rate rise,
+  and shadow-trial candidates. Recommendations only: it never onboards, disables, promotes
+  or edits anything, and reads files only. See `docs/reference/roster-advisor.md`.
+
 ## Unreleased - governance narrowing (B95, B96)
 
 > **Migration -- run `scripts/migrate_app_policies.py` BEFORE rolling the image.** It
