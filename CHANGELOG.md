@@ -3,6 +3,20 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.50.0).
 
+## Unreleased - B65 item 3
+
+### Fixed
+
+- **The simulator's pre-run cost line is refitted and prints a range (B65 item 3).** The
+  estimate was two unit costs; it is now three (`ROW_SECONDS` 0.2 µs, `STRATUM_SECONDS`
+  24 µs, plus `SETUP_ROW_SECONDS` 12 µs once per row) fitted to a 3x3 grid of synthetic
+  shapes (rows 1k/10k/50k x applications 1/10/1000), and the line prints
+  `about A-B s` -- the estimate divided and multiplied by 1.5 (`RANGE_FACTOR`; the worst
+  measured `actual/estimate` was 1.19, the lowest 0.81). On the current code the old figures
+  over-predicted by 1.4-2.4x on this grid (the 2.5x under-prediction in the entry did not
+  reproduce; the engine was sped up since). Measurement: `scripts/measure_bootstrap_cost.py`.
+  Wording otherwise unchanged. B65 is now fixed in full.
+
 ## Unreleased - B81 step 1
 
 ### Fixed
