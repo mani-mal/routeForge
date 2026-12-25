@@ -537,13 +537,15 @@ against the raw export (`docs/research/feasible-route-bench.md` §15.2).
 
 From spec §2, plus what the build settled during P3a:
 
-- **Recorded governance hints are not yet applied (B95 → B97).** A row's
-  `governance_state` / `governance_narrowing` are exported, but replay re-decides the row
-  as if no `x-routeforge-governance` hint had been sent: a row that was narrowed on-prem
-  or tier-capped live may replay to a cloud or higher-tier candidate, which reads as a
-  route change that no proposal caused. Until B97 adds the narrowing scenario, compare
-  such rows with care, or filter them out of the export. Shadow prices (§8) never offer
-  the hint's `governance_max_tier` as a relaxation: it is the client's own narrowing, not
+- **Recorded governance hints are replayed (B95 → B97).** A row's `governance_state` /
+  `governance_narrowing` are rebuilt into the hint the call carried and folded in through
+  `build_context`, in both arms of every mode, so a call that was narrowed on-prem or
+  tier-capped live replays narrowed. A row with no recorded hint, or an export from before
+  B95, replays exactly as before. The hint is replayed as recorded whatever the app's
+  `governance_narrowings` opt-in says now: it was accepted when it was sent. A malformed
+  record (an unknown narrowing, a narrowing with no state) is counted under
+  `missing_features`, never replayed half-parsed. Shadow prices (§8) never offer the
+  hint's `governance_max_tier` as a relaxation: it is the client's own narrowing, not
   operator policy.
 
 - **No live dry-run of an admin write.** The simulator adds one read-only endpoint
@@ -1795,3 +1797,97 @@ totals and per app with at least `--min-rows` rows; other buckets get no range.
 - A proposal for a tier the snapshot cannot express through `complexity_thresholds` raises
   an error rather than guessing.
 - Ranges are sampling variability only (§10.2).
+
+## 13. Narrowing forecast (B97)
+
+### 13.1 What it answers
+
+"If every call matching X carried narrowing Y, where would those calls go?" X is a
+match on the calls; Y is a narrowing from the B95 vocabulary
+(`placement=onprem_only`, `max_tier=cheap|mid|frontier`, `require_verification`,
+`no_cache`). The report says, on the export's own requests:
+
+- **Routes moved** — how many rows changed endpoint (including to or from a rejection),
+  from → to by endpoint and by tier.
+- **New rejections** — rows the narrowing refuses, grouped by app, code and **conflicting
+  core** (`docs/reference/conflicting-core.md`). `placement=onprem_only` moves a cloud row
+  on-prem or into a rejection; it never leaves it on a cloud endpoint.
+- **On-prem load per endpoint** — calls and tokens (prompt + completion) each on-prem
+  endpoint would carry, current vs proposed, over every simulated row. These are replayed
+  counts, not a capacity check; §11 compares load with stated limits.
+- **Cost** — the usual headline table for the matched calls and for every call, with the
+  existing bootstrap ranges under `--uncertainty` (§10).
+
+**This is a fixed-feature replay.** Each recorded call is re-decided under the narrowing
+with every other feature held as recorded. It does **not** predict how a harness's
+trajectory would change: a narrowed call might make the task take more steps, retry, or
+reach a different state, so volumes in the real world move in ways this cannot see.
+Replaying anchor changes over task trajectories is the harness's job. It also says
+nothing about answer quality or task success, and it does not check that the app has opted
+in to the narrowing (`governance_narrowings`) — that is a live-traffic question.
+
+### 13.2 Matching (X)
+
+Every stated criterion must hold; a scenario with no criterion is refused.
+
+| key | meaning |
+|---|---|
+| `app` | application id, exact or glob (`fnmatch`); a list ORs. `"*"` means every app |
+| `state` | the call's **recorded** `governance_state`, exact or glob. A call that sent no hint never matches |
+| `workload` | the recorded workload slug (`(untagged)` for none) |
+| `share` | a fraction in (0, 1] of the calls the other criteria match, chosen by a hash of `request_id` — for a deployment that records no hints yet. Deterministic: same export, same rows, on every run; nested (a 0.2 share is a subset of a 0.5 share) |
+
+On a row that already carries a recorded hint the narrowing is merged **raise-only**: the
+union of the narrowings and the tighter `max_tier`, with the recorded label kept. The
+recorded hint stays in force in the `current` arm too, so the diff is what the scenario
+adds. A matched call that recorded no hint is replayed with the label `forecast`.
+
+### 13.3 Running it
+
+```
+uv run python scripts/policy_simulate.py --export outcomes.ndjson --snapshot snapshot.json \
+    --match-app claims --match-state 'degraded*' --narrow placement=onprem_only \
+    --out results/narrow
+
+uv run python scripts/policy_simulate.py --export outcomes.ndjson --snapshot snapshot.json \
+    --narrowing-scenario scenario.json --uncertainty --out results/narrow
+```
+
+`scenario.json`:
+
+```json
+{"schema": "routeforge.narrowing-scenario/v1",
+ "title": "claims degraded -> on-prem",
+ "match": {"app": "claims", "state": "degraded*", "share": 0.5},
+ "narrowing": ["placement=onprem_only", "max_tier=mid"]}
+```
+
+Validation is strict: an unknown narrowing or key, a duplicate, a `share` outside (0, 1], a
+bad schema, or a flag/file that does not combine is **exit 2** with nothing written. The
+inline flags (`--narrow` repeatable, `--match-app` repeatable, `--match-state`,
+`--match-workload`, `--match-share`) and `--narrowing-scenario FILE` are alternatives. The
+mode does not combine with `--proposal`, `--scenarios`, `--shadow-prices`,
+`--switchyard-report` or `--capacity`. `--since`, `--min-agreement`, `--uncertainty` (and
+its tuning flags) and `--fail-on-new-rejections` (exit 3 when the narrowing newly rejects a
+row) work as in §3.
+
+### 13.4 Output
+
+`narrowing.json` (`routeforge.narrowing-forecast/v1`, `"label": "fixed-feature replay"`)
+holds the `simulation.json` fields (`baseline`, `totals`, `by_app`, `by_workload`, `moves`,
+`new_rejections`, … with `forecast_id` in place of `simulation_id`) plus `scenario`,
+`matched` (`rows`, `by_app`, `totals` for the matched rows), `routes_moved` (`count`,
+`by_endpoint`, `by_tier`), `onprem_load` (`current` / `proposed` → endpoint → `calls`,
+`tokens`) and, with `--uncertainty`, `uncertainty`. `report.md` opens with the
+fixed-feature-replay caveat, then the baseline agreement line, routes moved, new
+rejections, on-prem load, and the headline tables. Content-free throughout: ids, enums,
+counts and numbers. A state label is matched against and never printed.
+
+### 13.5 Limits
+
+- Everything in §6 applies, and the baseline agreement line is printed first: check that
+  the replay reproduces the record before trusting a diff built on it.
+- Ranges are sampling variability over the export's rows, resampled within each
+  application and including the unmatched rows (§10.2).
+- `share` is a sample of the export's calls, not of a population: with few rows the matched
+  count is only approximately the declared fraction.

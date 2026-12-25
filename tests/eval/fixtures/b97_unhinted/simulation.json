@@ -1,0 +1,256 @@
+{
+  "affected_apps": [
+    "app-a"
+  ],
+  "assumptions": {
+    "cached_share": {},
+    "latency_ms": {},
+    "saturated_complexity_estimated": 0,
+    "token_scale": {}
+  },
+  "baseline": {
+    "agreement": 0.25,
+    "breaker_diverted": 0,
+    "breaker_diverted_by_app": {},
+    "breaker_diverted_reproduced": 0,
+    "by_app": {
+      "app-a": 0.25
+    },
+    "cost_by_app": {
+      "app-a": {
+        "recorded": 0.0,
+        "replayed": 0.00139
+      }
+    },
+    "cost_usd": {
+      "recorded": 0.0,
+      "replayed": 0.00139
+    },
+    "outcome_agreement": 1.0,
+    "outcome_by_app": {
+      "app-a": {
+        "agreement": 1.0,
+        "recorded_rejected": 0,
+        "recorded_rejected_but_routed": 0,
+        "recorded_routed_but_rejected": 0,
+        "rows": 8
+      }
+    },
+    "outcome_rows_compared": 8,
+    "outcome_warning": false,
+    "overflow_contradicted": 0,
+    "recorded_failure_rows": 0,
+    "recorded_rejected": 0,
+    "recorded_rejected_but_routed": 0,
+    "recorded_routed_but_rejected": 0,
+    "rows_compared": 8,
+    "top_disagreements": [
+      {
+        "count": 6,
+        "recorded": "local-cheap",
+        "simulated": "azure-gpt-mid"
+      }
+    ],
+    "warning": true
+  },
+  "by_app": {
+    "app-a": {
+      "cost_usd": {
+        "current": 0.00139,
+        "delta": 0.00017,
+        "proposed": 0.00156
+      },
+      "cost_usd_both_routed": {
+        "current": 0.00139,
+        "delta": 0.00017,
+        "proposed": 0.00156
+      },
+      "latency_ms": {
+        "p50": {
+          "current": 500.0,
+          "delta": 0.0,
+          "proposed": 500.0
+        },
+        "p95": {
+          "current": 500.0,
+          "delta": 0.0,
+          "proposed": 500.0
+        }
+      },
+      "newly_rejected": 0,
+      "newly_served": 0,
+      "onprem_share": {
+        "current": 0.25,
+        "proposed": 0.0
+      },
+      "overflow_hops": {
+        "current": 0,
+        "proposed": 0
+      },
+      "quality_mean": {
+        "current": 0.6875,
+        "delta": 0.0625,
+        "proposed": 0.75
+      },
+      "requests": 8,
+      "route_changed": 2
+    }
+  },
+  "by_workload": {
+    "(untagged)": {
+      "cost_usd": {
+        "current": 0.00139,
+        "delta": 0.00017,
+        "proposed": 0.00156
+      },
+      "cost_usd_both_routed": {
+        "current": 0.00139,
+        "delta": 0.00017,
+        "proposed": 0.00156
+      },
+      "latency_ms": {
+        "p50": {
+          "current": 500.0,
+          "delta": 0.0,
+          "proposed": 500.0
+        },
+        "p95": {
+          "current": 500.0,
+          "delta": 0.0,
+          "proposed": 500.0
+        }
+      },
+      "newly_rejected": 0,
+      "newly_served": 0,
+      "onprem_share": {
+        "current": 0.25,
+        "proposed": 0.0
+      },
+      "overflow_hops": {
+        "current": 0,
+        "proposed": 0
+      },
+      "quality_mean": {
+        "current": 0.6875,
+        "delta": 0.0625,
+        "proposed": 0.75
+      },
+      "requests": 8,
+      "route_changed": 2
+    }
+  },
+  "edits": {
+    "endpoints": {
+      "remove": [
+        "local-cheap"
+      ]
+    }
+  },
+  "inputs": {
+    "export_sha256": "32c36e9662754b594aed41e1d62dbf7560e661b7101253e94780553d73aedfc1",
+    "proposal_sha256": "bdc2397b6bbca71fbb5472ff44a04d53d75ca55cb5b871016a8b18e01acb2d6e",
+    "proposal_title": null,
+    "registry_version": "test",
+    "routing_policy_version": "34e96a9a666b",
+    "serving_policy": {
+      "allow_app_passthrough": true,
+      "allow_app_pii_downgrade": true,
+      "default_policy_mode": "enforced",
+      "pii_detection": "presidio"
+    },
+    "since": null,
+    "snapshot_generated_at": "2026-09-24T00:00:00Z",
+    "snapshot_sha256": "dbde4c9f552eaefd6d95034cfd548653f80aaf7c4ce945ffda3d8ceb10bab0c5",
+    "window": {
+      "end": "2026-09-20T12:00:00+00:00",
+      "start": "2026-09-20T12:00:00+00:00"
+    }
+  },
+  "moves": [
+    {
+      "count": 2,
+      "from": "local-cheap",
+      "to": "azure-gpt-mid"
+    }
+  ],
+  "new_rejections": {
+    "by_app": {},
+    "by_code": {},
+    "by_core": {}
+  },
+  "per_day": null,
+  "rows": {
+    "estimated_tokens": 0,
+    "excluded": {
+      "before_since": 0,
+      "cache_hit": 0,
+      "missing_features": 0,
+      "missing_routing_tokens": 0,
+      "unknown_app": 0,
+      "unknown_status": 0
+    },
+    "simulated": 8
+  },
+  "schema": "routeforge.simulation/v1",
+  "simulation_id": "8affdced549754ff",
+  "sources": {
+    "current": {
+      "latency": {
+        "observed": 2,
+        "tier_default": 6
+      },
+      "quality": {
+        "tier_default": 8
+      }
+    },
+    "proposed": {
+      "latency": {
+        "tier_default": 8
+      },
+      "quality": {
+        "tier_default": 8
+      }
+    }
+  },
+  "totals": {
+    "cost_usd": {
+      "current": 0.00139,
+      "delta": 0.00017,
+      "proposed": 0.00156
+    },
+    "cost_usd_both_routed": {
+      "current": 0.00139,
+      "delta": 0.00017,
+      "proposed": 0.00156
+    },
+    "latency_ms": {
+      "p50": {
+        "current": 500.0,
+        "delta": 0.0,
+        "proposed": 500.0
+      },
+      "p95": {
+        "current": 500.0,
+        "delta": 0.0,
+        "proposed": 500.0
+      }
+    },
+    "newly_rejected": 0,
+    "newly_served": 0,
+    "onprem_share": {
+      "current": 0.25,
+      "proposed": 0.0
+    },
+    "overflow_hops": {
+      "current": 0,
+      "proposed": 0
+    },
+    "quality_mean": {
+      "current": 0.6875,
+      "delta": 0.0625,
+      "proposed": 0.75
+    },
+    "requests": 8,
+    "route_changed": 2
+  }
+}

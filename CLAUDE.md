@@ -105,10 +105,15 @@ guarantees.
    **Neither kind of axis may be inferred from the other.** A protection setting
    must never move placement — `passthrough` must never widen `allowed_providers`,
    clear `onprem_only`, or otherwise touch placement — and a placement setting must
-   never change a protection value. The *only* cross-axis path is declared and
-   raise-only: `config/policy.yaml`'s `sensitivity_rules` may **tighten** residency
-   on a detected entity, gated per app by `escalate_residency_on_detection`, and
-   every rule that fires is named on the response and the trace. `onprem_only` +
+   never change a protection value. There are exactly **two** cross-axis paths,
+   both declared and raise-only: (1) `config/policy.yaml`'s `sensitivity_rules` may
+   **tighten** residency on a detected entity, gated per app by
+   `escalate_residency_on_detection`; (2) a client's per-call
+   `x-routeforge-governance` hint (B95) may **narrow** placement, tier, verification
+   or caching, only from the vocabulary the app opted into (`governance_narrowings`),
+   applied after the gate and never widening anything or touching a protection axis.
+   Every rule or hint that fires is named on the response and the trace
+   (`sp.cross_axis_rules_fired`). `onprem_only` +
    `passthrough` is a valid, honest configuration; so is `onprem_only` +
    `model_input: raw` + `client_output: redact` (trusted in-boundary compute, safe
    client response) — the configuration the single-switch design could not express.
