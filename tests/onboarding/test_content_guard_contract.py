@@ -28,6 +28,10 @@ GUARD_KEYS = ("content_guard_mode", "content_guard_verdict",
               "content_guard_layers", "content_guard_would_block",
               # B130: the output check's two keys, skipped / False here.
               "content_guard_output_verdict", "content_guard_output_would_block")
+# B96: gateway evidence, on every response; asserted below, then stripped so
+# the pre-guard baseline comparison is unchanged.
+EVIDENCE = {"verification_verdict": "not_required", "failover_attempts": 0,
+            "backend_error_kinds": []}
 RULES = {"mode": "enforce", "deterministic": {"rules": [
     {"id": "r1", "kind": "keyword", "value": TERM, "category": "banned"}]}}
 JUDGE_CFG = {"mode": "enforce", "judge": {
@@ -344,6 +348,8 @@ def _without_guard_keys(body: dict) -> dict:
     body = json.loads(json.dumps(body))
     for k in GUARD_KEYS:
         body["policy"].pop(k)
+    for k in EVIDENCE:
+        body["policy"].pop(k, None)
     return body
 
 
@@ -359,6 +365,8 @@ def test_unguarded_app_unchanged():
     for body in (plain, tool):
         assert [body["policy"][k] for k in GUARD_KEYS] == [
             "off", "skipped", "", False, "skipped", False]
+    for body in (plain, tool):
+        assert {k: body["policy"][k] for k in EVIDENCE} == EVIDENCE
     for body in (plain, tool):
         assert body["policy"].pop("app_policy_version") == PRE_GUARD_APP_POLICY_VERSION
     # Everything else equals the pre-guard baseline: same top-level, policy,

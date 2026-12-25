@@ -21,6 +21,7 @@ from app.policy.feasible import (
     REQ_ALLOWED_PROVIDERS,
     REQ_ALLOWED_REGIONS,
     REQ_ALLOWED_TIERS,
+    REQ_GOVERNANCE_MAX_TIER,
     REQ_REQUESTED_MODEL,
     REQ_RESIDENCY,
     ViolationMatrix,
@@ -78,6 +79,8 @@ _FIX_HINTS = {
     # an exclude-driven NoEligibleCandidate into BackendUnavailable (502 with
     # the upstream error), so this text never reaches a client as a policy 422.
     "excluded · prior failure": "the model already failed on this request",
+    # B95: the client's own per-call cap; RouteForge never lifts it.
+    "excluded · governance max_tier": "the request's governance hint caps the tier (x-routeforge-governance max_tier)",
 }
 
 # P1b's data-handling reasons (app/policy/feasible.py stage 2) carry a
@@ -140,6 +143,11 @@ def _policy_core_inputs(ctx: ExecutionPolicyContext, m: ViolationMatrix, *,
             and ctx.app_residency != "onprem_only"):
         sources[REQ_RESIDENCY] = "sensitivity_rule"
         residency["entities"] = list(ctx.escalation_entities)   # types only
+        if ctx.governance_onprem:
+            residency["governance_hint"] = True
+    elif ctx.onprem_only and ctx.governance_onprem and ctx.app_residency != "onprem_only":
+        # B95: the client's hint raised it (no operator rule did).
+        sources[REQ_RESIDENCY] = "governance_hint"
     if (not m.allowed_providers and deployment_capacity is not None
             and not deployment_capacity):
         sources[REQ_ALLOWED_PROVIDERS] = "deployment"
@@ -150,6 +158,7 @@ def _policy_core_inputs(ctx: ExecutionPolicyContext, m: ViolationMatrix, *,
         REQ_ALLOWED_TIERS: {"tiers": sorted(ctx.app_allowed_tiers or ())},
         REQ_ALLOWED_MODELS: {"models": sorted(ctx.app_allowed_models or ())},
         REQ_REQUESTED_MODEL: {"value": ctx.requested_model},
+        REQ_GOVERNANCE_MAX_TIER: {"value": ctx.governance_max_tier},
     }
     return details, sources
 
@@ -487,6 +496,8 @@ class Router:
                         display_name=r.display_name, reason=r.reason, code=r.code)
         allowed = list(feasible.eligible)
         policy_allowed = list(policy.eligible)
+        if ctx.governance_max_tier is not None and policy_allowed:
+            self._check_governance_cap(ctx, min_tier, policy_allowed)
         rejected: list[RejectedCandidate] = [
             RejectedCandidate(name=r.name, provider=r.provider, tier=r.tier,
                               display_name=r.display_name, reason=r.reason,
@@ -524,6 +535,59 @@ class Router:
         return self._select_tiered(ctx, policy_allowed, allowed, rejected,
                                    circuit_rejections, tokens_after, complexity,
                                    min_tier, out_tokens, advisor_tier)
+
+    def _check_governance_cap(self, ctx: ExecutionPolicyContext, min_tier: str | None,
+                              policy_allowed: list[PoolCandidate]) -> None:
+        """B95: a client's `max_tier` hint may never lower the request's hard
+        floor (rule 8: only policy lowers it; a client hint is not policy).
+
+        The floor is computed over the policy set WITHOUT the cap -- the risk
+        floor / escalation `min_tier`, clamped by residency exactly as today --
+        and the capped set (`policy_allowed`) must hold a candidate at or above
+        it. Otherwise this rejects, with a core over the uncapped candidates:
+        each is above the cap or below the floor. When it passes, `_hard_floor`
+        over the capped set equals this floor (the capped set reaches it), so
+        nothing downstream can serve below it. An escalation whose `min_tier`
+        is above the cap lands here too, and the gateway keeps the answer it
+        already served ("escalation skipped")."""
+        uncapped = list(feasible_set(
+            self._s, self._reg, ctx.model_copy(update={"governance_max_tier": None}),
+            tenant_id=ctx.tenant_id).eligible)
+        if not uncapped:
+            return
+        floor = self._hard_floor(ctx, min_tier, uncapped)
+        if any(_ORDER[c.tier] >= _ORDER[floor] for c in policy_allowed):
+            return
+        cap = ctx.governance_max_tier
+
+        def compute() -> ConflictingCore:
+            violations: dict[str, frozenset[str]] = {}
+            for c in uncapped:
+                v = set()
+                if _ORDER[c.tier] > _ORDER[cap]:
+                    v.add(REQ_GOVERNANCE_MAX_TIER)
+                if _ORDER[c.tier] < _ORDER[floor]:
+                    v.add(REQ_RISK_FLOOR)
+                violations[c.name] = frozenset(v)
+            details = {
+                REQ_RISK_FLOOR: {"floor": floor, "risk_class": ctx.risk_class},
+                REQ_GOVERNANCE_MAX_TIER: {"value": cap},
+            }
+            sources: dict[str, str] = {}
+            if self._floor_kind(ctx, min_tier) == "escalation floor":
+                sources[REQ_RISK_FLOOR] = "escalation"
+                details[REQ_RISK_FLOOR]["min_tier"] = min_tier
+            return build_core(violations, state={}, details=details, sources=sources)
+
+        core = self._safe_core(compute)
+        kind = self._floor_kind(ctx, min_tier)
+        raise NoEligibleCandidate(
+            _with_core(
+                f"no candidates within the governance hint: the request's {kind} is "
+                f"{floor} but the hint caps the tier at max_tier={cap}; a client hint "
+                f"never lowers the {kind}",
+                core),
+            core=core)
 
     def _floor_kind(self, ctx: ExecutionPolicyContext, min_tier: str | None) -> str:
         """Which requirement set the hard floor: the escalation's `min_tier`

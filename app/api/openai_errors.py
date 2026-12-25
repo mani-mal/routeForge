@@ -56,6 +56,11 @@ CODE_CONTENT_GUARD_UNAVAILABLE = "content_guard_unavailable"
 # B59: the admission limiter's store failed; the request is refused (503,
 # fail closed) rather than admitted past the app's limits.
 CODE_ADMISSION_UNAVAILABLE = "admission_unavailable"
+# B95: the `x-routeforge-governance` hint. Off-grammar -> invalid; a hint (or
+# one of its narrowings) the application has not opted into -> not permitted.
+# Both 422, both fail closed: a hint is never dropped or ignored.
+CODE_INVALID_GOVERNANCE_HINT = "invalid_governance_hint"
+CODE_GOVERNANCE_HINT_NOT_PERMITTED = "governance_hint_not_permitted"
 
 
 def error_type_for_status(status: int) -> str:

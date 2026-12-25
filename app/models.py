@@ -464,6 +464,19 @@ class ExecutionPolicyContext(BaseModel):
     # sees placeholders, so this is false and the rule does not fire ("eligible
     # after redaction").
     sends_raw_sensitive: bool = False
+    # --- B95: the client's per-call governance hint (`x-routeforge-governance`,
+    # app/policy/governance.py), folded in at step 3 by `build_context`.
+    # Raise-only. `placement=onprem_only` and `require_verification` are NOT
+    # separate fields: they already landed in `onprem_only`/`allowed_providers`
+    # and `require_verification` above, which every downstream path obeys.
+    # These carry the rest, plus the content-free audit record. All default
+    # to "no hint", so a context built without one is unchanged.
+    governance_state: str | None = None          # the client's validated label
+    governance_narrowing: tuple[str, ...] = ()   # canonical, e.g. ("max_tier=cheap",)
+    governance_onprem: bool = False              # the hint requested onprem_only (core source)
+    governance_max_tier: str | None = None       # feasible-set stage 4b cap
+    governance_no_cache: bool = False            # semantic-cache bypass, lookup AND store
+    request_policy_version: str | None = None    # app_policy_version with the hint folded in
 
 
 class RejectedCandidate(BaseModel):

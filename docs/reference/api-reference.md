@@ -17,8 +17,10 @@ The one endpoint your app calls for inference.
 ### Request
 
 Headers: `Authorization: Bearer rf_live_…`, `Content-Type: application/json`.
-Optional: `x-routeforge-session` (see [Sessions and tracing](#sessions-and-tracing)) and
-`x-routeforge-workload` (see [Workload tag](#workload-tag)).
+Optional: `x-routeforge-session` (see [Sessions and tracing](#sessions-and-tracing)),
+`x-routeforge-workload` (see [Workload tag](#workload-tag)), `x-routeforge-trajectory` (see
+[`per-app-config.md`](./per-app-config.md#trajectory_mode--carrying-a-restriction-along-a-conversation))
+and `x-routeforge-governance` (see [Governance hint](#governance-hint)).
 
 Body:
 
@@ -103,7 +105,15 @@ A standard `ChatCompletion` **plus routeForge-specific fields**:
               "allowed_providers": ["azure","bedrock","onprem"],
               "detected_entities": [],           // entity TYPES only, never values
               "app_policy_version": "39260c5ee1ad",
-              "policy_mode": "enforced" },
+              "policy_mode": "enforced",
+              // B96: gateway-only evidence (always present; enums and an int)
+              "verification_verdict": "not_required", // not_required|verified|failed|waived_stream|incremental
+              "failover_attempts": 0,                 // backend calls that failed on this request
+              "backend_error_kinds": [],              // one closed kind per failed call, in order
+              // B95: present ONLY when an x-routeforge-governance hint was accepted
+              // "governance_state": "M", "governance_narrowing": ["placement=onprem_only"],
+              // "request_policy_version": "5b1f0c2a9e77"
+              /* …plus the decision certificate, see per-app-config.md */ },
   "session_id": null,                        // echoes X-RouteForge-Session, or null
   "display": { "mode": "off", "input": null, "output": null },  // console-internal, see below
   "langfuse_url": "https://…",                  // present only when telemetry is configured
@@ -145,6 +155,14 @@ Notes:
   of the four canonical values (`public | internal | confidential | restricted`), never a
   risk-class value like `"low"`. `app_policy_version` and `policy_mode` are always present
   — see [`per-app-config.md`](./per-app-config.md) for what each means.
+- **Gateway evidence (B96).** `policy.verification_verdict`, `policy.failover_attempts` and
+  `policy.backend_error_kinds` summarise, without free text, what only the gateway saw:
+  the step-9 verdict (the same vocabulary as `routing_outcomes.verify_mode`), how many
+  backend calls failed before the served one, and each failure's closed kind (`timeout`,
+  `connect`, `http_429`, `http_4xx`, `http_5xx`, `context_overflow`, `local_error`,
+  `other`). They are on every response shape, the console record of a stream included, and
+  on the trace as `sp.verification_verdict` / `sp.failover_attempts` /
+  `sp.backend_error_kinds`. A live SSE stream does not carry the `policy` block.
 - `session_id` echoes the sanitized `X-RouteForge-Session` request header (`null` if you
   didn't send one or it failed validation) — an opaque workflow-run correlation label, never
   a policy input. See [`agentic-app-guide.md`](../guides/agentic-app-guide.md).
@@ -381,6 +399,37 @@ echoed on the response.
 - **Do not put personal data in it.** Like `x-routeforge-session`, it is a label for a
   kind of work, not an identifier for a person or a record. It is stored as given.
 
+### Governance hint
+
+An optional, per-call, **raise-only** narrowing for a client whose own governance
+controller wants one call to run under tighter rules. The application must opt in
+(`governance_narrowings`, see
+[`per-app-config.md`](./per-app-config.md#governance_narrowings--letting-a-client-narrow-one-call-b95)).
+
+```
+x-routeforge-governance: state=M, placement=onprem_only, max_tier=mid, require_verification, no_cache
+```
+
+- Members are comma-separated, with optional spaces. `state=<label>` is **required**. The
+  label is 1–64 characters, starts with a letter, uses `A–Z a–z 0–9 . _ : -`, and has at
+  most 4 digits in total. It is redacted once, in the gate, with the request's own detector (the app's custom recognizers included) and cut to 64 characters; the response, the outcome row, the trace and `request_policy_version` carry that one value. When no detector runs for the app (detection off and nothing needs one) it is recorded as the grammar admits it -- client metadata, not scanned.
+  RouteForge records it and does not verify it. **Do not put personal data in it.**
+- The narrowings come from a fixed vocabulary. Each is optional and appears at most once:
+  `placement=onprem_only`, `max_tier=cheap|mid|frontier`, `require_verification`,
+  `no_cache`.
+- It can only narrow. `placement` accepts only `onprem_only`, and nothing widens anything.
+- **Strict, fail closed.** Each of the following is a `422 invalid_governance_hint`:
+  - an empty value
+  - an unknown or duplicate key, or a bad value
+  - a flag with a value, or a valued key without one
+  - a value over 256 characters, or the header sent twice
+
+  The hint is never dropped or ignored.
+- An app that has not opted in, or a narrowing outside its opt-in, gets
+  `422 governance_hint_not_permitted`.
+- The response's `policy` block echoes `governance_state`, `governance_narrowing` and
+  `request_policy_version`. A request without the header carries none of them.
+
 ---
 
 ## Errors
@@ -414,6 +463,8 @@ Every error the inference endpoint can return:
 | `422` | `no model is available for this request's policy: no candidates after budget filter: cheapest candidate … estimated at $X … over the per-request cap $Y …` | `no_eligible_model` | Raise the app's `max_cost_usd_per_request`, lower `max_tokens`, or lower the model's price. The router has already tried cheaper allowed tiers. |
 | `422` | `model request rejected: requested model '<model>' is not permitted or unavailable: <gate>` | `model_not_found` | The pinned `model` failed the named gate; `GET /v1/models` lists what this app can pin. |
 | `422` | `response failed verification: <detail>` | `response_failed_verification` | Output leakage / verification failed. |
+| `422` | `x-routeforge-governance: <what is wrong>` | `invalid_governance_hint` | The [governance hint](#governance-hint) is off-grammar. Fail closed: nothing ran. |
+| `422` | `x-routeforge-governance: … not permitted for this application …` | `governance_hint_not_permitted` | The app has not opted in to governance hints, or not to that narrowing. |
 | `422` | `unknown score_name: <name>` (`POST /v1/feedback` only) | `invalid_value` | `score_name` is not one of the recognized names. |
 | `422` | `one of trace_id or request_id is required` (`POST /v1/feedback` only) | `invalid_value` | The feedback body names no request. |
 | `429` | `rate limit exceeded for this application (max_rpm N)` | `rate_limit_exceeded` | Over your `max_rpm`. Carries `Retry-After` (seconds). Limits hold across replicas (B59). |
@@ -431,6 +482,7 @@ Every error the inference endpoint can return:
 `invalid_value` are **OpenAI's own codes** — the ones a client's existing
 `except openai.BadRequestError` branches already look for. `no_eligible_model`,
 `response_failed_verification`, `streaming_not_supported`,
+`invalid_governance_hint`, `governance_hint_not_permitted`,
 `backend_unavailable`, `policy_unavailable`, `detector_overloaded`, `admission_unavailable`,
 `internal_error` and `invalid_request` are **routeForge's own** — conditions OpenAI has no
 equivalent for. routeForge

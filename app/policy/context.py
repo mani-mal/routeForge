@@ -8,6 +8,7 @@ from app.policy.compile import compile_policy, policy_version, resolve_residency
 from app.policy.feasible import (  # noqa: F401  (re-exported: app/pipeline.py imports registry_permits from here)
     APP_SCOPE,
     DATA_HANDLING_HINTS,
+    GOVERNANCE_MAX_TIER,
     MODEL_SCOPE,
     ONPREM_ONLY_PROVIDERS,
     REASON_DISABLED,
@@ -24,6 +25,7 @@ from app.routing.adaptive import resolve_adaptive_routing
 
 if TYPE_CHECKING:  # avoid importing the apps layer at module load
     from app.apps.policy import AppPolicyView
+    from app.policy.governance import GovernanceHint
     from app.apps.registry import ModelRegistry
 
 _RESIDENCY_RANK = {"any": 0, "private_cloud_ok": 1, "onprem_only": 2}
@@ -80,7 +82,8 @@ def pinned_model_reason(pool, ctx: ExecutionPolicyContext, registry: "ModelRegis
         c, allowed_providers=providers, onprem_only=ctx.onprem_only,
         in_scope=_ctx_scope(ctx), requested_model=None,
         exclude=frozenset(), registry=registry, tenant_id=tenant_id,
-        data_handling=DataHandling.from_context(ctx))
+        data_handling=DataHandling.from_context(ctx),
+        max_tier=ctx.governance_max_tier)
     if rejection is None:
         return "it is disabled"
     if rejection.code == RESIDENCY:
@@ -95,6 +98,9 @@ def pinned_model_reason(pool, ctx: ExecutionPolicyContext, registry: "ModelRegis
     # instructions.
     if rejection.code in DATA_HANDLING_HINTS:
         return f"{rejection.reason} ({DATA_HANDLING_HINTS[rejection.code][1]})"
+    if rejection.code == GOVERNANCE_MAX_TIER:
+        return (f"its tier {c.tier!r} is above this request's governance hint "
+                f"max_tier={ctx.governance_max_tier}")
     if rejection.code == APP_SCOPE:
         return "it is outside the application's allowed_tiers / allowed_models"
     if rejection.code == MODEL_SCOPE and rejection.reason == REASON_DISABLED:
@@ -128,6 +134,7 @@ def build_context(settings: Settings, request_id: str, tenant_id: str,
                   model_input: str | None = None,
                   workload: str | None = None,
                   inherited_entity_types: frozenset[str] = frozenset(),
+                  governance: "GovernanceHint | None" = None,
                   ) -> ExecutionPolicyContext:
     """Step 3: the immutable ExecutionPolicyContext.
 
@@ -188,12 +195,22 @@ def build_context(settings: Settings, request_id: str, tenant_id: str,
     # Raise-only, and only when the app declares the escalation on (default).
     residency = (_stricter(rule.residency, app_residency) if escalate_residency
                  else app_residency)
-    onprem_only = residency == "onprem_only"
     # P3b explanation only: the matched rule's entity types, and only when that
-    # rule actually raised residency above the app's own.
+    # rule actually raised residency above the app's own. Computed BEFORE the
+    # governance fold below, so a raise the client's hint made is never
+    # credited to a sensitivity rule.
     escalation_entities = (tuple(sorted(etypes & set(rule.entities or ())))
                            if escalate_residency and residency != app_residency
                            else ())
+    # B95: the client's governance hint -- the second declared, raise-only
+    # cross-axis input. The SAME `_stricter` operator the sensitivity rule
+    # uses, so it can only tighten; it reads no protection axis and is read by
+    # none. Everything below (placement providers, the feasible set,
+    # `allowed_models`, the data-handling set) then derives from the narrowed
+    # residency, so every downstream path inherits it by construction.
+    if governance is not None and governance.onprem_only:
+        residency = _stricter(residency, "onprem_only")
+    onprem_only = residency == "onprem_only"
     allowed = _placement_providers(settings, residency, app_policy, registry)
 
     # The one eligibility filter (`app/policy/feasible.py`), given the placement
@@ -287,7 +304,10 @@ def build_context(settings: Settings, request_id: str, tenant_id: str,
                       else settings.policy.budgets["default_max_spend_usd"]),
         max_latency_ms=int(settings.policy.budgets["default_max_latency_ms"]),
         risk_class=rule.risk_class,
-        require_verification=rule.require_verification,
+        # B95: the hint may set it, never clear it.
+        require_verification=(rule.require_verification
+                              or bool(governance is not None
+                                      and governance.require_verification)),
         detected_entities=tuple(sorted(etypes)),
         inherited_entities=tuple(sorted(inherited_entity_types)),
         request_entities=tuple(sorted({e.type for e in entities})),
@@ -318,4 +338,22 @@ def build_context(settings: Settings, request_id: str, tenant_id: str,
         allowed_regions=data_handling.allowed_regions,
         require_no_retention=data_handling.require_no_retention,
         sends_raw_sensitive=data_handling.sends_raw_sensitive,
+        # B95: the hint's remaining narrowings and its audit record. None /
+        # empty without a hint, so no-hint contexts are unchanged.
+        **_governance_fields(governance, app_policy),
     )
+
+
+def _governance_fields(governance: "GovernanceHint | None",
+                       app_policy: "AppPolicyView | None") -> dict:
+    if governance is None:
+        return {}
+    app_version = app_policy.version() if app_policy is not None else ""
+    return {
+        "governance_state": governance.recorded_state,   # M1: the gate's one redaction
+        "governance_narrowing": governance.narrowing,
+        "governance_onprem": governance.onprem_only,
+        "governance_max_tier": governance.max_tier,
+        "governance_no_cache": governance.no_cache,
+        "request_policy_version": governance.version(app_version),
+    }

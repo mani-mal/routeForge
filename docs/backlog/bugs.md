@@ -1538,7 +1538,12 @@ the B109 harness.
 > 4. **Probes consume, they don't host.** They stay inside residency, count against budget,
 >    and are off by default.
 >
-## B94 — FEATURE (SMARt G0): governance interface spec for RouteForge's share  🔴 OPEN
+## B94 — FEATURE (SMARt G0): governance interface spec for RouteForge's share  🔴 OPEN — draft delivered, sign-off pending
+
+**Draft delivered (2026-12-24):** `docs/architecture/governance-interface.md`, marked DRAFT
+until the owner and the first consuming harness sign off. The header is in
+`docs/reference/api-reference.md#governance-hint`. Stays open until both sign-offs.
+
 
 **Deliver** `docs/architecture/governance-interface.md`. It says what RouteForge offers to
 an external governance controller (any calling application's), and nothing about how that
@@ -1554,7 +1559,39 @@ controller works:
 
 **Accept when:** the owner and the first consuming harness sign off. No code.
 
-## B95 — FEATURE (SMARt G1): per-call raise-only governance narrowing  🔴 OPEN
+## B95 — FEATURE (SMARt G1): per-call raise-only governance narrowing  ✅ RESOLVED (0.50.0)
+
+**Resolved.** The client header `x-routeforge-governance: state=<label>[, narrowing]*` is
+parsed strictly in the route (`app/policy/governance.py`). An off-grammar value gets
+`422 invalid_governance_hint`. A hint from an app that has not opted in, or a narrowing
+outside its opt-in, gets `422 governance_hint_not_permitted`. A hint is never dropped.
+
+- **Opt-in.** The nullable `app_policies.governance_narrowings` (admin API, console Step 5,
+  migration). NULL means not opted in, `[]` means state only, and a subset list means
+  those narrowings may be requested.
+- **Folding.** The hint is folded into the context at step 3, after detection, through
+  the raise-only `_stricter` and the declared compiler path `apply_governance`, which
+  names `governance:placement`.
+- **`max_tier`.** Feasible-set stage 4b, before scoring. A cap below the request's floor
+  is rejected with a conflicting core `{governance_max_tier, risk_floor}`, never served
+  below the floor.
+- **`require_verification`.** Sets the existing flag, so streams floor to
+  `verified_then_stream`.
+- **`no_cache`.** Bypasses the semantic-cache lookup and store
+  (`bypass_reason: governance_no_cache`).
+- **Audit.** `governance_state`, `governance_narrowing` and `request_policy_version` are
+  on the policy block and the trace. The new nullable columns `governance_state` and
+  `governance_narrowing` are on `routing_outcomes`. `app_policy_version` is untouched.
+- **Tests.**
+  - `tests/test_governance_hint.py`: grammar and opt-in.
+  - `tests/test_governance_narrowing.py`: a Hypothesis property that protection is
+    unchanged and placement and the eligible set only narrow.
+  - `tests/test_governance_contract.py`: OpenAI SDK HTTP tests on the ordinary,
+    streaming, failover and cache-hit paths, with cloud never called under
+    `onprem_only`.
+- **Unchanged without the header.** An app with no opt-in that sends no header behaves
+  exactly as before.
+
 
 **Shape.** A client (typically a harness whose controller has left S) sends
 `x-routeforge-governance` with a state label and the narrowings it requests, from a fixed
@@ -1578,7 +1615,24 @@ rejected (never sent to cloud), on both the ordinary and streaming paths, on fai
 on a semantic-cache hit. An unparseable hint fails closed. A hint can never widen
 placement or change a protection axis (property test).
 
-## B96 — FEATURE (SMARt G1b): close the gaps in gateway-only evidence on the response  🔴 OPEN
+## B96 — FEATURE (SMARt G1b): close the gaps in gateway-only evidence on the response  ✅ RESOLVED (0.50.0)
+
+**Resolved.** The audit found three gaps on the response, which are now added to every
+response's `policy` block:
+
+- `verification_verdict`: `not_required`, `verified`, `failed`, `waived_stream` or
+  `incremental`. It uses the same vocabulary as `routing_outcomes.verify_mode`.
+- `failover_attempts`: the number of failed backend calls before the served one.
+- `backend_error_kinds`: one closed kind per failed call, in order. It is the B117 enum,
+  never a message, class name or status.
+
+The fields are on the buffered, cache-hit and stream paths; the stream's console record is
+re-derived after the post-stream verify. On the trace they appear as
+`sp.verification_verdict`, `sp.failover_attempts` and `sp.backend_error_kinds`
+(`app/apps/outcomes.py::response_evidence`, `app/obs/export.py::_set_evidence`). No new
+state is kept. A live SSE wire does not carry the `policy` block (unchanged). Tests:
+`tests/test_gateway_evidence.py`.
+
 
 **Why.** A controller's best triggers are the ones only RouteForge sees. Most are already
 on every response's `policy` block (`sp.detected_entity_types`,

@@ -268,6 +268,12 @@ class AppPolicy(Base):
     # Content guard config (input-side request blocker, step 2). NULL = mode
     # off. Added after the table's first release: scripts/migrate_app_policies.py.
     content_guard: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # B95: the governance narrowings this app's clients may request through
+    # `x-routeforge-governance` (app/policy/governance.py NARROWINGS). NULL =
+    # not opted in: a request carrying the header is refused (422). `[]` =
+    # state recording only. Nullable, no default: every existing row is NULL,
+    # so this column on its own changes no application's behaviour.
+    governance_narrowings: Mapped[list | None] = mapped_column(JSON, nullable=True)
 
     application: Mapped[Application] = relationship(back_populates="policy")
 
@@ -546,6 +552,12 @@ class RoutingOutcome(Base):
     # two ALTERs in docs/reference/routing-outcomes.md.
     placement_raised_by: Mapped[list | None] = mapped_column(JSON, nullable=True)
     placement_raised_to: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # B95: the client's governance hint -- its validated state label and the
+    # canonical narrowings it requested (e.g. ["placement=onprem_only"]). Both
+    # null when no hint was sent. Content-free (a charset-checked label and a
+    # fixed vocabulary). What B97's forecast replays.
+    governance_state: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    governance_narrowing: Mapped[list | None] = mapped_column(JSON, nullable=True)
     # B71 item 6: the content-free shape of the backend's reply. An HTTP 200
     # with no text and no tool call is a served row; these say so. Null on a
     # row with no reply and on rows written before the columns existed.
