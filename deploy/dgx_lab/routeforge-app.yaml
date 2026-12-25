@@ -60,7 +60,7 @@ items:
           # /health reports as `version`, B148).
           # Pinned by digest: imagePullPolicy is IfNotPresent, so a re-pushed tag
           # would not be pulled again.
-          image: ghcr.io/mani-mal/serving-plane-api:0.51.0@sha256:c01809e111657e04145129124dd6f8904cebdefa20c8fd8e0277dcacab192f95
+          image: ghcr.io/mani-mal/serving-plane-api:0.52.0@sha256:29352e281942e4692ff89664a3a87164e47165ff0e4b6ecf063a5aaf63f453af
           ports: [{name: http, containerPort: 8080}]
           env:
           - {name: SP_SERVER_PORT, value: "8080"}
@@ -310,7 +310,7 @@ items:
         - name: ghcr-pull
         containers:
         - name: ui
-          image: ghcr.io/mani-mal/serving-plane-ui:0.51.0@sha256:64b96b3cde42368d923d5d6ec80f8ae198289bd17e3d4f28dde4225bbf6c20de
+          image: ghcr.io/mani-mal/serving-plane-ui:0.52.0@sha256:999ffe273604f20dd761c4d6c9e242be3cca4f0b1bc8a26da2468b59d9dc4529
           ports: [{name: http, containerPort: 80}]
           resources:
             requests: {cpu: "50m", memory: 64Mi}

@@ -1,9 +1,9 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.51.0).
+(the lab was last deployed at 0.52.0).
 
-## Unreleased - B149
+## 0.52.0 - B149
 
 ### Fixed
 
@@ -20,7 +20,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   completes is metered once, as before. No wire-shape change. Tests:
   `tests/test_keepalive_orphan_b149.py`.
 
-## Unreleased - B150
+## 0.52.0 - B150
 
 ### Added
 
@@ -34,7 +34,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   note: run the two ALTERs in `docs/reference/routing-outcomes.md` (or
   `scripts/migrate_app_policies.py`) before rolling the image.**
 
-## Unreleased - B65 item 3
+## 0.52.0 - B65 item 3
 
 ### Fixed
 
