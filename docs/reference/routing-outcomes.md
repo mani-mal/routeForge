@@ -233,6 +233,18 @@ ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort_arm VARCH
 
 (SQLite: without `IF NOT EXISTS`. `scripts/migrate_app_policies.py` adds all five.)
 
+**Upgrade: `floor_risk_class` and `risk_ignored_entities` (B150, 2026-12-25).** Two nullable
+columns: the risk class the router's tier floor used, and what the app's `risk_min_score`
+(B122) set aside. **Release note: run these ALTERs before rolling this image**, as for
+`cached_prompt_tokens`.
+
+```sql
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS floor_risk_class VARCHAR(8);
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS risk_ignored_entities JSON;
+```
+
+(SQLite: without `IF NOT EXISTS`. `scripts/migrate_app_policies.py` adds both.)
+
 **Upgrade: tool-argument bar counts (B69, 2026-11-11).** Three nullable columns record what
 the tool-argument bar did — `tool_arg_redactions`, `tool_arg_skipped` and
 `tool_arg_skipped_types` (§3.2). Null on older rows. Same failure mode as above if the
@@ -423,6 +435,8 @@ filled on it exactly as on an `ok` row.
 | `prompt_tokens_bucket` | enum, nullable | `<1k`, `1k-4k`, `4k-16k`, `16k-64k` or `>64k`, over the response's `usage.prompt_tokens`. Lower bound inclusive: exactly 1000 tokens is `1k-4k`. Null on failure rows other than `verify_failed`. |
 | `sensitivity` | enum | `public`, `internal`, `confidential` or `restricted`, from the gate. |
 | `risk_class` | str | From the gate. |
+| `floor_risk_class` | str, nullable | The risk class the router's tier floor read (`ctx.risk_class_for_floor`, B150): `low` \| `medium` \| `high`. Equal to `risk_class` unless the app's `risk_min_score` lowered it (never a `high` one). Written on every row from the gate on, so a routed row with the axis unset records `floor_risk_class == risk_class`. Null only on rows written before the column. The policy simulator and shadow replay prefer it over the class rebuilt from `detected_entity_types` (`docs/reference/policy-simulator.md`). Added 2026-12-25. |
+| `risk_ignored_entities` | JSON object, nullable | `{entity TYPE: span count}` the bar set aside for the floor (B150). `{}` when nothing was; types and counts only, never a value or a detector score. Those types are still in `detected_entity_types`. Null only on rows written before the column. Included in `GET /admin/outcomes/export`. Added 2026-12-25. |
 | `onprem_only` | bool | From the gate. |
 | `detected_entity_types` | JSON list[str] | Entity **types** the gate detected (`US_SSN`, `EMAIL_ADDRESS`), sorted and de-duplicated. Never values. |
 | `requested_model` | str, nullable | The model slug the client pinned in the request's `model` field. Null when the request was unpinned (`model: "auto"` or omitted -- the gate's own meaning of "auto"). Written on every status, failure rows included. A pin the app may not use is a `model_not_found` 422 and writes no row (§3.1). Added 2026-09-24 (B55). |

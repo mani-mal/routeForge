@@ -542,6 +542,35 @@ def advisor_complexity(thresholds: dict, tier: str) -> float:
     return value
 
 
+_RISK_RANK = {"low": 0, "medium": 1, "high": 2}
+
+
+def recorded_floor_class(row: dict, rebuilt_class: str) -> str | None:
+    """B150: the risk class the router's tier floor USED on this row, when the
+    row records one and it can still be honoured -- else None (replay reads
+    `rebuilt_class`, exactly as before the column existed).
+
+    The recorded value is the app's `risk_min_score` result (weak spans of a
+    noisy type ignored for the floor only). Replay never has the detector
+    scores, so it takes the recording as given -- but only while the policy
+    under replay did not RAISE the row's class: it applies when the rebuilt
+    class is not above the row's recorded `risk_class`. A proposal that raises
+    a rule (PERSON -> high) replays the rebuilt class, the conservative
+    choice, so a high floor is never masked as low (rule 8). Also lower-only:
+    a recorded floor at or above the rebuilt class applies nothing. A missing
+    or unknown recorded `risk_class` or floor means do not apply. A proposal
+    cannot edit `risk_min_score` today (`app/eval/proposal.py` has no such
+    key), so the recording stands in both arms otherwise."""
+    recorded = row.get("floor_risk_class")
+    original = row.get("risk_class")
+    if (recorded not in _RISK_RANK or original not in _RISK_RANK
+            or rebuilt_class not in _RISK_RANK
+            or _RISK_RANK[rebuilt_class] > _RISK_RANK[original]
+            or _RISK_RANK[recorded] >= _RISK_RANK[rebuilt_class]):
+        return None
+    return recorded
+
+
 def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
                  advisor_tier: str | None = None,
                  extra_hint: GovernanceHint | None = None,
@@ -591,6 +620,10 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
     # then excludes a model whose declared levels leave it out, as live.
     ctx = ctx.model_copy(update={"requested_model": row.get("requested_model"),
                                  "reasoning_effort": row.get("reasoning_effort")})
+    # B150: the floor the live router read, when the row recorded it.
+    floor_class = recorded_floor_class(row, ctx.risk_class)
+    if floor_class is not None:
+        ctx = ctx.model_copy(update={"floor_risk_class": floor_class})
     eligible = tuple(sorted(
         c.name for c in feasible_set(scn.settings, scn.registry, ctx,
                                      tenant_id=row["application_id"]).eligible))

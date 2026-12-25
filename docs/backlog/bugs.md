@@ -472,7 +472,7 @@ neither leaves an orphaned backend call.
 2. In the disconnect branch, record `cancelled` only if `task.cancelled()`. Otherwise
    leave it to `settle()`, which records a task that completed as served.
 
-## B150 — FEATURE: record `floor_risk_class` and `risk_ignored_entities` on `routing_outcomes`  🔴 OPEN
+## B150 — FEATURE: record `floor_risk_class` and `risk_ignored_entities` on `routing_outcomes`  ✅ FIXED
 
 **Found 2026-12-25 (B122 review).** B122's per-app `risk_min_score` lowers the tier floor
 from detector scores, but `routing_outcomes` stores only entity types and the full
@@ -483,6 +483,13 @@ over-predict mid-tier traffic.
 floor used) and `risk_ignored_entities` (`{TYPE: span count}`), written from the context;
 have the simulator and shadow replay prefer `floor_risk_class` when present. Needs the
 migration script entry and the ALTERs in `docs/reference/routing-outcomes.md`.
+**Fixed 2026-12-25.** Both columns are written from the gate's context
+(`outcome_context`, `ctx.risk_class_for_floor` / `risk_ignored_entities`); a routed row
+always carries them (`floor == risk_class`, `{}` when the axis lowered nothing; NULL only
+before the columns). `simulate_row` and `shadow._replay_risk_class` use the recorded
+floor when it is lower than the derived class and the policy under replay did not raise
+the row's class above its recorded `risk_class` (otherwise the derived class -- a
+raised rule is never masked, rule 8); NULL rows replay as before.
 
 ## B149 — A keepalive stream that is never iterated leaves its pipeline task running, unrecorded  ✅ FIXED (unreleased, fix/b149-orphaned-keepalive-task)
 

@@ -65,7 +65,7 @@ def test_outcome_ctx_populated_on_success():
     asyncio.run(pipe.run("rid-1", "acme", req, internals=internals))
     oc = internals["outcome_ctx"]
     assert oc.keys() == {
-        "sensitivity", "risk_class", "onprem_only",
+        "sensitivity", "risk_class", "floor_risk_class", "risk_ignored_entities", "onprem_only",
         "detected_entity_types", "app_policy_version", "complexity",
         "complexity_tier", "requested_model", "max_tokens", "reasoning_effort", "routing_tokens",
         "trajectory_key", "inherited_entity_types",

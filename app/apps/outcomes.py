@@ -147,6 +147,10 @@ def outcome_context(ctx, *, max_tokens: int | None = None,
     return {
         "sensitivity": ctx.sensitivity,
         "risk_class": ctx.risk_class,
+        # B150: what the router's floor read, and what `risk_min_score` set
+        # aside (types and counts), taken from the context the gate built.
+        "floor_risk_class": ctx.risk_class_for_floor,
+        "risk_ignored_entities": dict(ctx.risk_ignored_entities),
         "onprem_only": ctx.onprem_only,
         "detected_entity_types": sorted(set(ctx.detected_entities)),
         "app_policy_version": ctx.app_policy_version,
@@ -499,6 +503,8 @@ def _policy_features(outcome_ctx: dict) -> dict:
     return {
         "sensitivity": outcome_ctx.get("sensitivity"),
         "risk_class": outcome_ctx.get("risk_class"),
+        "floor_risk_class": outcome_ctx.get("floor_risk_class"),
+        "risk_ignored_entities": outcome_ctx.get("risk_ignored_entities"),
         "onprem_only": outcome_ctx.get("onprem_only"),
         "detected_entity_types": list(outcome_ctx.get("detected_entity_types") or []),
         "requested_model": outcome_ctx.get("requested_model"),

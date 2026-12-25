@@ -249,6 +249,11 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     ("reasoning_effort_reason", "VARCHAR(24)", "VARCHAR(24)"),
     ("reasoning_effort_shadow", "VARCHAR(16)", "VARCHAR(16)"),
     ("reasoning_effort_arm", "VARCHAR(10)", "VARCHAR(10)"),
+
+    # 2026-12-25 B150 -- the risk class the router's floor used and what
+    # `risk_min_score` set aside ({TYPE: count}). NULL = not recorded.
+    ("floor_risk_class", "VARCHAR(8)", "VARCHAR(8)"),
+    ("risk_ignored_entities", "JSON", "JSON"),
 ]
 
 APPLICATIONS_TABLE = "applications"
