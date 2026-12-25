@@ -217,6 +217,13 @@ class AppPolicy(Base):
     # and custom-recognizer matches are never exempted. Added after the table
     # shipped: a deployed DB needs the ALTER in docs/guides/admin-setup.md.
     tool_args_min_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # B122: below this detector score [0,1] a span of a serving.yaml
+    # `policy.tool_args_bar_types` type is ignored when the request's RISK
+    # FLOOR (minimum tier) is derived -- nothing else: placement, detection
+    # and redaction still see it. null = 0.0 (ignore nothing). Capped by
+    # serving.yaml policy.max_risk_min_score (default 0.0 = axis off). Added
+    # after the table shipped: scripts/migrate_app_policies.py adds it.
+    risk_min_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     # --- P1a data-handling axes. null = inherit (resolved by
     # app/policy/compile.py). `policy_mode` remains a PRESET over
     # model_input/client_output; an explicit value here beats the preset, and
@@ -851,6 +858,14 @@ class OnboardedModel(Base):
     # replica (null = no limit). Added after the table's first release:
     # scripts/migrate_app_policies.py.
     max_concurrent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # B66: capacity limits an operator DECLARES for the offline capacity
+    # simulator -- DECLARATION ONLY, nothing at request time reads them (unlike
+    # max_concurrent above, which is enforced admission and is also what the
+    # simulator reads for `max_concurrency`). NULL = not declared. Added after
+    # the table's first release: scripts/migrate_app_policies.py.
+    declared_requests_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
+    declared_tokens_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
+    declared_output_tokens_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
     probe_status: Mapped[str] = mapped_column(String(16), default="unknown")
     probe_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)

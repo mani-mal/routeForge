@@ -418,6 +418,17 @@ class ExecutionPolicyContext(BaseModel):
     max_cost_usd: float
     max_latency_ms: int
     risk_class: str
+    # B122: the risk class the ROUTER's tier floor reads, when the app's
+    # `risk_min_score` made it lower than `risk_class` (spans of a
+    # `tool_args_bar_types` type scoring below the bar ignored for the floor
+    # only). None = the floor reads `risk_class`, as it always has. Use
+    # `risk_class_for_floor`, never this field directly. `risk_class` itself
+    # is unchanged, so every other consumer (compression/memory bypass, the
+    # outcome row) still sees every detection.
+    floor_risk_class: str | None = None
+    # B122: what the floor ignored -- (entity TYPE, span count) pairs, sorted.
+    # Content-free: types and counts, never a value. Empty when nothing was.
+    risk_ignored_entities: tuple[tuple[str, int], ...] = ()
     require_verification: bool
     detected_entities: tuple[str, ...]  # TYPES only
     # B72: the subset of `detected_entities` that came from the request's
@@ -486,6 +497,13 @@ class ExecutionPolicyContext(BaseModel):
     governance_max_tier: str | None = None       # feasible-set stage 4b cap
     governance_no_cache: bool = False            # semantic-cache bypass, lookup AND store
     request_policy_version: str | None = None    # app_policy_version with the hint folded in
+
+    @property
+    def risk_class_for_floor(self) -> str:
+        """B122: the risk class the router's risk floor (minimum tier) uses --
+        `floor_risk_class` when the app's `risk_min_score` lowered it, else
+        `risk_class`. The ONLY thing `risk_min_score` changes."""
+        return self.floor_risk_class or self.risk_class
 
 
 class RejectedCandidate(BaseModel):

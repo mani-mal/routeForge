@@ -92,6 +92,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     # 2026-11-11 B69 — the tool-argument bar. NULL = inherit serving.yaml
     # policy.tool_args_min_score.
     ("tool_args_min_score", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-25 B122 -- the risk-floor bar. NULL = 0.0 (ignore nothing).
+    ("risk_min_score", "DOUBLE PRECISION", "FLOAT"),
     # 2026-11-13 B108 — the per-app Switchyard advisor mode and sample rate.
     # NULL = inherit (the deployment ceiling capped at shadow; rate 1.0).
     ("adaptive_routing", "VARCHAR(16)", "VARCHAR(16)"),
@@ -139,6 +141,11 @@ MODEL_COLUMNS: list[tuple[str, str, str]] = [
     # 2026-12-24 B82 -- per-endpoint concurrency admission. NULL = no limit:
     # every existing endpoint is admitted exactly as before.
     ("max_concurrent", "INTEGER", "INTEGER"),
+    # 2026-12-25 B66 -- declared capacity limits for the offline simulator.
+    # NULL = not declared; declaration only, nothing enforces them.
+    ("declared_requests_per_minute", "DOUBLE PRECISION", "FLOAT"),
+    ("declared_tokens_per_minute", "DOUBLE PRECISION", "FLOAT"),
+    ("declared_output_tokens_per_minute", "DOUBLE PRECISION", "FLOAT"),
 ]
 
 # 2026-09-19 P2a cached-token accounting. Nullable with no default: an existing

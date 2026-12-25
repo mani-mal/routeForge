@@ -41,6 +41,45 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   `label_mismatches` list and one more caveat; `check.json` shows the compiled groups,
   unjudged.
 
+## Unreleased - B66 (part)
+
+### Added
+
+- **Capacity declared on the onboarded endpoint (B66 item 1).** `POST`/`PUT
+  /admin/infra/models` take optional `declared_requests_per_minute`, `declared_tokens_per_minute` and
+  `declared_output_tokens_per_minute` (finite numbers > 0; full-replace; three new nullable
+  `onboarded_models` columns, added to `scripts/migrate_app_policies.py`), shown in the
+  console's onboard/edit form and exported -- with `max_concurrent` -- on each `onboarded`
+  row of `GET /admin/config-snapshot` (same schema version; older snapshots still load).
+  **They are declarations: nothing at request time reads them.** `max_concurrent` stays
+  B82's one *enforced* limit and is what the simulator reads as `max_concurrency`.
+  `scripts/policy_simulate.py` uses the declarations as the base limits of its capacity
+  section (when a proposal is given); a `--capacity` file wins per endpoint, and the block's
+  new `limit_sources` says which source each endpoint's limits came from.
+- **A p95 beside every capacity peak (B66 item 7).** `p95` (nearest rank over the window's
+  buckets, empty ones counted as 0) in each limit's and demand's figures, in `peak.<arm>`,
+  and in the report's peak line (`peak X / p95 Y / avg Z`). Never alone; no arrival model.
+- Remaining B66 items (2-6, 8, 9) stay open.
+
+## Unreleased - B122
+
+### Added
+
+- **Per-app risk-floor bar `risk_min_score` (B122).** Presidio's weak matches on source code
+  (identifiers, dates, paths, URLs as `PERSON` / `LOCATION` / `DATE_TIME` / …) made code
+  traffic `confidential` / risk `medium`, so the medium floor sent it to the mid tier. An app
+  may now set `risk_min_score` (0–1, default `0.0`): a span of a `policy.tool_args_bar_types`
+  type scoring below it is ignored when the request's **risk floor** (minimum tier) is
+  derived — nothing else, and only `medium` → `low` (a `high` floor is never lowered). Placement, detection, redaction, `sensitivity` and
+  `require_verification` still see every span; `US_SSN`, regex and custom-recognizer matches
+  are never ignored. Capped by the new deployment ceiling `serving.yaml`
+  `policy.max_risk_min_score`, **default `0.0` (axis off)**; above it is a 422 naming the
+  ceiling. When on, the response `policy` block and trace carry `risk_min_score`,
+  `risk_class`, `floor_risk_class` and `risk_ignored_entities` (types + counts). Admin API
+  and console Policy editor. **Deploy:** add `app_policies.risk_min_score`
+  (`scripts/migrate_app_policies.py`, or `ALTER TABLE app_policies ADD COLUMN
+  risk_min_score FLOAT;`) before rolling the image.
+
 ## Unreleased - B125 negative "Saved" explained
 
 ### Added

@@ -103,9 +103,9 @@ def test_the_table_carries_the_proposed_arms_most_loaded_limit():
     text = render_comparison(doc)
     header = next(line for line in text.split("\n") if line.startswith("| scenario |"))
     assert header.endswith("| affected apps | peak / avg load (proposed) |")
-    assert ("| none | peak 240.0% / avg 106.7%, over 100% in 33.3% of 30 buckets (local-cheap, "
+    assert ("| none | peak 240.0% / avg 106.7% / p95 240.0%, over 100% in 33.3% of 30 buckets (local-cheap, "
             "output_tokens_per_minute, 60 s buckets) |") in text
-    assert ("| none | peak 480.0% / avg 213.3%, over 100% in 33.3% of 30 buckets (local-cheap, "
+    assert ("| none | peak 480.0% / avg 213.3% / p95 480.0%, over 100% in 33.3% of 30 buckets (local-cheap, "
             "output_tokens_per_minute, 60 s buckets) |") in text
 
 
@@ -184,7 +184,7 @@ def test_the_report_has_one_capacity_section_and_one_per_scenario():
     top = text[text.index("\n## Capacity\n"):]
     lines = top.split("\n")
     assert lines[3:27] == caveat_lines() and lines[28] == NO_REMEDY_NOTE
-    assert ("Current arm peak load (the same for every scenario): peak 240.0% / avg 106.7%, "
+    assert ("Current arm peak load (the same for every scenario): peak 240.0% / avg 106.7% / p95 240.0%, "
             "over 100% in 33.3% of 30 buckets (local-cheap, output_tokens_per_minute, "
             "60 s buckets).") in top
     second = text[text.index("## Scenario: second-box"):]
@@ -236,7 +236,7 @@ def test_c9_ranges_and_capacity_together_leave_capacity_as_points():            
     assert text.count(NO_RANGE_NOTE) == 1
     cells = [line.rsplit("|", 2)[1] for line in text.split("\n")
              if line.startswith("| twice-the-traffic |")]
-    assert cells == [" peak 480.0% / avg 213.3%, over 100% in 33.3% of 30 buckets "
+    assert cells == [" peak 480.0% / avg 213.3% / p95 480.0%, over 100% in 33.3% of 30 buckets "
                      "(local-cheap, output_tokens_per_minute, 60 s buckets) "]
 
 

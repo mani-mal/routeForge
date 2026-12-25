@@ -125,6 +125,11 @@ type ModelFormFields = {
   quality: string;
   contextWindow: string;
   maxConcurrent: string;        // B82: "" = no limit
+  // B66: declared capacity for the offline simulator ("" = not declared).
+  // Declarations only -- nothing enforces them.
+  requestsPerMinute: string;
+  tokensPerMinute: string;
+  outputTokensPerMinute: string;
   appIds: string[];
   notes: string;
   // P1b data-handling declarations (design §2/§8): what the operator
@@ -143,13 +148,14 @@ type ModelFormFields = {
 const EMPTY_FIELDS: ModelFormFields = {
   slug: "", displayName: "", tier: "mid", endpoint: "", keyMode: "none", apiKeyEnv: "", apiKey: "",
   priceInput: "", priceOutput: "", quality: "", contextWindow: "", maxConcurrent: "",
+  requestsPerMinute: "", tokensPerMinute: "", outputTokensPerMinute: "",
   appIds: [], notes: "",
   region: "", promptRetention: "unknown", acceptsRawSensitive: "unknown",
   role: "chat", guardProtocol: "",
 };
 
 // Seed the edit form from the row the server already stored.
-function fieldsOf(m: OnboardedModel): ModelFormFields {
+export function fieldsOf(m: OnboardedModel): ModelFormFields {
   return {
     slug: m.slug,
     displayName: m.display_name,
@@ -163,6 +169,10 @@ function fieldsOf(m: OnboardedModel): ModelFormFields {
     quality: m.quality === null ? "" : String(m.quality),
     contextWindow: m.context_window === null ? "" : String(m.context_window),
     maxConcurrent: m.max_concurrent == null ? "" : String(m.max_concurrent),
+    requestsPerMinute: m.declared_requests_per_minute == null ? "" : String(m.declared_requests_per_minute),
+    tokensPerMinute: m.declared_tokens_per_minute == null ? "" : String(m.declared_tokens_per_minute),
+    outputTokensPerMinute:
+      m.declared_output_tokens_per_minute == null ? "" : String(m.declared_output_tokens_per_minute),
     appIds: m.allowed_app_ids ?? [],
     notes: m.notes ?? "",
     // `undefined` (the server doesn't send these back yet -- see the
@@ -192,7 +202,7 @@ function keyBody(f: ModelFormFields): Pick<OnboardIn, "api_key" | "api_key_env">
   return { api_key_env: null, api_key: null };
 }
 
-function toBody(f: ModelFormFields, enabled: boolean): OnboardIn {
+export function toBody(f: ModelFormFields, enabled: boolean): OnboardIn {
   return {
     slug: f.slug.trim(),
     display_name: f.displayName.trim(),
@@ -204,6 +214,10 @@ function toBody(f: ModelFormFields, enabled: boolean): OnboardIn {
     quality: f.quality.trim() ? Number(f.quality) : null,
     context_window: f.contextWindow.trim() ? Number(f.contextWindow) : null,
     max_concurrent: f.maxConcurrent.trim() ? Number(f.maxConcurrent) : null,
+    declared_requests_per_minute: f.requestsPerMinute.trim() ? Number(f.requestsPerMinute) : null,
+    declared_tokens_per_minute: f.tokensPerMinute.trim() ? Number(f.tokensPerMinute) : null,
+    declared_output_tokens_per_minute: f.outputTokensPerMinute.trim()
+      ? Number(f.outputTokensPerMinute) : null,
     allowed_app_ids: f.appIds.length > 0 ? f.appIds : null,
     notes: f.notes.trim() ? f.notes.trim() : null,
     enabled,
@@ -428,6 +442,45 @@ function ModelFields({
             onChange={(e) => set({ maxConcurrent: e.target.value })}
             placeholder="(no limit)"
             title="Most requests in flight on this endpoint across every application and replica. When it is full, requests route to another eligible endpoint, or get a 503 with Retry-After."
+            className={inputCls}
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-xs text-gray-500">
+          requests / minute (declared, optional)
+          <input
+            type="number"
+            step="any"
+            min={0}
+            value={fields.requestsPerMinute}
+            onChange={(e) => set({ requestsPerMinute: e.target.value })}
+            placeholder="(not declared)"
+            title="A declaration for the offline capacity simulator only: RouteForge records it and enforces nothing with it. Use max concurrent for an enforced limit."
+            className={inputCls}
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-xs text-gray-500">
+          tokens / minute (declared, optional)
+          <input
+            type="number"
+            step="any"
+            min={0}
+            value={fields.tokensPerMinute}
+            onChange={(e) => set({ tokensPerMinute: e.target.value })}
+            placeholder="(not declared)"
+            title="A declaration for the offline capacity simulator only: RouteForge records it and enforces nothing with it. Use max concurrent for an enforced limit."
+            className={inputCls}
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-xs text-gray-500">
+          output tokens / minute (declared, optional)
+          <input
+            type="number"
+            step="any"
+            min={0}
+            value={fields.outputTokensPerMinute}
+            onChange={(e) => set({ outputTokensPerMinute: e.target.value })}
+            placeholder="(not declared)"
+            title="A declaration for the offline capacity simulator only: RouteForge records it and enforces nothing with it. Use max concurrent for an enforced limit."
             className={inputCls}
           />
         </label>

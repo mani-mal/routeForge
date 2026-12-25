@@ -671,6 +671,16 @@ class Pipeline:
             cert["content_guard_source"] = p.sources.get("content_guard", "")
             cert["content_guard_preset"] = p.content_guard_preset
             cert["content_guard_required"] = p.content_guard_required
+        # B122: the risk-floor bar, the two risk classes (what every
+        # detection implies, and what the tier floor actually used) and the
+        # entity TYPES + span counts the floor ignored -- never a value. Only
+        # when the app runs the axis (> 0), so every other app gets exactly
+        # the certificate it got before.
+        if p.risk_min_score > 0.0:
+            cert["risk_min_score"] = p.risk_min_score
+            cert["risk_class"] = ctx.risk_class
+            cert["floor_risk_class"] = ctx.risk_class_for_floor
+            cert["risk_ignored_entities"] = dict(ctx.risk_ignored_entities)
         return cert
 
     @staticmethod

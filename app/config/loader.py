@@ -224,6 +224,9 @@ def load_settings(config_dir: str = "config") -> Settings:
         # B69: .get() with the default so an older serving.yaml without the
         # key still boots; the range is the config lint's job.
         tool_args_min_score=serving_raw["policy"].get("tool_args_min_score", 0.5),
+        # B122: the risk_min_score ceiling. .get() default (0.0 = axis off)
+        # so an older serving.yaml boots; the range is the config lint's job.
+        max_risk_min_score=serving_raw["policy"].get("max_risk_min_score", 0.0),
         # Content guard limits: .get() defaults so an older serving.yaml boots;
         # SP_CONTENT_GUARD_* env overrides, the range is the config lint's job.
         content_guard_timeout_ms=_env_or_raw(

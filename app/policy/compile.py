@@ -184,6 +184,16 @@ class Protection:
     #: `serving.yaml` `policy.tool_args_bar_types` (deployment-level only, no
     #: per-app list). Every other type is always rewritten in tool arguments.
     tool_args_bar_types: frozenset[str] = frozenset()
+    #: B122: the risk-floor bar. A span of a `tool_args_bar_types` type
+    #: scoring below it is ignored when the gate derives the request's RISK
+    #: FLOOR (sensitivity rule -> risk class -> minimum tier) -- and nowhere
+    #: else: placement, detection, redaction, `sensitivity` and
+    #: `require_verification` still see every span. 0.0 (the default) ignores
+    #: nothing. Capped by the deployment ceiling `max_risk_min_score` (default
+    #: 0.0); `sources["risk_min_score"]` names the rung (`deployment_default`
+    #: | `app_policy` | `ceiling` when clamped | `rejected` when unparseable).
+    #: Never lowers a `high` floor (rule 8): medium -> low only.
+    risk_min_score: float = 0.0
     #: Content guard (spec §5.2): the compiled mode, and the validated,
     #: regex-compiled config it runs. `off` with `None` when the app names no
     #: guard; `enforce` with a layerless config when the stored one cannot be
@@ -360,9 +370,16 @@ def policy_version(app_policy, deployment: Settings) -> str:
     base = app_policy.version()
     ceiling = resolve_guard_ceiling(deployment)
     name, body = _guard_preset_in_use(app_policy, deployment)
-    if ceiling == "off" and name is None:
+    # B122: a stored `risk_min_score` the deployment ceiling clamps runs at
+    # the ceiling, so the ceiling is folded in -- only then, so every app
+    # whose value runs as stored (or that sets none) hashes exactly as before.
+    risk, risk_outcome = resolve_risk_min_score(
+        _get(app_policy, "risk_min_score"), resolve_risk_min_score_ceiling(deployment))
+    if ceiling == "off" and name is None and risk_outcome != "clamped":
         return base
     fold = {"base": base, "content_guard_required": ceiling}
+    if risk_outcome == "clamped":
+        fold["risk_min_score_effective"] = risk
     if name is not None:
         fold["content_guard_preset"] = name
         fold["content_guard_preset_body"] = (canonical_json(body, total=True)
@@ -450,6 +467,38 @@ def resolve_tool_args_min_score(value, default) -> tuple[float, bool]:
     if _ok(value):
         return float(value), True
     return 0.0, False
+
+
+def _is_score(v) -> bool:
+    """A real number in [0.0, 1.0] (NaN, bools and strings are not)."""
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and 0.0 <= v <= 1.0)
+
+
+def resolve_risk_min_score_ceiling(deployment: Settings) -> float:
+    """B122: the deployment ceiling `max_risk_min_score`. Missing or
+    unparseable **denies** to 0.0 -- the axis is off for every app (CLAUDE.md
+    rule 5); the config lint names the bad value at boot."""
+    value = getattr(deployment.serving, "max_risk_min_score", 0.0)
+    return float(value) if _is_score(value) else 0.0
+
+
+def resolve_risk_min_score(value, ceiling: float) -> tuple[float, str]:
+    """Resolve one stored `risk_min_score` (B122) to `(score, outcome)`.
+
+    `outcome` is `"unset"` (None: the 0.0 default), `"ok"` (a legal value at
+    or below the ceiling), `"clamped"` (legal but above the ceiling: served at
+    the ceiling, the write refused) or `"rejected"` (unparseable: denies to
+    0.0, the axis's protective end, the write refused). No preset, and no
+    deployment default other than 0.0: an operator opts an app in
+    explicitly, under a ceiling they raised explicitly."""
+    if value is None:
+        return 0.0, "unset"
+    if not _is_score(value):
+        return 0.0, "rejected"
+    if value > ceiling:
+        return ceiling, "clamped"
+    return float(value), "ok"
 
 
 # --- the compiler ------------------------------------------------------------
@@ -657,6 +706,24 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
     bar_types = frozenset(getattr(deployment.serving, "tool_args_bar_types",
                                   TOOL_ARGS_BAR_TYPES_DEFAULT) or ())
 
+    # B122: the risk-floor bar. Ceiling -> explicit app value -> 0.0; no
+    # preset. Above the ceiling is a legal value the ceiling refuses
+    # (`clamped`: a 422 at write time, served at the ceiling); unparseable
+    # denies to 0.0 (`rejected`). Reads nothing about placement.
+    stored_risk = _get(app_policy, "risk_min_score")
+    risk_min_score, risk_outcome = resolve_risk_min_score(
+        stored_risk, resolve_risk_min_score_ceiling(deployment))
+    if risk_outcome == "rejected":
+        rejected.append(("risk_min_score", str(stored_risk)))
+        # Labelled `rejected`, not `ceiling`: the ceiling did not decide
+        # this, an unparseable stored value did.
+        sources["risk_min_score"] = "rejected"
+    elif risk_outcome == "clamped":
+        clamped.append(("risk_min_score", str(stored_risk)))
+        sources["risk_min_score"] = _CEILING
+    else:
+        sources["risk_min_score"] = _APP if risk_outcome == "ok" else _DEFAULT
+
     # Content guard (spec §5.2; B131/B133, design 2026-12-24). Precedence:
     # ceiling (raise-only) -> explicit app keys -> referenced preset ->
     # deployment default (the default preset, only for an unguarded app under
@@ -738,6 +805,7 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
         tool_args_min_score=bar,
         tool_args_min_score_axis=bar_axis,
         tool_args_bar_types=bar_types,
+        risk_min_score=risk_min_score,
         content_guard_mode=guard_mode,
         content_guard=guard,
         content_guard_preset=guard_preset,
@@ -961,6 +1029,13 @@ def validate_effective(eff: EffectivePolicy, deployment: Settings, *,
                 f"bad tool_args_min_score {value!r}; legal values: a number "
                 "from 0.0 to 1.0. To inherit the deployment default send "
                 'reset: ["tool_args_min_score"].')
+        if axis == "risk_min_score":
+            raise PolicyViolation(
+                "RISK_MIN_SCORE_INVALID",
+                f"bad risk_min_score {value!r}; legal values: a number from "
+                "0.0 to the deployment ceiling (serving.yaml "
+                "policy.max_risk_min_score). To clear it send "
+                'reset: ["risk_min_score"].')
         if axis == "allowed_regions":
             # No enum to offer (design §3 has no _LEGAL vocabulary for this
             # axis, unlike the P1a rungs below) -- the message names the
@@ -1040,6 +1115,16 @@ def validate_effective(eff: EffectivePolicy, deployment: Settings, *,
                 "this deployment requires every app's guard mode and every "
                 f"category action to be at least {p.content_guard_required!r} "
                 "(serving.yaml policy.content_guard_required).")
+        if axis == "risk_min_score":
+            # B122: refused, not silently clamped -- the operator asked for a
+            # floor relaxation this deployment does not permit.
+            raise PolicyViolation(
+                "RISK_MIN_SCORE_ABOVE_CEILING",
+                f"risk_min_score {value} is above this deployment's ceiling "
+                f"max_risk_min_score={resolve_risk_min_score_ceiling(deployment)} "
+                "(serving.yaml policy.max_risk_min_score; 0.0 = the axis is "
+                "disabled). Use a value at or below the ceiling, or ask the "
+                "operator to raise it.")
         if axis == "detection":
             raise PolicyViolation(
                 "PII_DOWNGRADE_FORBIDDEN",
@@ -1188,6 +1273,9 @@ _PROTECTION_EXTREMES: tuple[tuple[str, object, object], ...] = (
     # B69: a higher bar rewrites fewer spans inside tool-call arguments, so
     # 1.0 is the loose end and 0.0 (rewrite everything detected) the strict.
     ("tool_args_min_score", 1.0, 0.0),
+    # B122: a higher risk-floor bar ignores more spans when the floor is
+    # derived, so 1.0 is the loose end and 0.0 (ignore nothing) the strict.
+    ("risk_min_score", 1.0, 0.0),
     # Content guard: the per-app value is a config object, so the loose end
     # is "unset" (off) and the strict end a one-rule enforce config. They are
     # compared by their compiled modes (`_RESOLVED_ENDS`). A plain dict, as
@@ -1218,6 +1306,7 @@ _FIELD_TO_PROTECTION_ATTR = {
     # in `pii_score_threshold`, which can pin both extremes to the threshold
     # and make the monotonicity check below compare nothing.
     "tool_args_min_score": "tool_args_min_score_axis",
+    "risk_min_score": "risk_min_score",
     "content_guard": "content_guard_mode",
 }
 

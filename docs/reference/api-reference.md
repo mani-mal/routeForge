@@ -727,6 +727,15 @@ for an uncapped token.
 Optional `max_concurrent` (whole number 1–100 000, `null` = no limit; full-replace on PUT
 like the other optional fields): see [onboarding-models §(b4)](../guides/onboarding-models.md#b4-max_concurrent--per-endpoint-concurrency-admission-b82).
 
+## `POST`/`PUT`/`GET /admin/infra/models` — declared capacity (B66)
+
+Optional `declared_requests_per_minute`, `declared_tokens_per_minute`, `declared_output_tokens_per_minute`: finite
+numbers > 0 (`null` = not declared; full-replace on PUT). **Declarations only** — nothing at
+request time reads them; `max_concurrent` above is the one enforced limit and is the
+simulator's `max_concurrency`. Listed back by `GET`, and exported in
+`GET /admin/config-snapshot`. See
+[onboarding-models §(b5)](../guides/onboarding-models.md#b5-declared-capacity--what-the-offline-simulator-reads-b66).
+
 ## `POST`/`PUT`/`GET /admin/infra/models` — endpoint API key fields (admin-only)
 
 The full onboarding body is in

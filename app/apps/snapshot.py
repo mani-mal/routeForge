@@ -29,7 +29,14 @@ SCHEMA = "routeforge.config-snapshot/v1"
 _ONBOARDED_FIELDS = ("slug", "display_name", "provider", "tier", "quality",
                      "price_input", "price_output", "price_cached_input",
                      "enabled", "allowed_app_ids", "region", "prompt_retention",
-                     "accepts_raw_sensitive", "context_window")
+                     "accepts_raw_sensitive", "context_window",
+                     # B66: capacity the operator stated for the offline
+                     # simulator. `max_concurrent` is B82's enforced limit (the
+                     # simulator reads it as `max_concurrency`); the other three
+                     # are declaration-only. Snapshots exported before B66 lack
+                     # all four and stay loadable.
+                     "max_concurrent", "declared_requests_per_minute", "declared_tokens_per_minute",
+                     "declared_output_tokens_per_minute")
 _PROVIDER_FIELDS = ("enabled", "region", "prompt_retention", "accepts_raw_sensitive")
 #: The deployment posture defaults and ceilings `compile_policy` reads from
 #: `settings.serving` (env-overridable via SP_* in `app/config/loader.py`).
@@ -39,7 +46,10 @@ SERVING_POLICY_FIELDS = ("pii_detection", "allow_app_pii_downgrade",
                          "default_policy_mode", "allow_app_passthrough",
                          # B69: the tool-argument bar's deployment values, so
                          # the simulator compiles with this deployment's.
-                         "tool_args_min_score", "tool_args_bar_types")
+                         "tool_args_min_score", "tool_args_bar_types",
+                         # B122: the risk_min_score ceiling, so an app's
+                         # stored value compiles as it does on the deployment.
+                         "max_risk_min_score")
 #: The subset a snapshot MUST carry. Snapshots exported before B69 lack the
 #: two tool-argument keys; they stay loadable (the simulator then uses the
 #: schema defaults -- the bar is rewriting-only and never affects routing).

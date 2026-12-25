@@ -383,6 +383,10 @@ export interface AdminPolicy {
   pii_entity_denylist: string[] | null;   // null = inherit (nothing exempt); detect-but-don't-redact types
   pii_score_threshold: number | null;   // null = inherit (no floor); 0.0–1.0 min Presidio confidence
   pii_exempt_patterns: string[] | null;   // null = inherit (none); regexes fullmatched against the entity VALUE
+  // B122 risk-floor bar: 0..max_risk_min_score; null = 0 (ignore nothing).
+  // Below it a span of a deployment-listed noisy type is ignored for the risk
+  // floor (tier) only -- never placement, detection or redaction.
+  risk_min_score?: number | null;
   // B80 quality floors. Raise-only over the deployment's floors (a lower app
   // value is accepted but has no effect); null = inherit.
   quality_floors?: Record<string, number> | null;   // workload -> floor in (0, 1]
@@ -500,6 +504,10 @@ export interface AdminEffectivePolicy {
   telemetry_io: string;
   detection: string;
   content_integrity: string;
+  // B122: the effective risk-floor bar and the deployment ceiling (absent on
+  // older servers).
+  risk_min_score?: number;
+  max_risk_min_score?: number;
   // B108: min(deployment ceiling, app setting) -- what actually applies.
   adaptive_routing?: AdaptiveRoutingMode;
   adaptive_routing_sample_rate?: number;
@@ -1048,6 +1056,11 @@ export type OnboardedModel = {
   quality: number | null; context_window: number | null;
   // B82: concurrency admission across every app (null = no limit).
   max_concurrent?: number | null;
+  // B66: capacity the operator DECLARED for the offline simulator. Declaration
+  // only -- nothing at request time reads these (null = not declared).
+  declared_requests_per_minute?: number | null;
+  declared_tokens_per_minute?: number | null;
+  declared_output_tokens_per_minute?: number | null;
   // B50: where `context_window` came from — "operator" (a human typed it),
   // "probed" (captured from the endpoint's own `max_model_len` on onboard or
   // edit), or null when context_window is null. Server-derived only — never
@@ -1093,6 +1106,9 @@ export type OnboardIn = {
   api_key_env?: string | null; price_input: number; price_output: number;
   quality?: number | null; context_window?: number | null;
   max_concurrent?: number | null;
+  declared_requests_per_minute?: number | null;
+  declared_tokens_per_minute?: number | null;
+  declared_output_tokens_per_minute?: number | null;
   allowed_app_ids?: string[] | null; notes?: string | null;
   enabled?: boolean;
   // B68: the endpoint key itself (stored encrypted; needs ENCRYPTION_KEY on

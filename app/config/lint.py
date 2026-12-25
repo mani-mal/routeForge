@@ -165,6 +165,7 @@ _SERVING_FLATTENED = frozenset({
     "pii_detection", "allow_app_pii_downgrade", "allow_app_passthrough",
     "default_policy_mode", "reject_stream_requests", "stream_keepalive_s",
     "derive_session_id", "tool_args_min_score", "tool_args_bar_types",
+    "max_risk_min_score",
     "auth_cache_ttl_s",
     "content_guard_timeout_ms", "content_guard_max_scan_chars", "content_guard_max_chunks",
     "content_guard_breaker",
@@ -484,6 +485,14 @@ def lint_settings(s: Settings) -> list[str]:
         errs.append(
             f"TOOL_ARGS_MIN_SCORE_OUT_OF_RANGE serving.yaml policy.tool_args_min_score "
             f"must be a number from 0.0 to 1.0; got {bar!r}")
+    # B122: the per-app risk_min_score ceiling is a score too. Outside [0, 1]
+    # compile_policy denies it to 0.0 (axis off); the lint makes that loud.
+    ceiling = s.serving.max_risk_min_score
+    if (isinstance(ceiling, bool) or not isinstance(ceiling, (int, float))
+            or not 0.0 <= ceiling <= 1.0):
+        errs.append(
+            f"MAX_RISK_MIN_SCORE_OUT_OF_RANGE serving.yaml policy.max_risk_min_score "
+            f"must be a number from 0.0 to 1.0; got {ceiling!r}")
     # Content guard deployment limits: bounded so a typo can neither disable
     # the timeout nor make a scan unbounded.
     for name, lo, hi in (("content_guard_timeout_ms", 100, 30000),

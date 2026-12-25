@@ -732,7 +732,7 @@ POLICY_FIELDS: frozenset[str] = frozenset({
     "model_input", "client_output", "content_integrity",
     "escalate_residency_on_detection",
     "allowed_regions", "require_no_retention", "trajectory_mode",
-    "tool_args_min_score", "model_aliases", "quality_floors", "quality_floor_mode",
+    "tool_args_min_score", "risk_min_score", "model_aliases", "quality_floors", "quality_floor_mode",
     "adaptive_routing", "adaptive_routing_sample_rate", "content_guard",
     "governance_narrowings"})
 
@@ -1343,7 +1343,8 @@ _ONBOARDED_FIELDS = {
     "context_window", "context_window_source", "enabled", "allowed_app_ids",
     "probe_status", "probe_error", "notes",
     "region", "prompt_retention", "accepts_raw_sensitive",
-    "role", "guard_protocol", "max_concurrent"}
+    "role", "guard_protocol", "max_concurrent",
+    "declared_requests_per_minute", "declared_tokens_per_minute", "declared_output_tokens_per_minute"}
 
 
 async def list_onboarded(session: AsyncSession) -> list[OnboardedModel]:
