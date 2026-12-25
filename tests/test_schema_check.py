@@ -154,3 +154,28 @@ def test_unmigrated_usage_reason_column_is_reported_missing(tmp_path, monkeypatc
     _db_file(tmp_path, monkeypatch, drop="usage_records.reason")
     with TestClient(create_app()) as c:
         assert "usage_records.reason" in c.get("/health").json()["schema_missing"]
+
+
+def test_health_names_the_admission_ledger_charged_at_column_when_missing(tmp_path):
+    """B59 fix wave: a DB whose admission_leases predates `charged_at` is
+    reported by the generic ORM-vs-live check (and so by /health)."""
+    import asyncio
+    import sqlite3
+
+    from app.apps.db import Database, missing_schema_columns
+
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.execute('CREATE TABLE admission_leases (request_id, application_id, admitted_at, '
+                'tokens, lease_until, released_at, replica_id)')
+    con.commit()
+    con.close()
+
+    async def go():
+        db = Database(url=f"sqlite+aiosqlite:///{path}")
+        await db.ensure_ready()
+        try:
+            return await missing_schema_columns(db.engine)
+        finally:
+            await db.dispose()
+    assert "admission_leases.charged_at" in asyncio.run(go())

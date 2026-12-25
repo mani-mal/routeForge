@@ -47,7 +47,7 @@ def effective_rules(profile: AppPrivacyProfile, settings: Settings) -> list[Sens
 
 
 class ProfileCache:
-    """Single-node in-memory cache, cleared on admin writes (like RateLimiter)."""
+    """Single-node in-memory cache, cleared on admin writes (like SessionStore)."""
 
     def __init__(self) -> None:
         self._d: dict[str, AppPrivacyProfile] = {}

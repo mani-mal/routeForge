@@ -76,7 +76,7 @@ true in the compiler *and* in `app/policy/context.py`, which calls the same
 | `stream_mode` | `off` \| `verified_then_stream` \| `stream_unverified` \| `incremental_verify` | How `stream: true` is served. No deployment-wide default — `null` means the app never opted in. See [`stream_mode`](#stream_mode) below. |
 | `tool_args_min_score` | float in `[0.0, 1.0]` (deployment default `0.5`) | The **tool-argument bar**: inside tool-call `function.arguments` only, a detected span of a type in the deployment's `tool_args_bar_types` list is rewritten only if its detector score is at least this; every other type is always rewritten. Rewriting only — detection, classification and message text are unchanged. See [`tool_args_min_score`](#tool_args_min_score--the-tool-argument-bar) below. |
 | `escalate_residency_on_detection` | `true` (default when `null`) \| `false` | Whether a declared `sensitivity_rules` entry may **raise** this app's residency. It can only ever prevent a tightening; it can never loosen placement, and `false` does not stop the rule from setting `require_verification` or the sensitivity label. |
-| `content_guard` | `null` (off) \| an object (below) | A **request blocker** in step 2 (and, with `check_output`, an answer blocker in step 9): deterministic rules, a safety classifier and/or an LLM judge, in `monitor` or `enforce` mode. `null` = no guard, no cost, no behaviour change. No deployment default and no preset sets it. See [`content_guard`](#content_guard----block-disallowed-requests-and-prompt-injection) and [`content-guard.md`](content-guard.md). |
+| `content_guard` | `null` (off) \| an object (below) | A **request blocker** in step 2 (and, with `check_output`, an answer blocker in step 9): deterministic rules, a safety classifier and/or an LLM judge, in `monitor` or `enforce` mode. `null` = no guard, no cost, no behaviour change. `policy_mode` presets never set it. The deployment ceiling `content_guard_required` raises it, and an app may reference a shared guard preset (B131). See [`content_guard`](#content_guard----block-disallowed-requests-and-prompt-injection) and [`content-guard.md`](content-guard.md). |
 
 `policy_mode` is **a preset, not an axis.** It is a preset over two of them — see below.
 
@@ -923,12 +923,29 @@ section is the field reference.
   ]},
   "classifier": {"model": "<role=guard slug>", "block_categories": ["S1"], "min_score": 0.5},
   "judge": {"model": "<role=chat slug>", "policy": "plain English", "categories": ["slug", ...]},
-  "check_output": false                    // default false; also check the model's answer
+  "check_output": false,                   // default false; also check the model's answer
+  "preset": "<name>",                      // B131: build on a deployment preset
+  "category_actions": {"violence": "enforce", "profanity": "monitor"}  // B133
 }
 ```
 
-- **Absent or `null` is `off`.** There is no inheritance: each app that wants a guard
-  carries its complete config. `mode: off` runs nothing whatever else is set.
+- **Absent or `null` is `off`**, unless the deployment sets a ceiling
+  (`content_guard_required`). In that case the app runs `content_guard_default_preset`.
+  `mode: off` runs nothing whatever else is set.
+- **`preset`** (B131) names a deployment preset (`serving.yaml`
+  `policy.content_guard_presets`). The app's own keys override the preset's keys whole, and
+  `mode` may be omitted to take the preset's. An unknown name is a 422
+  `CONTENT_GUARD_PRESET_UNKNOWN`. A preset removed later fails the app closed: every
+  request is a 503.
+- **Ceiling** (B131). A write whose own `mode` or `category_actions` value is below
+  `content_guard_required` is a 422 `CONTENT_GUARD_BELOW_CEILING`. A stored row is raised
+  instead.
+- **`category_actions`** (B133) maps a category to `monitor` or `enforce`. A category the
+  map does not name uses `mode`, and the strictest flagged category wins. Errors, partial
+  failures, oversize input (without an explicit `oversize` entry), and unknown or missing
+  categories are never relaxed: they take `enforce` whenever the guard has any enforce
+  obligation. Bad values are refused with `bad_category_action`. See
+  [`content-guard.md`](content-guard.md#deployment-ceiling-shared-presets-per-category-actions-v2).
 - `monitor` and `enforce` need at least one layer. `classifier.model` must name an
   onboarded `role=guard` model; `judge.model` a `role=chat` model (onboarded or YAML pool)
   that is allowed for this app (`allowed_app_ids`).
@@ -963,7 +980,7 @@ key). `null` does not clear it; use `"reset": ["content_guard"]`. An invalid con
 `bad_mode`, `bad_shape`, `bad_slug`, `bad_regex`, `regex_too_slow`, `no_layers`,
 `no_output_layers`,
 `too_many_rules`, `rule_value_too_long`, `duplicate_rule_id`, `policy_too_long`,
-`too_many_categories`, `bad_min_score`, `unknown_classifier_model`,
+`too_many_categories`, `bad_min_score`, `bad_category_action`, `bad_preset`, `reserved_category` (judge `categories` may not declare `policy` or `unknown`), `unknown_classifier_model`,
 `classifier_not_guard_role`, `unknown_judge_model`, `judge_not_chat_role`,
 `judge_not_allowed_for_app`. A guard whose model is currently unusable under the app's
 placement saves with a **warning**, not an error. A stored value that no longer parses
@@ -974,7 +991,10 @@ never an unguarded pass.
 *compiled* mode that ran), `content_guard_verdict` (`allow | block | error | skipped`),
 `content_guard_layers` and `content_guard_would_block`, plus `content_guard_output_verdict`
 (`allow | block | error | skipped`) and `content_guard_output_would_block` for the answer
-check (`skipped` / `false` unless `check_output` ran). The non-null config is folded into
+check (`skipped` / `false` unless `check_output` ran). When a guard is configured or a
+ceiling applies, they also carry `content_guard_source`, `content_guard_preset` and
+`content_guard_required`. The ceiling (when not `off`) and the preset in use are folded into
+`app_policy_version` too. The non-null config is folded into
 `app_policy_version`, so a guarded app's version moves when the guard changes; an unguarded
 app's version is unchanged from before the feature.
 
@@ -1666,6 +1686,121 @@ live view and never carries chat tokens, regardless of any app's `stream_mode`.
 
 Estimated-cost cap for one request, in USD. `null` inherits `budgets.default_max_spend_usd` (policy.yaml, 0.05). The router estimates `prompt_tokens × input price + (max_tokens or budgets.default_estimated_output_tokens) × output price`. It falls back to a cheaper allowed tier before rejecting, and never goes below the risk floor. A coding agent (≈25K prompt tokens, `max_tokens` 8192) on a model priced $10/$10 per 1M estimates ≈$0.33 and needs this raised, or the model priced realistically. On-prem models are often priced 0.
 
+With `cost_estimate_stance: calibrated` (below) the prompt is priced at the chosen
+candidate's calibrated estimate instead of RouteForge's own count, and the 422 names the
+calibrated count and says so.
+
+### `max_rpm`, `max_tpm`, `max_concurrent` -- admission limits (B59)
+
+Three per-app limits, each a whole number `>= 1` or `null` (no limit; `reset` clears
+one). `0`, a negative number, a fraction, `true` or a string is a 422. Each is folded into
+`app_policy_version` only when set.
+
+| Field | Counts | Refused with |
+|---|---|---|
+| `max_rpm` | requests admitted in the last 60 s (sliding) | 429 `rate_limit_exceeded`, `Retry-After` = seconds until the oldest counted request leaves the window |
+| `max_tpm` | tokens of requests in flight plus those released in the last 60 s -- exactly as defined under **What `max_tpm` counts** below | 429 `rate_limit_exceeded`, `Retry-After` = seconds until enough released charges leave the window, or 5 when only in-flight requests stand in the way; a request whose own estimate exceeds `max_tpm` can never fit: 429 with `Retry-After: 60` and a message naming both numbers |
+| `max_concurrent` | requests in flight | 429 `rate_limit_exceeded`, `Retry-After: 1` |
+
+**What `max_tpm` counts.** Each admitted request has one charge, at one instant:
+
+1. **At admission** it is charged an estimate: the prompt (RouteForge's own count of the
+   message text + replayed tool-call arguments + tool schemas, or the calibrated estimate,
+   see `cost_estimate_stance`) **plus** an output estimate: the request's own
+   `max_completion_tokens` (else `max_tokens`), capped at **8192**, else 0. While the
+   request is in flight (not released, lease not expired) its estimate counts **for as
+   long as it is in flight**, however long ago it was admitted -- a 90-second stream holds
+   its estimate against the limit for all 90 seconds.
+2. **At release** (the request ends, however it ends) the estimate is replaced by the
+   reconciled amount, which then counts for 60 s from the release instant (`charged_at`),
+   so a 90-second stream's output counts in the minute it finished:
+   - a served request (`ok` usage row): the metered `total_tokens` -- or the estimate if
+     that is 0 (the meter failed to record the backend's counts; a served call is never
+     free);
+   - a request refused before anything was sent to a backend (usage reason `budget`,
+     `content_blocked`, `content_guard_unavailable`, `pinned_model`, `no_eligible`,
+     `rate_limited`, with no tokens): 0;
+   - any other end (cancelled, error/timeout, refused after a backend call, e.g.
+     `verify_failed`, `context_overflow`): the larger of the metered tokens and the
+     estimate -- the backend may have done the work;
+   - no usage row at all: the estimate.
+
+So the TPM sum is: every in-flight request's estimate + every request released in the
+last 60 s's reconciled tokens, by the database's clock (every replica reads the same
+clock). **Retry-After** on a TPM 429 is the time until enough released charges leave the
+window; if released charges alone cannot free enough (the app is blocked by requests
+still in flight), it is a fixed **5 s** -- the window cannot predict when a request ends.
+A request whose lease lapsed while it ran (its replica stopped renewing, and the row was
+pruned) is still charged at release: the row is re-written as released.
+
+**Size `max_tpm` for your clients' `max_tokens`.** A request's estimate includes up to
+8192 output tokens, and a request whose estimate exceeds `max_tpm` can never fit (429,
+`Retry-After: 60`). So an app with `max_tpm` below roughly 8192 + its typical prompt
+cannot serve a client that always sends a large `max_tokens` (many SDKs and agents send
+the model's full output limit) -- every such request is refused. Raise `max_tpm`, or have
+the client send a realistic `max_tokens`.
+
+Why 8192: it bounds how much one request can reserve up front (a client sending
+`max_tokens: 1000000` would otherwise fill or "never fit" the minute), while staying above
+most real completions; release reconciles to the truth either way.
+
+- **Shared across replicas, survives a restart.** The limiter's state is two tables in the
+  deployment's own database (`admission_state`, one lock row per app; `admission_leases`,
+  one row per admitted request), so N API replicas enforce one limit, not N. Each
+  admission is one transaction whose first statement locks the app's row, so two replicas
+  can never both take the last slot. `max_rpm` moved onto this store; its semantics are
+  unchanged.
+- **Every admitted request counts** toward RPM, including one refused later (by the
+  daily budget, the gate, the router). Its TPM charge follows the rules above.
+- **Where it runs.** After the token is authenticated and scoped, before the daily budget,
+  alias resolution and the gate. The admission estimate is RouteForge's own count of the
+  request as received (message text + replayed tool-call arguments + tool schemas): local
+  arithmetic, nothing leaves the process (CLAUDE.md rule 1).
+- **Concurrency slots are leases.** A slot is released on every exit path -- a served
+  answer, any error, a client disconnect, the end of a stream however it ends. As a
+  backstop each slot has a 60 s lease that the replica holding it renews every 20 s; a
+  crashed replica's slots expire within 60 s. No slot is renewed past 1 hour.
+- **Limits are whole numbers up to 2147483647** (the column is a 32-bit INTEGER; a larger
+  value is a 422).
+- **Fail closed.** If the limiter's store errors, a request for an app with a limit set is
+  refused: 503 `admission_unavailable`, `Retry-After: 5`. An app with no limit never
+  touches the store, so a DB outage changes nothing for it here.
+- **Visible.** A refusal writes a content-free `rejected` usage row with `reason:
+  rate_limited` (in the console's rejections view) and increments
+  `routeforge_admission_rejected_total{limit="rpm"|"tpm"|"concurrency"|"unavailable"}`.
+- **Known gap.** A served (`ok`) usage row carries the final answer's tokens, so a request
+  that failed over or escalated is reconciled to the final call's tokens only.
+
+### `cost_estimate_stance` -- conservative or calibrated (B64)
+
+`conservative | calibrated`; `null` = `conservative`, today's behaviour: the per-request
+budget check and the `max_tpm` charge size the prompt with RouteForge's own count (`len //
+4`), which runs ~1.5x what vLLM bills on English prose.
+
+`calibrated` sizes it from the measured ratio **for this application on this endpoint**,
+from the application's own served rows only (no other tenant's traffic moves its
+estimate). For an (app, endpoint) with at least 20 served rows of at least 256 RouteForge
+tokens (from its most recent 500 served rows in the last 30 days; a NULL `cache_hit` counts
+as not a hit), the estimate is `ceil(a × rf) + b`: `a` is the **largest**
+backend/RouteForge ratio over those rows, `b` the most any served row still exceeds
+`ceil(a × rf)` by (chat-template overhead on tiny prompts). So it is never below what the
+backend counted on any of the app's served requests -- within two clamps: `a` is kept in
+[0.5, 4.0] (calibration never more than halves an estimate; one pathological row, e.g. an
+image-heavy prompt the text count cannot see, cannot make every estimate absurd) and `b` in
+[0, 1024] tokens. Where a clamp binds, that kind of request can be under-estimated. `a` is
+not capped at 1.0: where the backend counts more, the calibrated estimate is higher than
+the conservative one. An (app, endpoint) without enough rows stays conservative.
+
+- The **budget check** prices each candidate at its own endpoint's estimate.
+- The **`max_tpm` charge** happens before routing, so it takes the largest estimate over the
+  endpoints the request could reach: the pinned or aliased model, else the known pool
+  narrowed by `allowed_models`. Any uncalibrated one in reach means RouteForge's own count.
+- Each replica rebuilds the calibration from `routing_outcomes` at startup and every
+  5 minutes. `GET /admin/usage/token-ratio` (read-only) shows the per-endpoint aggregate
+  across apps and the per-app numbers serving uses; the offline outcome report shows the
+  per-endpoint table.
+- The policy simulator replays budgets at the conservative estimate.
+
 ### `monthly_budget_usd`
 
 A monthly spend budget in USD, `> 0` when set (0 or negative is a 422); `null` (or `reset: ["monthly_budget_usd"]`) means none. **Display only.** The Metrics tab shows month-to-date spend against it with a month-end forecast and a risk band; it never blocks a request (the daily cap, `max_spend_usd_per_day`, is the only spend limit that does) and it is not part of `app_policy_version`, so setting it changes nothing about routing or the policy certificate.
@@ -1707,7 +1842,13 @@ ALTER TABLE app_policies ADD COLUMN monthly_budget_usd FLOAT;      -- 2026-11-05
 ALTER TABLE app_policies ADD COLUMN tool_args_min_score FLOAT;     -- 2026-11-11 (B69)
 ALTER TABLE app_policies ADD COLUMN adaptive_routing VARCHAR(16);  -- 2026-11-13 (B108)
 ALTER TABLE app_policies ADD COLUMN adaptive_routing_sample_rate FLOAT; -- 2026-11-13 (B108)
+ALTER TABLE app_policies ADD COLUMN max_tpm INTEGER;               -- 0.50.0 (B59)
+ALTER TABLE app_policies ADD COLUMN max_concurrent INTEGER;        -- 0.50.0 (B59)
+ALTER TABLE app_policies ADD COLUMN cost_estimate_stance VARCHAR(16); -- 0.50.0 (B64)
 ```
+
+The limiter's two tables (`admission_state`, `admission_leases`, B59) are new and are
+created by `create_all` at boot.
 
 (Postgres: `DOUBLE PRECISION` for the `FLOAT` columns, and `IF NOT EXISTS` is safe to add.
 `scripts/migrate_app_policies.py` applies all of them idempotently.)

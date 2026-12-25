@@ -400,6 +400,12 @@ class ExecutionPolicyContext(BaseModel):
     # Defaults (off, 1.0) keep a hand-built context exactly as before.
     adaptive_routing: str = "off"
     adaptive_routing_sample_rate: float = 1.0
+    # B64: how the router's per-request budget check sizes the prompt --
+    # `conservative` (RouteForge's own count, as before) or `calibrated` (the
+    # endpoint's measured backend/RouteForge ratio, app/routing/calibration.py).
+    # An admission preference only: placement, eligibility and every
+    # protection value are decided without it.
+    cost_estimate_stance: str = "conservative"
     max_cost_usd: float
     max_latency_ms: int
     risk_class: str
@@ -585,6 +591,23 @@ class GuardLayerResult(BaseModel):
     error: str | None = None  # error class name / reason code; never text
     latency_ms: float = 0.0
     cost_usd: float = 0.0
+    # B133: set only when the guard config has `category_actions`. `action` is
+    # what this layer's non-allow outcome did (`enforce` blocks / fails closed,
+    # `monitor` records); `category_actions` maps each flagged category to its
+    # action. Omitted from the serialized record when unset, so a v1 guard's
+    # record (and trace) is unchanged.
+    action: Literal["monitor", "enforce"] | None = None
+    category_actions: dict[str, Literal["monitor", "enforce"]] = {}
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_actions(self, handler):
+        d = handler(self)
+        if isinstance(d, dict):
+            if d.get("action") is None:
+                d.pop("action", None)
+            if not d.get("category_actions"):
+                d.pop("category_actions", None)
+        return d
 
 
 class GuardRecord(BaseModel):

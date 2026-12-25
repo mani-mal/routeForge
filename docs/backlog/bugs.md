@@ -298,12 +298,26 @@ answer is a 200 `content_filter`, an error in `enforce` a 503; streaming floors 
 `docs/reference/content-guard.md` (Checking the answer). **Lab deploy pending**; see B138
 for the console check and B139 for a known budget gap.
 
-## B131 — FEATURE (content guard v2): a deployment ceiling and shared guard presets  🔴 OPEN
+## B131 — FEATURE (content guard v2): a deployment ceiling and shared guard presets  ✅ RESOLVED (0.50.0)
 
 A deployment ceiling, `content_guard_required: enforce`, so apps cannot turn the guard off
 (and the precedence rules in `compile_policy` for it), and deployment-level shared guard
 presets so many apps reuse one config instead of each carrying a full copy. v1 has neither:
 each app carries its own complete config and no ceiling applies.
+
+**Resolved.** `serving.yaml` `policy.content_guard_required` (`off | monitor | enforce`,
+default `off`, env `SP_CONTENT_GUARD_REQUIRED`) is a raise-only ceiling on every app's guard
+mode and per-category actions. Writes below it are refused (422 `CONTENT_GUARD_BELOW_CEILING`)
+and stored rows are raised. A junk value denies to `enforce` and fails the boot lint.
+`policy.content_guard_presets` holds shared configs. Apps reference one with
+`content_guard: {preset, ...overrides}`, a shallow merge in which the app's keys win. An
+unknown preset is a 422 `CONTENT_GUARD_PRESET_UNKNOWN`. A preset removed while referenced
+makes that app's requests 503, logs `CONTENT_GUARD_PRESET_MISSING` at startup, and is listed
+on `/health`. `policy.content_guard_default_preset` covers unguarded apps under a ceiling
+and is required when the ceiling is not `off`. The guard's source, preset and ceiling are on
+the certificate and trace, and are folded into `app_policy_version`.
+`GET /admin/content-guard/presets` lists the presets. The console has a preset selector and
+shows the ceiling as a locked minimum. Docs: `docs/reference/content-guard.md`.
 
 ## B132 — FEATURE (content guard v2): circuit breaker and health tracking for guard endpoints  ✅ RESOLVED (feat/b132-guard-breaker, 2026-12-24)
 
@@ -322,10 +336,20 @@ monitor `error`). Config: `serving.yaml` `policy.content_guard_breaker` (`enable
 Tests: `tests/guard/`, `tests/onboarding/test_content_guard_contract.py`. Docs:
 `docs/reference/content-guard.md`.
 
-## B133 — FEATURE (content guard v2): per-category actions  🔴 OPEN
+## B133 — FEATURE (content guard v2): per-category actions  ✅ RESOLVED (0.50.0)
 
 Block some categories and only monitor others, inside one app's guard. v1 has one mode per
 app and `block_categories` narrows only which classifier categories block.
+
+**Resolved.** `content_guard.category_actions: {<category>: monitor | enforce}` sets an
+action per category. A category the map does not name uses `mode`, and the strictest
+flagged category wins. `block_categories` still decides whether the classifier flags. The
+map relaxes only a clean verdict for exactly the named categories. Errors, partial chunk
+failures, regex timeouts, oversize input (without an explicit `oversize` entry), and unknown
+or missing categories take `enforce` whenever the guard has any enforce obligation, on
+input and output. A ceiling of `enforce` raises every category to `enforce`. Each layer
+record carries `action` and `category_actions` only when configured (v1 records gain
+neither; see the CHANGELOG upgrade note for three small v1 record changes). The console has a per-category table, and duplicate rows block the save.
 
 ## B134 — Policy simulator: recorded and replayed cost drift by the guard spend  ✅ RESOLVED (0.50.0)
 
@@ -418,6 +442,25 @@ unset or empty (a missing field means "not given"). The FastAPI app version uses
 value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs:
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
+
+## B149 — A keepalive stream that is never iterated leaves its pipeline task running, unrecorded  🔴 OPEN
+
+**Severity:** low-medium (an orphaned backend call; no privacy effect).
+**Found:** 2026-12-24, B59 review (minor 7). Pre-existing; not changed by B59.
+
+`_serve_admitted` starts the pipeline as an `asyncio` task and, when it outlasts
+`serving.stream_keepalive_s`, returns `sse_response(_keepalive_stream(task=...))`. The
+generator's `finally` is what cancels a still-running task and meters it `cancelled`. If
+the generator never starts -- the ASGI send fails on `http.response.start`, or the
+response object is dropped before Starlette iterates it -- an unstarted async generator
+never runs its `finally`, so the task runs to completion with no caller: the backend call
+is billed but no usage/outcome row is written. Since B59 the request's concurrency slot is
+released when the ASGI call returns, i.e. while that orphan may still be using the backend.
+
+**Wanted:** tie the task to the response, not the generator -- e.g. a response wrapper
+(like B59's `_ReleasingResponse`) whose `__call__` cancels and records the task in a
+`finally` when the generator never ran, plus a test that fails the send before the first
+frame.
 
 ## B147 — Stream failing before any provider chunk: prompt not metered (incremental_verify has no fallback)  ✅ RESOLVED (0.50.0)
 
@@ -1256,7 +1299,33 @@ the executor. Test: `test_raw_model_input_tool_view_skips_executor_hop` (run and
 without the fix. For `model_input: redact` apps the hop is real work and can still convoy; see
 B119 (fold the view into the gate's executor job, and prioritise short passes).
 
-## B119 — The detector executor has no admission bound  🔴 OPEN
+## B119 — The detector executor has no admission bound  ✅ RESOLVED (0.50.0)
+
+**Fix (2026-12-24, fix/b119-detector-admission).** `app/policy/detector_pool.py` now runs one
+single-worker FIFO executor ("lane") per detector engine (global, and each per-app mode), so an
+app's engine never waits behind the global one; a cache-miss build has its own default lane.
+**Bounded admission:** a request's entry hop (the gate, and its per-app engine build) is refused
+when its lane already has `detector_executor.max_queued` jobs waiting (serving.yaml, default 64,
+lint range 1–4096 `DETECTOR_EXECUTOR_INVALID`, env `SP_DETECTOR_MAX_QUEUED`; always on). The
+refusal is `DetectorOverloaded`, a `PolicyGateError`, so it fails closed like any gate failure and
+maps to a 503 with code `detector_overloaded`; it is counted in the new
+`routeforge_detector_rejections_total{hop,reason}`. Later hops of an admitted request are never
+refused. A queued job whose request was cancelled never runs and frees its slot at once (the
+worker also skips a job marked abandoned). `PresidioDetector`'s lock is a FIFO ticket lock.
+**Stream deltas** (`incremental_verify` `feed`/`flush`) can opt in to the engine's stream lane
+(`detector_executor.stream_lane: true`; default false, today's behaviour) with a lazily built
+Presidio replica (~0.5–1 GB more memory per engine, first-delta build stall; a failed build is
+cached 30 s and fails closed with an error frame), so they do not wait behind another request's
+gate pass. **Failed
+per-app builds** are cached for 30 s, still failing closed (503). **Hops with no detector work run
+inline:** egress tool-call redaction with no `tool_calls`, verify / cache re-verify over an empty
+completion (engine swapped for the NullDetector, per-app layers kept), the export under a working
+`capture_io: full` (decided after tracer resolution; B118's downgrade still queues), a redacted
+export/display with nothing left to scan; the raw tool-view check is single-sourced
+(`Pipeline._tool_view_detector`). Redaction output is unchanged. See
+`docs/reference/routing-observability.md` §8. Tests: `tests/test_detector_admission.py`,
+`tests/test_detector_hops.py`, `tests/test_detector_executor_config.py`.
+
 
 Step 1 (2026-11-15, feat/b119-detector-timing): per-request queue-wait/run-time instrumentation; decide the fix from lab data.
 (`sp.detector_*` trace attributes, a `detector_timing` log line, `routeforge_detector_{queue,run}_seconds{hop}`; see `docs/reference/routing-observability.md` §8.)
@@ -2752,7 +2821,22 @@ the simulator) and B63 (the shadow-prices-only output has no `rows` block).
 See also B63 (the shadow-prices-only output has no `rows` block, so no estimated-row count
 can be printed beside the caveat in that mode).
 
-## B64 — The admission cost estimate over-counts tokens, so the per-request budget rejects requests that would cost less than the cap  🔴 OPEN
+## B64 — The admission cost estimate over-counts tokens, so the per-request budget rejects requests that would cost less than the cap  ✅ RESOLVED (0.50.0)
+
+> **Resolved (0.50.0, feat/b59-b64-admission-limits):** (1) the RouteForge-count vs
+> backend-reported prompt-token ratio is reported per endpoint from served
+> `routing_outcomes` rows -- `GET /admin/usage/token-ratio` (live) and a `token_count_ratio`
+> block/table in `scripts/outcome_report.py`'s `summary.json`/`report.md`, one pure function
+> (`app/routing/calibration.py::ratio_report`). (2) Per-app `cost_estimate_stance:
+> conservative | calibrated` (null = conservative, today). Calibrated sizes the prompt at
+> `ceil(a × rf) + b` (a clamped to [0.5, 4], b to [0, 1024]), fitted per (app, endpoint)
+> from that app's own rows, for an (app, endpoint) with >= 20 served rows of >= 256 RouteForge tokens
+> (most recent 500, last 30 days): `a` = the largest per-row backend/RouteForge ratio, `b`
+> = the largest residual over every served row -- an upper envelope, so never below what
+> the backend counted on any served request seen. Too few rows = conservative. Used by the
+> router's per-request budget check (per candidate) and by B59's `max_tpm` charge (max over
+> reachable endpoints). The 422 names the calibrated count. Item (3) shipped earlier.
+
 
 **Update 2026-11-05 (fix/ops-batch-b62):** item (3) shipped -- the budget 422 (`app/routing/router.py`) now says the figure is an estimate from RouteForge's own token count, roughly 1.5x what vLLM reports on English prose. Admission math unchanged. Items (1) and (2) remain open, so this stays OPEN.
 
@@ -2901,7 +2985,25 @@ in `docs/research/feasible-route-bench.md` §19.4 when it is done.
 request's cost is the admission estimate; failover, escalation, breaker state and
 daily-spend/RPM admission are not replayed.
 
-## B59 — FEATURE: per-app tokens-per-minute / concurrency limits, and a limiter shared across replicas  🔴 OPEN
+## B59 — FEATURE: per-app tokens-per-minute / concurrency limits, and a limiter shared across replicas  ✅ RESOLVED (0.50.0)
+
+> **Resolved (0.50.0, feat/b59-b64-admission-limits):** per-app `max_tpm` (prompt +
+> completion per rolling minute: prompt + capped `max_tokens` estimate at admission, then at
+> release the metered total (served), 0 (refused before dispatch) or max(metered, estimate)
+> (anything else), charged at the release instant) and `max_concurrent` (in-flight
+> requests), with `max_rpm`, enforced by `app/apps/admission.py` on the deployment's own DB
+> -- two new tables (`admission_state` lock row per app, `admission_leases` one row per
+> admitted request), each admission one transaction whose first statement locks the app's
+> row, so the limit holds across replicas and survives a restart. Concurrency slots are
+> released on every exit path (served, every error, 499, every streaming response however it
+> ends) and are 60 s leases renewed every 20 s per replica, so a crashed replica's slots
+> expire. Over limit: 429 `rate_limit_exceeded` with `Retry-After`, OpenAI envelope, a
+> `rejected` usage row with reason `rate_limited`, `routeforge_admission_rejected_total{limit}`.
+> Store error: fail closed, 503 `admission_unavailable` (`Retry-After: 5`). An app with no
+> limit never touches the store. Admin API + console fields; migration adds three nullable
+> `app_policies` columns. Known gap: a failed-over `ok` request reconciles to the final
+> call's tokens only.
+
 
 **Severity:** medium (fairness on a shared model; no effect on privacy or routing correctness).
 **Found:** 2026-09-27, evaluating RouteForge as the per-user key gateway for a shared

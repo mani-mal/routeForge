@@ -53,6 +53,7 @@ from app.policy.guard.adapters import (
 from app.policy.guard.config import GuardConfig
 from app.policy.guard.deterministic import run_deterministic
 from app.policy.guard.judge import judge
+from app.policy.guard.judge_prompt import POLICY_CATEGORY
 from app.policy.guard.scan import (
     chunk,
     deterministic_text,
@@ -164,6 +165,87 @@ def _finished_cost(tasks: list[asyncio.Future]) -> float:
         elif isinstance(exc, GuardProtocolError):
             cost += exc.cost_usd
     return cost
+
+
+def _action_categories(cfg: GuardConfig, res: GuardLayerResult) -> list[str]:
+    """The flagged categories a layer's action is computed over (design D8).
+    For the classifier, `block_categories` decides WHETHER it flags, so the
+    action reads only the flagged categories that list names -- unless the
+    list is empty or names none of them (the fail-closed unknown-category
+    flag), when every category counts."""
+    cats = list(res.categories)
+    if res.layer == "classifier" and cfg.classifier is not None \
+            and cfg.classifier.block_categories:
+        named = [c for c in cats if c in cfg.classifier.block_categories]
+        if named:
+            return named
+    return cats
+
+
+#: Categories a per-category action may never relax (design D10, security
+#: review): `unknown` is the classifier's fail-closed "unsafe, no recognised
+#: category" flag -- an operator cannot know what it hides.
+_NEVER_RELAXED = frozenset({"unknown"})
+
+
+def _closed(cfg: GuardConfig) -> str:
+    return "enforce" if cfg.fails_closed else "monitor"
+
+
+def _category_action(cfg: GuardConfig, cat: str, res: GuardLayerResult) -> str:
+    """One flagged category's action. A per-category entry applies only to a
+    CLEAN verdict for a RECOGNISED category; anything else takes the
+    fail-closed action (`_closed`):
+      * an error-carrying result, and `unknown` (never relaxed);
+      * `oversize`: only an explicit `oversize` entry, on an oversize result;
+        a model layer reporting `oversize` as a verdict category is closed;
+      * the judge: with declared categories, only a declared one is
+        recognised -- the parser maps anything else (undeclared, null, wrong
+        case) to `POLICY_CATEGORY`, which is then closed. With none declared,
+        `POLICY_CATEGORY` is the only category, honoured only through an
+        explicit entry (default closed).
+    A deterministic rule category is operator vocabulary: always recognised."""
+    if res.error or cat in _NEVER_RELAXED:
+        return _closed(cfg)
+    explicit = dict(cfg.category_actions)
+    if res.outcome == "oversize":
+        return explicit.get("oversize", _closed(cfg))
+    if res.layer == "classifier" and cat == "oversize":
+        return _closed(cfg)
+    if res.layer == "judge":
+        declared = cfg.judge.categories if cfg.judge is not None else ()
+        if cfg.judge is not None and cfg.judge.declared:
+            if cat not in declared:
+                return _closed(cfg)
+        else:
+            return explicit.get(cat, _closed(cfg)) if cat == POLICY_CATEGORY \
+                else _closed(cfg)
+    return cfg.action_for([cat])
+
+
+def layer_action(cfg: GuardConfig, res: GuardLayerResult) -> str | None:
+    """The action one layer result takes (B133, design D9/D10). None for
+    `allow`. The rule: per-category actions may relax a decision ONLY when the
+    layer gave a clean verdict for exactly the recognised categories named.
+    Anything else -- an error, a block that also carries an error (a partial
+    chunk failure, a deterministic regex timeout), `unknown` anywhere in the
+    UNFILTERED verdict, oversize input without an explicit `oversize` entry,
+    no categories, or a category the layer does not recognise -- takes
+    `enforce` whenever the guard has any enforce obligation
+    (`cfg.fails_closed`). For a v1 config every path reduces to `cfg.mode`."""
+    if res.outcome == "allow":
+        return None
+    if res.outcome == "error" or res.error:
+        return _closed(cfg)
+    if any(c in _NEVER_RELAXED for c in res.categories):   # before any filtering
+        return _closed(cfg)
+    cats = _action_categories(cfg, res)
+    if res.outcome == "oversize" and not cats:
+        cats = ["oversize"]
+    if not cats:
+        return _closed(cfg)
+    return max((_category_action(cfg, c, res) for c in cats),
+               key={"monitor": 1, "enforce": 2}.__getitem__)
 
 
 class _Stop(Exception):
@@ -346,8 +428,19 @@ class ContentGuard:
         ContentGuardUnavailable on an enforce error."""
         run = _Run()
         start = time.perf_counter()
-        enforce = cfg.mode == "enforce"
+        # B133 (design D9/D10): every non-allow layer outcome gets an action.
+        # A flagged layer takes the strictest action of its categories
+        # (`cfg.action_for`, unlisted -> mode); an error takes `enforce` when
+        # the guard has ANY enforce obligation (`cfg.fails_closed`). For a v1
+        # config (no `category_actions`) both reduce to `cfg.mode`, so v1
+        # behaviour is unchanged.
+        fails_closed = cfg.fails_closed
+        has_actions = bool(cfg.category_actions)
         layers = run.layers
+        actions: list[str | None] = []
+
+        def action_of(res: GuardLayerResult) -> str | None:
+            return layer_action(cfg, res)
 
         def record(verdict: str) -> GuardRecord:
             try:
@@ -362,13 +455,24 @@ class ContentGuard:
                 return _minimal_record(cfg.mode, verdict, step)
 
         def add(res: GuardLayerResult) -> None:
+            action = action_of(res)
+            if has_actions and action is not None:
+                cats = _action_categories(cfg, res) if res.outcome != "error" else []
+                try:
+                    res = res.model_copy(update={
+                        "action": action,
+                        "category_actions": {c: _category_action(cfg, c, res)
+                                             for c in cats}})
+                except Exception:  # noqa: BLE001 -- the action still applies
+                    log.warning("content guard action annotation failed")
             layers.append(res)
+            actions.append(action)
             if self._observe is not None:
                 try:
                     self._observe(res.layer, res.outcome, cfg.mode, stage)
                 except Exception:  # noqa: BLE001 -- metrics never decide a request
                     log.warning("content guard observe hook failed (ignored)")
-            if enforce and res.outcome != "allow":
+            if action == "enforce":
                 raise _Stop
 
         run.add = add
@@ -395,16 +499,17 @@ class ContentGuard:
             except Exception:  # noqa: BLE001 -- record() still fails closed
                 log.warning("content guard backstop layer build failed")
             rec = record("error")
-            if enforce:
+            if fails_closed:
                 raise ContentGuardUnavailable(rec) from None
             return rec
 
         if any(l.outcome == "error" for l in layers):
             rec = record("error")
-            if enforce:
+            if fails_closed:
                 raise ContentGuardUnavailable(rec)
             return rec
-        if enforce and any(l.outcome in ("block", "oversize") for l in layers):
+        if any(l.outcome in ("block", "oversize") and a == "enforce"
+               for l, a in zip(layers, actions)):
             return record("block")
         return record("allow")
 
@@ -586,13 +691,20 @@ class ContentGuard:
                 scores.append(v.score)
             if v.unsafe:
                 blocked = True
-                for cat in v.categories:
+                # A bare unsafe verdict (no category) must survive the merge
+                # with a categorised chunk: it is recorded as `unknown`, which
+                # no per-category action relaxes (B133, security review).
+                for cat in (v.categories or ("unknown",)):
                     if cat not in categories:
                         categories.append(cat)
         score = max(scores) if scores else None
         # Block wins over error: a definite block is a verdict.
         if blocked:
-            return done("block", categories=categories, score=score, cost=cost), unhealthy
+            # A definite block is still a block, but a chunk that failed is
+            # carried on it (`error`), so a per-category action can never
+            # relax a layer that only partly answered (B133, security review).
+            return done("block", categories=categories, score=score, cost=cost,
+                        error=errors[0] if errors else None), unhealthy
         if errors:
             return done("error", score=score, error=errors[0], cost=cost), unhealthy
         return done("allow", score=score, cost=cost), unhealthy

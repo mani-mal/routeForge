@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, StrictInt, field_validator
 
 from app.apps import store
 from app.apps.admin_auth import SESSION_COOKIE, require_admin
@@ -41,12 +41,14 @@ from app.api.routes import _sanitize_session_id
 from app.config.schema import QUALITY_FLOOR_MODES
 from app.policy.compile import (TELEMETRY_IOS, PolicyViolation, check_invariants, compile_policy,
                                 validate_effective)
+from app.routing.calibration import COST_ESTIMATE_STANCES
 from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, parse_mode as parse_adaptive_mode,
                                   parse_sample_rate as parse_adaptive_rate,
                                   resolve_adaptive_routing)
 from app.policy.effective import PROTECTED_ENTITIES
 from app.policy.guard.adapters import GUARD_PROTOCOLS, OUTPUT_CAPABLE_PROTOCOLS
-from app.policy.guard.config import GuardConfigError, parse_guard_config
+from app.policy.guard.config import (GuardConfigError, parse_guard_config,
+                                     resolve_guard_preset)
 from app.policy.enums import (
     PII_MODES,
     POLICY_MODES,
@@ -94,6 +96,8 @@ def _policy_dict(p) -> dict | None:
             "max_spend_usd_per_day": p.max_spend_usd_per_day,
             "monthly_budget_usd": p.monthly_budget_usd,
             "max_cost_usd_per_request": p.max_cost_usd_per_request, "max_rpm": p.max_rpm,
+            "max_tpm": p.max_tpm, "max_concurrent": p.max_concurrent,
+            "cost_estimate_stance": p.cost_estimate_stance,
             "compression_enabled": p.compression_enabled, "capture_io": p.capture_io,
             "pii_detection": p.pii_detection, "stream_mode": p.stream_mode,
             "trajectory_mode": p.trajectory_mode,
@@ -230,6 +234,15 @@ def _effective_dict(app, settings) -> dict:
         # stored config compiles to a layerless enforce deny: no layers listed.
         "content_guard_mode": eff.protection.content_guard_mode,
         "content_guard_layers": _guard_layers(eff.protection.content_guard),
+        # B131/B133: the rung the mode came from, the preset it resolved
+        # through, the deployment ceiling (a locked minimum in the console),
+        # and the compiled per-category actions (after the ceiling raise).
+        "content_guard_source": eff.protection.sources.get("content_guard", ""),
+        "content_guard_preset": eff.protection.content_guard_preset,
+        "content_guard_required": eff.protection.content_guard_required,
+        "content_guard_category_actions": (
+            dict(eff.protection.content_guard.category_actions)
+            if eff.protection.content_guard is not None else {}),
     }
 
 
@@ -286,6 +299,9 @@ MAX_EXEMPT_PATTERNS = 25
 MAX_EXEMPT_PATTERN_LEN = 200
 
 
+INT32_MAX = 2_147_483_647
+
+
 class PolicyIn(BaseModel):
     allowed_tiers: list[str] | None = None
     allowed_providers: list[str] | None = None
@@ -294,7 +310,13 @@ class PolicyIn(BaseModel):
     max_spend_usd_per_day: float | None = None
     monthly_budget_usd: float | None = None   # display only; never enforced
     max_cost_usd_per_request: float | None = None  # None = inherit budgets.default_max_spend_usd
-    max_rpm: int | None = None
+    # INTEGER columns: a value past int32 is a 422 here, not a DB error (500).
+    max_rpm: int | None = Field(None, le=INT32_MAX)
+    # B59: tokens per rolling minute / requests in flight. None = no limit.
+    max_tpm: StrictInt | None = Field(None, le=INT32_MAX)   # strict: true/"5"/5.0 -> 422
+    max_concurrent: StrictInt | None = Field(None, le=INT32_MAX)
+    # B64: conservative | calibrated. None = conservative.
+    cost_estimate_stance: str | None = None
     compression_enabled: bool | None = None   # None = inherit global Headroom toggle
     capture_io: str | None = None   # None = inherit global; off|redacted|full
     pii_detection: str | None = None   # None = inherit global; off|regex|presidio
@@ -1363,6 +1385,28 @@ async def usage_by_application(request: Request, hours: int | None = None,
     return {"apps": apps, "window_hours": hours}
 
 
+@admin_router.get("/usage/token-ratio")
+async def usage_token_ratio(request: Request, _: str = Depends(require_admin)) -> dict:
+    """B64 (1): RouteForge's own prompt-token count against the
+    backend-reported one, from served rows (`routing_outcomes`): per endpoint
+    across all applications (the admin's aggregate view), and per application
+    per endpoint -- the numbers the `calibrated` stance actually uses (serving
+    calibrates each app from its own rows only). Read-only: the serving
+    snapshot refreshes on its own schedule. Content-free: ids and counts."""
+    from app.routing.calibration import (
+        CALIBRATION_MAX_ROWS, CALIBRATION_MIN_ROUTING_TOKENS, CALIBRATION_MIN_ROWS,
+        CALIBRATION_REFRESH_S, CALIBRATION_WINDOW_DAYS, app_ratio_report, ratio_report)
+    async with request.app.state.db.session() as session:
+        records = await store.load_token_count_records(session)
+    return {"endpoints": ratio_report(records),
+            "applications": app_ratio_report(records),
+            "min_rows": CALIBRATION_MIN_ROWS,
+            "min_routing_tokens": CALIBRATION_MIN_ROUTING_TOKENS,
+            "max_rows_per_endpoint": CALIBRATION_MAX_ROWS,
+            "window_days": CALIBRATION_WINDOW_DAYS,
+            "refresh_interval_s": CALIBRATION_REFRESH_S}
+
+
 # --- rejections view (B128) -------------------------------------------------
 
 _REJECTIONS_DEFAULT_LIMIT = 100
@@ -1599,6 +1643,16 @@ async def _validate_policy_values(body: "PolicyIn", settings, session,
         raise HTTPException(
             422, "max_rpm must be >= 1 (0 rejects every request). Omit it, or reset it, "
             "for no rate limit.")
+    for field in ("max_tpm", "max_concurrent"):
+        if changed(field) and getattr(body, field) < 1:
+            raise HTTPException(
+                422, f"{field} must be a whole number >= 1 (0 rejects every request). "
+                "Omit it, or reset it, for no limit.")
+    if (changed("cost_estimate_stance")
+            and body.cost_estimate_stance not in COST_ESTIMATE_STANCES):
+        raise HTTPException(
+            422, f"cost_estimate_stance must be one of {sorted(COST_ESTIMATE_STANCES)}. "
+            "Omit it, or reset it, for conservative (RouteForge's own token count).")
     if changed("max_spend_usd_per_day") and not body.max_spend_usd_per_day > 0:
         raise HTTPException(
             422, "max_spend_usd_per_day must be > 0 (0 rejects every request). Omit it, "
@@ -1620,7 +1674,10 @@ async def _validate_guard_refs(raw: dict, settings, session, app_id: str | None)
     would nest a second session), so the check reads the DB as it is now.
     A YAML pool entry is a `chat` model with no app scope."""
     try:
-        cfg = parse_guard_config(raw)
+        # B131: judge the config the app will actually run (preset merged in).
+        merged, _ = resolve_guard_preset(
+            raw, getattr(settings.serving, "content_guard_presets", None))
+        cfg = parse_guard_config(merged)
     except GuardConfigError:
         return
     if cfg is None:
@@ -1630,6 +1687,11 @@ async def _validate_guard_refs(raw: dict, settings, session, app_id: str | None)
 
     def refuse(reason: str) -> None:
         raise HTTPException(422, f"CONTENT_GUARD_INVALID: {reason}")
+
+    if cfg.reserved_dropped:
+        # `policy` / `unknown` are the judge's fallback sentinels; a stored v1
+        # row still runs, but no write may declare one.
+        refuse("reserved_category")
 
     if cfg.classifier is not None:
         row = rows.get(cfg.classifier.model)
@@ -2057,6 +2119,32 @@ async def delete_onboarded_model(slug: str, request: Request,
         await session.commit()
     await reg.refresh(request.app.state.db)
     return {"ok": True, "slug": slug}
+
+
+@admin_router.get("/content-guard/presets")
+async def list_content_guard_presets(request: Request,
+                                     _: str = Depends(require_admin)) -> dict:
+    """B131: the deployment's guard ceiling, default preset and shared presets
+    (read-only; they live in serving.yaml). Names, modes, layer names and
+    category actions only -- never rule values or a judge policy, like
+    `content_guard_layers` on the effective block."""
+    serving = request.app.state.settings.serving
+    raw = serving.content_guard_presets if isinstance(
+        serving.content_guard_presets, dict) else {}
+    presets = []
+    for name in sorted(raw):
+        try:
+            cfg = parse_guard_config(raw[name])
+        except GuardConfigError:
+            continue                       # unreachable past the boot lint
+        if cfg is None:
+            continue
+        presets.append({"name": name, "mode": cfg.mode, "layers": _guard_layers(cfg),
+                        "category_actions": dict(cfg.category_actions),
+                        "check_output": cfg.check_output})
+    return {"required": serving.content_guard_required,
+            "default_preset": serving.content_guard_default_preset,
+            "presets": presets}
 
 
 @admin_router.get("/infra/models")

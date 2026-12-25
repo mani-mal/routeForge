@@ -13,7 +13,7 @@ Codes come in two kinds, and the difference is deliberate:
 * RouteForge's own -- `no_eligible_model`, `response_failed_verification`,
   `streaming_not_supported`, `backend_unavailable`, `policy_unavailable`,
   `internal_error`, `invalid_request`, `content_blocked`,
-  `content_guard_unavailable` -- for conditions OpenAI has no
+  `content_guard_unavailable`, `admission_unavailable` -- for conditions OpenAI has no
   equivalent for.
 
 A code is never invented to impersonate an OpenAI condition that did not
@@ -41,6 +41,8 @@ CODE_RESPONSE_FAILED_VERIFICATION = "response_failed_verification"
 CODE_STREAMING_NOT_SUPPORTED = "streaming_not_supported"
 CODE_BACKEND_UNAVAILABLE = "backend_unavailable"
 CODE_POLICY_UNAVAILABLE = "policy_unavailable"
+# B119: the detector executor's admission bound refused the request (503).
+CODE_DETECTOR_OVERLOADED = "detector_overloaded"
 CODE_INTERNAL_ERROR = "internal_error"
 CODE_INVALID_REQUEST = "invalid_request"
 CODE_UNKNOWN_MODEL_ALIAS = "unknown_model_alias"
@@ -51,6 +53,9 @@ CODE_MODEL_NOT_ALLOWED = "model_not_allowed"
 # unavailable check is a fail-closed 503.
 CODE_CONTENT_BLOCKED = "content_blocked"
 CODE_CONTENT_GUARD_UNAVAILABLE = "content_guard_unavailable"
+# B59: the admission limiter's store failed; the request is refused (503,
+# fail closed) rather than admitted past the app's limits.
+CODE_ADMISSION_UNAVAILABLE = "admission_unavailable"
 # B95: the `x-routeforge-governance` hint. Off-grammar -> invalid; a hint (or
 # one of its narrowings) the application has not opted into -> not permitted.
 # Both 422, both fail closed: a hint is never dropped or ignored.
@@ -104,8 +109,9 @@ class ApiError(HTTPException):
 
     def __init__(self, status_code: int, detail: str, *,
                  code: str | None = None, type: str | None = None,
-                 extra: dict | None = None) -> None:
-        super().__init__(status_code, detail)
+                 extra: dict | None = None,
+                 headers: dict[str, str] | None = None) -> None:
+        super().__init__(status_code, detail, headers=headers)
         self.openai_code = code
         self.openai_type = type
         # Extra keys for the inner `error` object (see `error_payload`).

@@ -66,7 +66,8 @@ the onboarded model's `api_key_env`. Full field reference:
 ### 2. One application per user
 
 **Use one application per user, not many tokens on one application.** Limits
-(`max_rpm`, `max_spend_usd_per_day`, `max_cost_usd_per_request`), usage, dashboards
+(`max_rpm`, `max_tpm`, `max_concurrent`, `max_spend_usd_per_day`,
+`max_cost_usd_per_request`), usage, dashboards
 and the Langfuse project all belong to the *application*. Every token on an application
 shares them. So separate applications are the only way to get separate limits.
 
@@ -86,6 +87,8 @@ curl -sX PUT https://<routeforge>/admin/applications/u-alice/policy \
         "policy_mode": "passthrough",
         "stream_mode": "verified_then_stream",
         "max_rpm": 30,
+        "max_tpm": 200000,
+        "max_concurrent": 2,
         "max_spend_usd_per_day": 20.0,
         "max_cost_usd_per_request": 0.5
       }'
@@ -107,7 +110,9 @@ The user then points their client at `https://<routeforge>/v1` with their
 | `policy_mode` | `passthrough` (trusted internal developers) | On source code, Presidio flags identifiers, hashes and fixture data as PII. The resulting redaction corrupts the code the model sees and returns, and it adds latency. Needs `policy.allow_app_passthrough: true` in `serving.yaml` (the default). |
 | `residency` | `onprem_only` | This is placement, not protection. It stays honest alongside `passthrough` (CLAUDE.md rule 2a), and it ensures that adding a cloud provider later can never pull this user's code off-prem. |
 | `allowed_models` | `["glm-5.3"]` | Pins the user to the shared model even after more models are onboarded. |
-| `max_rpm` / `max_spend_usd_per_day` / `max_cost_usd_per_request` | sized per user | These are the only fairness levers today. See the limitations below. |
+| `max_tpm` / `max_concurrent` | sized per user | The fairness levers for a shared model: KV cache is measured in tokens, so `max_tpm` caps one user's share per minute and `max_concurrent` caps how many of their requests sit in the queue at once. Both hold across API replicas. A request whose own estimate exceeds `max_tpm` can never be served, so size it above your largest agent turn. |
+| `max_rpm` / `max_spend_usd_per_day` / `max_cost_usd_per_request` | sized per user | Request-count and spend caps on top of the above. |
+| `cost_estimate_stance` | `calibrated` once this user's app has ~20 sizeable served requests on the model (calibration is per app) | RouteForge's own token count runs ~1.5x what vLLM bills; `calibrated` charges `max_tpm` and prices `max_cost_usd_per_request` at the measured backend count instead. Check `GET /admin/usage/token-ratio` first. |
 
 If some users handle regulated data, give *their* applications `policy_mode: enforced`
 instead. The setting is per application, so you can mix both on the same deployment. See
@@ -158,19 +163,22 @@ Before relying on RouteForge for this, know these gaps. Each one is tracked in
    generation finishes. The answer is correct, and keepalive frames prevent client
    timeouts, but the user sees nothing appear while the model generates. `onprem_only` /
    `require_verification` apply the same floor to requests without tools.
-2. **No tokens-per-minute or concurrency limit (B59).** Only `max_rpm` exists. In an
-   agent loop, one request can carry 100K+ tokens of context, so an RPM cap does not stop
-   one user from filling a shared KV cache (about 550K tokens on the GLM deployment). The
-   daily and per-request cost caps are a coarse substitute, not per-minute fairness.
-3. **The rate limiter is per process (B59).** `RateLimiter` in `app/apps/policy.py` is
-   in memory. With `replicaCount.api: N`, a user's effective limit is `N × max_rpm`, and a
-   restart resets it. Run one API replica, or divide `max_rpm` by the replica count.
+2. **Token and concurrency limits shipped (B59, 0.50.0).** `max_tpm` and
+   `max_concurrent` are enforced per application, and with `max_rpm` they are held in the
+   database, so they apply once across `replicaCount.api: N` and survive a restart. A
+   request is charged its prompt estimate plus its `max_tokens` (capped at 8192) when
+   admitted, and its reconciled tokens when it ends, in the minute it ended -- see
+   `per-app-config.md` "What `max_tpm` counts". A served request that failed over is
+   reconciled to the final call's metered tokens.
+3. **A limiter outage refuses requests (by design).** If the database the limits live in
+   errors, a limited application's requests get a 503 (`admission_unavailable`,
+   `Retry-After: 5`) instead of running unlimited.
 4. **Limits belong to applications, not tokens.** This is by design (see step 2). The
    cost is that a team of many users means many applications, and there is no bulk
    "create N user apps" call. Script it against the admin API.
 
-**When LiteLLM Proxy is the better fit:** if you need strict per-minute token fairness,
-or live streaming for agent clients, *today*, and you don't need RouteForge's decision
+**When LiteLLM Proxy is the better fit:** if you need live streaming for agent clients
+on every streaming mode, *today*, and you don't need RouteForge's decision
 traces, per-user privacy posture or multi-model routing. LiteLLM gives per-key
 TPM/RPM/budget and streams tool-bearing requests natively. The two can also be chained
 (RouteForge → LiteLLM → vLLM) if you need both.

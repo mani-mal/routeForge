@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 from app.config.schema import (
-    BypassCfg, CCRCfg, ContextOptimizationCfg, LangfuseCfg, MemoryCfg,
+    BypassCfg, CCRCfg, ContextOptimizationCfg, DetectorExecutorCfg, LangfuseCfg, MemoryCfg,
     ObservabilityCfg, PolicyCfg, PricingCfg, RoutingCfg, SemanticCacheCfg,
     ServingCfg, Settings,
 )
@@ -15,6 +15,20 @@ from app.policy.enums import TOOL_ARGS_BAR_TYPES_DEFAULT
 from app.prompts.store import prompt_version, resolve_active
 
 _ENV_PAT = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _detector_executor_cfg(raw) -> DetectorExecutorCfg:
+    """serving.yaml `detector_executor` (B119). A missing or non-mapping
+    block keeps the defaults for what it does not say; a non-mapping block is
+    passed through as `max_queued` so the lint names it rather than the boot
+    silently ignoring it."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        return DetectorExecutorCfg(max_queued=raw)
+    cfg = DetectorExecutorCfg(**raw)   # unknown keys kept for the lint
+    return cfg.model_copy(update={"max_queued": _env_or_raw(
+        "SP_DETECTOR_MAX_QUEUED", cfg.max_queued)})
 
 
 def _env_or_raw(name: str, yaml_value):
@@ -225,6 +239,18 @@ def load_settings(config_dir: str = "config") -> Settings:
         # the lint to name (schema.breaker_cfg_or_raw).
         content_guard_breaker=serving_raw["policy"].get(
             "content_guard_breaker", {}),
+        # B131: the guard ceiling (SP_CONTENT_GUARD_REQUIRED overrides, like
+        # SP_ALLOW_APP_PASSTHROUGH), the shared presets and the default
+        # preset. .get() defaults so an older serving.yaml boots; values stay
+        # raw for the lint to name.
+        content_guard_required=os.environ.get(
+            "SP_CONTENT_GUARD_REQUIRED",
+            serving_raw["policy"].get("content_guard_required", "off")),
+        content_guard_presets=(serving_raw["policy"].get("content_guard_presets")
+                               if serving_raw["policy"].get("content_guard_presets")
+                               is not None else {}),
+        content_guard_default_preset=serving_raw["policy"].get(
+            "content_guard_default_preset"),
         tool_args_bar_types=serving_raw["policy"].get(
             "tool_args_bar_types", list(TOOL_ARGS_BAR_TYPES_DEFAULT)),
         reject_stream_requests=serving_raw["server"]["reject_stream_requests"],
@@ -252,6 +278,10 @@ def load_settings(config_dir: str = "config") -> Settings:
                 {"high_risk": True, "restricted_sensitivity": True, "user_prompt": True})),
             embedding=sc_raw.get("embedding", "off"),
         ),
+        # B119: absent block => schema defaults; SP_DETECTOR_MAX_QUEUED
+        # overrides the bound, garbage stays raw for the lint to name.
+        detector_executor=_detector_executor_cfg(
+            serving_raw.get("detector_executor")),
         observability=observability,
     )
     routing = RoutingCfg(**routing_raw)

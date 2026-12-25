@@ -20,10 +20,11 @@ from app.models import (
     Message, TERMINAL_BACKEND_FINISH_REASONS, Usage, VerificationRecord,
     client_finish_reason, output_cap_reached,
 )
-from app.output.verify import egress_detector, verify
+from app.output.verify import egress_detector, verify, verify_detector
 from app.policy.compile import APP_SOURCE, EffectivePolicy, compile_policy
 from app.policy.context import pinned_model_reason
 from app.policy.feasible import feasible_set
+from app.obs import metrics
 from app.policy.detector_pool import run_detector, run_detector_for
 from app.policy.detectors import Detector, detection_ran, make_detector
 from app.policy.effective import EffectiveDetector, FilteredDetector
@@ -92,6 +93,23 @@ class _DetectorBuildNeeded(Exception):
     def __init__(self, mode: str) -> None:
         super().__init__(mode)
         self.mode = mode
+
+
+#: B119: how long a failed per-app engine build (e.g. the spaCy model is
+#: missing) is remembered. Inside the window a request for that mode fails
+#: closed at once (a 503, as the failed build itself did) instead of
+#: re-running a multi-second load on a detector worker; afterwards the next
+#: request retries the build once.
+DETECTOR_BUILD_FAILURE_TTL_S = 30.0
+
+#: The build-failure clock (tests replace it).
+_monotonic = time.monotonic
+
+
+class _DetectorBuildFailedRecently(Exception):
+    """A per-app engine build for this mode failed less than
+    `DETECTOR_BUILD_FAILURE_TTL_S` ago. Raised inside the gate's fail-closed
+    block, so it becomes a `PolicyGateError` (503) like the failure itself."""
 
 
 def _is_tool_conversation(request: ChatRequest) -> bool:
@@ -168,6 +186,9 @@ class Pipeline:
         # the mode the process already booted with.
         self._global_pii_mode = settings.serving.pii_detection
         self._detectors: dict[str, Detector] = {self._global_pii_mode: self._detector}
+        # B119: mode -> when its last per-app build failed (`_monotonic()`).
+        # Like `_detectors`, written only on the event loop.
+        self._detector_build_failed_at: dict[str, float] = {}
         # Feature #6 semantic cache (Task 2). Always constructed by main.py
         # (mirrors self._ccr), only USED when settings.serving.semantic_cache
         # .enabled is true (read live off self._s on every call, same pattern
@@ -438,9 +459,28 @@ class Pipeline:
         try:
             return self._gate_inputs(app_policy, profile, build=False)
         except _DetectorBuildNeeded as need:
-            built = await run_detector(self._build_detector, need.mode,
-                                       hop_label="warmup")
-            self._detectors.setdefault(need.mode, built)
+            mode = need.mode
+            # B119: a build that failed recently is not retried until the
+            # window passes -- the request fails closed at once.
+            failed_at = self._detector_build_failed_at.get(mode)
+            if failed_at is not None:
+                if _monotonic() - failed_at < DETECTOR_BUILD_FAILURE_TTL_S:
+                    metrics.observe_detector_rejection("warmup", "build_failed")
+                    raise _DetectorBuildFailedRecently(mode) from None
+                del self._detector_build_failed_at[mode]
+            # B119: the build is this request's entry hop (bounded), on the
+            # default lane -- the engine it builds has no lane yet, and the
+            # global engine's lane must not wait behind a spaCy load.
+            try:
+                built = await run_detector(self._build_detector, mode,
+                                           hop_label="warmup", admit=True)
+            except PolicyGateError:
+                raise                     # refused by admission: not a build failure
+            except Exception:
+                self._detector_build_failed_at[mode] = _monotonic()
+                metrics.observe_detector_rejection("warmup", "build_failed")
+                raise
+            self._detectors.setdefault(mode, built)
             return self._gate_inputs(app_policy, profile, build=False)
 
     def _build_detector(self, mode: str) -> Detector:
@@ -550,7 +590,7 @@ class Pipeline:
         shape whether or not the answer was checked."""
         ran = detection_ran(det)
         tool_args = tool_args or ToolArgStats()
-        return {
+        cert = {
             "placement": eff.placement.residency,
             "placement_sources": list(eff.placement.sources),
             "model_input_mode": eff.protection.model_input,
@@ -599,6 +639,17 @@ class Pipeline:
             # what it was before the feature existed.
             **Pipeline._governance_stamp(ctx),
         }
+        # B131: where the guard mode came from (rung of the precedence), the
+        # preset it resolved through, and the deployment ceiling. Only when a
+        # guard is configured or a ceiling applies, so an unguarded app under
+        # ceiling `off` gets exactly the certificate it got before.
+        p = eff.protection
+        if (p.content_guard_mode != "off" or p.content_guard_required != "off"
+                or p.content_guard_preset is not None):
+            cert["content_guard_source"] = p.sources.get("content_guard", "")
+            cert["content_guard_preset"] = p.content_guard_preset
+            cert["content_guard_required"] = p.content_guard_required
+        return cert
 
     @staticmethod
     def _governance_stamp(ctx: ExecutionPolicyContext) -> dict:
@@ -666,6 +717,10 @@ class Pipeline:
             return GuardRecord(mode=mode, verdict="error", layers=[
                 GuardLayerResult(layer="deterministic", outcome="error", error=code)])
 
+        # B133: an error refuses the request when the guard has ANY enforce
+        # obligation (mode, or one enforce category); `cfg` None is a bug
+        # path and fails closed whenever the mode is not monitor.
+        fails_closed = cfg.fails_closed if cfg is not None else mode == "enforce"
         if self._content_guard is None or cfg is None:
             # Not wired. Enforce fails closed (503); monitor never blocks, so
             # it records the error and the request is served -- like any
@@ -673,7 +728,7 @@ class Pipeline:
             record = failed("content_guard_not_wired")
             if internals is not None:
                 internals["guard_record"] = record
-            if mode == "enforce":
+            if fails_closed:
                 raise ContentGuardUnavailable(record)
             if internals is not None:
                 internals["guard_passed"] = True
@@ -703,7 +758,7 @@ class Pipeline:
                 _obs_log.warning("content guard failed unexpectedly (%s)",
                                  type(exc).__name__)
                 record = failed(type(exc).__name__)
-                if mode == "enforce":
+                if fails_closed:
                     raise ContentGuardUnavailable(record) from None
         except (ContentBlocked, ContentGuardUnavailable) as e:
             if internals is not None:
@@ -769,7 +824,7 @@ class Pipeline:
         if self._content_guard is None:
             record = failed("content_guard_not_wired")
             stash(record)
-            if mode == "enforce":
+            if cfg.fails_closed:
                 raise ContentGuardUnavailable(record)
             return record
         try:
@@ -785,7 +840,7 @@ class Pipeline:
                              type(exc).__name__)
             record = failed(type(exc).__name__)
             stash(record)
-            if mode == "enforce":
+            if cfg.fails_closed:
                 raise ContentGuardUnavailable(record) from None
             return record
         stash(record)
@@ -1120,8 +1175,10 @@ class Pipeline:
             # somewhere this request never evaluated. See `_eligible_now`.
             return None
         # B118: the re-verify is a detector pass -- off the event loop.
+        # B119: an empty text has nothing to scan -- no queued hop.
+        vdet = verify_detector(det, entry.response_text)
         text, vrec = await run_detector_for(
-            egress_detector(det, client_output), verify, det, ctx,
+            egress_detector(vdet, client_output), verify, vdet, ctx,
             entry.response_text, client_output=client_output,
             hop_label="cache_verify")
         if not vrec.passed:
@@ -1272,7 +1329,7 @@ class Pipeline:
                 # B95: passed only when a hint was accepted, so a no-hint call
                 # is the exact call it was before the feature existed.
                 **({"governance": governance} if governance is not None else {}),
-                hop_label="gate")
+                hop_label="gate", admit=True)
             if trajectory is not None:
                 await trajectory.observe(eff.trajectory_mode, ctx.request_entities)
         except PolicyGateError:
@@ -1336,12 +1393,11 @@ class Pipeline:
             # single-worker detector executor would queue this request's
             # backend call behind every other in-flight gate pass (a convoy:
             # K concurrent Presidio sessions each paid K gate passes per call).
-            san_messages = (
-                self._tool_turn_messages(reps, eff)
-                if eff.protection.model_input == "raw" else
-                await run_detector_for(
-                    reps.detector, self._tool_turn_messages, reps, eff,
-                    hop_label="tool_view"))
+            # B119: the raw/redact selection is single-sourced in
+            # `_tool_view_detector` (None under `model_input: raw`).
+            san_messages = await run_detector_for(
+                self._tool_view_detector(reps, eff), self._tool_turn_messages,
+                reps, eff, hop_label="tool_view")
             recall = RecallResult([], None)
         else:
             # Step 4 (task mode) always decides "direct" -- agent loops are
@@ -1535,9 +1591,12 @@ class Pipeline:
 
         # B118: step-9 verification runs the detector over the whole
         # completion -- a Presidio pass goes off the event loop, like the gate.
+        # B119: a tool-call-only turn has no completion text to scan; that
+        # verify runs inline (same result, see `verify_detector`).
+        vdet = verify_detector(det, result.text)
         text, vrec = await run_detector_for(
-            egress_detector(det, client_output),
-            verify, det, ctx, result.text, client_output=client_output,
+            egress_detector(vdet, client_output),
+            verify, vdet, ctx, result.text, client_output=client_output,
             hop_label="verify")
         if not vrec.passed:
             if internals is not None:
@@ -1590,8 +1649,10 @@ class Pipeline:
         # egress summed, on the certificate/trace and the outcome row.
         raw_tool_calls = result.tool_calls
         egress_det = egress_detector(det, client_output)
+        # B119: with no tool calls the helper returns at once without a
+        # detector call, so the hop must not queue for it.
         tc_redaction = await run_detector_for(
-            egress_det, redact_tool_calls_with_entities,
+            egress_det if raw_tool_calls else None, redact_tool_calls_with_entities,
             raw_tool_calls, egress_det,
             eff.protection.tool_args_min_score, eff.protection.tool_args_bar_types,
             hop_label="egress_redact")
@@ -1837,6 +1898,16 @@ class Pipeline:
         })
 
     @staticmethod
+    def _tool_view_detector(reps: Representations, eff: EffectivePolicy):
+        """The detector `_tool_turn_messages` will run, for choosing its hop
+        (B119/B120): None under `model_input: raw`, where the view is
+        `reps.raw` and no detector pass happens -- so the hop runs inline
+        instead of queueing behind other requests' passes -- else the gate's
+        detector, whose lazy per-message redaction it triggers. The same
+        `model_input` test as `_tool_turn_messages`, in one place."""
+        return None if eff.protection.model_input == "raw" else reps.detector
+
+    @staticmethod
     def _tool_turn_messages(reps: Representations, eff: EffectivePolicy) -> list[Message]:
         """The structured, per-message view of a client-driven tool conversation
         that the model is shown (shared by `run()` and the live `run_stream()`
@@ -1937,7 +2008,7 @@ class Pipeline:
                 # B95: passed only when a hint was accepted, so a no-hint call
                 # is the exact call it was before the feature existed.
                 **({"governance": governance} if governance is not None else {}),
-                hop_label="gate")
+                hop_label="gate", admit=True)
             if trajectory is not None:
                 await trajectory.observe(eff.trajectory_mode, ctx.request_entities)
         except PolicyGateError:
@@ -2039,12 +2110,11 @@ class Pipeline:
             # single-worker detector executor would queue this request's
             # backend call behind every other in-flight gate pass (a convoy:
             # K concurrent Presidio sessions each paid K gate passes per call).
-            san_messages = (
-                self._tool_turn_messages(reps, eff)
-                if eff.protection.model_input == "raw" else
-                await run_detector_for(
-                    reps.detector, self._tool_turn_messages, reps, eff,
-                    hop_label="tool_view"))
+            # B119: the raw/redact selection is single-sourced in
+            # `_tool_view_detector` (None under `model_input: raw`).
+            san_messages = await run_detector_for(
+                self._tool_view_detector(reps, eff), self._tool_turn_messages,
+                reps, eff, hop_label="tool_view")
             recall = RecallResult([], None)
             # B69: ingress only -- a live tool turn's egress arguments are
             # never rewritten (only `client_output: raw` streams them live).

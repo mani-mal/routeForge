@@ -26,20 +26,25 @@ from app.policy.governance import (
     GovernanceHintError, parse_governance, permitted_or_raise)
 from app.api.openai_errors import (
     CODE_BACKEND_UNAVAILABLE, CODE_CONTENT_BLOCKED, CODE_CONTENT_GUARD_UNAVAILABLE,
-    CODE_CONTEXT_LENGTH_EXCEEDED, CODE_INSUFFICIENT_QUOTA,
+    CODE_CONTEXT_LENGTH_EXCEEDED, CODE_DETECTOR_OVERLOADED, CODE_INSUFFICIENT_QUOTA,
     CODE_INTERNAL_ERROR, CODE_INVALID_API_KEY, CODE_INVALID_VALUE, CODE_MODEL_NOT_FOUND,
     CODE_NO_ELIGIBLE_MODEL, CODE_POLICY_UNAVAILABLE, CODE_RATE_LIMIT_EXCEEDED,
     CODE_RESPONSE_FAILED_VERIFICATION, CODE_STREAMING_NOT_SUPPORTED, CODE_UNKNOWN_MODEL_ALIAS, TYPE_INSUFFICIENT_QUOTA,
-    CODE_MODEL_NOT_ALLOWED, CODE_WORKLOAD_MISMATCH,
+    CODE_MODEL_NOT_ALLOWED, CODE_WORKLOAD_MISMATCH, CODE_ADMISSION_UNAVAILABLE,
     CODE_GOVERNANCE_HINT_NOT_PERMITTED, CODE_INVALID_GOVERNANCE_HINT,
     ApiError,
 )
+from app.gateway.backends.base import count_tokens
 from app.api.streaming import (
     SSE_DONE, SSE_KEEPALIVE, chunk_text, openai_chunk, sse_error_frame, sse_frame,
     usage_chunk,
     sse_response,
 )
 from app.apps import store
+from app.apps.admission import (
+    ADMISSION_OUTPUT_CAP, UNAVAILABLE_RETRY_AFTER_S, AdmissionLimits, AdmissionRejected, AdmissionTicket,
+    AdmissionUnavailable, release_shielded,
+)
 from app.apps.auth_cache import AuthCache, AuthEntry
 from app.apps.langfuse_provision import load_app_langfuse
 from app.apps.tokens import hash_token
@@ -52,13 +57,15 @@ from app.apps.policy import AppPolicyView, day_spend_usd, policy_view_from
 from app.apps.privacy import AppPrivacyProfile
 from app.errors import (
     BackendUnavailable, ContentBlocked, ContentGuardUnavailable, ContextWindowExceeded,
-    NoEligibleCandidate, PolicyGateError,
+    DetectorOverloaded, NoEligibleCandidate, PolicyGateError,
 )
 from app.models import ChatRequest, ExecutionPolicyContext, GuardRecord, client_finish_reason
 from app.routing.router import client_output_cap
 from app.obs import metrics
-from app.obs.export import export_failure_trace, export_trace, resolve_capture_io
-from app.obs.redact import redacted_copy
+from app.obs.export import (
+    export_failure_trace, export_needs_detector, export_trace, resolve_capture_io,
+)
+from app.obs.redact import redacted_copy, redacted_copy_needs_detector
 from app.obs.scores import SCORE_NAMES, ensure_score_config, post_score
 from app.output.streaming_verify import StreamingVerifier
 from app.pipeline import PipelineRejected, StreamFallback, _is_tool_conversation
@@ -309,10 +316,14 @@ def health(request: Request) -> dict:
     # B127: same None / [] convention for columns that exist but are too narrow.
     tn = getattr(request.app.state, "schema_too_narrow", [])
     schema_too_narrow = None if tn is None else list(tn)
+    # B131: guard presets referenced by a stored app but no longer defined
+    # (names only, never app ids); same None / [] convention.
+    pm = getattr(request.app.state, "content_guard_presets_missing", [])
     body = {"status": "ok", "backend": "litellm",
             "models": models, "unavailable": unavailable,
             "schema_missing": schema_missing,
-            "schema_too_narrow": schema_too_narrow}
+            "schema_too_narrow": schema_too_narrow,
+            "content_guard_presets_missing": None if pm is None else list(pm)}
     # B148: the running release (`version`, and `commit` only when passed
     # explicitly), read once at startup; a key is omitted when not given.
     body.update(getattr(request.app.state, "release", None) or {})
@@ -440,6 +451,10 @@ def _raw_error_status_detail(exc: BaseException) -> tuple[int, str, str | None] 
     if isinstance(exc, BackendUnavailable):
         return (502, f"no backend could serve this request: {exc}",
                 CODE_BACKEND_UNAVAILABLE)
+    if isinstance(exc, DetectorOverloaded):
+        # B119: a transient capacity refusal, told apart from a broken gate.
+        return (503, "policy evaluation unavailable: detector queue full, retry later",
+                CODE_DETECTOR_OVERLOADED)
     if isinstance(exc, PolicyGateError):
         return 503, "policy evaluation unavailable", CODE_POLICY_UNAVAILABLE
     return None
@@ -473,8 +488,11 @@ def _content_guard_extra(record: GuardRecord) -> dict | None:
     """`{"content_guard": {layer, categories, rule_ids}}` from the first layer
     whose outcome is `block` or `oversize`. Never raises."""
     try:
-        layer = next((l for l in record.layers if l.outcome in ("block", "oversize")),
-                     None)
+        flagged = [l for l in record.layers if l.outcome in ("block", "oversize")]
+        # B133: name the layer that actually blocked (action `enforce`), not
+        # an earlier monitor-only flag; v1 layers carry no action.
+        layer = next((l for l in flagged if l.action == "enforce"),
+                     flagged[0] if flagged else None)
         if layer is None:
             return {"content_guard": {"layer": None, "categories": [], "rule_ids": []}}
         return {"content_guard": {"layer": layer.layer,
@@ -1404,6 +1422,127 @@ def _stream_finish_reason(get_meta: Callable[[], dict], meta: dict | None,
         completion_tokens=used, max_tokens=client_output_cap(body.generation_params()))
 
 
+def _admission_prompt_tokens(body: ChatRequest) -> int:
+    """B59: RouteForge's own count of the request as received -- message
+    text, replayed tool_call arguments and tool schemas (the tool-turn
+    formula, `Pipeline._tool_turn_compression`). Local arithmetic on the
+    request; nothing leaves the process (rule 1)."""
+    return (sum(count_tokens(m.content) for m in body.messages)
+            + sum(count_tokens(json.dumps(m.tool_calls))
+                  for m in body.messages if m.tool_calls)
+            + (count_tokens(json.dumps(body.tools)) if body.tools else 0))
+
+
+async def _admission_tokens(request: Request, body: ChatRequest,
+                            app_policy: AppPolicyView, tenant: str) -> int:
+    """The TPM charge at admission: a bounded output estimate (the client's
+    own output cap, at most `ADMISSION_OUTPUT_CAP`, else 0) plus the prompt.
+    Prompt, conservative: RouteForge's own count. B64
+    `calibrated`: the endpoint is not chosen yet, so the largest calibrated
+    estimate over every endpoint the request could reach -- the pinned (or
+    aliased) one, else the known pool narrowed by the app's allowlist; any
+    uncalibrated one, or a registry that is not loaded, is the own count."""
+    cap = client_output_cap(body.generation_params())
+    output = min(cap, ADMISSION_OUTPUT_CAP) if cap else 0
+    return output + await _admission_prompt_estimate(request, body, app_policy, tenant)
+
+
+async def _admission_prompt_estimate(request: Request, body: ChatRequest,
+                                     app_policy: AppPolicyView, tenant: str) -> int:
+    rf = _admission_prompt_tokens(body)
+    if app_policy.cost_estimate_stance != "calibrated":
+        return rf
+    if body.model != "auto":
+        slugs = [app_policy.alias_target(body.model) or body.model]
+    else:
+        registry = request.app.state.registry
+        try:
+            await registry.ensure_loaded(request.app.state.db)
+        except Exception:
+            return rf
+        if not registry.loaded:
+            return rf
+        slugs = sorted(registry.known_slugs())
+        if app_policy.allowed_models:
+            slugs = [x for x in slugs if x in app_policy.allowed_models]
+    return request.app.state.cost_calibration.admission_tokens(
+        tenant, slugs, rf, app_policy.cost_estimate_stance)
+
+
+async def _record_rate_limited(request: Request, tenant: str, request_id: str) -> None:
+    """A content-free `rejected` usage row, reason `rate_limited` (B59)."""
+    try:
+        async with request.app.state.db.session() as session:
+            await store.record_usage(
+                session, application_id=tenant, request_id=request_id,
+                model="-", provider="-", tier="-", prompt_tokens=0,
+                completion_tokens=0, total_tokens=0, cost_usd=0.0,
+                baseline_usd=0.0, compression_saved_usd=0.0,
+                routing_saved_usd=0.0, prompt_cache_saved_usd=0.0,
+                semantic_cache_saved_usd=0.0, latency_ms=0.0, sensitivity="-",
+                onprem_only=False, status="rejected", reason="rate_limited")
+            await session.commit()
+    except Exception:
+        logging.getLogger("serving.obs").exception(
+            "rate-limited usage record failed (swallowed)")
+
+
+async def _admit(request: Request, body: ChatRequest, *, tenant: str,
+                 app_policy: AppPolicyView, request_id: str) -> AdmissionTicket | None:
+    """B59 admission: None for an app with no limit (no store access);
+    otherwise a ticket, or a 429 (over a limit, with `Retry-After`) or a 503
+    (the limiter store failed: fail closed, rule 5)."""
+    limits = AdmissionLimits.from_view(app_policy)
+    if not limits.active:
+        return None
+    tokens = (await _admission_tokens(request, body, app_policy, tenant)
+              if limits.max_tpm is not None else 0)
+    try:
+        return await request.app.state.admission.admit(
+            tenant, request_id, limits, tokens=tokens)
+    except AdmissionRejected as e:
+        metrics.observe_request("-", "rate_limited")
+        metrics.observe_admission_rejected(e.limit)
+        await _record_rate_limited(request, tenant, request_id)
+        raise ApiError(429, e.message, code=CODE_RATE_LIMIT_EXCEEDED,
+                       headers={"Retry-After": str(e.retry_after)})
+    except AdmissionUnavailable as e:
+        logging.getLogger("serving.admission").warning(
+            "admission limiter unavailable for %s (%s): refusing (fail closed)",
+            request_id, e)
+        metrics.observe_request("-", "error")
+        metrics.observe_admission_rejected("unavailable")
+        raise ApiError(503, "admission limits could not be checked; the request "
+                       "was refused rather than admitted unchecked",
+                       code=CODE_ADMISSION_UNAVAILABLE,
+                       headers={"Retry-After": str(UNAVAILABLE_RETRY_AFTER_S)})
+
+
+class _ReleasingResponse(Response):
+    """A streaming response that releases its admission ticket when the ASGI
+    call returns -- stream end, client abort, a send error, or a body that
+    was never iterated -- not when the body generator finishes (an unstarted
+    generator never runs its `finally`)."""
+
+    def __init__(self, inner: StreamingResponse, ticket: AdmissionTicket,
+                 pending: set) -> None:
+        self.__dict__.update(inner.__dict__)
+        self._inner = inner
+        self._ticket = ticket
+        self._pending = pending
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await self._inner(scope, receive, send)
+        finally:
+            await release_shielded(self._ticket, self._pending)
+
+
+def _release_when_sent(resp: StreamingResponse, ticket: AdmissionTicket,
+                       pending: set) -> Response:
+    return _ReleasingResponse(resp, ticket, pending)
+
+
 @router.post("/v1/chat/completions", response_model=None)
 async def chat_completions(body: ChatRequest, request: Request) -> dict | StreamingResponse:
     s = request.app.state.settings
@@ -1475,13 +1614,40 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
     trajectory = Trajectory(getattr(request.app.state, "trajectory_store", None),
                             tenant, traj_id, traj_source)
 
-    # Per-application quotas (fail closed). Rate limit first (cheap, in-memory),
-    # then the daily spend cap (one indexed sum). Both reject with 429; the
-    # budget rejection is recorded as a usage row so it shows in the dashboard.
-    if not request.app.state.rate_limiter.allow(tenant, app_policy.max_rpm):
-        metrics.observe_request("-", "rate_limited")
-        raise ApiError(429, "rate limit exceeded for this application",
-                       code=CODE_RATE_LIMIT_EXCEEDED)
+    # Per-application quotas (fail closed). Admission limits first (B59:
+    # max_rpm / max_tpm / max_concurrent, shared across replicas; an app with
+    # none set never touches the limiter), then -- in `_serve_admitted` -- the
+    # daily spend cap (one indexed sum). Both reject with 429 and record a
+    # `rejected` usage row so they show in the dashboard. The concurrency slot
+    # (if any) is released on every exit path below: an exception, a returned
+    # body, or -- for a streaming response -- when the ASGI send finishes,
+    # whatever ended it.
+    ticket = await _admit(request, body, tenant=tenant, app_policy=app_policy,
+                          request_id=request_id)
+    pending = request.app.state.admission_pending
+    try:
+        out = await _serve_admitted(
+            body, request, s=s, request_id=request_id, started=started,
+            started_ns=started_ns, tenant=tenant, app_policy=app_policy,
+            app_langfuse=app_langfuse, stream_mode=stream_mode, workload=workload,
+            outcome_kw=outcome_kw, trajectory=trajectory, gov_kw=gov_kw)
+    except BaseException:
+        await release_shielded(ticket, pending)
+        raise
+    if ticket is None:
+        return out
+    if isinstance(out, StreamingResponse):
+        return _release_when_sent(out, ticket, pending)
+    await release_shielded(ticket, pending)
+    return out
+
+
+async def _serve_admitted(body: ChatRequest, request: Request, *, s, request_id: str,
+                          started: float, started_ns: int, tenant: str,
+                          app_policy: AppPolicyView, app_langfuse, stream_mode: str | None,
+                          workload: str | None, outcome_kw: dict,
+                          trajectory: Trajectory, gov_kw: dict) -> dict | Response:
+    """The rest of `chat_completions` once the request is admitted (B59)."""
     if app_policy.max_spend_usd_per_day is not None:
         try:
             async with request.app.state.db.session() as session:
@@ -1796,6 +1962,18 @@ def _redacted_display(*, raw_prompt: str | None, prompt: str,
     }
 
 
+def _redacted_display_needs_detector(*, raw_prompt: str | None, prompt: str,
+                                     redacted_prompt: str | None,
+                                     display_completion: str) -> bool:
+    """Whether `_redacted_display` will call the detector (B119): the same
+    selection it makes, read through `redacted_copy_needs_detector`."""
+    if raw_prompt:
+        prompt_work = redacted_copy_needs_detector(raw_prompt, redacted_prompt)
+    else:
+        prompt_work = redacted_copy_needs_detector(prompt)
+    return prompt_work or redacted_copy_needs_detector(display_completion)
+
+
 async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
                     tenant: str, app_policy: AppPolicyView,
                     app_langfuse: object | None, profile: AppPrivacyProfile,
@@ -1939,8 +2117,16 @@ async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
         # on every request). So whenever a detector is present and capture is
         # on, the export runs where that detector's work belongs: on the
         # detector executor for Presidio, inline for regex/off.
+        # B119: ... but only when it WILL scan: decided after the per-app
+        # tracer resolves (`export_needs_detector`), so a working `full`
+        # export -- raw I/O, no detector pass -- does not queue, while B118's
+        # downgrade of `full` still does.
+        export_det = detector if export_needs_detector(
+            capture_io, app_langfuse=app_langfuse, detector=detector,
+            raw_prompt=raw_prompt, prompt=prompt, redacted_prompt=redacted_prompt,
+            completion=completion) else None
         te = await run_detector_for(
-            detector if capture_io != "off" else None,
+            export_det,
             export_trace,
             request_id=resp["id"], tenant_id=tenant, model=resp["model"],
             cost=resp["cost"], policy=resp["policy"], trace=resp["trace"],
@@ -1990,7 +2176,11 @@ async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
         elif te.capture_io == "redacted":
             # B118: detector passes -- Presidio work off the event loop.
             resp["display"] = await run_detector_for(
-                detector, _redacted_display, raw_prompt=raw_prompt, prompt=prompt,
+                detector if _redacted_display_needs_detector(
+                    raw_prompt=raw_prompt, prompt=prompt,
+                    redacted_prompt=redacted_prompt,
+                    display_completion=display_completion) else None,
+                _redacted_display, raw_prompt=raw_prompt, prompt=prompt,
                 redacted_prompt=redacted_prompt,
                 display_completion=display_completion, detector=detector,
                 recognizers=profile.recognizers, hop_label="display")
@@ -2562,16 +2752,20 @@ def _incremental_verify_response(
                 # B118: a detector pass per delta. A Presidio one runs on the
                 # detector executor (a chunk may wait, the loop does not);
                 # regex/off stays inline.
+                # B119: on the engine's stream lane, so a delta is not stuck
+                # behind another request's long gate pass.
                 out = await run_detector_for(get_meta.detector,  # type: ignore[attr-defined]
                                              verifier.feed, delta,
-                                             hop_label="stream_feed")
+                                             hop_label="stream_feed",
+                                             stream_lane=True)
                 if out:
                     released.append(out)
                     yield sse_frame(openai_chunk(request_id, model, delta=out,
                                                  created=created))
             # release the held-back window (B118: off the event loop too)
             tail = await run_detector_for(get_meta.detector,  # type: ignore[attr-defined]
-                                          verifier.flush, hop_label="stream_flush")
+                                          verifier.flush, hop_label="stream_flush",
+                                          stream_lane=True)
             if tail:
                 released.append(tail)
                 yield sse_frame(openai_chunk(request_id, model, delta=tail,
@@ -2588,6 +2782,19 @@ def _incremental_verify_response(
             if usage is not None:   # B53: only when the client asked for it
                 yield sse_frame(usage_chunk(request_id, model, usage,
                                             created=created))
+            yield SSE_DONE
+        except Exception as e:
+            # B119: bytes are already on the wire. A failure -- including a
+            # delta the detector could not scan, which is therefore never
+            # released (fail closed) -- ends the stream with an OpenAI error
+            # frame + [DONE], as `_stream_unverified_response` does, instead
+            # of a bare connection abort. Metering happens in `finally`.
+            mapped = _error_status_detail(e) or (500, "stream interrupted",
+                                                 CODE_INTERNAL_ERROR)
+            logging.getLogger("serving.api").warning(
+                "request %s stream failed after first byte: %s", request_id,
+                scrub_secrets(str(e)))
+            yield sse_error_frame(*mapped, extra=_error_extra(e))
             yield SSE_DONE
         finally:
             # A backend failure is metered `error` instead of finalized (no

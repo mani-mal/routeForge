@@ -1,5 +1,5 @@
 """Task 9: an in-memory ProfileCache lives on app.state, created alongside the
-other single-node in-memory stores (RateLimiter, SessionStore, ...) in
+other single-node in-memory stores (SessionStore, ...) in
 app/main.py's create_app(). routes.py reads/populates it per request; the
 admin PUT (Task 10) clears it on writes."""
 

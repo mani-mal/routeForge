@@ -149,6 +149,17 @@ class AppPolicy(Base):
     # turns, which a deployment-wide $0.05 cap rejects on any priced model.
     max_cost_usd_per_request: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_rpm: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # B59: tokens per rolling minute (prompt + completion; the admission
+    # estimate, reconciled to the metered count) and requests in flight. null =
+    # no limit. Enforced across replicas by app/apps/admission.py. Added after
+    # the table shipped: scripts/migrate_app_policies.py.
+    max_tpm: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_concurrent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # B64: conservative | calibrated. null = conservative (RouteForge's own
+    # token count, as before). `calibrated` prices admission at the endpoint's
+    # measured backend/RouteForge ratio (app/routing/calibration.py). Added
+    # after the table shipped: scripts/migrate_app_policies.py.
+    cost_estimate_stance: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # Per-app Headroom (step 5) override. null = inherit the live global toggle
     # (app.state.co_cfg.enabled); True/False = force on/off for this app. Only
     # ever gates whether compression is *attempted* — the residency/high-risk/
@@ -305,6 +316,7 @@ USAGE_REASONS: frozenset[str] = frozenset({
     "no_eligible",                # no candidate satisfied the policy (422)
     "context_overflow",           # request exceeds the context window (400)
     "verify_failed",              # step 9 refused a served answer (422)
+    "rate_limited",               # B59: max_rpm / max_tpm / max_concurrent (429)
 })
 
 
@@ -367,6 +379,47 @@ class UsageRecord(Base):
     # tokens counted as emitted, at the registry price). False/NULL = reported.
     # Nullable with no default (added by scripts/migrate_app_policies.py).
     cost_estimated: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+
+
+class AdmissionState(Base):
+    """B59: one lock row per limited application. Every admission's first
+    statement is an UPDATE of this row, which serializes one app's admissions
+    across replicas (a row lock on Postgres, the write lock on SQLite) before
+    anything is read. `seq` counts admissions; nothing reads it."""
+
+    __tablename__ = "admission_state"
+
+    application_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("applications.id", ondelete="CASCADE"), primary_key=True)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class AdmissionLease(Base):
+    """B59: one row per admitted request of an application with a limit. The
+    RPM count is over rows admitted in the last window; the TPM sum over
+    in-flight rows admitted in it plus released rows charged in it; a row is
+    in flight while `released_at` is NULL and `lease_until` is in the future.
+    Times are epoch seconds from the DATABASE's clock. Content-free: ids, a
+    token count and times."""
+
+    __tablename__ = "admission_leases"
+    __table_args__ = (
+        Index("ix_admission_leases_app_admitted", "application_id", "admitted_at"),
+    )
+
+    request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    application_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("applications.id", ondelete="CASCADE"))
+    admitted_at: Mapped[float] = mapped_column(Float)
+    tokens: Mapped[int] = mapped_column(Integer, default=0)
+    lease_until: Mapped[float] = mapped_column(Float)
+    released_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # When the reconciled `tokens` were charged (= release time). A released
+    # row counts toward `max_tpm` at this instant, an in-flight one at
+    # `admitted_at`. Added after the table's first commit:
+    # scripts/migrate_app_policies.py.
+    charged_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    replica_id: Mapped[str] = mapped_column(String(32))
 
 
 class EndpointObservation(Base):

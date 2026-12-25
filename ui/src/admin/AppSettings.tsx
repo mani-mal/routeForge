@@ -28,6 +28,7 @@ import { adminApi, getPrivacy, GOVERNANCE_NARROWINGS } from "../api";
 import type { AdminApp, AdminPolicy, DeploymentEnvelope, LangfuseSummary } from "../api";
 import { BUILTIN_ENTITIES, PrivacyRulesEditor } from "./PrivacyRulesEditor";
 import { TokenReveal } from "./clipboard";
+import { wholeOrNull } from "./limits";
 import { ContentGuardEditor, guardLayerCount, isGuardError, normalizeGuard } from "./ContentGuardEditor";
 
 const TIERS = ["cheap", "mid", "frontier"];
@@ -130,7 +131,8 @@ const STEP_FIELDS: Record<number, (keyof AdminPolicy)[]> = {
   2: ["residency", "allowed_providers", "allowed_tiers", "allowed_models"],
   3: ["policy_mode", "pii_detection", "pii_score_threshold", "pii_entity_denylist", "pii_exempt_patterns", "content_guard"],
   4: ["capture_io"],
-  5: ["stream_mode", "compression_enabled", "max_rpm", "max_spend_usd_per_day", "monthly_budget_usd", "max_cost_usd_per_request",
+  5: ["stream_mode", "compression_enabled", "max_rpm", "max_tpm", "max_concurrent",
+    "cost_estimate_stance", "max_spend_usd_per_day", "monthly_budget_usd", "max_cost_usd_per_request",
     "quality_floors", "quality_floor_mode", "adaptive_routing", "adaptive_routing_sample_rate",
     "governance_narrowings"],
 };
@@ -338,7 +340,9 @@ function guardSummary(p: AdminPolicy, app: AdminApp): string {
   const saved = app.effective?.content_guard_mode;
   if (!g) return saved && saved !== "off" ? `unset (saved: ${saved})` : "off — no guard";
   const n = guardLayerCount(g);
-  return `${g.mode}${g.mode === "off" ? "" : ` · ${plural(n, "layer")}`}`;
+  const mode = g.mode ?? saved ?? "from preset";
+  const base = g.preset ? `preset ${g.preset} · ` : "";
+  return `${base}${mode}${mode === "off" || g.preset ? "" : ` · ${plural(n, "layer")}`}`;
 }
 
 function protectionSummary(p: AdminPolicy, effPolicyMode: string, effPii: string | null): string {
@@ -399,6 +403,8 @@ function deliverySummary(p: AdminPolicy, dep: DeploymentEnvelope | null): string
         : "Headroom off";
   const limits: string[] = [];
   if (p.max_rpm) limits.push(`${p.max_rpm} rpm`);
+  if (p.max_tpm) limits.push(`${p.max_tpm} tpm`);
+  if (p.max_concurrent) limits.push(`${p.max_concurrent} in flight`);
   if (p.max_spend_usd_per_day) limits.push(`$${p.max_spend_usd_per_day}/day`);
   if (p.max_cost_usd_per_request) limits.push(`$${p.max_cost_usd_per_request}/request`);
   const mode = p.quality_floor_mode ?? dep?.quality_floors?.mode ?? null;
@@ -735,18 +741,21 @@ function LangfuseCredsForm({ app, onSaved }: { app: AdminApp; onSaved: () => voi
 // which other steps it will carry along. The server's 422 detail is rendered
 // verbatim: it names the clamp that fired and the way out, and is the
 // operator's only guidance here (bug B23 — do not swallow it).
-function PolicySave({ busy, err, onSave, pendingReset, alsoSaving }: {
+function PolicySave({ busy, err, onSave, pendingReset, alsoSaving, blocked }: {
   busy: boolean;
   err: string | null;
   onSave: () => void;
   pendingReset: string[];
   alsoSaving: number[];
+  // A form-side reason the save may not run (e.g. duplicate guard categories).
+  blocked?: string | null;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-3 border-t border-edge/60 pt-3">
-      <button type="button" onClick={onSave} disabled={busy} className={btnCls}>
+      <button type="button" onClick={onSave} disabled={busy || !!blocked} className={btnCls}>
         {busy ? "saving…" : "Save policy"}
       </button>
+      {blocked && <span className="text-xs text-frontier">{blocked}</span>}
       <span className={hintCls}>
         One call covers steps 2–5 (placement, protection, telemetry, delivery).
         {alsoSaving.length > 0 && (
@@ -1159,6 +1168,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
     app.policy ?? {
       allowed_tiers: null, allowed_providers: null, allowed_models: null,
       residency: null, max_spend_usd_per_day: null, monthly_budget_usd: null, max_cost_usd_per_request: null, max_rpm: null,
+      max_tpm: null, max_concurrent: null, cost_estimate_stance: null,
       compression_enabled: null, capture_io: null,
       pii_detection: null, stream_mode: null, policy_mode: null,
       pii_entity_denylist: null, pii_score_threshold: null, pii_exempt_patterns: null,
@@ -1177,6 +1187,8 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
   // The Content guard group opens when the app has one (or a save was refused
   // for it); otherwise it is one collapsed summary line.
   const [guardOpen, setGuardOpen] = useState(!!app.policy?.content_guard);
+  // Set by the guard editor while its form cannot be saved (duplicate rows).
+  const [guardInvalid, setGuardInvalid] = useState<string | null>(null);
 
   // The exact policy body this form would send. Used by `save`, and by the
   // render to tell the operator which stored values a save would clear.
@@ -1194,6 +1206,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
   }
 
   async function save() {
+    if (guardInvalid) { setErr(guardInvalid); return; }
     setBusy(true);
     setErr(null);
     try {
@@ -1429,6 +1442,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
       onSave={save}
       pendingReset={pendingReset}
       alsoSaving={dirtySteps.filter((n) => n !== step)}
+      blocked={guardInvalid}
     />
   );
 
@@ -1828,7 +1842,11 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
             onChange={(v) => setP({ ...p, content_guard: v })}
             serverError={err}
             effectiveMode={app.effective?.content_guard_mode}
-            effectiveLayers={app.effective?.content_guard_layers} />
+            effectiveLayers={app.effective?.content_guard_layers}
+            effectivePreset={app.effective?.content_guard_preset}
+            effectiveSource={app.effective?.content_guard_source}
+            required={app.effective?.content_guard_required}
+            onInvalid={setGuardInvalid} />
         </SubGroup>
 
         {saveFor(3)}
@@ -1939,6 +1957,34 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
           <input id={`${uid}-rpm`} type="number" min={1} value={p.max_rpm ?? ""}
             onChange={(e) => setP({ ...p, max_rpm: e.target.value ? Number(e.target.value) : null })}
             className={`${inputCls} w-20`} />
+        </Row>
+
+        <Row label="max tpm" htmlFor={`${uid}-tpm`}
+          hint="tokens per minute (prompt + completion), shared across replicas; blank = no limit">
+          <input id={`${uid}-tpm`} type="number" min={1} step={1} value={p.max_tpm ?? ""}
+            onChange={(e) => setP({ ...p, max_tpm: wholeOrNull(e.target.value) })}
+            className={`${inputCls} w-24`} />
+        </Row>
+
+        <Row label="max in flight" htmlFor={`${uid}-conc`}
+          hint="concurrent requests, shared across replicas; blank = no limit">
+          <input id={`${uid}-conc`} type="number" min={1} step={1} value={p.max_concurrent ?? ""}
+            onChange={(e) => setP({ ...p, max_concurrent: wholeOrNull(e.target.value) })}
+            className={`${inputCls} w-20`} />
+        </Row>
+
+        <Row label="cost estimate" htmlFor={`${uid}-stance`}
+          hint="conservative prices admission at RouteForge's own token count; calibrated uses the endpoint's measured backend count once it has enough served rows">
+          <select id={`${uid}-stance`} value={p.cost_estimate_stance ?? ""}
+            onChange={(e) => setP({
+              ...p,
+              cost_estimate_stance: (e.target.value || null) as AdminPolicy["cost_estimate_stance"],
+            })}
+            className={selectCls}>
+            <option value="">(default — conservative)</option>
+            <option value="conservative">conservative</option>
+            <option value="calibrated">calibrated</option>
+          </select>
         </Row>
 
         <Row label="budget $/day" htmlFor={`${uid}-budget`} hint="daily spend cap; blank = uncapped">

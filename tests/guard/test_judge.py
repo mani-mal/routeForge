@@ -24,9 +24,11 @@ def test_judge_block_declared_category():
     assert v == GuardVerdict(True, ("weapons",), None)
 
 
-def test_judge_undeclared_category_becomes_policy():
+def test_judge_undeclared_category_becomes_unknown():
+    # B133 review: with declared categories an undeclared answer is `unknown`
+    # (closed), never a free-text value and never the `policy` sentinel.
     v = parse_judge('{"verdict":"block","category":"ssn_123456789"}', CATS)
-    assert v.categories == ("policy",)
+    assert v.categories == ("unknown",)
 
 
 def test_judge_no_categories_declared_is_policy():
@@ -57,9 +59,9 @@ def test_judge_bad_verdict_raises(verdict):
         parse_judge(json.dumps({"verdict": verdict, "category": "x"}), CATS)
 
 
-def test_judge_non_string_category_is_policy():
+def test_judge_non_string_category_is_unknown():
     v = parse_judge('{"verdict":"block","category":["weapons"]}', CATS)
-    assert v.categories == ("policy",)
+    assert v.categories == ("unknown",)
 
 
 def test_prompt_delimits_with_nonce_and_contains_policy():

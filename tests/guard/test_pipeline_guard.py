@@ -531,3 +531,13 @@ def test_monitor_without_guard_object_records_error_and_serves():
     assert out["policy"]["content_guard_verdict"] == "error"
     assert internals["guard_record"].layers[0].error == "content_guard_not_wired"
     assert backend.generate_calls == 1
+
+
+def test_monitor_with_enforce_category_not_wired_fails_closed():
+    """B133 (design D10): any enforce obligation -- here one enforce category
+    in a monitor guard -- makes a not-wired guard fail closed, never serve."""
+    pipe, backend = _pipeline(_settings(), guard=None)
+    g = {**_rules_guard("monitor"), "category_actions": {"x": "enforce"}}
+    with pytest.raises(ContentGuardUnavailable):
+        _run(pipe, _BENIGN, AppPolicyView(content_guard=g), {})
+    assert backend.generate_calls == 0

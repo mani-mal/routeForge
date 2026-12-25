@@ -2,6 +2,7 @@
 (Presidio or regex). Built once per app and cached; see app/apps/privacy.py."""
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Iterable
 
@@ -16,7 +17,8 @@ from app.policy.recognizers import CustomRecognizer
 # threshold it away. PresidioDetector seeds it with score=1.0 precisely so it
 # survives dedupe; FilteredDetector honors the same contract on egress from the
 # filter, so no per-app tuning can ever un-redact an SSN.
-__all__ = ["PROTECTED_ENTITIES", "FilteredDetector", "EffectiveDetector"]
+__all__ = ["PROTECTED_ENTITIES", "FilteredDetector", "EffectiveDetector",
+           "with_engine"]
 
 
 class FilteredDetector:
@@ -97,3 +99,17 @@ class EffectiveDetector:
 
     def warmup(self) -> None:
         self._base.warmup()
+
+
+def with_engine(detector: Detector, engine: Detector) -> Detector:
+    """`detector` with its ENGINE (the base under the per-app Filtered and
+    Effective layers) swapped for `engine`, every layer kept as it is -- same
+    denylist, threshold, exemptions and custom recognizers. Shallow copies:
+    the original detector is untouched. B119 uses it to verify an empty
+    completion with the layers' own work (a custom recognizer runs on any
+    text) but without queueing the engine's pass over nothing."""
+    if isinstance(detector, (FilteredDetector, EffectiveDetector)):
+        layer = copy.copy(detector)
+        layer._base = with_engine(detector._base, engine)
+        return layer
+    return engine
