@@ -84,6 +84,13 @@ def _attempt_log(internals: dict | None) -> list[str] | None:
     return None if internals is None else internals.setdefault("attempted", [])
 
 
+def _failed_dispatches(internals: dict | None) -> list[str] | None:
+    """B82: the backend calls that failed after they may have been billed
+    (never metered: the gateway meters only calls that return). A capped
+    credential's settlement charges each one attempt's floor. Names only."""
+    return None if internals is None else internals.setdefault("failed_dispatches", [])
+
+
 class _DetectorBuildNeeded(Exception):
     """Raised by `Pipeline._detector_for(..., build=False)` when the mode's
     detector is not cached yet and building it is expensive (Presidio). Caught
@@ -1556,7 +1563,7 @@ class Pipeline:
             ctx, comp.messages, comp.tokens_after, complexity, hint,
             tools=tools, tool_choice=tool_choice, params=request.generation_params(),
             attempt_log=_attempt_log(internals), advisor_tier=advisor_tier,
-            spend=served_usage)
+            spend=served_usage, failed_dispatches=_failed_dispatches(internals))
         self._record_advice(request_id, advice, records, internals)
         if internals is not None:
             internals["outcome_ctx"].update(reply_shape(result))

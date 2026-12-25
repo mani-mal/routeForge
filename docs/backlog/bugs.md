@@ -1675,7 +1675,33 @@ unless the app allows it.
 **Open questions:** how effort is passed per provider (OpenAI `reasoning_effort`, vLLM
 chat-template flags, others); whether quality calibration is per pair from the start.
 
-## B82 — FEATURE: budget per trajectory and a cause for each prompt-cache miss  🔴 OPEN
+## B82 — FEATURE: budget per trajectory and a cause for each prompt-cache miss  ✅ RESOLVED (0.50.0)
+
+> **Resolved (0.50.0, feat/b82-credential-cap)** -- the "Extended 2026-11-10" scope;
+> RouteForge keeps no task/trajectory budget.
+> - **Per-credential spend cap:** optional `max_spend_usd` on token issue (admin API,
+>   service credential, console), fixed at issue. Worst case reserved before dispatch --
+>   (1 + `max_failover_attempts` + `max_escalations`) × (prompt estimate × highest
+>   reachable input price + output cap [else 32 768] × highest output price) -- and settled
+>   to the meter on every exit path (served with tokens: metered + one prompt floor per
+>   failed-after-dispatch call; served with 0 tokens and not a semantic-cache hit: the
+>   reservation; pre-dispatch refusal: metered; failure: max(metered + floors, floor);
+>   lapsed lease: the reservation). DB-held (`credential_spend`,
+>   `credential_reservations`, B59 machinery), atomic across replicas. 429
+>   `insufficient_quota` (`x-should-retry: false` when permanent, `Retry-After: 5` when
+>   held by in-flight requests), usage reason `credential_cap`, metric label
+>   `credential_spend`, 503 `admission_unavailable` on ledger error. Spend shown on tokens.
+> - **Per-endpoint concurrency admission:** optional onboarded `max_concurrent`, across
+>   all apps and replicas (`endpoint_slot_state`, `endpoint_slots`). A full endpoint is
+>   excluded for that request only (router re-selects; floors and placement never
+>   relaxed); none free → 503 `endpoint_capacity_exhausted`, `Retry-After: 1`, conflicting
+>   core with no requirements and state `at_capacity`, outcome status / usage reason
+>   `at_capacity`. No queue. Slots released on every exit path, failover included.
+> - **Cache-miss causes:** `routing_outcomes.cache_miss_cause` against the predecessor of
+>   the same trajectory key / session label; `GET /admin/applications/{id}/cache-report`;
+>   `cache_counts_stopped` alert (hit-rate fall = existing `cache_regression`). Three
+>   caches named apart. Not built: "move down to a cheaper candidate" on a limit, maximum
+>   time / retries per credential.
 
 **Why.** Agent tasks run tens to hundreds of calls, and cost per task is what a customer
 pays. Artificial Analysis shows one task at $21 with prompt caching and over $200 without.

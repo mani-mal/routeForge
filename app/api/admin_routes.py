@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, SecretStr, StrictInt, field_validator
+from sqlalchemy import select
 
 from app.apps import store
 from app.apps.admin_auth import SESSION_COOKIE, require_admin
@@ -27,8 +28,10 @@ from app.apps.calibration_sets import (
     CalibrationError, validate_bounds, validate_recommendation,
 )
 from app.apps.langfuse_provision import LangfuseProvisioner, encrypt_secret
+from app.apps.cache_miss import cache_report
+from app.apps.credential_cap import valid_cap
 from app.apps.models import (AppToken, OutcomeFeedback, RoutingOutcome,
-                             ServiceCredential, USAGE_REASONS)
+                             ServiceCredential, USAGE_REASONS, UsageRecord)
 from app.apps.outcomes import _WORKLOAD_RE, _validate_tag
 from app.apps.policy_lint import price_warnings
 from app.apps.probe import probe_endpoint
@@ -78,7 +81,30 @@ def _token_dict(t) -> dict:
             "created_at": _iso(t.created_at), "last_used_at": _iso(t.last_used_at),
             "revoked_at": _iso(t.revoked_at), "expires_at": _iso(t.expires_at and store._to_utc(t.expires_at)),
             "session": t.session_binding, "issued_by": t.issued_by,
-            "workload": t.workload, "allowed_aliases": t.allowed_aliases}
+            "workload": t.workload, "allowed_aliases": t.allowed_aliases,
+            # B82: the lifetime cap (null = none); `spent_usd` / `reserved_usd`
+            # are filled from the ledger by `_fill_token_spend` where a route
+            # reads them, else null.
+            "max_spend_usd": getattr(t, "max_spend_usd", None),
+            "spent_usd": None, "reserved_usd": None}
+
+
+async def _fill_token_spend(request: Request, apps: list[dict]) -> None:
+    """B82: settled and in-flight spend of every capped token in `apps`'
+    token lists, from the credential ledger. Best effort: a ledger error
+    leaves them null (display only, never enforcement)."""
+    capped = [t for a in apps for t in a.get("tokens") or []
+              if t.get("max_spend_usd") is not None]
+    if not capped:
+        return
+    try:
+        spend = await request.app.state.credential_ledger.spend([t["id"] for t in capped])
+    except Exception:
+        logging.getLogger("serving.admin").warning(
+            "credential spend read failed (shown as unknown)", exc_info=True)
+        return
+    for t in capped:
+        t["spent_usd"], t["reserved_usd"] = spend.get(t["id"], (0.0, 0.0))
 
 
 def _service_credential_dict(c) -> dict:
@@ -164,7 +190,9 @@ def _onboarded_dict(m) -> dict:
             "region": m.region, "prompt_retention": m.prompt_retention,
             "accepts_raw_sensitive": m.accepts_raw_sensitive,
             "role": getattr(m, "role", None) or "chat",
-            "guard_protocol": getattr(m, "guard_protocol", None)}
+            "guard_protocol": getattr(m, "guard_protocol", None),
+            # B82: concurrency admission across every app (null = no limit).
+            "max_concurrent": getattr(m, "max_concurrent", None)}
 
 
 def _circuit_dict(st, now: float) -> dict:
@@ -487,6 +515,15 @@ class TokenIn(_ScopeIn):
     expires_in_s: int | None = Field(default=None, ge=1, le=MAX_TOKEN_EXPIRES_IN_S)
     # Optional: refused unless the call's `x-routeforge-session` equals this.
     session: str | None = None
+    # B82: optional lifetime spend cap in USD (finite, > 0, <= 1 000 000).
+    # Enforced atomically across replicas (app/apps/credential_cap.py).
+    # Fixed at issue: revoke and reissue to change it.
+    max_spend_usd: float | None = None
+
+    @field_validator("max_spend_usd")
+    @classmethod
+    def _cap_is_a_valid_amount(cls, v: float | None) -> float | None:
+        return valid_cap(v)
 
     @field_validator("session")
     @classmethod
@@ -518,6 +555,9 @@ class OnboardIn(BaseModel):
     api_key: SecretStr | None = None
     price_input: float
     price_output: float
+    # B82: the most requests in flight on this endpoint across every app and
+    # replica; null = no limit. Full-replace like the other optional fields.
+    max_concurrent: int | None = Field(default=None, ge=1, le=100_000)
     # USD/1M for prompt tokens this endpoint served from its own prompt
     # cache. None = undeclared -> price_for bills cached tokens at the full
     # price_input rate (no invented discount). Like accepts_raw_sensitive
@@ -679,7 +719,8 @@ async def list_applications(request: Request, _: str = Depends(require_admin)) -
         for app in await store.list_applications(session):
             full = await store.get_application_with_policy(session, app.id)
             out.append(_app_dict(full, settings=request.app.state.settings))
-        return out
+    await _fill_token_spend(request, out)
+    return out
 
 
 @admin_router.post("/applications")
@@ -732,7 +773,9 @@ async def get_application(app_id: str, request: Request,
         full = await store.get_application_with_policy(session, app_id)
         if full is None:
             raise HTTPException(404, "application not found")
-        return _app_dict(full, settings=request.app.state.settings)
+        out = _app_dict(full, settings=request.app.state.settings)
+    await _fill_token_spend(request, [out])
+    return out
 
 
 @admin_router.patch("/applications/{app_id}")
@@ -1283,12 +1326,16 @@ async def create_token(app_id: str, body: TokenIn, request: Request,
                                       session_binding=body.session,
                                       issued_by=caller.service_id,
                                       workload=workload,
-                                      allowed_aliases=aliases)
+                                      allowed_aliases=aliases,
+                                      max_spend_usd=body.max_spend_usd)
         await session.commit()
         # Plaintext returned ONCE — never retrievable again.
         return {"token": raw, "id": token.id, "prefix": token.prefix,
                 "expires_at": _iso(expires_at), "session": body.session,
-                "workload": workload, "allowed_aliases": aliases}
+                "workload": workload, "allowed_aliases": aliases,
+                "max_spend_usd": body.max_spend_usd,
+                "spent_usd": 0.0 if body.max_spend_usd is not None else None,
+                "reserved_usd": 0.0 if body.max_spend_usd is not None else None}
 
 
 @admin_router.post("/tokens/{token_id}/revoke")
@@ -1327,6 +1374,42 @@ async def create_service_credential(app_id: str, body: ServiceCredentialIn,
         return {"credential": raw, "id": cred.id, "prefix": cred.prefix,
                 "application_id": app_id, "workload": cred.workload,
                 "allowed_aliases": cred.allowed_aliases}
+
+
+@admin_router.get("/applications/{app_id}/cache-report")
+async def cache_report_route(app_id: str, request: Request, key: str,
+                             kind: str = "trajectory",
+                             _: str = Depends(require_admin)) -> dict:
+    """B82: the prompt-cache report of one trajectory (`kind=trajectory`,
+    `key` = the hashed `trajectory_key` on its outcome rows) or one client
+    session (`kind=session`, `key` = the `x-routeforge-session` label): input,
+    cached and re-sent tokens, realised cache saving vs. estimated uncached
+    cost, misses by cause, semantic-cache hits, and a per-endpoint breakdown
+    labelled by cache kind (`app/apps/cache_miss.py`). Content-free."""
+    if kind not in ("trajectory", "session"):
+        raise HTTPException(422, "kind must be 'trajectory' or 'session'")
+    col = RoutingOutcome.trajectory_key if kind == "trajectory" else RoutingOutcome.session
+    async with request.app.state.db.session() as session:
+        if await store.get_application(session, app_id) is None:
+            raise HTTPException(404, "application not found")
+        outs = (await session.execute(
+            select(RoutingOutcome).where(RoutingOutcome.application_id == app_id,
+                                         col == key)
+            .order_by(RoutingOutcome.ts.asc()).limit(5000))).scalars().all()
+        ids = [o.request_id for o in outs]
+        usage_rows = (await session.execute(
+            select(UsageRecord.request_id, UsageRecord.provider, UsageRecord.cost_usd,
+                   UsageRecord.prompt_cache_saved_usd)
+            .where(UsageRecord.application_id == app_id,
+                   UsageRecord.request_id.in_(ids)))).all() if ids else []
+    cols = ("request_id", "ts", "status", "cache_hit", "chosen", "prompt_tokens",
+            "cached_prompt_tokens", "cache_miss_cause")
+    rows = [{c: getattr(o, c) for c in cols} for o in outs]
+    usage = {u.request_id: {"provider": u.provider, "cost_usd": u.cost_usd,
+                            "prompt_cache_saved_usd": u.prompt_cache_saved_usd}
+             for u in usage_rows}
+    return {"application_id": app_id, "kind": kind, "key": key,
+            **cache_report(rows, usage)}
 
 
 @admin_router.get("/applications/{app_id}/service-credentials")
@@ -2015,7 +2098,7 @@ async def onboard_model(body: OnboardIn, request: Request,
             # row re-enables.
             region=_normalized_region(body.region),
             prompt_retention=body.prompt_retention,
-            role=role, guard_protocol=proto,
+            role=role, guard_protocol=proto, max_concurrent=body.max_concurrent,
             accepts_raw_sensitive=_resolved_accepts_raw_sensitive(body, existing))
         await session.commit()
     await reg.refresh(request.app.state.db)
@@ -2073,7 +2156,7 @@ async def edit_onboarded_model(slug: str, body: OnboardIn, request: Request,
             # exception -- see _resolved_accepts_raw_sensitive.
             region=_normalized_region(body.region),
             prompt_retention=body.prompt_retention,
-            role=role, guard_protocol=proto,
+            role=role, guard_protocol=proto, max_concurrent=body.max_concurrent,
             accepts_raw_sensitive=_resolved_accepts_raw_sensitive(body, existing))
         await session.commit()
     await reg.refresh(request.app.state.db)

@@ -143,19 +143,72 @@ def test_concurrent_reservations_never_overshoot(url):
     run(go())
 
 
+# Usage rows as `_settle` reads them: (status, reason, cost_usd, total_tokens,
+# semantic_cache_saved_usd).
 @pytest.mark.parametrize("rows,expected", [
     ([], 0.5),                                                # nothing metered: worst case
-    ([("ok", None, 0.02)], 0.02),                             # served: the meter
-    ([("ok", None, 0.0)], 0.0),                               # a free endpoint is free
-    ([("rejected", "budget", 0.0)], 0.0),                     # refused before dispatch
-    ([("rejected", "no_eligible", 0.03)], 0.03),              # guard spend kept
-    ([("error", None, 0.0)], 0.05),                           # failed after dispatch: floor
-    ([("error", None, 0.2)], 0.2),                            # ... or the meter if higher
-    ([("cancelled", None, 0.01)], 0.05),
-    ([("rejected", "verify_failed", 0.08)], 0.08),
+    ([("ok", None, 0.02, 30, 0.0)], 0.02),                    # served: the meter
+    ([("ok", None, 0.0, 30, 0.0)], 0.0),                      # a zero-priced endpoint is free
+    ([("ok", None, 0.0, 0, 0.0)], 0.5),                       # 0 tokens: the stash failed
+    ([("ok", None, 0.0, 0, 0.01)], 0.0),                      # a semantic-cache hit is free
+    ([("rejected", "budget", 0.0, 0, 0.0)], 0.0),             # refused before dispatch
+    ([("rejected", "no_eligible", 0.03, 0, 0.0)], 0.03),      # guard spend kept
+    ([("error", None, 0.0, 0, 0.0)], 0.05),                   # failed after dispatch: floor
+    ([("error", None, 0.2, 10, 0.0)], 0.2),                   # ... or the meter if higher
+    ([("cancelled", None, 0.01, 5, 0.0)], 0.05),
+    ([("rejected", "verify_failed", 0.08, 9, 0.0)], 0.08),
 ])
 def test_settled_cost_follows_what_was_dispatched(rows, expected):
     assert settled_cost(0.5, 0.05, rows) == pytest.approx(expected)
+
+
+def test_no_usage_row_and_nothing_dispatched_settles_to_zero():
+    """A refusal that writes no usage row (a pinned-model or policy-gate
+    refusal) and never reached a backend keeps nothing; with an attempt
+    started, a missing row means the meter failed: the full reservation."""
+    assert settled_cost(0.5, 0.05, [], dispatched=False) == 0.0
+    assert settled_cost(0.5, 0.05, [], dispatched=True) == 0.5
+
+
+def test_failed_attempts_before_a_served_one_keep_their_estimate():
+    """Two attempts reached a backend and failed (unmetered) before the third
+    served: each keeps the one-attempt floor on top of the meter."""
+    rows = [("ok", None, 0.02, 30, 0.0)]
+    assert settled_cost(0.5, 0.05, rows, failed_attempts=2) == pytest.approx(0.12)
+
+
+def test_failed_attempts_on_an_errored_request_add_up():
+    rows = [("error", None, 0.0, 0, 0.0)]
+    assert settled_cost(0.5, 0.05, rows, failed_attempts=3) == pytest.approx(0.15)
+
+
+def test_settlement_reads_the_failed_attempts_hook(url):
+    async def go():
+        db, tok = await _db(url)
+        led = CredentialLedger(db, "r1")
+        res = await led.reserve(tok, _rid(), cap=1.0, amount=0.5, floor=0.05)
+        res.failed_attempts = lambda: 2
+        await _usage(db, res.request_id, cost=0.02)
+        await res.release()
+        assert (await led.spend([tok]))[tok][0] == pytest.approx(0.12)
+    run(go())
+
+
+def test_an_ok_row_with_zero_tokens_keeps_the_reservation(url):
+    async def go():
+        db, tok = await _db(url)
+        led = CredentialLedger(db, "r1")
+        res = await led.reserve(tok, _rid(), cap=1.0, amount=0.5, floor=0.05)
+        async with db.session() as s:
+            await store.record_usage(
+                s, application_id="acme", request_id=res.request_id, model="m",
+                provider="onprem", tier="cheap", prompt_tokens=0, completion_tokens=0,
+                total_tokens=0, cost_usd=0.0, baseline_usd=0.0, latency_ms=1.0,
+                sensitivity="public", onprem_only=False)
+            await s.commit()
+        await res.release()
+        assert (await led.spend([tok]))[tok][0] == pytest.approx(0.5)
+    run(go())
 
 
 def test_a_crashed_replicas_reservation_settles_at_its_full_amount(url):

@@ -63,6 +63,22 @@ class NoEligibleCandidate(ValueError):
         self.below_floor = below_floor
 
 
+class EndpointCapacityExhausted(NoEligibleCandidate):
+    """B82: every endpoint that could serve this request is at its
+    `max_concurrent` (endpoint STATE, not policy), and no backend call has
+    failed on it. Route maps -> 503 `endpoint_capacity_exhausted` with
+    `Retry-After`. A `NoEligibleCandidate` so every path that already handles
+    a pre-dispatch refusal handles this one; its `core` has no requirements
+    and state `at_capacity`. `at_capacity` lists the full endpoints;
+    `routing_trace` the content-free decisions so far."""
+
+    def __init__(self, *args, at_capacity: tuple = (), core=None,
+                 rejected: tuple = (), routing_trace: list | None = None) -> None:
+        super().__init__(*args, rejected=rejected, core=core)
+        self.at_capacity = tuple(at_capacity)
+        self.routing_trace = routing_trace
+
+
 class BackendUnavailable(RuntimeError):
     """Every reachable tier's backend failed (timeout/connection/provider
     unreachable). Route maps -> 502. Subclasses RuntimeError for back-compat

@@ -3,6 +3,47 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.49.0).
 
+## Unreleased - B82 credential cap, endpoint concurrency, cache-miss causes
+
+### Added
+
+- **Per-credential spend cap (B82).** `POST /admin/applications/{id}/tokens` (admin or
+  service credential; console Access step) takes an optional `max_spend_usd`, fixed at
+  issue. Before dispatch a capped request reserves its worst case -- (1 +
+  `max_failover_attempts` + `max_escalations`) calls × (prompt estimate × highest reachable
+  input price + output cap, else 32 768 tokens, × highest output price) -- and settles to
+  the meter on every exit path (failed-after-dispatch calls keep one prompt's cost; a
+  served row with no tokens keeps the reservation). Held in the deployment's DB
+  (`credential_spend`, `credential_reservations`; B59's lock-row, DB-clock and lease
+  machinery), so concurrent requests on one token never overshoot it on any replica.
+  Refusal: 429 `insufficient_quota` (`x-should-retry: false` when permanent, else
+  `Retry-After: 5`), usage reason `credential_cap`,
+  `routeforge_admission_rejected_total{limit="credential_spend"}`; ledger error → 503
+  `admission_unavailable`. Tokens show `max_spend_usd` / `spent_usd` / `reserved_usd`.
+- **Per-endpoint concurrency admission (B82).** Onboarded endpoints take an optional
+  `max_concurrent`, shared by every app and replica (`endpoint_slot_state`,
+  `endpoint_slots`). A full endpoint is skipped for the next eligible candidate
+  (eligibility, risk floor and `onprem_only` never relaxed); none with capacity → 503
+  `endpoint_capacity_exhausted`, `Retry-After: 1`, conflicting core state `at_capacity`,
+  outcome status and usage reason `at_capacity`,
+  `routeforge_admission_rejected_total{limit="endpoint_capacity"}`. No queue. Slots are
+  released on every exit path, failover included.
+- **Prompt-cache miss causes (B82).** `routing_outcomes.cache_miss_cause`
+  (`endpoint_switch_policy | endpoint_switch_score | prefix_changed | ttl_expired |
+  provider_or_config_change | unknown`), classified against the previous served call of the
+  same trajectory key or session label; `GET /admin/applications/{id}/cache-report`
+  (input, cached, re-sent tokens, realised saving vs. estimated uncached cost, misses by
+  cause, provider prompt cache / self-hosted prefix cache / semantic cache kept apart); new
+  `cache_counts_stopped` page alert beside the existing `cache_regression` status.
+
+### Migration
+
+Run `scripts/migrate_app_policies.py`: it adds `app_tokens.max_spend_usd`,
+`onboarded_models.max_concurrent` and `routing_outcomes.cache_miss_cause` (all nullable,
+no default: every existing token is uncapped, every endpoint unlimited, every row
+unclassified). The four ledger tables are new and built by `create_all` at boot. `/health`
+lists the columns under `schema_missing` until the script has run.
+
 ## Unreleased - admission limits (B59, B64)
 
 ### Added

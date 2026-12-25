@@ -420,10 +420,14 @@ Every error the inference endpoint can return:
 | `429` | `token rate limit exceeded for this application (max_tpm N; …)` / `request too large for this application's token rate limit: …` | `rate_limit_exceeded` | Over your `max_tpm`, or this one request's estimate exceeds it (it can never fit; `Retry-After: 60`). Carries `Retry-After`. |
 | `429` | `too many requests in flight for this application (max_concurrent N)` | `rate_limit_exceeded` | Over your `max_concurrent`. `Retry-After: 1`. |
 | `429` | `daily budget exceeded for this application` | `insufficient_quota` | Over your `max_spend_usd_per_day`. |
+| `429` | `this API token has reached its spend cap …` / `this request's worst-case cost … exceeds what is left of this API token's spend cap …` | `insufficient_quota` | The token's `max_spend_usd` (B82). Permanent: `x-should-retry: false`, no `Retry-After` (issue a new token, or send a smaller `max_tokens`). |
+| `429` | `this API token's spend cap is held by requests in flight …` | `insufficient_quota` | The token's other in-flight requests have reserved the rest of its cap. `Retry-After: 5`. |
 | `500` | `internal error` | `internal_error` | Unexpected server-side failure. |
 | `502` | `no backend could serve this request: … (last error: <model>: <ErrorType>: <message>)` | `backend_unavailable` | Every candidate failed upstream; the last upstream error is included. A context-window refusal mixed with any other failure stays `502`. When the request's only eligible endpoint failed, the message adds `; no failover candidate: the only eligible endpoint … failed`; when only candidates below the request's risk or escalation floor remain, it adds `; no failover candidate at or above the request's <risk floor\|escalation floor> (<tier>): …` -- failover never serves a request below that floor (2026-11-11). |
 | `503` | `policy evaluation unavailable` | `policy_unavailable` | **Fail-closed:** the privacy gate itself errored. |
 | `503` | `admission limits could not be checked; the request was refused rather than admitted unchecked` | `admission_unavailable` | **Fail-closed:** your app has a `max_rpm`/`max_tpm`/`max_concurrent` and the limiter's database errored. `Retry-After: 5`. |
+| `503` | `no endpoint has capacity for this request: every endpoint eligible for this request is at its concurrency limit (max_concurrent): <slugs>; retry shortly` | `endpoint_capacity_exhausted` | Every endpoint that could serve the request is at its onboarded `max_concurrent` (B82), shared by every app. `Retry-After: 1`. `error.conflicting_core` has no requirements and state `at_capacity: [slugs]` -- capacity is endpoint state, never policy. Returned only when no backend call failed (a mix stays `502`). |
+| `503` | `the API token's spend cap could not be checked; …` | `admission_unavailable` | **Fail-closed:** the token has a `max_spend_usd` and its ledger (or the model registry pricing it) could not be read. `Retry-After: 5`. |
 | `503` | `policy evaluation unavailable: detector queue full, retry later` | `detector_overloaded` | **Fail-closed, transient (B119):** the PII detector executor this request's gate needs already has `detector_executor.max_queued` jobs waiting (`config/serving.yaml`, default 64). Nothing past the gate ran; retry with backoff. |
 
 **Which codes are whose.** `context_length_exceeded`, `invalid_api_key`,
@@ -574,6 +578,25 @@ response text. Line format, columns and an example:
 
 ---
 
+## `GET /admin/applications/{app_id}/cache-report` (admin) (B82)
+
+`?key=<trajectory key or session label>&kind=trajectory|session` (default
+`trajectory`; anything else is a 422). The prompt-cache report of one trajectory
+(`routing_outcomes.trajectory_key`) or one client session (`x-routeforge-session`):
+
+| Field | Meaning |
+|---|---|
+| `calls` | served model calls (semantic-cache hits excluded) |
+| `semantic_cache_hits` | requests RouteForge's own response cache answered (no model call) |
+| `input_tokens`, `cached_tokens` | prompt tokens sent, and those the endpoint reported cached |
+| `resent_tokens` | Σ over calls with a predecessor of max(0, min(previous prompt, this prompt) − cached) |
+| `hit_rate` | `cached_tokens` / prompt tokens of calls whose endpoint reports cache counts |
+| `cost_usd`, `realised_saving_usd`, `estimated_uncached_cost_usd` | Σ usage `cost_usd`; Σ `prompt_cache_saved_usd`; their sum |
+| `misses_by_cause` | count per `routing_outcomes.cache_miss_cause` ([routing-outcomes §3.6](routing-outcomes.md#36-cache_miss_cause-why-a-prompt-cache-miss-happened-b82)) |
+| `endpoints[]` | per served endpoint: `cache_kind` (`self_hosted_prefix_cache` for `onprem`, else `provider_prompt_cache`), calls, input/cached tokens, `reports_cache` |
+
+Content-free: counts, endpoint names, money. At most 5 000 rows per key.
+
 ## `GET /admin/rejections` (admin)
 
 Refused requests, newest first (B128). Request history stores served requests only; this
@@ -628,6 +651,19 @@ cookie is required; without one the response is `401`.
   Rule values and judge policy text are never returned.
 
 ---
+
+## `POST /admin/applications/{app_id}/tokens` — `max_spend_usd` (B82)
+
+Optional `max_spend_usd` (finite, `> 0`, `≤ 1 000 000`, else 422) caps what the token may
+ever spend; see [per-app-config](per-app-config.md#per-credential-spend-cap----max_spend_usd-on-a-token-b82).
+The response and every token in `GET /admin/applications[/{id}]` carry `max_spend_usd`,
+`spent_usd` (settled) and `reserved_usd` (in-flight worst cases); the last two are `null`
+for an uncapped token.
+
+## `POST`/`PUT`/`GET /admin/infra/models` — `max_concurrent` (B82)
+
+Optional `max_concurrent` (whole number 1–100 000, `null` = no limit; full-replace on PUT
+like the other optional fields): see [onboarding-models §(b4)](../guides/onboarding-models.md#b4-max_concurrent--per-endpoint-concurrency-admission-b82).
 
 ## `POST`/`PUT`/`GET /admin/infra/models` — endpoint API key fields (admin-only)
 

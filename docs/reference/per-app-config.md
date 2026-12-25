@@ -1710,6 +1710,54 @@ most real completions; release reconciles to the truth either way.
 - **Known gap.** A served (`ok`) usage row carries the final answer's tokens, so a request
   that failed over or escalated is reconciled to the final call's tokens only.
 
+### Per-credential spend cap -- `max_spend_usd` on a token (B82)
+
+Not an app-policy field: a cap on **one API token**, set when it is issued
+(`POST /admin/applications/{id}/tokens` with `max_spend_usd`, by an admin or the app's
+service credential; console **Access → spend cap**). The token may spend at most that much
+USD over its lifetime. A harness that mints one token per attempt gets that attempt's model
+budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
+
+- **Value.** A finite amount, `0 < max_spend_usd ≤ 1 000 000`; anything else is a 422.
+  Fixed at issue: to change a cap, issue a new token and revoke the old one. `null` (the
+  default) = no cap, and the request path is exactly as before (no ledger access).
+- **Reserve, then settle.** Before a capped request is dispatched, RouteForge reserves its
+  **worst case**:
+  `N × (P × max_input_price + O × max_output_price) / 1e6`, where
+  `N = 1 + routing.max_failover_attempts + routing.max_escalations` (every backend call one
+  request can make; 4 by default), `P` the admission prompt estimate (RouteForge's own
+  count, or the calibrated one under `cost_estimate_stance: calibrated`), `O` the client's
+  `max_completion_tokens` / `max_tokens`, else **32 768**, and the prices the highest over
+  the endpoints the request could reach (the pinned model, else the pool narrowed by the
+  app's allowed models/providers/tiers and `onprem_only`). The request is admitted only if
+  settled spend + every in-flight reservation of the token + this worst case fits the cap,
+  so concurrent requests on one token cannot overshoot it together, on any replica.
+  When the request ends, however it ends, the reservation is replaced by what was metered:
+
+  | the request | keeps |
+  |---|---|
+  | served, with tokens | its metered `cost_usd` (a $0 endpoint stays free) + one *floor* per backend call that failed after dispatch before the served one |
+  | served, 0 tokens, not a semantic-cache hit | the full reservation (the meter's stash failed: a served call is never free) |
+  | a semantic-cache hit | its metered cost (normally $0) |
+  | refused before any dispatch | its metered cost (normally $0; a content-guard call is kept) |
+  | failed / cancelled / refused after a backend call | max(metered + one floor per failed call, one floor) |
+  | no usage row although a backend call started | the full reservation |
+
+  *Floor* = one attempt's prompt at the highest reachable input price
+  (`P × max_input_price / 1e6`). A reservation whose replica died is settled at its full
+  amount when its 60 s lease lapses.
+- **Refusal.** 429 `insufficient_quota` (`type: insufficient_quota`; the OpenAI SDK raises
+  `RateLimitError`). When waiting cannot help (the cap is spent, or this request's worst
+  case alone exceeds what is left -- send a smaller `max_tokens`) the response carries
+  `x-should-retry: false` and no `Retry-After`; when only the token's in-flight requests
+  stand in the way, `Retry-After: 5`. A `rejected` usage row with reason `credential_cap`,
+  and `routeforge_admission_rejected_total{limit="credential_spend"}`.
+- **Fail closed.** If the ledger or the registry cannot be read for a capped token: 503
+  `admission_unavailable`, `Retry-After: 5`.
+- **Visible.** Every token in `GET /admin/applications[/{id}]` carries `max_spend_usd`,
+  `spent_usd` (settled) and `reserved_usd` (in flight).
+- **Order.** After B59's app admission, before the daily app budget.
+
 ### `cost_estimate_stance` -- conservative or calibrated (B64)
 
 `conservative | calibrated`; `null` = `conservative`, today's behaviour: the per-request

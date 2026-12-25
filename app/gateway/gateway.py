@@ -11,7 +11,10 @@ from typing import AsyncIterator
 from app.apps.outcomes import decision_trace
 from app.apps.secret_box import scrub_secrets, scrubbed_exception
 from app.config.schema import Settings
-from app.errors import BackendUnavailable, ContextWindowExceeded, NoEligibleCandidate
+from app.apps.admission import AdmissionUnavailable, release_shielded
+from app.errors import (BackendUnavailable, ContextWindowExceeded, EndpointCapacityExhausted,
+                        NoEligibleCandidate)
+from app.policy.core import STATE_AT_CAPACITY, build_core
 from app.gateway.backends.base import (DISPATCH_MARKER, DispatchMarker, InferenceBackend,
                                        StreamChunk, count_tokens)
 from app.gateway.session_forward import session_forward_params
@@ -344,6 +347,34 @@ def _exhausted(last_error: str, overflow_errors: list[str], failures: int,
 
 log = logging.getLogger("serving.gateway")
 
+#: B82: how a capacity skip reads in a decision's rejected list.
+REASON_AT_CAPACITY = "excluded · at capacity"
+
+
+def _capacity_exhausted(at_capacity: set[str],
+                        records: list[DecisionRecord]) -> EndpointCapacityExhausted:
+    """B82: every endpoint this request could use is full. Capacity is
+    endpoint STATE: the core names no requirement, only `at_capacity`."""
+    names = sorted(at_capacity)
+    core = build_core({}, state={STATE_AT_CAPACITY: names}, details={}, sources={})
+    return EndpointCapacityExhausted(
+        "every endpoint eligible for this request is at its concurrency limit "
+        f"(max_concurrent): {', '.join(names)}; retry shortly",
+        at_capacity=tuple(names), core=core,
+        rejected=tuple((n, STATE_AT_CAPACITY) for n in names),
+        routing_trace=decision_trace(records))
+
+
+def _label_capacity(decision, at_capacity: set[str]) -> None:
+    """A capacity skip reaches the router through `exclude`, which labels it
+    a prior failure; say what it was."""
+    if not at_capacity:
+        return
+    decision.rejected = [
+        r.model_copy(update={"reason": REASON_AT_CAPACITY, "code": STATE_AT_CAPACITY})
+        if r.name in at_capacity else r
+        for r in decision.rejected]
+
 
 class Gateway:
     def __init__(self, settings: Settings, backend: InferenceBackend,
@@ -356,6 +387,27 @@ class Gateway:
         self._reg = registry
         self._signals = signals
         self._breaker = breaker
+        # B82: the shared slot store (`app/apps/endpoint_slots.py`), set by
+        # create_app. Only consulted for an endpoint with `max_concurrent`.
+        self.endpoint_slots = None
+
+    async def _acquire_slot(self, slug: str, request_id: str):
+        """B82: (limited, slot). `limited` False = the endpoint has no
+        `max_concurrent` (no store access). A None slot on a limited endpoint
+        = full -- or the store failed / is not wired, which is treated as
+        full (fail closed, per endpoint)."""
+        limit = self._reg.max_concurrent_for(slug) if self._reg is not None else None
+        if limit is None:
+            return False, None
+        if self.endpoint_slots is None:
+            log.warning("endpoint %s has max_concurrent but no slot store: skipped", slug)
+            return True, None
+        try:
+            return True, await self.endpoint_slots.acquire(slug, request_id, limit)
+        except AdmissionUnavailable:
+            log.warning("endpoint slot store unavailable for %s: treated as at "
+                        "capacity (fail closed)", slug, exc_info=True)
+            return True, None
 
     def _open_circuits(self) -> frozenset[str]:
         return self._breaker.open_set() if self._breaker is not None else frozenset()
@@ -385,6 +437,7 @@ class Gateway:
                   attempt_log: list[str] | None = None,
                   advisor_tier: str | None = None,
                   spend: dict | None = None,
+                  failed_dispatches: list[str] | None = None,
                   ) -> tuple[GenerationResult, list[DecisionRecord]]:
         """`attempt_log`, when given, receives each candidate's name as its call
         starts, so a caller whose task is cancelled mid-call (a client
@@ -397,6 +450,12 @@ class Gateway:
         caller whose request then fails (failover exhausted after a paid,
         escalated call) or is cancelled can still meter what was paid.
         Content-free: a name and numbers.
+
+        `failed_dispatches` (B82), when given, receives the name of every
+        backend call that raised after the provider may have billed its prompt
+        (`prompt_may_have_been_billed`) -- calls `spend` never sees, because
+        only a call that returns is metered. A capped credential's settlement
+        keeps one attempt's floor for each.
 
         `advisor_tier` (B108) is handed unchanged to EVERY `select` of this
         request -- the first one, each failover re-select and each
@@ -422,13 +481,19 @@ class Gateway:
         failover_attempts = 0
         result: GenerationResult | None = None
         out_tokens = expected_output_tokens(self._s, params)
+        # B82: endpoints found full on this request. Passed to the router
+        # with the failed set through `exclude`, which only ever removes
+        # candidates (the floor is computed from the policy-eligible set), so
+        # capacity never relaxes eligibility. Not a failover attempt.
+        at_capacity: set[str] = set()
 
         while True:
             try:
                 with metrics.time_routing():
                     decision = self._router.select(
                         ctx, tokens_after, complexity, min_tier,
-                        exclude=frozenset(failed_models), output_tokens=out_tokens,
+                        exclude=frozenset(failed_models | at_capacity),
+                        output_tokens=out_tokens,
                         open_circuits=self._open_circuits(),
                         advisor_tier=advisor_tier)
             except NoEligibleCandidate as exc:
@@ -448,8 +513,15 @@ class Gateway:
                     raise _exhausted(
                         last_error, overflow_errors, failover_attempts, attempted,
                         records, no_candidate=exc) from exc
+                if at_capacity:
+                    raise _capacity_exhausted(at_capacity, records) from exc
                 raise
+            _label_capacity(decision, at_capacity)
             cand = decision.chosen
+            limited, slot = await self._acquire_slot(cand.name, ctx.request_id)
+            if limited and slot is None:
+                at_capacity.add(cand.name)
+                continue
             attempted.append(cand.name)
             if attempt_log is not None:
                 attempt_log.append(cand.name)
@@ -459,9 +531,16 @@ class Gateway:
                 result = await self._backend.generate(
                     cand.name, messages, price, cand.tier, hint,
                     tools=tools, tool_choice=tool_choice, params=params)
-            except Exception as exc:
+            except BaseException as exc:
+                # B82: free the slot before any failover acquires the next.
+                await release_shielded(slot)
+                if not isinstance(exc, Exception):
+                    raise
+
                 last_error = _format_upstream_error(cand.name, exc)
                 backend_error = classify_backend_error(exc)
+                if failed_dispatches is not None and prompt_may_have_been_billed(exc):
+                    failed_dispatches.append(cand.name)
                 if self._signals is not None and counts_as_endpoint_unhealth(exc):
                     # This hop's model failed -- observe THAT model, not the
                     # peer that succeeds on the next iteration.
@@ -507,6 +586,7 @@ class Gateway:
                         last_error, overflow_errors, failover_attempts, attempted,
                         records) from exc
                 continue
+            await release_shielded(slot)   # B82: the call has returned
 
             if spend is not None:
                 spend["model"] = cand.name
@@ -606,12 +686,32 @@ class Gateway:
         replaces it with the backend's exact figures (`cost_estimated: False`).
         Content-free: a name and numbers.
         """
-        with metrics.time_routing():
-            decision = self._router.select(
-                ctx, tokens_after, complexity, None,
-                output_tokens=expected_output_tokens(self._s, params),
-                open_circuits=self._open_circuits(),
-                advisor_tier=advisor_tier)
+        # B82: skip full endpoints exactly as `run()` does (no failover on a
+        # stream, so capacity is the only reason to re-select here). The slot
+        # is held until the stream ends; the route releases it too, as a
+        # backstop, for a body that is never iterated.
+        at_capacity: set[str] = set()
+        records_so_far: list[DecisionRecord] = []
+        while True:
+            try:
+                with metrics.time_routing():
+                    decision = self._router.select(
+                        ctx, tokens_after, complexity, None,
+                        exclude=frozenset(at_capacity),
+                        output_tokens=expected_output_tokens(self._s, params),
+                        open_circuits=self._open_circuits(),
+                        advisor_tier=advisor_tier)
+            except NoEligibleCandidate as exc:
+                if at_capacity:
+                    raise _capacity_exhausted(at_capacity, records_so_far) from exc
+                raise
+            _label_capacity(decision, at_capacity)
+            limited, slot = await self._acquire_slot(decision.chosen.name,
+                                                     ctx.request_id)
+            if limited and slot is None:
+                at_capacity.add(decision.chosen.name)
+                continue
+            break
         cand = decision.chosen
         if attempt_log is not None:   # see run()
             attempt_log.append(cand.name)
@@ -704,5 +804,7 @@ class Gateway:
                 if clean is exc:
                     raise
                 raise clean from None
+            finally:
+                await release_shielded(slot)   # B82
 
         return _agen(), records

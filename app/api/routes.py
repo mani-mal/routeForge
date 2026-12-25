@@ -27,7 +27,7 @@ from app.api.openai_errors import (
     CODE_INTERNAL_ERROR, CODE_INVALID_API_KEY, CODE_INVALID_VALUE, CODE_MODEL_NOT_FOUND,
     CODE_NO_ELIGIBLE_MODEL, CODE_POLICY_UNAVAILABLE, CODE_RATE_LIMIT_EXCEEDED,
     CODE_RESPONSE_FAILED_VERIFICATION, CODE_STREAMING_NOT_SUPPORTED, CODE_UNKNOWN_MODEL_ALIAS, TYPE_INSUFFICIENT_QUOTA,
-    CODE_MODEL_NOT_ALLOWED, CODE_WORKLOAD_MISMATCH, CODE_ADMISSION_UNAVAILABLE,
+    CODE_MODEL_NOT_ALLOWED, CODE_WORKLOAD_MISMATCH, CODE_ADMISSION_UNAVAILABLE, CODE_ENDPOINT_CAPACITY_EXHAUSTED,
     ApiError,
 )
 from app.gateway.backends.base import count_tokens
@@ -37,6 +37,8 @@ from app.api.streaming import (
     sse_response,
 )
 from app.apps import store
+from app.apps.credential_cap import CREDENTIAL_OUTPUT_BOUND, CapExhausted, Reservation
+from app.apps.endpoint_slots import CAPACITY_RETRY_AFTER_S
 from app.apps.admission import (
     ADMISSION_OUTPUT_CAP, UNAVAILABLE_RETRY_AFTER_S, AdmissionLimits, AdmissionRejected, AdmissionTicket,
     AdmissionUnavailable, release_shielded,
@@ -53,7 +55,7 @@ from app.apps.policy import AppPolicyView, day_spend_usd, policy_view_from
 from app.apps.privacy import AppPrivacyProfile
 from app.errors import (
     BackendUnavailable, ContentBlocked, ContentGuardUnavailable, ContextWindowExceeded,
-    DetectorOverloaded, NoEligibleCandidate, PolicyGateError,
+    DetectorOverloaded, EndpointCapacityExhausted, NoEligibleCandidate, PolicyGateError,
 )
 from app.models import ChatRequest, ExecutionPolicyContext, GuardRecord, client_finish_reason
 from app.routing.router import client_output_cap
@@ -167,6 +169,9 @@ class TokenScope:
     """B143: what a scoped token may do. `None` fields = unscoped."""
     workload: str | None = None
     allowed_aliases: tuple[str, ...] | None = None
+    # B82: the credential itself and its lifetime spend cap (None = no cap).
+    token_id: str | None = None
+    max_spend_usd: float | None = None
 
 
 async def _authenticate(request: Request
@@ -206,7 +211,8 @@ async def _authenticate(request: Request
         if _stamp_due(cache, entry.token_id):
             await _stamp_last_used(request, entry.token_id)
         return (entry.app_id, entry.policy, entry.app_langfuse,
-                TokenScope(entry.workload, entry.allowed_aliases))
+                TokenScope(entry.workload, entry.allowed_aliases,
+                           entry.token_id, entry.max_spend_usd))
     async with request.app.state.db.session() as session:
         token = await store.resolve_token(session, raw, session_id=session_id)
         if token is None:
@@ -217,7 +223,8 @@ async def _authenticate(request: Request
         app_langfuse = load_app_langfuse(app)  # None if no project provisioned
         token_id, expires_at, binding = token.id, token.expires_at, token.session_binding
         scope = TokenScope(token.workload, tuple(token.allowed_aliases)
-                           if token.allowed_aliases is not None else None)
+                           if token.allowed_aliases is not None else None,
+                           token_id, token.max_spend_usd)
         if _stamp_due(cache, token_id):
             token.last_used_at = store.utcnow()
             await session.commit()  # persist last_used_at
@@ -227,7 +234,8 @@ async def _authenticate(request: Request
                 app_id=app_id, policy=policy, app_langfuse=app_langfuse,
                 token_id=token_id, expires_at=expires_at,
                 session_binding=binding, workload=scope.workload,
-                allowed_aliases=scope.allowed_aliases), generation)
+                allowed_aliases=scope.allowed_aliases,
+                max_spend_usd=scope.max_spend_usd), generation)
         except Exception:
             logging.getLogger("serving.api").warning(
                 "auth cache write failed (swallowed)", exc_info=True)
@@ -441,6 +449,10 @@ def _raw_error_status_detail(exc: BaseException) -> tuple[int, str, str | None] 
         return 400, (f"request exceeds the model's context window: {exc} -- "
                      "shorten the conversation (compact or summarise the history) "
                      "or lower max_tokens"), CODE_CONTEXT_LENGTH_EXCEEDED
+    if isinstance(exc, EndpointCapacityExhausted):
+        # B82: endpoint state, not policy -- a temporary overload (503).
+        return (503, f"no endpoint has capacity for this request: {exc}",
+                CODE_ENDPOINT_CAPACITY_EXHAUSTED)
     if isinstance(exc, NoEligibleCandidate):
         return (422, f"no model is available for this request's policy: {exc}",
                 CODE_NO_ELIGIBLE_MODEL)
@@ -453,6 +465,14 @@ def _raw_error_status_detail(exc: BaseException) -> tuple[int, str, str | None] 
                 CODE_DETECTOR_OVERLOADED)
     if isinstance(exc, PolicyGateError):
         return 503, "policy evaluation unavailable", CODE_POLICY_UNAVAILABLE
+    return None
+
+
+def _error_headers(exc: BaseException) -> dict[str, str] | None:
+    """Response headers a mapped serving exception carries (B82: a capacity
+    refusal says when to retry)."""
+    if isinstance(exc, EndpointCapacityExhausted):
+        return {"Retry-After": str(CAPACITY_RETRY_AFTER_S)}
     return None
 
 
@@ -1061,6 +1081,8 @@ def _outcome_failure_status(exc: BaseException) -> str | None:
         return "content_guard_unavailable"
     if isinstance(exc, ContextWindowExceeded):
         return "context_overflow"
+    if isinstance(exc, EndpointCapacityExhausted):
+        return "at_capacity"
     if isinstance(exc, NoEligibleCandidate):
         return "no_eligible"
     if isinstance(exc, PipelineRejected) and not _is_pinned_model_rejection(exc):
@@ -1207,6 +1229,11 @@ async def _record_exception_outcome(request: Request, exc: BaseException, *,
         request, tenant=tenant, request_id=request_id, started=started,
         internals=internals, status="error" if label == "error" else "rejected",
         reason=_usage_reject_reason(exc))
+    if isinstance(exc, EndpointCapacityExhausted) and not _guard_spend(
+            internals or {}, include_output=False):
+        # B82: an operational refusal is always metered (like `rate_limited`),
+        # so it shows on the dashboard even with no guard spend to record.
+        await _record_rate_limited(request, tenant, request_id, reason="at_capacity")
     if status is None:
         return
     await _record_failure_outcome(
@@ -1465,8 +1492,10 @@ async def _admission_prompt_estimate(request: Request, body: ChatRequest,
         tenant, slugs, rf, app_policy.cost_estimate_stance)
 
 
-async def _record_rate_limited(request: Request, tenant: str, request_id: str) -> None:
-    """A content-free `rejected` usage row, reason `rate_limited` (B59)."""
+async def _record_rate_limited(request: Request, tenant: str, request_id: str,
+                               reason: str = "rate_limited") -> None:
+    """A content-free `rejected` usage row, reason `rate_limited` (B59) or
+    another admission refusal's reason (B82: `credential_cap`, `at_capacity`)."""
     try:
         async with request.app.state.db.session() as session:
             await store.record_usage(
@@ -1476,11 +1505,11 @@ async def _record_rate_limited(request: Request, tenant: str, request_id: str) -
                 baseline_usd=0.0, compression_saved_usd=0.0,
                 routing_saved_usd=0.0, prompt_cache_saved_usd=0.0,
                 semantic_cache_saved_usd=0.0, latency_ms=0.0, sensitivity="-",
-                onprem_only=False, status="rejected", reason="rate_limited")
+                onprem_only=False, status="rejected", reason=reason)
             await session.commit()
     except Exception:
         logging.getLogger("serving.obs").exception(
-            "rate-limited usage record failed (swallowed)")
+            "%s usage record failed (swallowed)", reason)
 
 
 async def _admit(request: Request, body: ChatRequest, *, tenant: str,
@@ -1512,6 +1541,127 @@ async def _admit(request: Request, body: ChatRequest, *, tenant: str,
                        "was refused rather than admitted unchecked",
                        code=CODE_ADMISSION_UNAVAILABLE,
                        headers={"Retry-After": str(UNAVAILABLE_RETRY_AFTER_S)})
+
+
+def _credential_prices(request: Request, body: ChatRequest,
+                       app_policy: AppPolicyView, tenant: str) -> list:
+    """B82: the prices of every endpoint this request could reach -- the
+    pinned (or aliased) model alone, else the registry's effective pool
+    narrowed by the app's STATIC scope (allowed models/providers/tiers, the
+    endpoint's own app allowlist, onprem_only -> onprem). A superset of what
+    the router can choose (request-time policy only narrows further). A
+    candidate with no price raises (the caller fails closed)."""
+    registry = request.app.state.registry
+    if body.model != "auto":
+        slug = app_policy.alias_target(body.model) or body.model
+        try:
+            return [registry.price_for(slug)]
+        except KeyError:
+            pass   # an unknown pin is refused later; price the reachable pool
+    pool = registry.effective_pool()
+    out = []
+    for c in pool:
+        if app_policy.allowed_models and c.name not in app_policy.allowed_models:
+            continue
+        if app_policy.allowed_providers and c.provider not in app_policy.allowed_providers:
+            continue
+        if app_policy.allowed_tiers and c.tier not in app_policy.allowed_tiers:
+            continue
+        if app_policy.residency == "onprem_only" and c.provider != "onprem":
+            continue
+        if not registry.is_allowed_for_app(c.name, tenant):
+            continue
+        out.append(registry.price_for(c.name))
+    return out
+
+
+async def _credential_worst_case(request: Request, body: ChatRequest,
+                                 app_policy: AppPolicyView, tenant: str
+                                 ) -> tuple[float, float]:
+    """B82: (worst case, floor) in USD for a capped credential's request
+    (design R3/R4). Worst case = N x (P x max input + O x max output) / 1e6,
+    N = 1 + max_failover_attempts + max_escalations (every backend call the
+    gateway can make for one request), P = the admission prompt estimate, O =
+    the client's output cap else `CREDENTIAL_OUTPUT_BOUND`, prices the highest
+    over `_credential_prices`. Floor = one attempt's prompt at the highest
+    input price: what a call that failed after dispatch keeps. Raises when the
+    registry cannot be read (fail closed)."""
+    registry = request.app.state.registry
+    await registry.ensure_loaded(request.app.state.db)
+    if not registry.loaded:
+        raise RuntimeError("model registry not loaded")
+    prices = _credential_prices(request, body, app_policy, tenant)
+    if not prices:
+        return 0.0, 0.0   # nothing reachable: refused before any dispatch
+    max_in = max(float(p.input) for p in prices)
+    max_out = max(float(p.output) for p in prices)
+    prompt = await _admission_prompt_estimate(request, body, app_policy, tenant)
+    cap = client_output_cap(body.generation_params())
+    output = cap if cap else CREDENTIAL_OUTPUT_BOUND
+    routing = request.app.state.settings.routing
+    calls = 1 + int(routing.max_failover_attempts) + int(routing.max_escalations)
+    return (calls * (prompt * max_in + output * max_out) / 1e6,
+            prompt * max_in / 1e6)
+
+
+async def _reserve_credential(request: Request, body: ChatRequest, *, tenant: str,
+                              app_policy: AppPolicyView, scope: TokenScope,
+                              request_id: str) -> Reservation | None:
+    """B82: reserve a capped credential's worst case, or refuse. None for a
+    token with no cap (no store access). Over the cap: 429
+    `insufficient_quota` (`x-should-retry: false` when waiting cannot help,
+    else `Retry-After`). Ledger or pricing error: 503 (fail closed)."""
+    if scope.max_spend_usd is None or scope.token_id is None:
+        return None
+    try:
+        amount, floor = await _credential_worst_case(request, body, app_policy, tenant)
+        return await request.app.state.credential_ledger.reserve(
+            scope.token_id, request_id, cap=float(scope.max_spend_usd),
+            amount=amount, floor=floor)
+    except CapExhausted as e:
+        metrics.observe_request("-", "budget_exceeded")
+        metrics.observe_admission_rejected("credential_spend")
+        await _record_rate_limited(request, tenant, request_id, reason="credential_cap")
+        headers = ({"x-should-retry": "false"} if e.permanent
+                   else {"Retry-After": str(e.retry_after)})
+        raise ApiError(429, e.message, code=CODE_INSUFFICIENT_QUOTA,
+                       type=TYPE_INSUFFICIENT_QUOTA, headers=headers)
+    except Exception as e:
+        logging.getLogger("serving.admission").warning(
+            "credential ledger unavailable for %s (%s): refusing (fail closed)",
+            request_id, type(e).__name__)
+        metrics.observe_request("-", "error")
+        metrics.observe_admission_rejected("unavailable")
+        raise ApiError(503, "the API token's spend cap could not be checked; the "
+                       "request was refused rather than admitted unchecked",
+                       code=CODE_ADMISSION_UNAVAILABLE,
+                       headers={"Retry-After": str(UNAVAILABLE_RETRY_AFTER_S)})
+
+
+class _Releases:
+    """Everything a request holds past its admission, released together on
+    every exit path (B59 ticket, B82 endpoint slots and credential
+    reservation). Release order: endpoint slots first (capacity frees
+    soonest), then the app ticket, then the reservation -- which settles from
+    the usage rows, so it runs after the request has been metered."""
+
+    def __init__(self, items: list) -> None:
+        self._items = [i for i in items if i is not None]
+        self.released = False
+
+    def __bool__(self) -> bool:
+        return bool(self._items)
+
+    async def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        for item in self._items:
+            try:
+                await item.release()
+            except Exception:
+                logging.getLogger("serving.admission").warning(
+                    "admission release failed (swallowed)", exc_info=True)
 
 
 class _ReleasingResponse(Response):
@@ -1604,20 +1754,40 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
     ticket = await _admit(request, body, tenant=tenant, app_policy=app_policy,
                           request_id=request_id)
     pending = request.app.state.admission_pending
+    # B82: a capped credential reserves its worst case before dispatch and
+    # settles to the meter on every exit path below. A token with no cap
+    # never touches the ledger.
+    try:
+        reservation = await _reserve_credential(
+            request, body, tenant=tenant, app_policy=app_policy, scope=scope,
+            request_id=request_id)
+    except BaseException:
+        await release_shielded(ticket, pending)
+        raise
+    # The pipeline's `internals`, so the settlement can count backend calls
+    # that failed after they may have been billed (never metered).
+    meter: dict = {}
+    if reservation is not None:
+        reservation.failed_attempts = lambda: len(
+            (meter.get("internals") or {}).get("failed_dispatches") or ())
+        reservation.dispatched = lambda: bool(
+            (meter.get("internals") or {}).get("attempted"))
+    slots = request.app.state.endpoint_slots.request_handle(request_id)
     try:
         out = await _serve_admitted(
             body, request, s=s, request_id=request_id, started=started,
             started_ns=started_ns, tenant=tenant, app_policy=app_policy,
             app_langfuse=app_langfuse, stream_mode=stream_mode, workload=workload,
-            outcome_kw=outcome_kw, trajectory=trajectory)
+            outcome_kw=outcome_kw, trajectory=trajectory, meter=meter)
     except BaseException:
-        await release_shielded(ticket, pending)
+        await release_shielded(_Releases([slots, ticket, reservation]), pending)
         raise
-    if ticket is None:
+    releases = _Releases([slots if slots.held else None, ticket, reservation])
+    if not releases:
         return out
     if isinstance(out, StreamingResponse):
-        return _release_when_sent(out, ticket, pending)
-    await release_shielded(ticket, pending)
+        return _release_when_sent(out, releases, pending)
+    await release_shielded(releases, pending)
     return out
 
 
@@ -1625,8 +1795,10 @@ async def _serve_admitted(body: ChatRequest, request: Request, *, s, request_id:
                           started: float, started_ns: int, tenant: str,
                           app_policy: AppPolicyView, app_langfuse, stream_mode: str | None,
                           workload: str | None, outcome_kw: dict,
-                          trajectory: Trajectory) -> dict | Response:
-    """The rest of `chat_completions` once the request is admitted (B59)."""
+                          trajectory: Trajectory,
+                          meter: dict | None = None) -> dict | Response:
+    """The rest of `chat_completions` once the request is admitted (B59).
+    `meter` (B82), when given, receives the request's `internals`."""
     if app_policy.max_spend_usd_per_day is not None:
         try:
             async with request.app.state.db.session() as session:
@@ -1709,6 +1881,8 @@ async def _serve_admitted(body: ChatRequest, request: Request, *, s, request_id:
     # only ever one forgotten `pop` from leaking. Whichever pipeline call below
     # actually serves the request fills it before any `_finalize` runs.
     internals: dict = {}
+    if meter is not None:
+        meter["internals"] = internals
     # B123: the request's content-free shape, computed ONCE here (a
     # stream-fallback runs the pipeline twice) from the request as received:
     # counts and closed-set names only, a local computation that sends
@@ -1836,7 +2010,10 @@ async def _serve_admitted(body: ChatRequest, request: Request, *, s, request_id:
             request, e, tenant=tenant, request_id=request_id, started=started,
             s=s, internals=internals, app_langfuse=app_langfuse,
             session_id=session_id, started_ns=started_ns, **outcome_kw)
-        raise ApiError(mapped[0], mapped[1], code=mapped[2], extra=_error_extra(e))
+        if isinstance(e, EndpointCapacityExhausted):
+            metrics.observe_admission_rejected("endpoint_capacity")
+        raise ApiError(mapped[0], mapped[1], code=mapped[2], extra=_error_extra(e),
+                       headers=_error_headers(e))
     await _finalize(request, resp, body=body, tenant=tenant, app_policy=app_policy,
                     app_langfuse=app_langfuse, profile=profile,
                     session_id=session_id, s=s, request_id=request_id,

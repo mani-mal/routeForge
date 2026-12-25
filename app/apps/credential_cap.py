@@ -35,7 +35,9 @@ from sqlalchemy.exc import IntegrityError
 from app.apps.admission import (
     LEASE_TTL_S, MAX_HOLD_S, PRE_DISPATCH_REASONS, AdmissionUnavailable, db_now,
 )
-from app.apps.models import CredentialReservation, CredentialSpend, UsageRecord
+from app.apps.models import (
+    CredentialReservation, CredentialSpend, RoutingOutcome, UsageRecord,
+)
 
 log = logging.getLogger("serving.admission")
 
@@ -65,27 +67,47 @@ def _money(v: float) -> str:
     return f"${v:.6f}".rstrip("0").rstrip(".") if v < 1 else f"${v:.2f}"
 
 
-def settled_cost(reserved: float, floor: float, usage_rows) -> float:
+def settled_cost(reserved: float, floor: float, usage_rows, *,
+                 failed_attempts: int = 0, semantic_hit: bool = False,
+                 dispatched: bool = True) -> float:
     """What a finished request keeps against its credential, from its usage
-    rows (`(status, reason, cost_usd)`):
+    rows (`(status, reason, cost_usd, total_tokens, semantic_cache_saved_usd)`)
+    and the number of backend calls that failed after they may have been
+    billed (`failed_attempts`: never metered -- the gateway meters only calls
+    that return). Each such call keeps `floor`, one attempt's prompt at the
+    highest reachable input price.
 
-    - no usage row: the full reservation (nothing says it was cheaper);
-    - a served (`ok`) row: the metered cost (a free endpoint stays free);
+    - no usage row: the full reservation (the meter failed: nothing says it
+      was cheaper) -- unless no backend call was ever started (`dispatched`
+      False: a pinned-model or policy-gate refusal writes no row), then 0;
+    - a served (`ok`) row with tokens: the metered cost, even if $0 (a
+      zero-priced endpoint), plus the failed attempts' floors;
+    - a served row with 0 tokens: the meter's stash failed (B59's finding) --
+      the full reservation, unless the request was a semantic-cache hit
+      (`semantic_hit`, or a row with `semantic_cache_saved_usd > 0`), which
+      made no model call and keeps its metered cost;
     - only refusals before any dispatch (`PRE_DISPATCH_REASONS`): the metered
       cost -- normally 0; a content-guard call that ran is kept;
     - anything else (an error, a timeout, a cancellation, a refusal after a
-      backend call): max(metered, `floor`) -- a backend may have billed the
-      prompt without the meter seeing it.
+      backend call): max(metered + the failed attempts' floors, `floor`) -- a
+      backend may have billed the prompt without the meter seeing it.
     """
     rows = list(usage_rows)
     if not rows:
-        return float(reserved)
+        return float(reserved) if dispatched else 0.0
     metered = sum(float(r[2] or 0.0) for r in rows)
-    if any(r[0] == "ok" for r in rows):
-        return metered
+    unmetered = max(0, int(failed_attempts)) * float(floor)
+    served = [r for r in rows if r[0] == "ok"]
+    if served:
+        hit = semantic_hit or any(float((r[4] if len(r) > 4 else 0.0) or 0.0) > 0
+                                  for r in served)
+        tokens = sum(int((r[3] if len(r) > 3 else 0) or 0) for r in served)
+        if tokens <= 0 and not hit:
+            return float(reserved)
+        return metered + unmetered
     if all(r[0] == "rejected" and r[1] in PRE_DISPATCH_REASONS for r in rows):
         return metered
-    return max(metered, float(floor))
+    return max(metered + unmetered, float(floor))
 
 
 class Reservation:
@@ -100,6 +122,12 @@ class Reservation:
         self.floor = floor
         self.admitted_at = admitted_at
         self.released = False
+        # Set by the route: how many backend calls failed after they may have
+        # been billed (read at settlement, so a stream's late failures count).
+        self.failed_attempts: Callable[[], int] = lambda: 0
+        # Set by the route: did any backend call start? Defaults to True
+        # (unknown counts as dispatched: the safe side for a cap).
+        self.dispatched: Callable[[], bool] = lambda: True
 
     async def release(self) -> None:
         if self.released:
@@ -208,14 +236,29 @@ class CredentialLedger:
             async with self._db.session() as s:
                 await self._lock(s, res.token_id)
                 usage = (await s.execute(
-                    select(UsageRecord.status, UsageRecord.reason, UsageRecord.cost_usd)
+                    select(UsageRecord.status, UsageRecord.reason, UsageRecord.cost_usd,
+                           UsageRecord.total_tokens, UsageRecord.semantic_cache_saved_usd)
                     .where(UsageRecord.request_id == res.request_id))).all()
+                hit = bool((await s.execute(
+                    select(RoutingOutcome.cache_hit)
+                    .where(RoutingOutcome.request_id == res.request_id))
+                ).scalar_one_or_none())
+                try:
+                    failed = int(res.failed_attempts() or 0)
+                except Exception:
+                    failed = 0
+                try:
+                    dispatched = bool(res.dispatched())
+                except Exception:
+                    dispatched = True
                 gone = await s.execute(delete(CredentialReservation).where(
                     CredentialReservation.request_id == res.request_id))
                 if gone.rowcount:
                     # rowcount 0: the lease lapsed and another reservation
                     # already settled it at its full amount -- add nothing.
-                    charge = settled_cost(res.reserved, res.floor, usage)
+                    charge = settled_cost(res.reserved, res.floor, usage,
+                                          failed_attempts=failed, semantic_hit=hit,
+                                          dispatched=dispatched)
                     await s.execute(update(CredentialSpend)
                                     .where(CredentialSpend.token_id == res.token_id)
                                     .values(spent_usd=CredentialSpend.spent_usd + charge))

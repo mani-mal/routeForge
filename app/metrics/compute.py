@@ -632,8 +632,30 @@ def model_rows(cur_usage: list[UsageRow], cur_outcomes: list[OutcomeRow],
     return rows
 
 
+#: B82: served rows a model needs in the current window, all unreported,
+#: before "stopped reporting cache counts" is believed.
+CACHE_STOPPED_MIN_ROWS = 20
+
+
+def cache_counts_stopped(cur_usage: list[UsageRow], prev_usage: list[UsageRow]) -> list[str]:
+    """B82: models whose endpoint reported prompt-cache counts in the previous
+    window and has at least `CACHE_STOPPED_MIN_ROWS` served rows in the
+    current one, none reporting them. (A falling hit rate is the per-model
+    `cache_regression` status.) Sorted names."""
+    reported_before = {u.model for u in prev_usage
+                       if u.status == "ok" and u.cached_prompt_tokens is not None}
+    cur: dict[str, list[UsageRow]] = defaultdict(list)
+    for u in cur_usage:
+        if u.status == "ok":
+            cur[u.model].append(u)
+    return sorted(m for m, rows in cur.items()
+                  if m in reported_before and len(rows) >= CACHE_STOPPED_MIN_ROWS
+                  and all(u.cached_prompt_tokens is None for u in rows))
+
+
 def page_alerts(pricing: PricingCfg, *, today: date, excluded_rows: int,
-                models: list[dict], snapshot=_UNSET) -> list[dict]:
+                models: list[dict], snapshot=_UNSET,
+                cache_stopped: list[str] | None = None) -> list[dict]:
     alerts: list[dict] = []
     dated: list[tuple[str, date | None]] = [(n, p.as_of) for n, p in pricing.models.items()]
     dated.append((f"baseline ({pricing.baseline_model})", pricing.baseline_as_of))
@@ -663,6 +685,11 @@ def page_alerts(pricing: PricingCfg, *, today: date, excluded_rows: int,
                                "model": None,
                                "message": (f"Artificial Analysis snapshot is {age} days old "
                                            f"(retrieved {got.date().isoformat()})")})
+    for model in cache_stopped or ():
+        alerts.append({"kind": "cache_counts_stopped", "severity": "warning", "model": model,
+                       "message": (f"{model} stopped reporting prompt-cache counts "
+                                   "(cached_prompt_tokens): cache savings and miss "
+                                   "causes for it are no longer measured")})
     flagged = [m for m in models if m["status"] not in ("healthy", "insufficient_data")]
     flagged.sort(key=lambda m: STATUS_ORDER.index(m["status"]))
     for m in flagged:

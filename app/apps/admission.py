@@ -179,6 +179,13 @@ class AdmissionLimiter:
         self._clock = clock
         self._held: "weakref.WeakSet[AdmissionTicket]" = weakref.WeakSet()
         self._task: asyncio.Task | None = None
+        # B82: other DB-held lease ledgers (credential reservations, endpoint
+        # slots) renewed by this replica's one loop. Each never raises.
+        self._renewers: list[Callable[[], object]] = []
+
+    def add_renewer(self, renew: Callable[[], object]) -> None:
+        """Renew another lease ledger on this limiter's schedule."""
+        self._renewers.append(renew)
 
     async def _now(self, session) -> float:
         """Epoch seconds from the database's clock (the test hook overrides)."""
@@ -419,6 +426,11 @@ class AdmissionLimiter:
         while True:
             await asyncio.sleep(self._renew_every)
             await self.renew()
+            for renew in list(self._renewers):
+                try:
+                    await renew()
+                except Exception:
+                    log.warning("lease renewal hook failed", exc_info=True)
 
     # --- reads (tests, admin) ---------------------------------------------
 

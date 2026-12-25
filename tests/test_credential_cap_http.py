@@ -1,0 +1,400 @@
+"""B82 at the HTTP boundary: a token issued with `max_spend_usd`.
+
+Contract a client relies on: a request that does not fit the token's cap is a
+429 the stock OpenAI SDK parses as `RateLimitError` with code
+`insufficient_quota`; a permanent refusal says `x-should-retry: false`; a
+ledger failure is a 503 (fail closed); a token with no cap is untouched. And
+the operator's: the reservation settles to the meter on every exit path, the
+spend is visible on the token, and two replicas on one database share one cap.
+"""
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.api import routes
+from app.apps.credential_cap import CREDENTIAL_OUTPUT_BOUND
+from app.apps.models import CredentialReservation, CredentialSpend, UsageRecord
+from app.gateway.backends import litellm_backend
+from app.main import create_app
+from tests._litellm_fake import make_streaming_acompletion
+from tests.conftest import v1_error
+from tests.onboarding.harness import (
+    OnboardedApp, add_model, conformance_client, disable_seeded_models, onboard,
+)
+
+_HI = {"model": "auto", "messages": [{"role": "user", "content": "hi"}]}
+
+
+def _issue(c: TestClient, app_id: str, cap: float | None, **extra) -> tuple[OnboardedApp, str]:
+    body = {"name": "capped", **extra}
+    if cap is not None:
+        body["max_spend_usd"] = cap
+    r = c.post(f"/admin/applications/{app_id}/tokens", json=body)
+    assert r.status_code in (200, 201), r.text
+    return (OnboardedApp(c, app_id, {"Authorization": f"Bearer {r.json()['token']}"}),
+            r.json()["id"])
+
+
+def _token_row(c: TestClient, app_id: str, token_id: str) -> dict:
+    r = c.get(f"/admin/applications/{app_id}")
+    assert r.status_code == 200, r.text
+    return next(t for t in r.json()["tokens"] if t["id"] == token_id)
+
+
+def _rows(c: TestClient, model, **where):
+    async def go():
+        from sqlalchemy import select
+        async with c.app.state.db.session() as s:
+            stmt = select(model)
+            for k, v in where.items():
+                stmt = stmt.where(getattr(model, k) == v)
+            return list((await s.execute(stmt)).scalars().all())
+    return c.portal.call(go)
+
+
+def _seed_spent(c: TestClient, token_id: str, spent: float) -> None:
+    async def go():
+        async with c.app.state.db.session() as s:
+            s.add(CredentialSpend(token_id=token_id, spent_usd=spent, seq=1))
+            await s.commit()
+    c.portal.call(go)
+
+
+def _sdk(client, token: str):
+    openai = pytest.importorskip("openai")
+    oc = openai.OpenAI(base_url="http://testserver/v1", api_key=token,
+                       http_client=client, max_retries=0)
+    oc._client = client
+    return oc
+
+
+def _priced(c: TestClient, price_in=1.0, price_out=2.0) -> None:
+    disable_seeded_models(c)
+    add_model(c, "capm", tier="cheap", price_input=price_in, price_output=price_out)
+
+
+# --- issue + visibility ----------------------------------------------------------
+
+def test_issue_returns_and_lists_the_cap_with_zero_spend():
+    with conformance_client() as c:
+        onboard(c, "cap-issue")
+        r = c.post("/admin/applications/cap-issue/tokens",
+                   json={"name": "attempt-1", "max_spend_usd": 2.5})
+        assert r.status_code in (200, 201) and r.json()["max_spend_usd"] == 2.5
+        row = _token_row(c, "cap-issue", r.json()["id"])
+    assert row["max_spend_usd"] == 2.5
+    assert row["spent_usd"] == 0.0 and row["reserved_usd"] == 0.0
+
+
+@pytest.mark.parametrize("bad", [0, -1, 2_000_000, "x"])
+def test_invalid_caps_are_refused(bad):
+    with conformance_client() as c:
+        onboard(c, "cap-bad")
+        r = c.post("/admin/applications/cap-bad/tokens",
+                   json={"name": "t", "max_spend_usd": bad})
+    assert r.status_code == 422
+
+
+def test_a_served_request_settles_to_its_metered_cost():
+    with conformance_client() as c:
+        onboard(c, "cap-ok")
+        _priced(c)
+        app, tid = _issue(c, "cap-ok", 5.0)
+        r = app.chat({**_HI, "max_tokens": 50})
+        assert r.status_code == 200, r.text
+        usage = _rows(c, UsageRecord, application_id="cap-ok", status="ok")
+        row = _token_row(c, "cap-ok", tid)
+        left = _rows(c, CredentialReservation, token_id=tid)
+    assert usage and usage[0].cost_usd > 0
+    assert row["spent_usd"] == pytest.approx(usage[0].cost_usd)
+    assert row["reserved_usd"] == 0.0 and left == []
+
+
+# --- the wire contract -------------------------------------------------------------
+
+def test_sdk_parses_an_exhausted_cap_as_insufficient_quota():
+    openai = pytest.importorskip("openai")
+    with conformance_client() as c:
+        onboard(c, "cap-sdk")
+        _priced(c)
+        _app, tid = _issue(c, "cap-sdk", 1.0)
+        _seed_spent(c, tid, 1.0)
+        token = _app.headers["Authorization"].removeprefix("Bearer ")
+        with pytest.raises(openai.RateLimitError) as ei:
+            _sdk(c, token).chat.completions.create(
+                model="auto", messages=[{"role": "user", "content": "hi"}])
+        rows = _rows(c, UsageRecord, application_id="cap-sdk", status="rejected")
+    assert ei.value.code == "insufficient_quota"
+    assert ei.value.type == "insufficient_quota"
+    assert ei.value.response.status_code == 429
+    assert ei.value.response.headers["x-should-retry"] == "false"
+    assert "retry-after" not in ei.value.response.headers
+    assert "max_spend_usd" in ei.value.message
+    assert [r.reason for r in rows] == ["credential_cap"]
+    assert rows[0].cost_usd == 0.0
+
+
+def test_in_flight_reservations_429_with_retry_after():
+    with conformance_client() as c:
+        onboard(c, "cap-busy")
+        _priced(c)
+        app, tid = _issue(c, "cap-busy", 1.0)
+        held = c.portal.call(lambda: c.app.state.credential_ledger.reserve(
+            tid, "req-held", cap=1.0, amount=1.0 - 1e-9, floor=0.0))
+        r = app.chat({**_HI, "max_tokens": 50})
+        c.portal.call(held.release)
+    assert r.status_code == 429
+    err = v1_error(r)
+    assert err["code"] == "insufficient_quota"
+    assert r.headers["retry-after"] == "5"
+    assert "x-should-retry" not in r.headers
+
+
+def test_a_worst_case_larger_than_the_cap_is_refused_before_dispatch():
+    with conformance_client() as c:
+        onboard(c, "cap-big")
+        _priced(c, price_in=1.0, price_out=1000.0)
+        app, _tid = _issue(c, "cap-big", 0.01)
+        r = app.chat({**_HI, "max_tokens": 4000})
+    assert r.status_code == 429 and "max_tokens" in v1_error(r)["message"]
+    assert r.headers["x-should-retry"] == "false"
+
+
+def test_rejection_metric():
+    from app.obs import metrics
+    if not metrics.AVAILABLE:
+        pytest.skip("observability extra not installed")
+    from prometheus_client import REGISTRY
+    labels = {"limit": "credential_spend"}
+    before = REGISTRY.get_sample_value("routeforge_admission_rejected_total", labels) or 0.0
+    with conformance_client() as c:
+        onboard(c, "cap-metric")
+        app, tid = _issue(c, "cap-metric", 1.0)
+        _seed_spent(c, tid, 1.0)
+        assert app.chat(_HI).status_code == 429
+    assert REGISTRY.get_sample_value("routeforge_admission_rejected_total", labels) == before + 1
+
+
+def test_ledger_error_fails_closed_with_503():
+    with conformance_client() as c:
+        onboard(c, "cap-down")
+        app, _tid = _issue(c, "cap-down", 1.0)
+
+        class Broken:
+            def session(self):
+                raise RuntimeError("db down")
+        c.app.state.credential_ledger._db = Broken()
+        r = app.chat(_HI)
+    assert r.status_code == 503
+    assert v1_error(r)["code"] == "admission_unavailable"
+    assert r.headers["retry-after"] == "5"
+
+
+def test_an_uncapped_token_never_touches_the_ledger(monkeypatch):
+    calls = []
+
+    async def spy(*a, **kw):
+        calls.append(1)
+        raise AssertionError("ledger called for an uncapped token")
+
+    returned = []
+    real = routes._serve_admitted
+
+    async def capture(*a, **kw):
+        out = await real(*a, **kw)
+        returned.append(type(out))
+        return out
+    monkeypatch.setattr(routes, "_serve_admitted", capture)
+    with conformance_client() as c:
+        monkeypatch.setattr(c.app.state.credential_ledger, "reserve", spy)
+        app = onboard(c, "cap-none")
+        r = app.chat(_HI)
+        rows = _rows(c, CredentialSpend)
+    assert r.status_code == 200 and calls == [] and rows == []
+    assert returned == [dict]
+
+
+# --- worst case ----------------------------------------------------------------
+
+class _Req:
+    def __init__(self, app):
+        self.app = app
+
+
+@pytest.mark.parametrize("params,output", [
+    ({"max_tokens": 300}, 300),
+    ({"max_completion_tokens": 120, "max_tokens": 900}, 120),
+    ({}, CREDENTIAL_OUTPUT_BOUND),
+])
+def test_worst_case_is_every_attempt_at_the_highest_reachable_price(params, output):
+    from app.models import ChatRequest
+    with conformance_client() as c:
+        onboard(c, "cap-wc")
+        _priced(c, price_in=1.0, price_out=2.0)
+        add_model(c, "capm-mid", tier="mid", price_input=3.0, price_output=0.5)
+        body = ChatRequest(**{**_HI, **params})
+        view = c.portal.call(lambda: _policy_view(c, "cap-wc"))
+        amount, floor = c.portal.call(
+            routes._credential_worst_case, _Req(c.app), body, view, "cap-wc")
+        s = c.app.state.settings.routing
+    n = 1 + s.max_failover_attempts + s.max_escalations
+    p = routes._admission_prompt_tokens(body)
+    assert amount == pytest.approx(n * (p * 3.0 + output * 2.0) / 1e6)
+    assert floor == pytest.approx(p * 3.0 / 1e6)
+
+
+def test_worst_case_only_prices_what_the_app_can_reach():
+    from app.models import ChatRequest
+    with conformance_client() as c:
+        onboard(c, "cap-scope", allowed_models=["capm"])
+        _priced(c, price_in=1.0, price_out=2.0)
+        add_model(c, "capm-pricey", tier="mid", price_input=50.0, price_output=90.0)
+        body = ChatRequest(**{**_HI, "max_tokens": 10})
+        view = c.portal.call(lambda: _policy_view(c, "cap-scope"))
+        amount, _floor = c.portal.call(
+            routes._credential_worst_case, _Req(c.app), body, view, "cap-scope")
+        s = c.app.state.settings.routing
+    n = 1 + s.max_failover_attempts + s.max_escalations
+    p = routes._admission_prompt_tokens(body)
+    assert amount == pytest.approx(n * (p * 1.0 + 10 * 2.0) / 1e6)
+
+
+async def _policy_view(c, app_id):
+    from app.apps import store
+    from app.apps.policy import policy_view_from
+    async with c.app.state.db.session() as s:
+        app = await store.get_application_with_policy(s, app_id)
+        return policy_view_from(app)
+
+
+# --- settlement on every exit path -----------------------------------------------
+
+def _settled(c, app_id, tid):
+    assert _rows(c, CredentialReservation, token_id=tid) == []
+    return _token_row(c, app_id, tid)["spent_usd"]
+
+
+def test_settles_after_a_backend_failure_to_at_least_the_floor(monkeypatch):
+    async def boom(**kw):
+        raise RuntimeError("backend exploded")
+    monkeypatch.setattr(litellm_backend, "acompletion", boom)
+    with conformance_client() as c:
+        onboard(c, "cap-502")
+        _priced(c)
+        app, tid = _issue(c, "cap-502", 5.0)
+        r = app.chat({**_HI, "max_tokens": 10})
+        assert r.status_code >= 500
+        spent = _settled(c, "cap-502", tid)
+    p = routes._admission_prompt_tokens(
+        __import__("app.models", fromlist=["ChatRequest"]).ChatRequest(**_HI))
+    assert spent == pytest.approx(p * 1.0 / 1e6)
+
+
+def test_a_failed_attempt_before_the_served_one_keeps_its_floor(monkeypatch):
+    """Failover: the first endpoint takes the prompt and fails (a 5xx, never
+    metered), the second serves. The credential is charged the served call's
+    metered cost plus one attempt's floor for the failed call."""
+    from tests._litellm_fake import make_response
+
+    class Upstream500(Exception):
+        status_code = 500
+
+    async def flaky(**kw):
+        if kw["model"].endswith("capm"):
+            raise Upstream500("upstream fell over")
+        return make_response(content="ok")
+    monkeypatch.setattr(litellm_backend, "acompletion", flaky)
+    from app.models import ChatRequest
+    with conformance_client() as c:
+        onboard(c, "cap-fo")
+        _priced(c)
+        add_model(c, "capm-peer", tier="cheap", price_input=1.0, price_output=2.0)
+        app, tid = _issue(c, "cap-fo", 5.0)
+        # The router may pick the peer first on some requests; over four
+        # requests the flaky endpoint is tried (asserted below).
+        for _ in range(4):
+            r = app.chat({**_HI, "max_tokens": 10})
+            assert r.status_code == 200, r.text
+        usage = _rows(c, UsageRecord, application_id="cap-fo", status="ok")
+        spent = _settled(c, "cap-fo", tid)
+        from app.apps.models import RoutingOutcome
+        outs = _rows(c, RoutingOutcome, application_id="cap-fo")
+    floor = routes._admission_prompt_tokens(ChatRequest(**_HI)) * 1.0 / 1e6
+    failed = sum(len(o.backend_errors or []) for o in outs)
+    assert failed >= 1, "the flaky endpoint was never tried"
+    assert spent == pytest.approx(sum(u.cost_usd for u in usage) + failed * floor)
+
+
+def test_settles_to_zero_after_a_policy_rejection():
+    with conformance_client() as c:
+        onboard(c, "cap-422", allowed_models=["capm"])
+        _priced(c)
+        app, tid = _issue(c, "cap-422", 5.0)
+        r = app.chat({**_HI, "model": "local-32b"})
+        assert 400 <= r.status_code < 500
+        assert _settled(c, "cap-422", tid) == 0.0
+
+
+def test_settles_after_a_stream_ends(monkeypatch):
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_streaming_acompletion(["a", "b"]))
+    with conformance_client() as c:
+        onboard(c, "cap-stream", stream_mode="stream_unverified")
+        _priced(c)
+        app, tid = _issue(c, "cap-stream", 5.0)
+        r = app.client.post("/v1/chat/completions", headers=app.headers,
+                            json={**_HI, "stream": True, "max_tokens": 20})
+        assert r.status_code == 200 and "[DONE]" in r.text
+        spent = _settled(c, "cap-stream", tid)
+        usage = _rows(c, UsageRecord, application_id="cap-stream")
+    assert spent == pytest.approx(sum(u.cost_usd for u in usage))
+
+
+def test_settles_after_a_client_disconnect(monkeypatch):
+    async def gone(task, *_a, **_kw):
+        task.cancel()
+        raise routes.ClientDisconnected()
+    monkeypatch.setattr(routes, "_await_unless_disconnected", gone)
+    with conformance_client() as c:
+        onboard(c, "cap-499")
+        _priced(c)
+        app, tid = _issue(c, "cap-499", 5.0)
+        assert app.chat(_HI).status_code == 499
+        _settled(c, "cap-499", tid)
+
+
+def test_an_app_admission_refusal_leaves_no_reservation():
+    with conformance_client() as c:
+        onboard(c, "cap-rpm", max_rpm=1)
+        app, tid = _issue(c, "cap-rpm", 5.0)
+        assert app.chat(_HI).status_code == 200
+        assert app.chat(_HI).status_code == 429
+        assert _rows(c, CredentialReservation, token_id=tid) == []
+
+
+# --- shared across replicas ----------------------------------------------------
+
+def test_two_replicas_share_one_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'shared.db'}")
+    with TestClient(create_app()) as a, TestClient(create_app()) as b:
+        onboard(a, "cap-shared")
+        app_a, tid = _issue(a, "cap-shared", 1.0)
+        app_b = OnboardedApp(b, "cap-shared", app_a.headers)
+        held = a.portal.call(lambda: a.app.state.credential_ledger.reserve(
+            tid, "req-held-a", cap=1.0, amount=1.0 - 1e-9, floor=0.0))
+        r = app_b.chat({**_HI, "max_tokens": 5})
+        assert r.status_code == 429 and v1_error(r)["code"] == "insufficient_quota"
+
+        async def metered_free():
+            from app.apps import store
+            async with a.app.state.db.session() as s:
+                await store.record_usage(
+                    s, application_id="cap-shared", request_id="req-held-a", model="m",
+                    provider="onprem", tier="cheap", prompt_tokens=1, completion_tokens=1,
+                    total_tokens=2, cost_usd=0.0, baseline_usd=0.0, latency_ms=1.0,
+                    sensitivity="public", onprem_only=False)
+                await s.commit()
+        a.portal.call(metered_free)
+        a.portal.call(held.release)
+        assert app_b.chat({**_HI, "max_tokens": 5}).status_code == 200
