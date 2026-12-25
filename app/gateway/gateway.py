@@ -376,6 +376,16 @@ def _label_capacity(decision, at_capacity: set[str]) -> None:
         for r in decision.rejected]
 
 
+
+def answer_confidence_source(result: GenerationResult) -> str:
+    """B67 item 1: where a served answer's confidence came from, as
+    recorded on its router hop -- "logprob", "default" or "none" (no figure,
+    e.g. a streamed answer). A float the backend did not label is recorded as
+    "default": it cannot be shown to be a measurement."""
+    if result.confidence is None:
+        return "none"
+    return result.confidence_source or "default"
+
 class Gateway:
     def __init__(self, settings: Settings, backend: InferenceBackend,
                  router: Router, registry: "ModelRegistry | None" = None,
@@ -631,7 +641,11 @@ class Gateway:
                 scoring=decision.scoring_record(),
                 circuit_bypass=decision.circuit_bypass,
                 tier_downgrade=decision.tier_downgrade,
-                reasoning_effort=ctx.reasoning_effort))
+                reasoning_effort=ctx.reasoning_effort,
+                # B67 item 1: recorded only -- the escalation rule below
+                # reads `result.confidence` exactly as before.
+                answer_confidence=result.confidence,
+                answer_confidence_source=answer_confidence_source(result)))
             metrics.observe_routing_decision(cand.tier, escalated=escalations > 0)
 
             # For onprem_only requests the router clamps an out-of-reach tier back
@@ -756,7 +770,10 @@ class Gateway:
             scoring=decision.scoring_record(),
             circuit_bypass=decision.circuit_bypass,
             tier_downgrade=decision.tier_downgrade,
-            reasoning_effort=ctx.reasoning_effort)
+            reasoning_effort=ctx.reasoning_effort,
+            # B67 item 1: a streamed answer carries no logprobs, so it has
+            # no confidence figure at all.
+            answer_confidence=None, answer_confidence_source="none")
         records: list[DecisionRecord] = [record]
         metrics.observe_routing_decision(cand.tier, escalated=False)
 

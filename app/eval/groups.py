@@ -12,6 +12,17 @@ Every bench metric, per strategy, broken down by four dimensions of a case:
 A case with no value for a dimension is in that dimension's `(untagged)`
 group, so every case is in exactly one group per dimension.
 
+**Compiled dimensions** (B67 item 2). A run also groups by the policy each
+case actually ran under: `compiled_placement` (the post-gate
+`EffectivePolicy.placement.residency`) and `compiled_protection` (the
+compiled `model_input` / `client_output` pair, named by its preset --
+`enforced`, `passthrough` -- when it is one). They are added beside the four
+tag dimensions only when every case carries them (`dimensions_of`), so a
+caller that passes tag keys alone gets the report it always got. A case
+whose tag names a compiled value and disagrees with it is listed in
+`label_mismatches`; a tag outside the compiled vocabulary (`us_only`,
+`escalated`) is not comparable and is not flagged.
+
 **Small groups print no rate.** A figure over fewer than `min_size` cases
 is `{"state": "insufficient_cases", "n": k}`. The rule is applied to each
 figure's own denominator, not to the group's case count: cost regret is over
@@ -36,6 +47,13 @@ from app.eval.oracle import CaseScore, _mean, _round_value, _values
 SCHEMA = "routeforge.bench-group-report/v1"
 
 DIMENSIONS = ("placement", "protection", "application", "workload")
+#: B67 item 2: read from the compiled policy, not from a tag.
+COMPILED_DIMENSIONS = ("compiled_placement", "compiled_protection")
+#: tag dimension -> the compiled dimension it can be compared with.
+COMPILED_OF = {"placement": "compiled_placement", "protection": "compiled_protection"}
+#: the values a tag must take to be comparable with its compiled dimension.
+_COMPARABLE = {"placement": ("any", "private_cloud_ok", "onprem_only"),
+               "protection": ("enforced", "passthrough")}
 #: dimension -> the case tag it is read from (`application` falls back to
 #: the policy fingerprint, see `application_key`).
 _TAG = {"placement": "placement", "protection": "protection",
@@ -86,6 +104,13 @@ CAVEAT_LABELS = (
     "Placement, protection and workload labels are the case author's tags. They are "
     "not read from the compiled policy and can differ from it. An application with "
     "no tag is a fingerprint of the case's policy as written.")
+CAVEAT_COMPILED = (
+    "compiled_placement and compiled_protection are read from the policy each case "
+    "ran under, after the gate: the residency it was placed under (a sensitivity rule "
+    "may have raised it) and its model_input and client_output modes, named by their "
+    "preset when they are one. A case whose tag names a compiled value and disagrees "
+    "with it is listed under label mismatches; a tag outside that vocabulary is not "
+    "compared.")
 CAVEAT_TO_MEASURE = "Live-backend results: TO MEASURE."
 
 
@@ -112,8 +137,21 @@ def application_key(tags: dict, app_policy: dict) -> str:
     return "policy-" + hashlib.sha256(blob.encode("utf-8")).hexdigest()[:8]
 
 
-def case_keys(tags: dict, app_policy: dict) -> dict[str, str]:
-    """One group label per dimension for one case. Never missing a key."""
+def protection_label(model_input: str, client_output: str) -> str:
+    """The compiled protection posture as one group label: the preset's name
+    when the pair is one (`redact`+`redact` is `enforced`, `raw`+`raw` is
+    `passthrough`), else both modes spelled out."""
+    if model_input == "redact" and client_output == "redact":
+        return "enforced"
+    if model_input == "raw" and client_output == "raw":
+        return "passthrough"
+    return f"model_input={model_input},client_output={client_output}"
+
+
+def case_keys(tags: dict, app_policy: dict,
+              compiled: dict[str, str] | None = None) -> dict[str, str]:
+    """One group label per dimension for one case. Never missing a key.
+    `compiled` (B67 item 2), when given, adds the `COMPILED_DIMENSIONS`."""
     keys: dict[str, str] = {}
     for dim in DIMENSIONS:
         if dim == "application":
@@ -121,7 +159,65 @@ def case_keys(tags: dict, app_policy: dict) -> dict[str, str]:
         else:
             value = tags.get(_TAG[dim])
             keys[dim] = UNTAGGED if value is None else str(value)
+    if compiled is not None:
+        for dim in COMPILED_DIMENSIONS:
+            keys[dim] = str(compiled[dim])
     return keys
+
+
+def dimensions_of(keys: dict[str, dict[str, str]]) -> tuple[str, ...]:
+    """The dimensions a report over `keys` uses: `DIMENSIONS`, then the
+    `COMPILED_DIMENSIONS` when EVERY case carries them."""
+    if keys and all(all(d in k for d in COMPILED_DIMENSIONS) for k in keys.values()):
+        return DIMENSIONS + COMPILED_DIMENSIONS
+    return DIMENSIONS
+
+
+#: why a tag and its compiled value differ (`label_mismatches`).
+CAUSE_GATE_RAISED = "gate_raised"   # the gate tightened placement on this request
+CAUSE_TAG = "tag_differs"           # the policy as written is not what the tag says
+CAUSE_CEILING = "ceiling_forced"    # the deployment ceiling overrode the protection asked for
+
+
+def label_mismatches(tags: dict[str, dict], compiled: dict[str, dict]) -> list[dict]:
+    """Every case whose `placement` / `protection` tag names a compiled value
+    and disagrees with the value the case RAN under, sorted by case id then
+    dimension. A missing tag, or one outside the compiled vocabulary, is not
+    comparable and not listed.
+
+    The cause compares the tag with the policy AS WRITTEN (the pre-gate
+    compiled policy, `compiled[...]["written_<dim>"]`), so an authoring
+    mismatch is never hidden behind a gate raise:
+
+    - `ceiling_forced` -- protection only: the tag differs from what was
+      compiled because the deployment ceiling overrode the mode the app asked
+      for (`protection_ceiling_forced`);
+    - `tag_differs` -- the policy as written is not what the tag says;
+    - `gate_raised` -- the tag matches the policy as written and the gate
+      tightened placement on the request (a sensitivity rule or a hint).
+
+    A caller that gives no `written_<dim>` gets the post-gate value compared,
+    with `placement_raised` deciding `gate_raised`."""
+    out: list[dict] = []
+    for case_id in sorted(compiled):
+        info = compiled[case_id]
+        for dim in ("placement", "protection"):
+            tag = (tags.get(case_id) or {}).get(_TAG[dim])
+            if tag is None or str(tag) not in _COMPARABLE[dim]:
+                continue
+            value = info[COMPILED_OF[dim]]
+            if str(tag) == value:
+                continue
+            if dim == "protection" and info.get("protection_ceiling_forced"):
+                cause = CAUSE_CEILING
+            elif f"written_{dim}" in info:
+                cause = CAUSE_TAG if str(tag) != info[f"written_{dim}"] else CAUSE_GATE_RAISED
+            else:
+                raised = dim == "placement" and bool(info.get("placement_raised"))
+                cause = CAUSE_GATE_RAISED if raised else CAUSE_TAG
+            out.append({"case_id": case_id, "dimension": dim, "tag": str(tag),
+                        "compiled": value, "cause": cause})
+    return out
 
 
 def partition(case_ids: list[str], keys: dict[str, dict[str, str]],
@@ -169,7 +265,8 @@ def group_block(scores: list[CaseScore], min_size: int) -> dict:
     }
 
 
-def worst_groups(dimensions: dict[str, dict[str, dict]]) -> dict[str, dict | None]:
+def worst_groups(dimensions: dict[str, dict[str, dict]],
+                 dims: tuple[str, ...] = DIMENSIONS) -> dict[str, dict | None]:
     """Per metric, the printed figure that is worst across every group of
     every dimension: highest, or lowest for `pass_rate`. `None` when no group
     prints that metric. A tie keeps the first in `DIMENSIONS` order, then
@@ -180,7 +277,7 @@ def worst_groups(dimensions: dict[str, dict[str, dict]]) -> dict[str, dict | Non
     is worse than another, and the report says so instead of naming one."""
     worst: dict[str, dict | None] = {m: None for m in GROUP_METRICS}
     for metric in GROUP_METRICS:
-        printed = [(dim, label, block) for dim in DIMENSIONS
+        printed = [(dim, label, block) for dim in dims
                    for label, block in dimensions.get(dim, {}).items()
                    if "value" in block["metrics"][metric]]
         if not printed:
@@ -193,7 +290,7 @@ def worst_groups(dimensions: dict[str, dict[str, dict]]) -> dict[str, dict | Non
                          "n": block["metrics"][metric]["n"],
                          "n_cases": block["n_cases"],
                          "groups_total": sum(len(dimensions.get(d, {}))
-                                             for d in DIMENSIONS),
+                                             for d in dims),
                          "groups_printed": len(printed),
                          "groups_at_value": len(tied),
                          "tied": [f"{d}={g}" for d, g, _ in tied]}
@@ -206,34 +303,45 @@ def strategy_groups(scores: list[CaseScore], keys: dict[str, dict[str, str]],
     strategy's `oracle.case_scores`, in suite order."""
     by_id = {s.case_id: s for s in scores}
     ids = [s.case_id for s in scores]
+    dims = dimensions_of(keys)
     dimensions = {
         dim: {label: group_block([by_id[i] for i in members], min_size)
               for label, members in partition(ids, keys, dim).items()}
-        for dim in DIMENSIONS}
+        for dim in dims}
     return {"overall": group_block(scores, min_size), "dimensions": dimensions,
-            "worst": worst_groups(dimensions)}
+            "worst": worst_groups(dimensions, dims)}
 
 
 def group_report(scores_by_strategy: dict[str, list[CaseScore]],
-                 keys: dict[str, dict[str, str]], *, min_size: int, mode: str) -> dict:
+                 keys: dict[str, dict[str, str]], *, min_size: int, mode: str,
+                 mismatches: list[dict] | None = None) -> dict:
     """The `groups.json` document. Floats are rounded to 12 dp, like every
-    other bench output."""
+    other bench output. With compiled dimensions in `keys` (B67 item 2) it
+    also carries `label_mismatches` (`label_mismatches()`, given by the
+    caller as `mismatches`) and the compiled-dimension caveat; without them
+    it is the document it always was."""
     if isinstance(min_size, bool) or not isinstance(min_size, int) or min_size < 1:
         raise ValueError(f"min_size must be an int >= 1; got {min_size!r}")
     ids = sorted(keys)
-    return _round_value({
+    dims = dimensions_of(keys)
+    compiled = dims != DIMENSIONS
+    doc = {
         "schema": SCHEMA,
         "min_group_size": min_size,
-        "dimensions": list(DIMENSIONS),
+        "dimensions": list(dims),
         "metrics": list(GROUP_METRICS),
         "n_cases": len(ids),
         "group_sizes": {dim: {label: len(members)
                               for label, members in partition(ids, keys, dim).items()}
-                        for dim in DIMENSIONS},
+                        for dim in dims},
         "strategies": {name: strategy_groups(scores, keys, min_size)
                        for name, scores in scores_by_strategy.items()},
-        "caveats": [*bench_caveats(mode), CAVEAT_GROUPS, CAVEAT_WORST, CAVEAT_LABELS],
-    })
+        "caveats": [*bench_caveats(mode), CAVEAT_GROUPS, CAVEAT_WORST, CAVEAT_LABELS,
+                    *([CAVEAT_COMPILED] if compiled else [])],
+    }
+    if compiled:
+        doc["label_mismatches"] = list(mismatches or [])
+    return _round_value(doc)
 
 
 # --- groups.md -----------------------------------------------------------------
@@ -293,6 +401,23 @@ def render_group_report(doc: dict, *, detail: str) -> str:
                 lines.append(f"| {name} | {metric} | {worst['dimension']} | "
                              f"{worst['group']} | {figure_text(worst)} | "
                              f"{worst['n_cases']} | {count} |")
+    if "label_mismatches" in doc:
+        lines += ["", "## Tag and compiled policy disagree", ""]
+        if doc["label_mismatches"]:
+            lines += ["Cases whose placement or protection tag names a compiled value "
+                      "other than the one the case ran under. They are grouped by "
+                      "their tag under the tag dimension and by the compiled value "
+                      "under the compiled one. `tag_differs`: the policy as written "
+                      "is not what the tag says; `gate_raised`: the tag matches the "
+                      "policy as written and the gate tightened placement on the "
+                      "request (a sensitivity rule); `ceiling_forced`: the deployment "
+                      "ceiling overrode the protection the app asked for.", "",
+                      "| case | dimension | tag | compiled | cause |",
+                      "|---|---|---|---|---|"]
+            lines += [f"| {m['case_id']} | {m['dimension']} | {m['tag']} | "
+                      f"{m['compiled']} | {m['cause']} |" for m in doc["label_mismatches"]]
+        else:
+            lines.append("None: every comparable tag matches the compiled policy.")
     block = doc["strategies"].get(detail)
     if block is not None:
         lines += ["", f"## Every group: `{detail}`", "",

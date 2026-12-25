@@ -2794,6 +2794,16 @@ once.
 
 ## B67 — FEATURE: P2 evaluation-metric follow-ups — confidence on the record, policy-derived groups, a check over several seeds, a multiplicity correction, unevaluable candidate keys, a baseline overlay  🔴 OPEN
 
+**Progress (2026-12-25, branch `feat/b67-eval-followups`):** items 1-4 **built**; items 5-7
+stay **OPEN**. (1) `answer_confidence` / `answer_confidence_source` (`logprob` | `default` |
+`none`) on the router DecisionRecord, the hop span, the `routing_outcomes` row (two ALTERs)
+and the export (the row holds the first answer's figure, the one the threshold read) --
+recording only. (2) `compiled_placement` / `compiled_protection` groups beside the tags, with
+`label_mismatches`; the check judges them only with `--judge-compiled-groups`. (3) `--check-seeds A-B`: disagreeing seeds are `inconclusive` (exit 4),
+never a pass. (4) the figures-judged count beside every verdict, and `--check-holm`. See
+`docs/guides/feasible-route-bench.md` §6.2-6.4 and `docs/reference/routing-outcomes.md`.
+- score-margin analysis from sp.scoring: deferred
+
 **Severity:** low (the group report and the router-version check work as designed; these
 are what they do not yet cover).
 **Found:** 2026-10-07, the P2 evaluation-metrics design

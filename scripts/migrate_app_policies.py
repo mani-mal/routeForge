@@ -235,6 +235,10 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     # 2026-12-25 B81 -- the client's requested reasoning_effort (a closed
     # enum). NULL = not sent (every existing row).
     ("reasoning_effort", "VARCHAR(16)", "VARCHAR(16)"),
+    # 2026-12-25 B67 item 1 -- the first answer's confidence and its source
+    # (logprob | default | none). NULL = not recorded (every existing row).
+    ("answer_confidence", "DOUBLE PRECISION", "FLOAT"),
+    ("answer_confidence_source", "VARCHAR(16)", "VARCHAR(16)"),
 ]
 
 APPLICATIONS_TABLE = "applications"
