@@ -70,8 +70,8 @@ def test_cost_and_latency_per_arm():
     ctrl[-1]["ts"] = DAY2
     summary = summarize_effort(treat + ctrl, resamples=200)
     group = _only_group(summary)
-    assert (group["application_id"], group["workload"], group["chosen"], group["level"]) == (
-        "app-a", "summarize", "local-a", "low")
+    assert (group["application_id"], group["workload"]) == ("app-a", "summarize")
+    assert "chosen" not in group and "level" not in group
     t, c = group["arms"]["treatment"], group["arms"]["control"]
     assert t["n"] == 40 and c["n"] == 40
     assert t["cost_mean_usd"] == 0.001 and c["cost_mean_usd"] == 0.003
@@ -81,10 +81,10 @@ def test_cost_and_latency_per_arm():
     # Nearest rank: p50 = the 20th of 40, p95 = the 38th.
     assert t["latency_p50_ms"] == 200.0 and t["latency_p95_ms"] == 380.0
     assert c["latency_p50_ms"] == 500.0 and c["latency_p95_ms"] == 500.0
-    assert summary["window_days"] == 2.0
     saving = group["saving"]
+    assert saving["span_days"] == 2.0
     assert saving["per_request_usd"] == 0.002
-    # 80 requests over 2 days = 1200 a month (30 days) -> 1200 x $0.002.
+    # 80 served requests over 2 days = 1200 a month (30 days) -> 1200 x $0.002.
     assert saving["monthly_requests"] == 1200.0
     assert saving["projected_monthly_usd"] == 2.4
     assert saving["estimate"] is True
@@ -129,21 +129,37 @@ def test_insufficient_below_minimum():
     assert summary["warnings"], "too few rows per arm must be warned about"
 
 
+def _verdict_table_follows(lines: list[str], i: int) -> bool:
+    """True when the first non-blank content after line `i` is the verdict
+    table, with exactly one row per quality metric in order."""
+    j = i + 1
+    while j < len(lines) and not lines[j].strip():
+        j += 1
+    if not lines[j].startswith("| metric |") or not lines[j + 1].startswith("|---"):
+        return False
+    rows = []
+    for line in lines[j + 2:]:
+        if not line.startswith("|"):
+            break
+        rows.append(line.split("|")[1].strip())
+    return rows == list(QUALITY_METRICS)
+
+
 def test_saving_never_printed_alone():
     good = _arm("treatment", 40, cost=0.001) + _arm("control", 40, cost=0.002)
+    good[-1]["ts"] = DAY2
     small = (_arm("treatment", 5, workload="classify", cost=0.001)
              + _arm("control", 5, workload="classify", cost=0.002))
     report = render_effort_report(summarize_effort(good + small, resamples=200))
     lines = report.splitlines()
     saving_lines = [i for i, line in enumerate(lines) if "Projected monthly saving" in line]
     assert len(saving_lines) == 1     # the small group's saving is withheld
-    i = saving_lines[0]
-    block = "\n".join(lines[i:i + 12])
-    for metric in QUALITY_METRICS:
-        assert f"| {metric} |" in block, metric
-    assert "withheld" in report
-    # The only "$" figure for the small group is never a saving.
-    assert sum(1 for line in lines if "saving" in line.lower() and "$" in line) == 1
+    assert _verdict_table_follows(lines, saving_lines[0])
+    assert "Saving withheld" in report
+    # Every "$" saving figure sits on a saving line that the verdicts follow.
+    dollar_savings = [i for i, line in enumerate(lines)
+                      if "saving" in line.lower() and "$" in line]
+    assert dollar_savings == saving_lines
 
 
 def test_answer_confidence_logprob_only():
@@ -170,6 +186,130 @@ def test_pre_2a_rows_excluded_and_counted():
     assert summary["excluded"] == {"no_arm": 7}
     assert summary["n_armed"] == 60
     assert "7 row(s) with no reasoning_effort_arm" in render_effort_report(summary)
+
+
+def test_escalated_treatment_rows_stay_in_their_group():
+    # 15 treatment rows escalated to another model. They stay in the
+    # (app, workload) group; the served model is only a descriptive outcome.
+    treat = (_arm("treatment", 35)
+             + [_row(100 + i, "treatment", chosen="local-b", route_reason="escalation")
+                for i in range(15)])
+    ctrl = _arm("control", 50)
+    summary = summarize_effort(treat + ctrl, resamples=500)
+    group = _only_group(summary)
+    assert group["arms"]["treatment"]["n"] == 50
+    esc = group["quality"]["escalation"]
+    assert esc["support"] == {"treatment": 50, "control": 50}
+    assert esc["treatment"] == 0.3 and esc["control"] == 0.0
+    out = group["outcomes"]
+    assert out["label"] == "outcome, not a stratum" and out["descriptive"] is True
+    assert out["by_served_model"]["local-b"]["treatment"]["n"] == 15
+    assert out["by_served_model"]["local-b"]["control"]["n"] == 0
+    assert "verdict" not in json.dumps(out)
+    assert "outcome, not a stratum" in render_effort_report(summary)
+
+
+def test_loss_the_served_model_key_would_hide_is_detected():
+    # Under a key with the served model in it, the escalated rows would form
+    # a treatment-only group (insufficient) and the rest would show no
+    # escalation at all: the loss would vanish. Grouped pre-treatment, it is
+    # detected.
+    treat = (_arm("treatment", 35)
+             + [_row(100 + i, "treatment", chosen="local-b", route_reason="escalation")
+                for i in range(15)])
+    ctrl = _arm("control", 50)
+    group = _only_group(summarize_effort(treat + ctrl, resamples=500))
+    assert group["quality"]["escalation"]["verdict"] == "loss_detected"
+    stayers = [r for r in treat if r["chosen"] == "local-a"]
+    old_key_view = _only_group(summarize_effort(stayers + ctrl, resamples=500))
+    assert old_key_view["quality"]["escalation"]["verdict"] == "no_loss_detected"
+
+
+def test_lower_is_worse_metric_detects_a_loss():
+    treat = _arm("treatment", 40, quality=0.2)
+    ctrl = _arm("control", 40, quality=1.0)
+    q = _only_group(summarize_effort(treat + ctrl, resamples=500))["quality"]
+    assert q["feedback"]["lower_is_worse"] is True
+    assert q["feedback"]["worsening"] == 0.8
+    assert q["feedback"]["verdict"] == "loss_detected"
+    assert q["verify_passed"]["verdict"] == "no_loss_detected"
+
+
+def test_low_support_metric_is_insufficient_others_judged():
+    treat = ([_row(i, "treatment") for i in range(10)]
+             + [_row(100 + i, "treatment", verify_performed=False) for i in range(30)])
+    ctrl = ([_row(i, "control") for i in range(10)]
+            + [_row(100 + i, "control", verify_performed=False) for i in range(30)])
+    group = _only_group(summarize_effort(treat + ctrl, resamples=200))
+    assert group["sufficient"] is True
+    q = group["quality"]
+    assert q["verify_passed"]["verdict"] == "insufficient_data"
+    assert q["verify_passed"]["support"] == {"treatment": 10, "control": 10}
+    for name in ("feedback", "escalation", "length_rate", "empty_reply_rate"):
+        assert q[name]["verdict"] == "no_loss_detected", name
+    assert group["holm"]["family"] == 4
+
+
+def test_metric_without_a_range_still_counts_in_holm_m(monkeypatch):
+    import app.eval.effort_report as er
+    seen = {}
+    real = er.holm_regressions
+
+    def spy(samples, tolerances, *, interval):
+        seen.update(samples)
+        return real(samples, tolerances, interval=interval)
+
+    monkeypatch.setattr(er, "holm_regressions", spy)
+    # Only 2 of 40 rows per arm ran verification, so with min_per_arm=2 the
+    # metric is judged, but some resample draws neither: no range.
+    treat = ([_row(i, "treatment") for i in range(2)]
+             + [_row(100 + i, "treatment", verify_performed=False) for i in range(38)])
+    ctrl = ([_row(i, "control") for i in range(2)]
+            + [_row(100 + i, "control", verify_performed=False) for i in range(38)])
+    group = _only_group(summarize_effort(treat + ctrl, min_per_arm=2, resamples=200))
+    assert len(seen) == 5
+    assert seen[("app-a|summarize", "verify_passed")] is None
+    assert group["holm"]["family"] == 5
+    assert group["quality"]["verify_passed"]["verdict"] == "insufficient_data"
+
+
+def test_projection_uses_each_groups_own_span():
+    a = _arm("treatment", 30, workload="a") + _arm("control", 30, workload="a")
+    a[-1]["ts"] = DAY2                                   # group a: 2 days
+    b = ([_row(i, "treatment", workload="b", ts=DAY2) for i in range(30)]
+         + [_row(i, "control", workload="b", ts=DAY2) for i in range(30)])
+    b[-1]["ts"] = "2026-12-07T00:00:00+00:00"            # group b: starts day 2, 4 days
+    b[0]["status"] = "backend_failed"                    # not served: not volume
+    groups = {g["workload"]: g for g in summarize_effort(a + b, resamples=100)["groups"]}
+    assert groups["a"]["saving"]["span_days"] == 2.0
+    assert groups["a"]["saving"]["monthly_requests"] == 60 / 2 * 30
+    assert groups["b"]["saving"]["span_days"] == 4.0
+    assert groups["b"]["saving"]["served_requests"] == 59
+    assert groups["b"]["saving"]["monthly_requests"] == 59 / 4 * 30
+
+
+def test_projection_withheld_on_a_short_span():
+    rows = _arm("treatment", 30) + _arm("control", 30)
+    rows[-1]["ts"] = "2026-12-01T06:00:00+00:00"          # a quarter of a day
+    saving = _only_group(summarize_effort(rows, resamples=100))["saving"]
+    assert saving["projected_monthly_usd"] is None and saving["monthly_requests"] is None
+    assert "under 1 day" in saving["projection_withheld"]
+    same = _only_group(summarize_effort(_arm("treatment", 30) + _arm("control", 30),
+                                        resamples=100))["saving"]
+    assert same["projection_withheld"] is not None    # one timestamp: span 0
+    nots = _arm("treatment", 30, ts=None) + _arm("control", 30, ts=None)
+    none = _only_group(summarize_effort(nots, resamples=100))["saving"]
+    assert "fewer than 2 timestamps" in none["projection_withheld"]
+    report = render_effort_report(summarize_effort(rows, resamples=100))
+    assert "projection withheld" in report
+
+
+def test_verdict_line_states_the_holm_family_and_group_count():
+    rows = (_arm("treatment", 30) + _arm("control", 30)
+            + _arm("treatment", 30, workload="b") + _arm("control", 30, workload="b"))
+    report = render_effort_report(summarize_effort(rows, resamples=100))
+    assert ("The Holm family is the 5 quality metrics within one group, with no "
+            "correction across the 2 group(s).") in report
 
 
 def test_arms_are_never_compared_across_groups():

@@ -60,9 +60,10 @@ wire bodies, trace attributes, outcome rows and cache keys. A client-sent
     `reasoning_effort_sample_rate` assigns each eligible request by a hash of its request
     id: `treatment` is sent the level, `control` is sent nothing and records the shadow
     choice. New `scripts/effort_report.py` (`app/eval/effort_report.py`) reads
-    `GET /admin/outcomes/export` and compares the arms per (app, workload, model, level):
-    cost, completion and reasoning tokens, p50/p95 latency, a projected monthly saving
-    labelled as an estimate, and a separate verdict per quality signal (`feedback`,
+    `GET /admin/outcomes/export` and compares the arms per (app, workload), pre-treatment
+    strata only (the served model is a descriptive outcome, never a stratum): cost,
+    completion and reasoning tokens, p50/p95 latency, a projected monthly saving labelled
+    as an estimate over the group's own span (withheld under one day), and a separate verdict per quality signal (`feedback`,
     `verify_passed`, `escalation`, `length_rate`, `empty_reply_rate`): `no_loss_detected |
     loss_detected | insufficient_data`, by bootstrap and Holm's correction (B67), never
     blended. Too few rows per arm (default 30) is warned about and every verdict is
@@ -70,7 +71,10 @@ wire bodies, trace attributes, outcome rows and cache keys. A client-sent
   - **`--efforts` bench sweep.** `scripts/feasible_bench.py --efforts low,medium,high`
     also runs each case at each level, sent as the client's value, single-shot
     (escalation 0, caches off), on a separate pipeline; it writes `efforts.jsonl` and
-    `efforts.json` and changes no other output. An unknown level exits 2.
+    `efforts.json` and changes no other output. An endpoint file entry may declare
+    `reasoning_efforts`: a declaring endpoint is swept only at its declared levels (the
+    rest listed as skipped), an undeclared one at every requested level. An unknown level
+    exits 2.
   - **Effort-first escalation (off).** With `escalate_effort_first: true`, a low-confidence
     router-sent hop is re-sent once to the same model at the next declared level before
     any tier escalation, only where a tier escalation would run today. It shares

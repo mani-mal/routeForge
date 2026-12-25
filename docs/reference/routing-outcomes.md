@@ -760,7 +760,7 @@ at random, independently of the request, and records it in `reasoning_effort_arm
 one app, comparing the two arms is a randomised comparison, so a difference in cost, latency
 or quality between them is causal for the effort level. It says nothing about any other
 column, and nothing across apps or without the arm. `scripts/effort_report.py` is the report
-that makes that comparison: per (app, workload, model, level), treatment against control
+that makes that comparison: per (app, workload), treatment against control
 only, each quality signal judged on its own with Holm's correction, the saving an estimate
 printed only beside those verdicts. See
 [the FeasibleRouteBench guide](../guides/feasible-route-bench.md#production-the-effort-ab-report).

@@ -40,7 +40,9 @@ never a pass; a hard failure at any seed exits 2. Not with `--seed` or `--live`.
 once per reasoning-effort level, sent as the client's own `reasoning_effort`,
 single-shot (escalation 0, caches off), on a separate pipeline: it writes
 `efforts.jsonl` and `efforts.json` (per endpoint x level: graded quality,
-pass rate, completion tokens, cost) and changes no other output. Simulated,
+pass rate, completion tokens, cost) and changes no other output. An endpoint
+that declares `reasoning_efforts` is swept only at the requested levels it
+declares (the rest are listed as skipped); an undeclared one at every level. Simulated,
 every level gets the same answer -- the simulated backend has no effort
 model. An unknown level exits 2, like any other argument error, naming it.
 

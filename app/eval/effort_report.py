@@ -16,9 +16,16 @@ same kind of request to the same model over the same period, so the
 comparison is causal: the one exception to the "descriptive, not causal"
 caveat of `routing-outcomes.md` §11.
 
-**Groups** are `(application_id, workload, chosen, reasoning_effort_shadow)`:
-one app's workload on one served model, at one chosen level. Arms are never
-compared across groups.
+**Groups are pre-treatment strata only: `(application_id, workload)`.** Both
+are fixed before the arm is assigned. The served model (`chosen`) is NOT a
+stratum: it is set after assignment, and a treatment row that escalated,
+went effort-first or failed over to another model would otherwise leave its
+group and take its loss with it. The router's first model choice does not
+depend on the feature (B81 step 2a Task 3), and the arm is a hash of the
+request id, so the model mix is balanced across arms by construction. The
+per-served-model breakdown and the distribution of shadow levels are shown
+as descriptive OUTCOMES, never as strata and never with a verdict. Arms are
+never compared across groups.
 
 **Quality is never blended.** Each signal is its own figure with its own
 counts and its own verdict:
@@ -48,9 +55,15 @@ fewer than `min_per_arm` rows in either arm has every verdict
 **Cost and latency** per arm, over served (`ok`) rows: mean `cost_usd`,
 `completion_tokens` and `reasoning_tokens`, nearest-rank p50/p95
 `latency_ms`. The **projected monthly saving** is an ESTIMATE, labelled as
-one: `(control mean - treatment mean) x` the group's observed volume per 30
-days over the export window (first to last armed row). A saving is only ever
-printed next to its group's quality verdicts.
+one: `(control mean - treatment mean) x` the group's served (`ok`) requests
+per 30 days over the GROUP's own span (its first to last row). It is withheld,
+with the reason stated, when the group has fewer than two timestamps or a
+span under one day. A saving is only ever printed next to its group's
+quality verdicts.
+
+**Multiplicity.** Holm's family is the five metrics within ONE group. There
+is no correction across groups; the report states how many groups there
+are.
 
 **`answer_confidence`** is descriptive only: logprob-sourced rows alone (a
 `default` figure is a stand-in, not a measurement), never a verdict.
@@ -74,6 +87,7 @@ ARMS = ("treatment", "control")
 VERDICTS = ("no_loss_detected", "loss_detected", "insufficient_data")
 TOLERANCE = 0.0
 DAYS_PER_MONTH = 30.0
+MIN_SPAN_DAYS = 1.0
 FEEDBACK_SCORE = "quality"
 
 #: metric -> True when a LOWER value is worse.
@@ -193,8 +207,62 @@ def _worse(metric: str, treatment: float | None, control: float | None) -> float
     return control - treatment if QUALITY_METRICS[metric] else treatment - control
 
 
+def _span_days(rows: list[dict]) -> tuple[float | None, int]:
+    stamps = sorted(t for t in (_parse_ts(r.get("ts")) for r in rows) if t is not None)
+    if len(stamps) < 2:
+        return None, len(stamps)
+    return (stamps[-1] - stamps[0]).total_seconds() / 86400.0, len(stamps)
+
+
+def _saving(arms: dict[str, list[dict]], figures: dict) -> dict | None:
+    t_cost = figures["treatment"]["cost_mean_usd"]
+    c_cost = figures["control"]["cost_mean_usd"]
+    if t_cost is None or c_cost is None:
+        return None
+    rows = arms["treatment"] + arms["control"]
+    span, n_stamps = _span_days(rows)
+    served = sum(1 for r in rows if _served(r))
+    out = {"estimate": True, "per_request_usd": c_cost - t_cost, "span_days": span,
+           "served_requests": served, "monthly_requests": None,
+           "projected_monthly_usd": None, "projection_withheld": None}
+    if n_stamps < 2:
+        out["projection_withheld"] = (f"fewer than 2 timestamps in the group "
+                                      f"({n_stamps})")
+    elif span < MIN_SPAN_DAYS:
+        out["projection_withheld"] = (f"the group spans {span:.3g} day(s), under "
+                                      f"{MIN_SPAN_DAYS:g} day")
+    else:
+        monthly = served / span * DAYS_PER_MONTH
+        out["monthly_requests"] = monthly
+        out["projected_monthly_usd"] = out["per_request_usd"] * monthly
+    return out
+
+
+def _outcomes(arms: dict[str, list[dict]]) -> dict:
+    """Descriptive only: where each arm's rows were served, and the shadow
+    level the router chose. Outcomes of the treatment, not strata; no verdict."""
+    models: dict[str, dict[str, dict]] = defaultdict(dict)
+    levels: dict[str, dict[str, int]] = {arm: {} for arm in ARMS}
+    for arm in ARMS:
+        by_model: dict[str, list[dict]] = defaultdict(list)
+        for r in arms[arm]:
+            by_model[_label(r.get("chosen"), UNCHOSEN)].append(r)
+            lv = _label(r.get("reasoning_effort_shadow"), "(none)")
+            levels[arm][lv] = levels[arm].get(lv, 0) + 1
+        for model, rows in by_model.items():
+            ok = [r for r in rows if _served(r)]
+            models[model][arm] = {
+                "n": len(rows),
+                "cost_mean_usd": _mean([v for v in (_num(r.get("cost_usd")) for r in ok)
+                                        if v is not None])}
+    return {"descriptive": True, "label": "outcome, not a stratum",
+            "by_served_model": {m: {arm: v.get(arm, {"n": 0, "cost_mean_usd": None})
+                                    for arm in ARMS} for m, v in models.items()},
+            "shadow_levels": levels}
+
+
 def _group(scope: str, arms: dict[str, list[dict]], *, min_per_arm: int, interval: float,
-           resamples: int, seed: int, window_days: float | None) -> dict:
+           resamples: int, seed: int) -> dict:
     figures = {arm: _arm_figures(arms[arm]) for arm in ARMS}
     sufficient = all(len(arms[arm]) >= min_per_arm for arm in ARMS)
     columns = {m: {arm: [_metric_value(m, r) for r in arms[arm]] for arm in ARMS}
@@ -233,20 +301,11 @@ def _group(scope: str, arms: dict[str, list[dict]], *, min_per_arm: int, interva
         if not values:   # judged, but no range: counted in the family, never a call
             quality[metric]["verdict"] = "insufficient_data"
 
-    saving = None
-    t_cost, c_cost = figures["treatment"]["cost_mean_usd"], figures["control"]["cost_mean_usd"]
-    if sufficient and t_cost is not None and c_cost is not None:
-        n = len(arms["treatment"]) + len(arms["control"])
-        monthly = (n / window_days * DAYS_PER_MONTH) if window_days else None
-        per_request = c_cost - t_cost
-        saving = {"estimate": True, "per_request_usd": per_request,
-                  "monthly_requests": monthly,
-                  "projected_monthly_usd": (per_request * monthly
-                                            if monthly is not None else None)}
     return {"arms": figures, "sufficient": sufficient, "quality": quality,
             "holm": {"family": len(samples), "tolerance": TOLERANCE,
                      "one_sided_level": (1.0 - interval) / 2.0},
-            "saving": saving, "answer_confidence": _confidence(arms)}
+            "saving": _saving(arms, figures) if sufficient else None,
+            "answer_confidence": _confidence(arms), "outcomes": _outcomes(arms)}
 
 
 def summarize_effort(records: list[dict], *, min_per_arm: int = 30,
@@ -260,30 +319,25 @@ def summarize_effort(records: list[dict], *, min_per_arm: int = 30,
     if resamples < 1:
         raise ValueError(f"resamples must be >= 1; got {resamples!r}")
     armed = [r for r in records if r.get("reasoning_effort_arm") in ARMS]
-    stamps = sorted(t for t in (_parse_ts(r.get("ts")) for r in armed) if t is not None)
-    window_days = ((stamps[-1] - stamps[0]).total_seconds() / 86400.0
-                   if len(stamps) >= 2 else None) or None
     by_key: dict[tuple, dict[str, list[dict]]] = defaultdict(lambda: {a: [] for a in ARMS})
     for r in sorted(armed, key=lambda r: str(r.get("request_id"))):
+        # Pre-treatment properties only (module docstring): never `chosen`.
         key = (_label(r.get("application_id"), "(unknown)"),
-               _label(r.get("workload"), UNTAGGED_WORKLOAD),
-               _label(r.get("chosen"), UNCHOSEN),
-               _label(r.get("reasoning_effort_shadow"), "(none)"))
+               _label(r.get("workload"), UNTAGGED_WORKLOAD))
         by_key[key][r["reasoning_effort_arm"]].append(r)
     groups, warnings = [], []
     for key in sorted(by_key):
-        app, workload, chosen, level = key
+        app, workload = key
         scope = "|".join(key)
         g = _group(scope, by_key[key], min_per_arm=min_per_arm, interval=interval,
-                   resamples=resamples, seed=seed, window_days=window_days)
+                   resamples=resamples, seed=seed)
         if not g["sufficient"]:
             warnings.append(
-                f"{app} / {workload} / {chosen} / {level}: too few rows per arm "
+                f"{app} / {workload}: too few rows per arm "
                 f"(treatment n = {g['arms']['treatment']['n']}, control n = "
                 f"{g['arms']['control']['n']}; need {min_per_arm} per arm) -- every "
                 "verdict is insufficient_data and the saving is withheld")
-        groups.append({"application_id": app, "workload": workload, "chosen": chosen,
-                       "level": level, **g})
+        groups.append({"application_id": app, "workload": workload, **g})
     if not armed:
         warnings.append("no row carries a reasoning_effort_arm: nothing to compare "
                         "(is any app on enforce with a sample rate below 1.0?)")
@@ -293,11 +347,13 @@ def summarize_effort(records: list[dict], *, min_per_arm: int = 30,
         "n_records": len(records),
         "n_armed": len(armed),
         "excluded": {"no_arm": excluded} if excluded else {},
-        "window_days": window_days,
+        "n_groups": len(groups),
         "plan": {"min_per_arm": min_per_arm, "interval": interval,
                  "resamples": resamples, "seed": seed, "tolerance": TOLERANCE,
                  "correction": "holm", "feedback_score": FEEDBACK_SCORE,
-                 "days_per_month": DAYS_PER_MONTH},
+                 "days_per_month": DAYS_PER_MONTH, "min_span_days": MIN_SPAN_DAYS,
+                 "holm_family": "the quality metrics within one group",
+                 "across_groups": "no correction"},
         "groups": groups,
         "warnings": warnings,
     }
@@ -312,8 +368,7 @@ def _money(v: float | None) -> str:
 
 def _group_lines(g: dict, min_per_arm: int) -> list[str]:
     t, c = g["arms"]["treatment"], g["arms"]["control"]
-    lines = [f"## {g['application_id']} / {g['workload']} / {g['chosen']} / "
-             f"level `{g['level']}`", "",
+    lines = [f"## {g['application_id']} / {g['workload']}", "",
              f"treatment n = {t['n']}, control n = {c['n']}", "",
              "| arm | n | served | cost/request | completion tokens | reasoning tokens "
              "| p50 ms | p95 ms |", "|---|---|---|---|---|---|---|---|"]
@@ -327,12 +382,17 @@ def _group_lines(g: dict, min_per_arm: int) -> list[str]:
     if s is None:
         lines.append(f"Saving withheld: need {min_per_arm} rows per arm (treatment n = "
                      f"{t['n']}, control n = {c['n']}).")
+    elif s["projected_monthly_usd"] is None:
+        lines.append(f"Projected monthly saving (estimate): projection withheld -- "
+                     f"{s['projection_withheld']}; {_money(s['per_request_usd'])}/request "
+                     "over served rows, next to its quality verdicts:")
     else:
         lines.append(f"Projected monthly saving (estimate): "
                      f"{_money(s['projected_monthly_usd'])} "
                      f"({_money(s['per_request_usd'])}/request x "
-                     f"{_fmt(s['monthly_requests'])} requests/month), next to its "
-                     "quality verdicts:")
+                     f"{_fmt(s['monthly_requests'])} served requests/month over the "
+                     f"group's {_fmt(s['span_days'])}-day span), next to its quality "
+                     "verdicts:")
     lines += ["", "| metric | treatment | control | worsening | range | support (t / c) "
               "| verdict |", "|---|---|---|---|---|---|---|"]
     for metric, q in g["quality"].items():
@@ -349,6 +409,21 @@ def _group_lines(g: dict, min_per_arm: int) -> list[str]:
               f"excluded non-logprob rows: treatment "
               f"{conf['excluded_not_logprob']['treatment']}, control "
               f"{conf['excluded_not_logprob']['control']}.", ""]
+    out = g["outcomes"]
+    lines += ["Served model and shadow level (descriptive: outcome, not a stratum; no "
+              "verdict):", "",
+              "| served model | treatment n | control n | treatment cost/request "
+              "| control cost/request |", "|---|---|---|---|---|"]
+    for model in sorted(out["by_served_model"]):
+        m = out["by_served_model"][model]
+        lines.append(f"| {model} | {m['treatment']['n']} | {m['control']['n']} | "
+                     f"{_money(m['treatment']['cost_mean_usd'])} | "
+                     f"{_money(m['control']['cost_mean_usd'])} |")
+    for arm in ARMS:
+        dist = ", ".join(f"{lv} {n}" for lv, n in sorted(out["shadow_levels"][arm].items()))
+        lines.append("")
+        lines.append(f"Shadow level, {arm}: {dist or 'none'}.")
+    lines.append("")
     return lines
 
 
@@ -367,7 +442,9 @@ def render_effort_report(summary: dict) -> str:
               f"{plan['seed']}), worsening tolerance {_fmt(plan['tolerance'])}, Holm's "
               f"step-down over each group's judged metrics at one-sided level "
               f"{_fmt((1 - plan['interval']) / 2)}; a metric needs {plan['min_per_arm']} "
-              "rows per arm to be judged.", ""]
+              "rows per arm to be judged. The Holm family is the "
+              f"{len(QUALITY_METRICS)} quality metrics within one group, with no correction "
+              f"across the {summary['n_groups']} group(s).", ""]
     for w in summary["warnings"]:
         lines += [f"> **Warning:** {w}", ""]
     for g in summary["groups"]:

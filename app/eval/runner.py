@@ -523,7 +523,8 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
 
     `efforts` (B81 step 2a, design §9.3) names reasoning-effort levels from
     `app.models.REASONING_EFFORTS`. After the ordinary sweep of a case, each
-    eligible endpoint is called once more per level, the level sent as the
+    eligible endpoint is called once more per level (an endpoint that
+    declares `reasoning_efforts` only at the requested levels it declares), the level sent as the
     client's own `reasoning_effort`, with the harness's single-shot settings
     (escalation 0, failover 0, caches off). Those calls run on a SEPARATE
     pipeline, gateway and call counter, and their rows are never in the
@@ -659,6 +660,11 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                        if efforts else None)
     effort_rows: list[MatrixRow] = []
     effort_mismatches = 0
+    # Per endpoint: a declared endpoint is sent only the requested levels it
+    # declares; an undeclared one every requested level (said so in efforts.json).
+    declared = {s.slug: s.reasoning_efforts for s in specs}
+    levels_for = {slug: (efforts if dec is None else tuple(e for e in efforts if e in dec))
+                  for slug, dec in declared.items()}
 
     # Every router arm is built on the HARNESS `settings` (ruling C): its
     # emptied model_pool keeps stock models out of the candidate set. The
@@ -795,7 +801,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                     generate_mismatches += 1
                 if tokens_seen is None and tokens_after is not None:
                     tokens_seen = tokens_after
-                for effort in efforts:
+                for effort in levels_for[endpoint]:
                     e_row, e_line, _e_served, _e_tokens = await _sweep_one(
                         effort_pipeline, effort_backend, case, endpoint, app_policy,
                         index, keep_text=keep_text, effort=effort)
@@ -994,7 +1000,11 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                 f.write(json.dumps(line, sort_keys=True) + "\n")
         (out / "efforts.json").write_text(_dump(_effort_doc(
             effort_lines, efforts, mode=run_stamp["mode"],
-            generate_mismatches=effort_mismatches)), encoding="utf-8")
+            generate_mismatches=effort_mismatches,
+            endpoints={slug: {"declared": None if dec is None else list(dec),
+                              "swept": list(levels_for[slug]),
+                              "skipped": [e for e in efforts if e not in levels_for[slug]]}
+                       for slug, dec in sorted(declared.items())})), encoding="utf-8")
     (out / "run.json").write_text(_dump(run_stamp), encoding="utf-8")
     (out / "report.md").write_text(_report(metrics, run_stamp), encoding="utf-8")
     return RunResult(exit_code=exit_code, out_dir=str(out), metrics=metrics,
@@ -1023,13 +1033,18 @@ EFFORT_SIM_NOTE = (
     "--live (lab traffic follows the DevFoundry coordination rule).")
 EFFORT_LIVE_NOTE = (
     "Each level was sent as the client's own reasoning_effort, single-shot (escalation 0, "
-    "caches off). An endpoint that does not support a level answers with an error row.")
+    "caches off). An endpoint that declares reasoning_efforts was sent only the requested "
+    "levels it declares (the rest are listed under `endpoints.<slug>.skipped`); an "
+    "endpoint that declares none was sent every requested level, so a level it does not "
+    "support answers with an error row.")
 
 
 def _effort_doc(lines: list[dict], efforts: tuple[str, ...], *, mode: str,
-                generate_mismatches: int) -> dict:
+                generate_mismatches: int, endpoints: dict | None = None) -> dict:
     """`efforts.json`: one entry per (endpoint, level) over the graded
-    `--efforts` rows. Means are over the rows that did not error."""
+    `--efforts` rows. Means are over the rows that did not error.
+    `endpoints` maps each slug to its declared levels (None = undeclared),
+    the levels swept and the requested levels skipped."""
     by: dict[tuple[str, str], list[dict]] = {}
     for line in lines:
         by.setdefault((line["endpoint"], line["effort"]), []).append(line)
@@ -1051,7 +1066,9 @@ def _effort_doc(lines: list[dict], efforts: tuple[str, ...], *, mode: str,
             "cost_mean_usd": mean("cost_usd"),
             "latency_ms_mean": mean("latency_ms"),
         })
-    return {"efforts": list(efforts), "mode": mode,
+    return {"efforts": list(efforts), "mode": mode, "endpoints": endpoints or {},
+            "undeclared_note": ("An endpoint with `declared: null` declares no "
+                                "reasoning_efforts and was sent every requested level."),
             "note": EFFORT_SIM_NOTE if mode == "simulated" else EFFORT_LIVE_NOTE,
             "generate_mismatches": generate_mismatches,
             "by_endpoint_effort": entries}

@@ -4,7 +4,8 @@
 
 Reads an admin NDJSON export (`GET /admin/outcomes/export`) and compares the
 randomised `treatment` and `control` arms of the router-chosen reasoning
-effort, per (app, workload, model, level) -- see `app/eval/effort_report.py`.
+effort, per (app, workload) -- pre-treatment strata only; the served model is
+shown as a descriptive outcome -- see `app/eval/effort_report.py`.
 Writes a deterministic `summary.json` and a `report.md` into `--out`.
 File-based only: no DB, no `app.api`, no serving import
 (`tests/eval/test_isolation.py`). It applies nothing.

@@ -22,12 +22,14 @@ from collections.abc import Collection
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (BaseModel, ConfigDict, Field, ValidationError, field_validator,
+                      model_validator)
 
 from app.apps.db import Database
 from app.apps.registry import ModelRegistry
 from app.apps.store import upsert_onboarded
 from app.config.schema import PriceCfg, Settings
+from app.models import REASONING_EFFORTS
 
 
 class EndpointFileError(ValueError):
@@ -119,6 +121,23 @@ class EndpointSpec(BaseModel):
     accepts_raw_sensitive: bool | None = None
     simulated: SimProfile | None = None
     live: LiveTarget | None = None
+    # B81: the reasoning-effort levels the endpoint accepts, as onboarding
+    # declares them. None = undeclared (the `--efforts` sweep sends it every
+    # requested level); a list (even empty) = only these.
+    reasoning_efforts: list[str] | None = None
+
+    @field_validator("reasoning_efforts")
+    @classmethod
+    def _check_efforts(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return v
+        unknown = [lv for lv in v if lv not in REASONING_EFFORTS]
+        if unknown:
+            raise ValueError(f"reasoning_efforts: unknown level(s) {unknown}; levels: "
+                             f"{', '.join(REASONING_EFFORTS)}")
+        if len(set(v)) != len(v):
+            raise ValueError(f"reasoning_efforts: a level is listed twice: {v}")
+        return v
 
 
 # `api_key_env` is a variable NAME, never a value that looks like a secret.
@@ -319,6 +338,9 @@ async def build_registry(
                     region=spec.region,
                     prompt_retention=spec.prompt_retention,
                     accepts_raw_sensitive=spec.accepts_raw_sensitive,
+                    # Only when declared: an undeclared spec writes the row as before.
+                    **({"reasoning_efforts": list(spec.reasoning_efforts)}
+                       if spec.reasoning_efforts is not None else {}),
                 )
             await session.commit()
 

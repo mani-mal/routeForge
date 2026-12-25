@@ -713,7 +713,15 @@ to:
 - `efforts.jsonl`: one line per `(case, endpoint, level)`, the `matrix.jsonl` fields plus
   `effort` and `completion_tokens`;
 - `efforts.json`: per `(endpoint, level)`, the cases, errors, pass rate, mean graded
-  quality, mean completion tokens, mean cost and mean latency.
+  quality, mean completion tokens, mean cost and mean latency; and per endpoint
+  (`endpoints`) its declared levels, the levels swept and the levels skipped.
+
+**Declared levels.** An endpoint file entry may declare `reasoning_efforts: [low, medium]`
+(values from `none, minimal, low, medium, high, xhigh, max`; an unknown or repeated value
+is a load error, exit 1), as onboarding does. A declaring endpoint is swept only at the
+requested levels it declares, and the rest are listed under `skipped`. An endpoint that
+declares nothing (`declared: null`) is swept at every requested level, and `efforts.json`
+says so; a level it does not support then answers with an error row.
 
 A simulated run gives every level the same answer: the simulated backend has no effort
 model, so it checks the plumbing only (`efforts.json` says so in its `note`). Measure with
@@ -731,9 +739,15 @@ It reads the same export as §8 and compares the two randomised arms an app gets
 `enforce` with `reasoning_effort_sample_rate` below 1.0: `treatment` (sent the chosen
 level) and `control` (sent nothing). Only rows with a `reasoning_effort_arm` are compared;
 the rest (pre-2a rows, apps not on `enforce`, requests that abstained before the split)
-are excluded and their count is printed. Arms are compared only within a group:
-`(application_id, workload, chosen, reasoning_effort_shadow)`, that is, one app's workload on
-one model at one chosen level.
+are excluded and their count is printed. Arms are compared only within a group of
+**pre-treatment** properties, `(application_id, workload)`, both fixed before the arm is
+assigned. The served model is not a stratum: it is set after assignment, and a treatment
+row that escalated, went effort-first or failed over to another model would otherwise
+leave its group and take its loss with it. The router's first model choice does not
+depend on the feature and the arm is a hash of the request id, so the model mix is
+balanced across arms by construction. A per-served-model breakdown and the distribution
+of shadow levels are printed as descriptive outcomes ("outcome, not a stratum"), with no
+verdict.
 
 Per group and arm it reports mean `cost_usd`, `completion_tokens` and `reasoning_tokens`,
 and the p50/p95 `latency_ms`, over served rows. It then gives each quality signal its
@@ -750,7 +764,9 @@ and the p50/p95 `latency_ms`, over served rows. It then gives each quality signa
 Each arm is resampled on its own (`--resamples`, default 2000; `--seed`, default 0). The
 treatment's worsening against control, with tolerance 0, is judged by the B67 machinery in
 `app/eval/version_check.py`: the group's judged metrics are one family for Holm's
-step-down, at the one-sided level `(1 - interval) / 2` (`--interval`, default 0.95). A
+step-down, at the one-sided level `(1 - interval) / 2` (`--interval`, default 0.95). The
+family is the five metrics within one group; there is no correction across groups, and the
+report states how many groups there are. A
 metric Holm keeps is `loss_detected`; one it does not is `no_loss_detected`, which means no
 loss was detected at this sample size, not that there is none. A metric with fewer than
 `--min-per-arm` rows (default 30) in either arm is `insufficient_data`, with its counts.
@@ -758,8 +774,10 @@ A group below the minimum in either arm is warned about on stderr and in the rep
 verdict is `insufficient_data`, and its saving is withheld.
 
 The **projected monthly saving** is an estimate and labelled as one:
-`(control mean cost - treatment mean cost) ×` the group's requests per 30 days over the
-export window (first to last armed row). It is printed only directly above that group's
+`(control mean cost - treatment mean cost) ×` the group's served (`ok`) requests per 30
+days over the group's **own** span (its first to last row). The projection is withheld,
+with the reason, when the group has fewer than two timestamps or spans under one day; the
+per-request difference is still shown. It is printed only directly above that group's
 quality verdicts. `answer_confidence` is shown as descriptive only: logprob-sourced rows
 alone, never a verdict, with the excluded `default`-sourced rows counted.
 

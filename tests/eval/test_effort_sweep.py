@@ -103,3 +103,42 @@ def test_cli_efforts_writes_the_effort_files(tmp_path):
     doc = json.loads((out / "efforts.json").read_text())
     assert doc["efforts"] == ["medium"]
     assert {e["effort"] for e in doc["by_endpoint_effort"]} == {"medium"}
+
+
+def test_declared_endpoint_gets_only_its_declared_levels(tmp_path, monkeypatch):
+    from tests.eval.test_runner import DEFAULT_ENDPOINTS
+    eps = [dict(e) for e in DEFAULT_ENDPOINTS]
+    eps[0]["reasoning_efforts"] = ["low", "medium"]      # local-a declares
+    seen = _record_params(monkeypatch)
+    suite, ep_path = _write_inputs(tmp_path, endpoints=eps)
+    result = _run(suite, ep_path, tmp_path / "out", efforts=("low", "high"))
+    assert result.exit_code == 0
+    by_ep = {}
+    for r in result.effort_rows:
+        by_ep.setdefault(r.endpoint, set()).add(r.effort)
+    assert by_ep["local-a"] == {"low"}
+    assert by_ep["local-b"] == {"low", "high"}               # undeclared: every level
+    assert ("local-a", "high") not in {(m, p.get("reasoning_effort"))
+                                       for m, p in seen if p}
+    doc = json.loads((tmp_path / "out" / "efforts.json").read_text())
+    assert doc["endpoints"]["local-a"] == {"declared": ["low", "medium"],
+                                           "swept": ["low"], "skipped": ["high"]}
+    assert doc["endpoints"]["local-b"] == {"declared": None, "swept": ["low", "high"],
+                                           "skipped": []}
+    assert "sent every requested level" in doc["undeclared_note"]
+    assert all(r.error is None for r in result.effort_rows)
+
+
+def test_declared_levels_are_validated(tmp_path):
+    from tests.eval.test_runner import DEFAULT_ENDPOINTS
+    eps = [dict(e) for e in DEFAULT_ENDPOINTS]
+    eps[0]["reasoning_efforts"] = ["low", "turbo"]
+    suite, ep_path = _write_inputs(tmp_path, endpoints=eps)
+    result = _run(suite, ep_path, tmp_path / "out", efforts=("low",))
+    assert result.exit_code == 1
+
+
+def test_live_note_names_the_declaration_rule():
+    from app.eval.runner import EFFORT_LIVE_NOTE
+    assert "declares reasoning_efforts" in EFFORT_LIVE_NOTE
+    assert "every requested level" in EFFORT_LIVE_NOTE
