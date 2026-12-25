@@ -275,7 +275,8 @@ class _Run:
 #: call dispatched and then timed out, cancelled, or failed after it may have
 #: been billed (`prompt_may_have_been_billed`) has an unknown, unmetered cost:
 #: the box gets `guard_unknown = True`, and a capped credential's settlement
-#: keeps the whole guard part of its reservation. None = nobody is counting.
+#: keeps the whole guard part of its reservation. `guard_dispatched = True`
+#: is set as the guard's model calls go out. None = nobody is counting.
 GUARD_CALL_UNKNOWN: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "guard_call_unknown", default=None)
 
@@ -670,6 +671,9 @@ class ContentGuard:
         # whole is bounded at twice that as a backstop. asyncio.wait (not
         # wait_for(gather)) so chunks that finished before the backstop still
         # count -- their verdicts and their cost.
+        box = GUARD_CALL_UNKNOWN.get()
+        if box is not None and chunks:
+            box["guard_dispatched"] = True   # B82: a guard call is going out
         tasks = [asyncio.ensure_future(call(c)) for c in chunks]
         try:
             done_set, pending = await asyncio.wait(tasks, timeout=self._timeout_s * 2)

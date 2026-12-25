@@ -222,6 +222,12 @@ class _Req:
         self.app = app
 
 
+def _cp(req) -> int:
+    """The credential worst case's prompt (conservative stance): the larger of
+    the shared estimate and the request's client text in UTF-8 bytes."""
+    return max(routes._admission_prompt_tokens(req), routes._credential_prompt_bytes(req))
+
+
 @pytest.mark.parametrize("params,output", [
     ({"max_tokens": 300}, 300),
     # Both sent: the LARGER, so the bound covers whichever one the backend
@@ -243,7 +249,7 @@ def test_worst_case_is_every_attempt_at_the_highest_reachable_price(params, outp
             routes._credential_worst_case, _Req(c.app), body, view, "cap-wc")
         s = c.app.state.settings.routing
     n = 1 + s.max_failover_attempts + s.max_escalations
-    p = routes._admission_prompt_tokens(body)
+    p = _cp(body)
     assert attempt == pytest.approx((p * 3.0 + output * 2.0) / 1e6)
     assert amount == pytest.approx(n * attempt)
     assert floor == pytest.approx(p * 3.0 / 1e6)
@@ -261,7 +267,7 @@ def test_worst_case_only_prices_what_the_app_can_reach():
             routes._credential_worst_case, _Req(c.app), body, view, "cap-scope")
         s = c.app.state.settings.routing
     n = 1 + s.max_failover_attempts + s.max_escalations
-    p = routes._admission_prompt_tokens(body)
+    p = _cp(body)
     assert amount == pytest.approx(n * (p * 1.0 + 10 * 2.0) / 1e6)
 
 
@@ -283,13 +289,13 @@ def _settled(c, app_id, tid):
 def _attempt_usd(body: dict, price_in=1.0, price_out=2.0) -> float:
     from app.models import ChatRequest
     req = ChatRequest(**body)
-    return (routes._admission_prompt_tokens(req) * price_in
+    return (_cp(req) * price_in
             + routes._credential_output_tokens(req) * price_out) / 1e6
 
 
 def _floor_usd(body: dict, price_in=1.0) -> float:
     from app.models import ChatRequest
-    return routes._admission_prompt_tokens(ChatRequest(**body)) * price_in / 1e6
+    return _cp(ChatRequest(**body)) * price_in / 1e6
 
 
 def _failed_calls(c, app_id) -> int:
@@ -686,7 +692,7 @@ def test_the_guard_worst_case_is_reserved(guard):
             routes._credential_worst_case, _Req(c.app), body, view, "cap-guard")
         s = c.app.state.settings.routing
     n = 1 + s.max_failover_attempts + s.max_escalations
-    p = routes._admission_prompt_tokens(body)
+    p = _cp(body)
     assert attempt == pytest.approx((p * 1.0 + 100 * 2.0) / 1e6)
     assert guard_usd > 0
     assert amount == pytest.approx(n * attempt + guard_usd)
@@ -712,3 +718,37 @@ def test_a_cjk_prompt_reserves_at_least_two_tokens_per_character():
     assert attempt * 1e6 >= 2 * 1000 * 1.0 + 10 * 2.0
     # the shared B59/B64 estimate is unchanged
     assert routes._admission_prompt_tokens(body) < 1000
+
+
+
+# --- security review 4: a true upper bound, no client-sized allocation -----------------
+
+def test_the_credential_prompt_counts_every_client_text_in_utf8_bytes():
+    """About one BPE token per byte at most: content, tool schemas, replayed
+    tool-call arguments, name / tool_call_id, tool_choice, response_format and
+    stop -- all by UTF-8 byte length, for the credential worst case only."""
+    from app.models import ChatRequest
+    text = "漢字" * 100                                   # 600 bytes
+    req = ChatRequest(model="auto", messages=[
+        {"role": "user", "content": "hello " + text, "name": "nm"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "f", "arguments": '{"a": "' + "é" * 50 + '"}'}}]},
+        {"role": "tool", "content": "r", "tool_call_id": "c1"}],
+        tools=[{"type": "function", "function": {"name": "f", "parameters": {}}}],
+        response_format={"type": "json_object"}, stop=["END"])
+    got = routes._credential_prompt_bytes(req)
+    assert got >= len(("hello " + text).encode()) + len("é" * 50) * 2 + len("nm") + 2
+    assert routes._admission_prompt_tokens(req) < got     # the shared estimate is unchanged
+
+
+def test_an_absurd_output_cap_is_refused_with_422():
+    with conformance_client() as c:
+        onboard(c, "cap-huge")
+        _priced(c)
+        app, _tid = _issue(c, "cap-huge", 5.0)
+        r1 = app.chat({**_HI, "max_tokens": 10**12})
+        r2 = app.chat({**_HI, "max_completion_tokens": 1_000_001})
+        ok = app.chat({**_HI, "max_tokens": 1_000_000})
+    assert r1.status_code == 422 and r2.status_code == 422
+    assert ok.status_code != 422

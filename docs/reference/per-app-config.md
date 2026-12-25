@@ -1832,11 +1832,20 @@ budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
   refuses), at the highest configured guard price. If any guard call was dispatched and
   then timed out, was cancelled, or failed after it may have been billed, settlement keeps
   the larger of the metered guard spend and the **whole** guard part of the reservation.
-- **Non-ASCII text.** For the credential worst case only (message content, guard chunks
-  and the guard's context tail), text is counted as ASCII characters // 4 + non-ASCII
-  characters × 2: CJK runs about one token per character, which the shared `len // 4`
-  estimate undercounts about 4×. The shared estimate behind `max_tpm` and
-  `cost_estimate_stance` is unchanged (it is reconciled at release).
+- **A true upper bound on text.** For the credential worst case only, every client text
+  the backend or the guard is sent -- message content, `name`, `tool_call_id`, replayed
+  tool calls, tool schemas, `tool_choice`, `response_format`, `stop`, and each guard chunk
+  as the exact messages sent for it (judge prompt, classifier template, neutralisation
+  included) -- is counted at its **UTF-8 byte length**: a BPE token is at least one byte,
+  so this cannot undercount (CJK, emoji, any script). The prompt part is the larger of
+  that and the shared estimate. Cost of this choice: for English text a capped token
+  reserves up to ~4× more than the shared `len // 4` estimate, so near its cap it admits
+  fewer concurrent requests; settlement still charges only what was metered. The shared
+  estimate behind `max_tpm` and `cost_estimate_stance` is unchanged (it is reconciled at
+  release).
+- **A guard that ran is never refunded.** When no model was called but a guard call went
+  out (the guard blocked, or a later refusal) and the usage row could not be written,
+  settlement keeps the guard part of the reservation.
 - **Known limits.** The 32 768-token output bound is RouteForge's reservation bound only;
   it is not forwarded upstream as `max_tokens`, so a client that sends no cap can, once,
   overshoot by what the backend generates past it. Hidden reasoning tokens of an abandoned

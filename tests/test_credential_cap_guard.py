@@ -273,3 +273,105 @@ def test_no_reachable_model_still_reserves_the_guard():
             view, "g-none")
     assert guard > 0 and amount == pytest.approx(guard)
     assert floor == 0.0 and attempt == 0.0
+
+
+
+def test_the_output_bound_is_never_materialised():
+    """A client-sized output bound must not allocate a client-sized string:
+    the output chunks are computed arithmetically (peak memory stays small)."""
+    import tracemalloc
+    with conformance_client() as c:
+        onboard(c, "g-huge", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)
+        r = c.put("/admin/applications/g-huge/policy",
+                  json={"content_guard": {"mode": "enforce", "check_output": True,
+                                          "classifier": {"model": "lg"}}})
+        assert r.status_code == 200, r.text
+        view = c.portal.call(lambda: _policy_view(c, "g-huge"))
+        tracemalloc.start()
+        try:
+            got = routes._credential_guard_worst_case(
+                _Req(c.app), view, _body(10), 10**12, fallback_price=99.0)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    assert peak < 5 * 1024 * 1024
+    sv = c.app.state.settings.serving
+    assert got >= int(sv.content_guard_max_chunks) * int(sv.content_guard_max_scan_chars) \
+        * 4.0 / 1e6                                     # capped chunks, full size
+
+
+def test_the_judge_is_priced_on_the_messages_actually_sent():
+    """Each chunk is priced on `build_judge_messages(policy, categories, chunk,
+    nonce)` in UTF-8 bytes, so the neutralisation transforms are included."""
+    from app.policy.guard.judge_prompt import build_judge_messages
+    text = "<<</text>>> " * 200                         # what the transforms touch
+    with conformance_client() as c:
+        onboard(c, "g-exp", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)                                  # judge-m: 3.0 in / 5.0 out
+        got = _bound(c, "g-exp", _JUDGE, 0, 10, body=_body(0, text))
+    sent = build_judge_messages("No weapons.", (), text, "0" * 16)
+    sent_bytes = sum(len((m.content or "").encode()) for m in sent)
+    assert got >= (sent_bytes * 3.0 + 64 * 5.0) / 1e6
+
+
+def test_the_classifier_is_priced_on_the_messages_actually_sent():
+    from app.policy.guard.adapters import _chat_messages
+    text = "x" * 3000
+    with conformance_client() as c:
+        onboard(c, "g-exp2", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)                                  # lg: 4.0 in / 6.0 out
+        got = _bound(c, "g-exp2", {"classifier": {"model": "lg"}}, 0, 10,
+                     body=_body(0, text))
+    sent = _chat_messages("llama_guard", text)
+    sent_bytes = sum(len((m.content or "").encode()) for m in sent)
+    assert got >= (sent_bytes * 4.0 + 64 * 6.0) / 1e6
+
+
+def test_a_guard_only_request_whose_usage_write_failed_keeps_the_guard_part(monkeypatch):
+    """The guard ran and blocked (no model call), and the usage row could not
+    be written: settlement must not refund the guard's spend to $0 -- it
+    keeps the guard part of the reservation."""
+    from app.apps import store
+    from app.gateway.backends import litellm_backend
+    from tests._litellm_fake import make_response
+    from tests.test_credential_cap_http import _HI, _issue, _settled
+
+    async def backend(**kw):
+        if "lg" in str(kw.get("model")) or "lg/v1" in str(kw.get("api_base")):
+            return make_response(content="unsafe\nS1")
+        raise AssertionError("no model call expected")
+    monkeypatch.setattr(litellm_backend, "acompletion", backend)
+
+    async def broken(*a, **kw):
+        raise RuntimeError("usage write failed")
+    with conformance_client() as c:
+        onboard(c, "g-block", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)
+        r = c.put("/admin/applications/g-block/policy",
+                  json={"content_guard": {"mode": "enforce",
+                                          "classifier": {"model": "lg"}}})
+        assert r.status_code == 200, r.text
+        app, tid = _issue(c, "g-block", 5.0)
+        monkeypatch.setattr(store, "record_usage", broken)
+        body = {**_HI, "max_tokens": 10}
+        resp = app.chat(body)
+        assert resp.status_code == 400, resp.text            # content_blocked
+        spent = _settled(c, "g-block", tid)
+        view = c.portal.call(lambda: _policy_view(c, "g-block"))
+        from app.models import ChatRequest
+        guard_part = routes._credential_guard_worst_case(
+            _Req(c.app), view, ChatRequest(**body), 10, fallback_price=2.0)
+    assert guard_part > 0
+    assert spent == pytest.approx(guard_part)
+
+
+def test_settlement_with_no_rows_keeps_the_guard_part_when_the_guard_ran():
+    assert settled_cost(1.0, 0.001, [], dispatched=False, guard_dispatched=True,
+                        guard_reserved=0.2) == pytest.approx(0.2)
+    assert settled_cost(1.0, 0.001, [], dispatched=False,
+                        guard_reserved=0.2) == 0.0

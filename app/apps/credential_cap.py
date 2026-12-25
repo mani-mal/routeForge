@@ -73,7 +73,7 @@ def settled_cost(reserved: float, floor: float, usage_rows, *,
                  attempt: float | None = None, semantic_hit: bool = False,
                  dispatched: bool = True, stream_failed_attempts: int = 0,
                  stream_estimate_usd: float = 0.0, guard_unknown: bool = False,
-                 guard_reserved: float = 0.0) -> float:
+                 guard_reserved: float = 0.0, guard_dispatched: bool = False) -> float:
     """What a finished request keeps against its credential, from its usage
     rows (`(status, reason, cost_usd, total_tokens, semantic_cache_saved_usd)`)
     and its backend calls the meter never saw (the gateway meters only calls
@@ -98,6 +98,8 @@ def settled_cost(reserved: float, floor: float, usage_rows, *,
       branch the metered guard spend (rows' 6th field, `guard_cost_usd`) is
       replaced by the whole guard part of the reservation (`guard_reserved`);
       a branch that already keeps the full reservation is unchanged.
+    - `guard_dispatched`: a guard model call went out. With no usage row and
+      no model call, the guard part of the reservation is kept.
 
     Then, by usage rows:
 
@@ -126,7 +128,13 @@ def settled_cost(reserved: float, floor: float, usage_rows, *,
         return x - min(guard_metered, x) + max(guard_metered, float(guard_reserved))
 
     if not rows:
-        return float(reserved) if dispatched else guarded(0.0)
+        if dispatched:
+            return float(reserved)
+        # No model call and no usage row: a guard that ran is still owed (its
+        # row was the one that failed to write) -- never a refund to $0.
+        if guard_dispatched or guard_unknown:
+            return max(0.0, float(guard_reserved))
+        return 0.0
     per_call = float(reserved) if attempt is None else float(attempt)
     metered = sum(float(r[2] or 0.0) for r in rows)
     if stream_failed_attempts > 0:
@@ -179,6 +187,7 @@ class Reservation:
         # a guard call end with an unknown cost?
         self.guard_reserved = 0.0
         self.guard_unknown: Callable[[], bool] = lambda: False
+        self.guard_dispatched: Callable[[], bool] = lambda: False
         # Set by the route: did any backend call start? Defaults to True
         # (unknown counts as dispatched: the safe side for a cap).
         self.dispatched: Callable[[], bool] = lambda: True
@@ -334,10 +343,12 @@ class CredentialLedger:
                     refused = int(res.refused_attempts() or 0)
                     streams, stream_est = res.failed_streams()
                     guard_unknown = bool(res.guard_unknown())
+                    guard_dispatched = bool(res.guard_dispatched())
                 except Exception:
                     # Unknown: settle at the reservation (the safe side).
                     failed, refused, res.attempt = 1, 0, None
                     streams, stream_est, guard_unknown = 0, 0.0, True
+                    guard_dispatched = True
                 try:
                     dispatched = bool(res.dispatched())
                 except Exception:
@@ -355,6 +366,7 @@ class CredentialLedger:
                                           stream_estimate_usd=float(stream_est or 0.0),
                                           guard_unknown=guard_unknown,
                                           guard_reserved=res.guard_reserved,
+                                          guard_dispatched=guard_dispatched,
                                           dispatched=dispatched)
                     await s.execute(update(CredentialSpend)
                                     .where(CredentialSpend.token_id == res.token_id)

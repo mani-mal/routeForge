@@ -1638,8 +1638,8 @@ async def _credential_worst_case(request: Request, body: ChatRequest,
         return guard, 0.0, 0.0, guard
     max_in = max(float(p.input) for p in prices)
     max_out = max(float(p.output) for p in prices)
-    prompt = (await _admission_prompt_estimate(request, body, app_policy, tenant)
-              + _credential_non_ascii_extra(body))
+    prompt = max(await _admission_prompt_estimate(request, body, app_policy, tenant),
+                 _credential_prompt_bytes(body))
     output = _credential_output_tokens(body)
     routing = request.app.state.settings.routing
     calls = 1 + int(routing.max_failover_attempts) + int(routing.max_escalations)
@@ -1667,24 +1667,25 @@ def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
 
     - input: the text the guard scans -- `scan_text` over the scanned
       messages plus the definitions pseudo-message (tools, response_format),
-      separators included, built from the request as received -- cut by
-      `scan.chunk` (overlap, capped at `content_guard_max_chunks`);
-    - output: the answer is not known yet, so `output_tokens` x 4 ASCII
-      characters, chunked the same way, each chunk with the real context tail
-      (the last user message's last `max_scan_chars // 4` characters).
+      built from the request as received -- cut by `scan.chunk`;
+    - output: the answer is not known yet: `output_tokens` x 4 ASCII
+      characters, chunked ARITHMETICALLY (never materialised: the bound is
+      client-sized), each chunk with the real context tail.
 
-    Each chunk is priced at (its tokens + the layer's real template -- the
-    judge's policy and categories included -- + the tail) x input price + 64
-    output tokens x output price. Tokens are counted with the credential rule
-    (`_credential_text_tokens`: ASCII // 4, non-ASCII x 2). REST classifiers
-    cost 0. 0 for an unguarded app. Read off the COMPILED policy (deployment
-    ceiling, preset). A guard model the registry cannot price is priced at
-    `fallback_price`."""
+    Each chunk is priced on the messages actually sent for it --
+    `build_judge_messages(policy, categories, chunk, nonce)` (a fixed nonce of
+    the real length), `_chat_messages(protocol, chunk)`,
+    `_chat_messages_response(protocol, tail, chunk)`, so the neutralisation
+    transforms count -- in UTF-8 bytes (one token per byte at most) at the
+    input price, plus 64 output tokens at the output price. REST classifiers
+    cost 0; 0 for an unguarded app. Read off the COMPILED policy. A guard
+    model the registry cannot price is priced at `fallback_price`."""
     from app.policy.guard.adapters import (
         OUTPUT_CAPABLE_PROTOCOLS, _chat_messages, _chat_messages_response)
     from app.policy.guard.judge_prompt import build_judge_messages
     from app.policy.guard.scan import (
-        chunk, request_definitions_message, scan_text, select_scan_messages)
+        CHUNK_OVERLAP, chunk, request_definitions_message, scan_text,
+        select_scan_messages)
 
     guard = compile_policy(app_policy, request.app.state.settings).protection
     cfg = guard.content_guard
@@ -1701,19 +1702,31 @@ def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
     if defs is not None:
         messages.append(defs)
     in_text = scan_text(select_scan_messages(messages, cfg.scan))
-    in_chunks, _ = chunk(in_text, max_chars, max_chunks)
-    out_chunks, _ = chunk("x" * (4 * int(output_tokens)), max_chars, max_chunks)
+    in_chunks, _ = chunk(in_text, max_chars, max_chunks)   # bounded by the body
     last_user = next((m.content or "" for m in reversed(body.messages)
                       if m.role == "user"), "")
-    tail = _credential_text_tokens(last_user[-(max_chars // 4):])
+    tail = last_user[-(max_chars // 4):]
+    nonce = "0" * 16                                 # secrets.token_hex(8)'s length
 
-    def template_tokens(msgs) -> int:
+    def sent_bytes(msgs) -> int:
         return sum(_credential_text_tokens(m.content) + 4 for m in msgs)
 
-    def layer(pieces: list[str], template: int, price_in: float, price_out: float,
-              extra: int = 0) -> float:
-        return sum((_credential_text_tokens(p) + template + extra) * price_in
-                   + GUARD_CALL_OUTPUT_TOKENS * price_out for p in pieces) / 1e6
+    def priced(n_tokens: int, price_in: float, price_out: float) -> float:
+        return (n_tokens * price_in + GUARD_CALL_OUTPUT_TOKENS * price_out) / 1e6
+
+    def output_pieces() -> list[tuple[int, int]]:
+        """(chunk size in chars, how many) of the output check's text --
+        `output_tokens` x 4 ASCII characters -- computed arithmetically, never
+        materialised (the bound is client-sized)."""
+        total = 4 * int(output_tokens)
+        if total <= 0:
+            return []
+        step = max(1, max_chars - min(CHUNK_OVERLAP, max_chars // 2))
+        n = 1 if total <= max_chars else 1 + math.ceil((total - max_chars) / step)
+        if n > max_chunks:
+            return [(max_chars, max_chunks)]
+        last = min(max_chars, total - (n - 1) * step)
+        return [(max_chars, n - 1), (last, 1)] if n > 1 else [(last, 1)]
 
     total = 0.0
     if cfg.classifier is not None:
@@ -1723,26 +1736,27 @@ def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
         p_in = float(price.input) if price is not None else float(fallback_price)
         p_out = float(price.output) if price is not None else float(fallback_price)
         if gm is None:
-            total += layer(in_chunks, 0, float(fallback_price), float(fallback_price))
+            total += sum(priced(_credential_text_tokens(c), float(fallback_price),
+                                float(fallback_price)) for c in in_chunks)
         elif protocol in _GUARD_REST_PROTOCOLS:
             pass                                    # REST classifiers bill nothing
         else:
-            total += layer(in_chunks, template_tokens(_chat_messages(protocol, "")),
-                           p_in, p_out)
+            total += sum(priced(sent_bytes(_chat_messages(protocol, c)), p_in, p_out)
+                         for c in in_chunks)
             if cfg.check_output and protocol in OUTPUT_CAPABLE_PROTOCOLS:
-                total += layer(out_chunks,
-                               template_tokens(_chat_messages_response(protocol, "", "")),
-                               p_in, p_out, extra=tail)
+                for size, count in output_pieces():
+                    msgs = _chat_messages_response(protocol, tail, "x" * size)
+                    total += count * priced(sent_bytes(msgs), p_in, p_out)
     if cfg.judge is not None:
         try:
             price = registry.price_for(cfg.judge.model)
             p_in, p_out = float(price.input), float(price.output)
         except Exception:
             p_in = p_out = float(fallback_price)
-        template = template_tokens(build_judge_messages(
-            cfg.judge.policy, cfg.judge.prompt_categories or cfg.judge.categories,
-            "", "0" * 16))
-        total += layer(in_chunks, template, p_in, p_out)
+        cats = cfg.judge.prompt_categories or cfg.judge.categories
+        total += sum(priced(sent_bytes(build_judge_messages(cfg.judge.policy, cats, c,
+                                                            nonce)), p_in, p_out)
+                     for c in in_chunks)
     return total
 
 
@@ -1761,21 +1775,34 @@ def _failed_stream_charge(internals: dict | None) -> tuple[int, float]:
 
 
 def _credential_text_tokens(text: str | None) -> int:
-    """B82: text counted for the CREDENTIAL worst case only (message content,
-    guard chunks): ASCII characters // 4 + non-ASCII characters x 2 (CJK runs
-    about one token per character; `count_tokens`' len // 4 is ~4x low
-    there). The shared B59/B64 estimate keeps len // 4 (calibration ratios,
-    TPM release reconciliation)."""
-    text = text or ""
-    non_ascii = sum(1 for ch in text if ord(ch) > 127)
-    return (len(text) - non_ascii) // 4 + 2 * non_ascii
+    """B82: client text counted for the CREDENTIAL worst case only: its UTF-8
+    byte length -- a true upper bound (a BPE token is at least one byte). The
+    shared B59/B64 estimate keeps len // 4 (calibration ratios, TPM release
+    reconciliation)."""
+    return len((text or "").encode("utf-8"))
 
 
-def _credential_non_ascii_extra(body: ChatRequest) -> int:
-    """What `_credential_text_tokens` adds over the shared estimate's content
-    count (0 for ASCII-only content)."""
-    return sum(max(0, _credential_text_tokens(m.content) - count_tokens(m.content))
-               for m in body.messages)
+def _credential_json_bytes(value) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return _credential_text_tokens(value)
+    try:
+        return _credential_text_tokens(json.dumps(value, ensure_ascii=False, default=str))
+    except (TypeError, ValueError):
+        return _credential_text_tokens(str(value))
+
+
+def _credential_prompt_bytes(body: ChatRequest) -> int:
+    """B82: every client text the backend is sent, in UTF-8 bytes: message
+    content, `name`, `tool_call_id`, replayed tool calls, tool schemas,
+    `tool_choice`, `response_format`, `stop`."""
+    params = body.generation_params()
+    return (sum(_credential_text_tokens(m.content) + _credential_text_tokens(m.name)
+                + _credential_text_tokens(m.tool_call_id)
+                + _credential_json_bytes(m.tool_calls) for m in body.messages)
+            + _credential_json_bytes(body.tools) + _credential_json_bytes(body.tool_choice)
+            + sum(_credential_json_bytes(params.get(k)) for k in _COUNTED_PARAMS))
 
 
 def _guard_fallback_price(request: Request) -> float:
@@ -2001,6 +2028,8 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
             meter.get("internals"))
         reservation.guard_unknown = lambda: bool(
             (meter.get("internals") or {}).get("guard_unknown"))
+        reservation.guard_dispatched = lambda: bool(
+            (meter.get("internals") or {}).get("guard_dispatched"))
         reservation.dispatched = lambda: bool(
             (meter.get("internals") or {}).get("attempted"))
     slots = request.app.state.endpoint_slots.request_handle(request_id)
