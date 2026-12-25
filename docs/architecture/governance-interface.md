@@ -2,7 +2,7 @@
 
 > **Status: DRAFT, pending owner and harness sign-off (B94).** The narrowing hint (B95)
 > and the evidence fields (B96) described here are implemented and tested. The forecast
-> (B97) is not built yet. Until the owner and the first consuming harness sign off, field
+> (B97) is built (§3). Until the owner and the first consuming harness sign off, field
 > names and semantics may still change.
 
 ## 0. Scope
@@ -14,7 +14,7 @@ RouteForge offers that controller:
 
 1. a way to **narrow** one call (§1),
 2. **evidence** about each call that only the gateway has (§2),
-3. a **forecast** of what a narrowing policy would do to an app's traffic (§3, planned),
+3. a **forecast** of what a narrowing policy would do to an app's traffic (§3),
 4. answers to **two** of the controller's design questions (§4).
 
 It says nothing about how the controller works. The following stay with the calling
@@ -160,21 +160,25 @@ RouteForge sees one call at a time. A live SSE stream carries no `policy` block.
 streaming controller reads the evidence from the request record (`/api/requests/{id}`)
 or the trace.
 
-## 3. The forecast (B97, planned, not built)
+## 3. The forecast (B97)
 
-`scripts/policy_simulate.py` will gain a scenario of the form "calls matching X carry
-narrowing Y". It is driven by the recorded `routing_outcomes.governance_state`, or by a
-declared share before any is recorded.
+`scripts/policy_simulate.py` takes a scenario of the form "calls matching X carry
+narrowing Y" (`--match-app`, `--match-state`, `--match-workload`, `--match-share`,
+`--narrow`, or `--narrowing-scenario FILE`; `docs/reference/policy-simulator.md` §13). X
+is the recorded `routing_outcomes.governance_state` (exact or glob), an app, a workload, or
+a declared share of the calls before any state is recorded. Y is any narrowing in §1. The
+replay also honours the hint each recorded call carried.
 
-- **It will predict, per app and with bootstrap ranges:**
-  - routes moved
+- **What it predicts, with bootstrap ranges under `--uncertainty`:**
+  - routes moved, by endpoint and tier
   - new rejections, with their conflicting cores
-  - on-prem load per endpoint
+  - on-prem load per endpoint (calls, tokens)
   - cost
-- **It will not predict:** how the controller's trajectory would change. A narrowed call
-  might make the task take more steps, or reach a different state. The forecast is a
-  **fixed-feature replay**: each recorded call is re-decided under the new policy, and
-  nothing else changes. Replaying anchors over task trajectories is the harness's job.
+- **What it does not predict:** how the controller's trajectory would change. A narrowed
+  call might make the task take more steps, or reach a different state. The forecast is a
+  **fixed-feature replay**, and the report says so: each recorded call is re-decided under
+  the new policy, and nothing else changes. Replaying anchors over task trajectories is the
+  harness's job. It does not check the app's opt-in, and it says nothing about quality.
 
 ## 4. The two proposal questions RouteForge answers
 
