@@ -177,6 +177,16 @@ ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS cached_prompt_tokens INTEG
 
 (SQLite: without `IF NOT EXISTS`. `scripts/migrate_app_policies.py` adds it too.)
 
+**Upgrade: `reasoning_effort` (B81, 2026-12-25).** One nullable string column. **Release
+note: run this ALTER before rolling this image.**
+
+```sql
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS reasoning_effort VARCHAR(16);
+```
+
+(SQLite: without `IF NOT EXISTS`. `scripts/migrate_app_policies.py` adds it too, with
+`onboarded_models.reasoning_efforts JSON`.)
+
 **Upgrade: governance hint (B95, 2026-12-24).** Two nullable columns. **Release note: run
 these ALTERs before rolling this image.**
 
@@ -416,6 +426,7 @@ filled on it exactly as on an `ok` row.
 | `guard_cost_usd` | float, nullable | Content guard spend (input and output check) already inside `cost_usd` (B134). `0.0` on an `ok` row with no guard; `NULL` only on rows written before the column (unknown, not 0); refusal and failure rows carry their guard share (`0.0` when no guard ran). Included in `GET /admin/outcomes/export`. Added 2026-12-24 (0.50.0). |
 | `governance_state` | string, nullable | The client's `x-routeforge-governance` state label (B95): charset-checked at parse time (1-64 chars, starts with a letter, `A-Z a-z 0-9 . _ : -`, at most 4 digits), then redacted once, in the gate, with the request's own detector (the app's custom recognizers included) and cut to 64 characters; the response, the outcome row, the trace and `request_policy_version` carry that one value. When no detector runs for the app (detection off and nothing needs one) it is recorded as the grammar admits it -- client metadata, not scanned. Never verified. Null when no hint was sent. Written on served and failed rows alike. Added 2026-12-24 (0.50.0). |
 | `governance_narrowing` | JSON list, nullable | The canonical narrowings that hint requested, in vocabulary order, e.g. `["placement=onprem_only", "max_tier=mid"]`; `[]` for a state-only hint; null when no hint was sent. What was REQUESTED (whether placement actually moved is in the trace's `sp.placement_sources`). What B97's forecast replays: the policy simulator applies a recorded hint to the row in every arm (`docs/reference/policy-simulator.md` §6) and its narrowing forecast matches on it (§13). Added 2026-12-24 (0.50.0). |
+| `reasoning_effort` | string, nullable | The client's requested `reasoning_effort` (B81): one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (a closed enum; any other value was a `422` and wrote no row). Null when the request sent none -- distinct from the real level `none`. Written on served and failed rows alike, so the policy simulator replays the request's feasible-set exclusion (a model declared without the level is ineligible). Exported by `GET /admin/outcomes/export`. Added 2026-12-25. |
 | `conflicting_core` | JSON, nullable | A `no_eligible` row's minimal conflicting core (P3b): `ConflictingCore.to_record()` — requirement ids/`security`/`source`/`detail`, endpoint state, `candidates_considered`; no `label`, no `hints`. Content-free. Null on every other status, and null when the router's own core computation failed (`core=None`). See `docs/reference/conflicting-core.md`. Added 2026-09-25 (P3b). |
 
 **`verify_mode`** is derived from the `verify` record, checking the reason first:
