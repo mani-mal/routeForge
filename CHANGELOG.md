@@ -1,7 +1,24 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.50.0).
+(the lab was last deployed at 0.51.0).
+
+## Unreleased - B149
+
+### Fixed
+
+- **A keepalive stream that is never iterated no longer orphans its pipeline task (B149).**
+  A streamed request whose verified answer outlasts `serving.stream_keepalive_s` is
+  answered by an SSE keepalive stream. The pipeline task is now settled by the response's
+  ASGI call, not only by the body generator: if `http.response.start` fails, a send fails
+  mid-body, the body is never iterated, or the ASGI call is cancelled, the still-running
+  task is cancelled and metered `cancelled` (usage row and routing outcome) exactly once,
+  and the concurrency slot is released only after that. Metering is tracked explicitly,
+  not inferred from the task having finished: a task that completed (or raised) while
+  the first send was blocked, and whose send then failed, is metered as served (`ok`,
+  real cost) or by its exception outcome, never left unrecorded. A stream that
+  completes is metered once, as before. No wire-shape change. Tests:
+  `tests/test_keepalive_orphan_b149.py`.
 
 ## Unreleased - B150
 
@@ -31,7 +48,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   reproduce; the engine was sped up since). Measurement: `scripts/measure_bootstrap_cost.py`.
   Wording otherwise unchanged. B65 is now fixed in full.
 
-## Unreleased - B81 step 1
+## 0.51.0 - B81 step 1
 
 ### Fixed
 
@@ -67,7 +84,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   this change are keyed as "absent" (they serve only requests that send no effort).
 - Step 2 (routing over (endpoint, model, effort)) stays open.
 
-## Unreleased - B67 (part) evaluation follow-ups 1-4
+## 0.51.0 - B67 (part) evaluation follow-ups 1-4
 
 ### Added
 
@@ -105,7 +122,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   `label_mismatches` list and one more caveat; `check.json` shows the compiled groups,
   unjudged.
 
-## Unreleased - B66 (part)
+## 0.51.0 - B66 (part)
 
 ### Added
 
@@ -125,7 +142,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   and in the report's peak line (`peak X / p95 Y / avg Z`). Never alone; no arrival model.
 - Remaining B66 items (2-6, 8, 9) stay open.
 
-## Unreleased - B122
+## 0.51.0 - B122
 
 ### Added
 
@@ -144,7 +161,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   (`scripts/migrate_app_policies.py`, or `ALTER TABLE app_policies ADD COLUMN
   risk_min_score FLOAT;`) before rolling the image.
 
-## Unreleased - B125 negative "Saved" explained
+## 0.51.0 - B125 negative "Saved" explained
 
 ### Added
 
