@@ -508,6 +508,10 @@ class ExecutionPolicyContext(BaseModel):
     governance_narrowing: tuple[str, ...] = ()   # canonical, e.g. ("max_tier=cheap",)
     governance_onprem: bool = False              # the hint requested onprem_only (core source)
     governance_max_tier: str | None = None       # feasible-set stage 4b cap
+    # B81: the client's `reasoning_effort` (None = not sent). A requirement:
+    # forwarded verbatim, never changed; feasible-set stage 4c excludes a
+    # model whose declared `reasoning_efforts` leaves it out.
+    reasoning_effort: str | None = None
     governance_no_cache: bool = False            # semantic-cache bypass, lookup AND store
     request_policy_version: str | None = None    # app_policy_version with the hint folded in
 
@@ -595,6 +599,11 @@ class DecisionRecord(BaseModel):
     # as headers / `user` (on-prem only). A flag, never the id. Dropped from
     # the dump when False so records serialize as before.
     session_forwarded: bool = False
+    # B81: the client's requested `reasoning_effort` on a router / failed
+    # gateway hop -- a value from REASONING_EFFORTS, content-free. None (the
+    # client sent none) is dropped from the dump, so a record serializes
+    # exactly as it did before; the trace stamps "unset" for it.
+    reasoning_effort: str | None = None
 
     @model_serializer(mode="wrap")
     def _drop_absent_advisor(self, handler):
@@ -606,6 +615,8 @@ class DecisionRecord(BaseModel):
                 data.pop("backend_error", None)
             if not data.get("session_forwarded"):
                 data.pop("session_forwarded", None)
+            if data.get("reasoning_effort", ...) is None:
+                data.pop("reasoning_effort", None)
         return data
 
 

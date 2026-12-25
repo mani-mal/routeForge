@@ -591,7 +591,8 @@ class Gateway:
                     attempted=cand.name,
                     # B117: the content-free error class (type/status/kind).
                     backend_error=backend_error,
-                    session_forwarded=self._session_forwarded(cand, hint)))
+                    session_forwarded=self._session_forwarded(cand, hint),
+                    reasoning_effort=ctx.reasoning_effort))
                 failed_models.add(cand.name)
                 failover_attempts += 1
                 if failover_attempts > max_failover:
@@ -629,7 +630,8 @@ class Gateway:
                 quality_source=decision.quality_source,
                 scoring=decision.scoring_record(),
                 circuit_bypass=decision.circuit_bypass,
-                tier_downgrade=decision.tier_downgrade))
+                tier_downgrade=decision.tier_downgrade,
+                reasoning_effort=ctx.reasoning_effort))
             metrics.observe_routing_decision(cand.tier, escalated=escalations > 0)
 
             # For onprem_only requests the router clamps an out-of-reach tier back
@@ -753,7 +755,8 @@ class Gateway:
             quality_source=decision.quality_source,
             scoring=decision.scoring_record(),
             circuit_bypass=decision.circuit_bypass,
-            tier_downgrade=decision.tier_downgrade)
+            tier_downgrade=decision.tier_downgrade,
+            reasoning_effort=ctx.reasoning_effort)
         records: list[DecisionRecord] = [record]
         metrics.observe_routing_decision(cand.tier, escalated=False)
 

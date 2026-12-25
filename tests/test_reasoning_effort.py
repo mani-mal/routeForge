@@ -116,3 +116,221 @@ def test_a_declaration_changes_the_registry_version(admin):
     body = {**BODY, "reasoning_efforts": ["low"]}
     assert admin.put("/admin/infra/models/ep-effort", json=body).status_code == 200
     assert reg.registry_version() != before
+
+
+# --- eligibility: a declared model that leaves the level out is ineligible ----
+
+from app.config.schema import PoolCandidate  # noqa: E402
+from app.models import ExecutionPolicyContext  # noqa: E402
+from app.policy import feasible  # noqa: E402
+from tests._litellm_fake import CALLS, make_recording_acompletion, make_response  # noqa: E402
+from tests.conftest import v1_error  # noqa: E402
+from tests.onboarding.harness import add_model, disable_seeded_models  # noqa: E402
+
+
+def _cand(name, efforts):
+    return PoolCandidate(name=name, provider="onprem", tier="cheap",
+                         reasoning_efforts=efforts)
+
+
+def _reject(c, effort):
+    return feasible.candidate_rejection(
+        c, allowed_providers={"onprem"}, onprem_only=False, in_scope=lambda _c: True,
+        requested_model=None, exclude=frozenset(), registry=None, tenant_id="t",
+        data_handling=feasible.DataHandling(), reasoning_effort=effort)
+
+
+def test_unsupported_level_on_a_declared_model_is_excluded_with_a_named_reason():
+    r = _reject(_cand("m", ("low", "medium")), "high")
+    assert r is not None and r.code == feasible.REASONING_EFFORT_UNSUPPORTED
+    assert r.reason.startswith(feasible.REASON_REASONING_EFFORT_PREFIX)
+    assert "'high'" in r.reason and "low, medium" in r.reason
+
+
+@pytest.mark.parametrize("efforts,effort", [
+    (None, "high"),             # undeclared = unknown = eligible, forwarded as-is
+    (("low", "high"), "high"),  # declared and listed
+    (("low",), None),           # the request names no effort
+])
+def test_eligible_cases(efforts, effort):
+    assert _reject(_cand("m", efforts), effort) is None
+
+
+def test_violations_name_the_requirement():
+    v = feasible.candidate_violations(
+        _cand("m", ("low",)), allowed_providers={"onprem"}, onprem_only=False,
+        scope=feasible.Scope(), requested_model=None, registry=None, tenant_id="t",
+        data_handling=feasible.DataHandling(), reasoning_effort="max")
+    assert v == {feasible.REQ_REASONING_EFFORT}
+
+
+@pytest.fixture
+def served(monkeypatch):
+    CALLS.clear()
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_recording_acompletion(make_response(content="ok")))
+    with conformance_client() as c:
+        disable_seeded_models(c)
+        yield c
+
+
+_ASK = [{"role": "user", "content": "Order ORD-2026-0917 went to the wrong depot. "
+                                     "Work out why from the scan history."}]
+
+
+def _post(app, **extra):
+    return app.client.post("/v1/chat/completions", headers=app.headers,
+                           json={"messages": _ASK, **extra})
+
+
+def test_request_routes_around_a_model_declared_without_its_level(served):
+    add_model(served, "eff-cheap-low", tier="cheap", price_input=0.01, price_output=0.01,
+              reasoning_efforts=["low"])
+    add_model(served, "eff-cheap-any", tier="cheap", price_input=0.5, price_output=0.5)
+    app = onboard(served, "b81-route")
+    r = _post(app, reasoning_effort="high")
+    assert r.status_code == 200, r.text
+    assert r.json()["model"] == "eff-cheap-any"
+    assert CALLS[-1]["reasoning_effort"] == "high"
+    # the cheaper declared model still serves its own level, and no level
+    assert _post(app, reasoning_effort="low").json()["model"] == "eff-cheap-low"
+    assert _post(app).json()["model"] == "eff-cheap-low"
+
+
+def test_nothing_supports_the_level_is_a_422_with_a_named_core(served):
+    add_model(served, "eff-only", tier="cheap", reasoning_efforts=["low", "medium"])
+    app = onboard(served, "b81-core")
+    CALLS.clear()
+    r = _post(app, reasoning_effort="high")
+    assert r.status_code == 422, r.text
+    err = v1_error(r)
+    core = err["conflicting_core"]
+    assert [q["id"] for q in core["requirements"]] == ["reasoning_effort"]
+    req = core["requirements"][0]
+    assert req["security"] is False and req["source"] == "request"
+    assert req["detail"] == {"value": "high"}
+    assert "reasoning effort" in err["message"]
+    assert not CALLS
+
+
+def test_a_pinned_model_without_the_level_says_why(served):
+    add_model(served, "eff-pin", tier="cheap", reasoning_efforts=["low"])
+    add_model(served, "eff-other", tier="cheap")
+    app = onboard(served, "b81-pin")
+    r = _post(app, model="eff-pin", reasoning_effort="high")
+    assert r.status_code == 422, r.text
+    assert "reasoning effort" in v1_error(r)["message"]
+    assert "'high'" in v1_error(r)["message"]
+
+
+# --- rule 8: a client's effort never lowers the hard floor --------------------
+
+def _floor_settings():
+    from app.config.loader import load_settings
+    s0 = load_settings()
+    prov = dict(s0.serving.providers)
+    for p in ("azure", "bedrock"):
+        prov[p] = prov[p].model_copy(update={"enabled": True})
+    pool = [c.model_copy(update={"reasoning_efforts": ("low",)}) if c.tier == "frontier" else c
+            for c in s0.routing.model_pool]
+    return s0.model_copy(update={
+        "serving": s0.serving.model_copy(update={"providers": prov}),
+        "routing": s0.routing.model_copy(update={"model_pool": pool})})
+
+
+def _floor_ctx(s, effort):
+    from app.apps.policy import AppPolicyView
+    from app.policy.context import build_context
+    ctx = build_context(s, "r", "t", [], None, app_policy=AppPolicyView(residency="any"))
+    return ctx.model_copy(update={"risk_class": "high", "reasoning_effort": effort})
+
+
+def test_effort_that_only_sub_floor_models_support_is_rejected_not_served_below_the_floor():
+    """High risk floors at frontier. The only frontier model declares `low`
+    only; a request for `high` must not be served by the mid model below the
+    floor (rule 8: only policy lowers it) -- it rejects, naming both."""
+    from app.errors import NoEligibleCandidate
+    from app.routing.router import Router
+    s = _floor_settings()
+    assert s.routing.risk_floors["high"] == "frontier"
+    with pytest.raises(NoEligibleCandidate) as e:
+        Router(s, registry=None).select(_floor_ctx(s, "high"), 20, 0.1, None)
+    core = e.value.core
+    assert core is not None and set(core.ids()) == {"reasoning_effort", "risk_floor"}
+    assert "reasoning effort" in str(e.value)
+
+
+def test_effort_the_floor_model_supports_still_serves_at_the_floor():
+    from app.routing.router import Router
+    s = _floor_settings()
+    d = Router(s, registry=None).select(_floor_ctx(s, "low"), 20, 0.1, None)
+    assert d.chosen.tier == "frontier"
+
+
+# --- recorded: DecisionRecord, trace, routing_outcomes ------------------------
+
+from sqlalchemy import select  # noqa: E402
+
+from app.apps.models import RoutingOutcome  # noqa: E402
+
+
+def _outcomes(c):
+    async def go():
+        async with c.app.state.db.session() as session:
+            return list((await session.execute(select(RoutingOutcome))).scalars())
+    return c.portal.call(go)
+
+
+def test_effort_is_recorded_on_the_router_record_and_the_outcome_row(served):
+    add_model(served, "eff-rec", tier="cheap", reasoning_efforts=["low"])
+    app = onboard(served, "b81-rec")
+    ok = _post(app, reasoning_effort="low")
+    plain = _post(app)
+    bad = _post(app, reasoning_effort="high")
+    assert ok.status_code == 200 and plain.status_code == 200 and bad.status_code == 422
+    router = [r for r in ok.json()["trace"] if r["step"] == "router"]
+    assert router and all(r["reasoning_effort"] == "low" for r in router)
+    # absent from the record when the client sent none (records as before)
+    assert all("reasoning_effort" not in r for r in plain.json()["trace"])
+    rows = {o.request_id: o for o in _outcomes(served) if o.application_id == "b81-rec"}
+    assert rows[ok.json()["id"]].reasoning_effort == "low"
+    assert rows[plain.json()["id"]].reasoning_effort is None
+    rejected = [o for o in rows.values() if o.status == "no_eligible"]
+    assert len(rejected) == 1 and rejected[0].reasoning_effort == "high"
+    assert rejected[0].conflicting_core["requirements"][0]["id"] == "reasoning_effort"
+
+
+def test_export_includes_the_column(served):
+    add_model(served, "eff-exp", tier="cheap")
+    app = onboard(served, "b81-exp")
+    assert _post(app, reasoning_effort="medium").status_code == 200
+    import json as _json
+    r = served.get("/admin/outcomes/export", params={"application_id": "b81-exp"})
+    assert r.status_code == 200, r.text
+    rows = [_json.loads(line)["outcome"] for line in r.text.splitlines() if line.strip()]
+    mine = [x for x in rows if x.get("application_id") == "b81-exp"]
+    assert mine and mine[0]["reasoning_effort"] == "medium"
+
+
+def test_trace_router_span_carries_the_effort_or_unset(monkeypatch):
+    from app.obs import export as export_mod
+    from app.obs import otel
+    from tests.test_decision_certificate import _cert_sample
+    from tests.test_decision_certificate import mem_provider as _mp  # noqa: F401
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    def spans_for(rec_extra):
+        mem = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(otel.RedactingSpanExporter(mem)))
+        monkeypatch.setattr(otel, "_provider", provider)
+        kw = _cert_sample()
+        kw["trace"][0].update({"step": "router", **rec_extra})
+        export_mod.export_trace(**kw)
+        provider.force_flush()
+        return {s.name: s.attributes for s in mem.get_finished_spans()}
+
+    assert spans_for({"reasoning_effort": "xhigh"})["serving.router"]["sp.reasoning_effort"] == "xhigh"
+    assert spans_for({})["serving.router"]["sp.reasoning_effort"] == "unset"

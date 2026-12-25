@@ -232,6 +232,9 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     # NULL = no hint sent (every existing row).
     ("governance_state", "VARCHAR(64)", "VARCHAR(64)"),
     ("governance_narrowing", "JSON", "JSON"),
+    # 2026-12-25 B81 -- the client's requested reasoning_effort (a closed
+    # enum). NULL = not sent (every existing row).
+    ("reasoning_effort", "VARCHAR(16)", "VARCHAR(16)"),
 ]
 
 APPLICATIONS_TABLE = "applications"

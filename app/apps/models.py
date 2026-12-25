@@ -577,6 +577,12 @@ class RoutingOutcome(Base):
     # ALTER in docs/reference/routing-outcomes.md.
     requested_alias: Mapped[str | None] = mapped_column(String(64), nullable=True)
     max_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # B81: the client's requested `reasoning_effort` (app/models.py::
+    # REASONING_EFFORTS; null = not sent), on every status, so the policy
+    # simulator replays the effort's feasible-set exclusion. A closed enum --
+    # content-free. Added after the table shipped:
+    # scripts/migrate_app_policies.py.
+    reasoning_effort: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # P3b: the minimal conflicting core of a `no_eligible` row
     # (`ConflictingCore.to_record()`: requirement ids/security/source/detail,
     # endpoint state, candidates considered -- content-free); null on every

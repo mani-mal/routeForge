@@ -558,3 +558,29 @@ def test_agreement_ok(agreement, minimum, ok):
     # tests/eval/test_replay_rejections.py::test_r12_gate_takes_the_lower_of_the_two).
     assert agreement_ok({"agreement": agreement, "rows_compared": 0,
                          "outcome_agreement": 1.0}, minimum) is ok
+
+
+# --- B81: the recorded reasoning effort replays its feasible-set exclusion ----
+
+def test_recorded_effort_replays_around_a_model_declared_without_it():
+    """local-cheap declares only `low`; a row that asked for `high` must
+    replay past it, as live -- and a row from before B81 (no key) or one that
+    asked for nothing replays to local-cheap as before."""
+    snap = make_snapshot(onboarded=[
+        onboarded_row("local-cheap", "cheap", reasoning_efforts=["low"]),
+        onboarded_row("local-mid", "mid"),
+        onboarded_row("local-big", "frontier")])
+    high = make_row("h", "app-a", complexity=0.1, reasoning_effort="high")
+    low = make_row("l", "app-a", complexity=0.1, reasoning_effort="low")
+    old = make_row("o", "app-a", complexity=0.1)
+    assert "reasoning_effort" not in old
+    results, excluded = _run([high, low, old], snap, {"schema": P})
+    by = {r.row["request_id"]: r.current for r in results}
+    assert "local-cheap" not in by["h"].eligible and by["h"].model != "local-cheap"
+    assert by["l"].model == "local-cheap" and by["o"].model == "local-cheap"
+
+
+@pytest.mark.parametrize("bad", [5, "extreme", "", ["low"]])
+def test_select_rows_malformed_effort_is_missing_features(bad):
+    rows, excluded = select_rows([make_row("r1", "app-a", reasoning_effort=bad)], {"app-a"})
+    assert rows == [] and excluded["missing_features"] == 1
