@@ -24,12 +24,15 @@ produces the operator-facing `reason` string the console already renders:
 | 5 | the request's pinned `model`            | `not_requested` | "not requested model" |
 | 6 | the registry's per-model gates          | `model_scope`   | "not permitted for application" / "disabled by admin" |
 | 6b| the request's `reasoning_effort` vs the model's declared `reasoning_efforts` (B81) | `reasoning_effort_unsupported` | "excluded · reasoning effort …" |
+| 7 | an open circuit (step-7 breaker)        | `circuit_open`  | "excluded · circuit open" |
 
 Stage 6b sits after the endpoint's app allowlist (stage 6's `allowed_app_ids`
 check) and before the disabled check, because its reason names the endpoint's
 declared levels: another application's scoped endpoint must read as "not
 permitted for application", never disclose its declaration.
-| 7 | an open circuit (step-7 breaker)        | `circuit_open`  | "excluded · circuit open" |
+`candidate_violations` likewise reports `reasoning_effort` only for an
+endpoint the app's allowlist admits, so no core depends on another
+application's declaration.
 
 Stage 7 runs LAST, after every policy stage above it, so that every policy
 reason wins over it and `circuit_open` only ever labels a candidate that is
@@ -134,7 +137,7 @@ CIRCUIT_OPEN = "circuit_open"
 # Stage 4b (B95) -- the client's per-call `max_tier` governance narrowing.
 # Raise-only: it removes candidates above the cap and never adds one.
 GOVERNANCE_MAX_TIER = "governance_max_tier"
-# Stage 4c (B81) -- the request names a reasoning effort the model DECLARED it
+# Stage 6b (B81) -- the request names a reasoning effort the model DECLARED it
 # does not support. Only a declaration excludes: an undeclared model is
 # unknown and stays eligible (the effort is forwarded as-is). Narrow-only.
 REASONING_EFFORT_UNSUPPORTED = "reasoning_effort_unsupported"
@@ -683,7 +686,7 @@ def above_max_tier(c: PoolCandidate, max_tier: str | None) -> bool:
 
 
 def effort_unsupported(c: PoolCandidate, reasoning_effort: str | None) -> bool:
-    """Stage 4c (B81): the request names a reasoning effort and the model has
+    """Stage 6b (B81): the request names a reasoning effort and the model has
     DECLARED its levels without it. `None` on either side never excludes: no
     effort asked, or no declaration (unknown -- eligible, forwarded as-is)."""
     declared = getattr(c, "reasoning_efforts", None)
@@ -749,7 +752,7 @@ def candidate_rejection(c: PoolCandidate, *, allowed_providers: frozenset[str] |
         return _rejection(c, REASON_NOT_REQUESTED, NOT_REQUESTED)
     if not endpoint_allows_app(c, registry, tenant_id):
         return _rejection(c, REASON_APP, MODEL_SCOPE)
-    # Stage 4c (B81) runs AFTER the endpoint's app allowlist: its reason names
+    # Stage 6b (B81) runs AFTER the endpoint's app allowlist: its reason names
     # the endpoint's declared levels, so it may only ever describe an endpoint
     # this application is allowed to see (security review, cross-tenant).
     if effort_unsupported(c, reasoning_effort):
@@ -801,12 +804,14 @@ def candidate_violations(c: PoolCandidate, *, allowed_providers: frozenset[str] 
         v.add(REQ_ALLOWED_MODELS)
     if above_max_tier(c, max_tier):
         v.add(REQ_GOVERNANCE_MAX_TIER)
-    if effort_unsupported(c, reasoning_effort):
-        v.add(REQ_REASONING_EFFORT)
     if not_requested(c, requested_model):
         v.add(REQ_REQUESTED_MODEL)
     if not endpoint_allows_app(c, registry, tenant_id):
         v.add(REQ_ENDPOINT_APP_ALLOWLIST)
+    elif effort_unsupported(c, reasoning_effort):
+        # Stage 6b (B81), only for an endpoint this app may use: another
+        # application's declaration must never shape this app's core.
+        v.add(REQ_REASONING_EFFORT)
     return frozenset(v)
 
 

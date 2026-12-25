@@ -509,7 +509,7 @@ class ExecutionPolicyContext(BaseModel):
     governance_onprem: bool = False              # the hint requested onprem_only (core source)
     governance_max_tier: str | None = None       # feasible-set stage 4b cap
     # B81: the client's `reasoning_effort` (None = not sent). A requirement:
-    # forwarded verbatim, never changed; feasible-set stage 4c excludes a
+    # forwarded verbatim, never changed; feasible-set stage 6b excludes a
     # model whose declared `reasoning_efforts` leaves it out.
     reasoning_effort: str | None = None
     governance_no_cache: bool = False            # semantic-cache bypass, lookup AND store

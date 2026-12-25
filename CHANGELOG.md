@@ -11,8 +11,9 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   not forwarded, and litellm's `drop_params` would have removed it anyway for every
   onboarded `openai/<slug>` model. It is now a declared `/v1/chat/completions` field
   (`none | minimal | low | medium | high | xhigh | max`, the pinned openai SDK's enum),
-  forwarded verbatim on the plain and streaming paths and exempted from `drop_params`.
-  RouteForge never changes it. Any other value is `422 invalid_request`. A request without
+  forwarded verbatim to on-prem OpenAI-compatible models on the plain and streaming paths
+  (exempted from `drop_params` there only). Cloud providers get litellm's own mapping
+  (e.g. Bedrock thinking), with `drop_params` as before. RouteForge never changes it. Any other value is `422 invalid_request`. A request without
   it is unchanged on the wire.
 
 ### Added

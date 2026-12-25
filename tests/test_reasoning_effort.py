@@ -367,3 +367,175 @@ def test_conflicting_core_and_explanation_never_show_another_apps_endpoint(serve
     # exactly one effort exclusion is explained: this app's own model
     assert err["message"].count("excluded · reasoning effort") == 1
     assert "reasoning_effort" in [q["id"] for q in err["conflicting_core"]["requirements"]]
+
+
+# --- cloud providers get litellm's own mapping; only on-prem is exempted ------
+#
+# What litellm itself makes of each call's kwargs, at `get_optional_params`
+# level: the on-prem OpenAI-compatible path keeps the raw value; Bedrock never
+# gets the raw field forced through (litellm maps effort to `thinking` itself);
+# Azure gets exactly what it got before B81 (drop_params, native mapping).
+
+def _cloud_backend():
+    from app.config.loader import load_settings
+    from app.gateway.backends.litellm_backend import LiteLLMBackend
+    from tests._litellm_fake import make_test_registry
+    s = load_settings()
+    prov = dict(s.serving.providers)
+    for p in ("azure", "bedrock"):
+        prov[p] = prov[p].model_copy(update={"enabled": True})
+    s = s.model_copy(update={"serving": s.serving.model_copy(update={"providers": prov})})
+    return LiteLLMBackend(s, registry=make_test_registry(s))
+
+
+def _sent(monkeypatch, model, params):
+    from app.config.schema import PriceCfg
+    _litellm_fake.CALLS.clear()
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        _litellm_fake.make_recording_acompletion(_litellm_fake.make_response()))
+    backend = _cloud_backend()
+    price = PriceCfg(input=0.1, output=0.2, tier="cheap", provider="onprem")
+    asyncio.run(backend.generate(model, [], price, "cheap", {}, params=params))
+    return _litellm_fake.CALLS[-1]
+
+
+def _optional(call):
+    from litellm import get_llm_provider
+    from litellm.utils import get_optional_params
+    model, provider, _, _ = get_llm_provider(call["model"])
+    keys = ("reasoning_effort", "drop_params", "allowed_openai_params")
+    return get_optional_params(model=model, custom_llm_provider=provider,
+                               messages=[{"role": "user", "content": "hi"}],
+                               **{k: call[k] for k in keys if k in call})
+
+
+def test_onprem_openai_path_keeps_the_raw_value(monkeypatch):
+    call = _sent(monkeypatch, "local-8b", {"reasoning_effort": "high"})
+    assert call["model"].startswith("openai/")
+    assert _optional(call)["reasoning_effort"] == "high"
+
+
+def test_bedrock_never_gets_the_raw_field_forced_through(monkeypatch):
+    call = _sent(monkeypatch, "bedrock-frontier", {"reasoning_effort": "high"})
+    assert "allowed_openai_params" not in call
+    assert call["drop_params"] is True
+    assert "reasoning_effort" not in _optional(call)
+
+
+def test_azure_gets_exactly_what_it_got_before(monkeypatch):
+    with_effort = _sent(monkeypatch, "azure-gpt-mid", {"reasoning_effort": "high"})
+    before = _sent(monkeypatch, "azure-gpt-mid", {})
+    assert "allowed_openai_params" not in with_effort
+    assert with_effort["drop_params"] is True
+    assert _optional(with_effort) == _optional(before)
+
+
+def _core_for(x_efforts):
+    """App A asks for `high`. X is scoped to another app (and may declare a
+    list without `high`); Y is A's own model but outside A's allowed_tiers.
+    Nothing is eligible either way -- the core must not move with X's
+    declaration, which A may not see."""
+    import contextlib
+    with contextlib.ExitStack() as stack:
+        c = stack.enter_context(conformance_client())
+        disable_seeded_models(c)
+        add_model(c, "eff-x", tier="cheap", allowed_app_ids=["someone-else"],
+                  reasoning_efforts=x_efforts)
+        add_model(c, "eff-y", tier="mid")
+        app = onboard(c, "b81-xy", allowed_tiers=["cheap"])
+        r = _post(app, reasoning_effort="high")
+        assert r.status_code == 422, r.text
+        return v1_error(r)["conflicting_core"]
+
+
+def test_core_never_depends_on_another_apps_declaration(monkeypatch):
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_recording_acompletion(make_response(content="ok")))
+    declared, undeclared = _core_for(["low"]), _core_for(None)
+    assert declared == undeclared
+    assert "reasoning_effort" not in [q["id"] for q in declared["requirements"]]
+
+
+def test_violations_skip_effort_when_the_app_allowlist_is_violated():
+    class _Reg:
+        def is_allowed_for_app(self, slug, tenant_id):
+            return False
+    v = feasible.candidate_violations(
+        _cand("x", ("low",)), allowed_providers={"onprem"}, onprem_only=False,
+        scope=feasible.Scope(), requested_model=None, registry=_Reg(), tenant_id="t",
+        data_handling=feasible.DataHandling(), reasoning_effort="high")
+    assert feasible.REQ_ENDPOINT_APP_ALLOWLIST in v
+    assert feasible.REQ_REASONING_EFFORT not in v
+
+
+# --- config lint and snapshot validation catch a typo'd level ----------------
+
+def test_lint_flags_an_unknown_level_on_a_yaml_pool_entry():
+    import copy
+    from app.config.lint import lint_settings
+    from app.config.loader import load_settings
+    s = copy.deepcopy(load_settings())
+    s.routing.model_pool[0].reasoning_efforts = ("low", "High")
+    errs = [e for e in lint_settings(s) if "REASONING_EFFORT_UNKNOWN" in e]
+    assert errs and "High" in errs[0] and s.routing.model_pool[0].name in errs[0]
+    s.routing.model_pool[0].reasoning_efforts = ()
+    assert any("REASONING_EFFORT_UNKNOWN" in e for e in lint_settings(s))
+    s.routing.model_pool[0].reasoning_efforts = ("low", "high")
+    assert not any("REASONING_EFFORT_UNKNOWN" in e for e in lint_settings(s))
+
+
+@pytest.mark.parametrize("bad", [["High"], [], "high", [3]])
+def test_snapshot_row_with_a_bad_declaration_fails_clearly(bad):
+    from app.eval.scenario import SnapshotError, validate_snapshot
+    from tests.eval.sim_fixtures import make_snapshot, onboarded_row
+    snap = make_snapshot(onboarded=[onboarded_row("local-cheap", "cheap", reasoning_efforts=bad)])
+    with pytest.raises(SnapshotError) as e:
+        validate_snapshot(snap)
+    assert "reasoning_efforts" in str(e.value)
+
+
+def test_snapshot_row_with_a_good_or_absent_declaration_validates():
+    from app.eval.scenario import validate_snapshot
+    from tests.eval.sim_fixtures import make_snapshot, onboarded_row
+    validate_snapshot(make_snapshot(onboarded=[
+        onboarded_row("a", "cheap", reasoning_efforts=["low", "high"]),
+        onboarded_row("b", "cheap", reasoning_efforts=None),
+        onboarded_row("c", "cheap")]))
+
+
+# --- HTTP boundary: the streaming path and a failover hop carry the effort ---
+
+def test_streamed_request_carries_the_effort_to_the_backend(monkeypatch):
+    from tests.onboarding.harness import install_dual_fake
+    CALLS.clear()
+    install_dual_fake(monkeypatch)
+    with conformance_client() as c:
+        app = onboard(c, "b81-stream", stream_mode="stream_unverified")
+        r = app.client.post("/v1/chat/completions", headers=app.headers, json={
+            "messages": _ASK, "stream": True, "reasoning_effort": "medium"})
+        assert r.status_code == 200, r.text
+        assert "[DONE]" in r.text
+    assert CALLS[-1]["stream"] is True
+    assert CALLS[-1]["reasoning_effort"] == "medium"
+    assert CALLS[-1]["allowed_openai_params"] == ["reasoning_effort"]
+
+
+def test_failover_hop_carries_the_effort(served, monkeypatch):
+    add_model(served, "eff-fail-a", tier="cheap", price_input=0.01, price_output=0.01)
+    add_model(served, "eff-fail-b", tier="cheap", price_input=0.02, price_output=0.02)
+    app = onboard(served, "b81-failover")
+    CALLS.clear()
+
+    async def first_fails(**kwargs):
+        CALLS.append(kwargs)
+        if len(CALLS) == 1:
+            raise RuntimeError("upstream connection reset")
+        return make_response(content="ok")
+
+    monkeypatch.setattr(litellm_backend, "acompletion", first_fails)
+    r = _post(app, reasoning_effort="xhigh")
+    assert r.status_code == 200, r.text
+    assert len(CALLS) == 2 and CALLS[0]["model"] != CALLS[1]["model"]
+    assert all(k["reasoning_effort"] == "xhigh" for k in CALLS)
+    hops = [h for h in r.json()["trace"] if h["step"] in ("router", "gateway")]
+    assert len(hops) == 2 and all(h["reasoning_effort"] == "xhigh" for h in hops)

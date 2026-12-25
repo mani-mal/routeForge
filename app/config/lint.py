@@ -245,6 +245,18 @@ def lint_settings(s: Settings) -> list[str]:
     for c in s.routing.model_pool:
         if c.quality is not None and not (0.0 <= c.quality <= 1.0):
             errs.append(f"POOL_QUALITY_OUT_OF_RANGE {c.name}={c.quality}")
+    # B81: a declared reasoning-effort list is ENFORCED (feasible-set stage
+    # 6b), so a typo'd level ("High") would silently exclude the model from
+    # every request naming the real one. Non-empty, known levels only --
+    # the same rule the admin API applies to an onboarded row.
+    from app.models import REASONING_EFFORTS
+    for c in s.routing.model_pool:
+        if c.reasoning_efforts is None:
+            continue
+        bad = [e for e in c.reasoning_efforts if e not in REASONING_EFFORTS]
+        if bad or not c.reasoning_efforts:
+            errs.append(f"REASONING_EFFORT_UNKNOWN model_pool:{c.name} "
+                        f"{bad or '(empty list)'} not in {list(REASONING_EFFORTS)}")
 
     # P2a measured routing signals (routing.yaml `signals`). Every canonical
     # tier needs an unmeasured-fallback latency, and it must be positive --

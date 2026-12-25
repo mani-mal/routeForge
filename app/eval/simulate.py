@@ -511,7 +511,7 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
     # (app/policy/gate.py: `model: "auto"` -> None). A null or absent pin
     # replays unpinned. feasible_set and the router then admit only the
     # pinned model, so a proposal that drops it rejects the row.
-    # B81: likewise the recorded reasoning effort -- feasible-set stage 4c
+    # B81: likewise the recorded reasoning effort -- feasible-set stage 6b
     # then excludes a model whose declared levels leave it out, as live.
     ctx = ctx.model_copy(update={"requested_model": row.get("requested_model"),
                                  "reasoning_effort": row.get("reasoning_effort")})

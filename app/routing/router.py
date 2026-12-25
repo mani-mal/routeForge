@@ -548,7 +548,7 @@ class Router:
                               policy_allowed: list[PoolCandidate]) -> None:
         """B95: a client's `max_tier` hint may never lower the request's hard
         floor (rule 8: only policy lowers it; a client hint is not policy).
-        B81: nor may the client's `reasoning_effort` -- feasible-set stage 4c
+        B81: nor may the client's `reasoning_effort` -- feasible-set stage 6b
         drops models whose declaration leaves the level out, and if that left
         only sub-floor models, serving one would lower the floor the same way.
 

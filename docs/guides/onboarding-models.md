@@ -223,8 +223,9 @@ onboard/edit form (none checked = not declared).
   is eligible, the client gets `422 no_eligible_model` with `reasoning_effort` in the
   conflicting core. A request that sends no `reasoning_effort` is never excluded by it.
 - RouteForge **never changes a client's level** and does not translate it per backend: the
-  value reaches the endpoint as the OpenAI `reasoning_effort` field (litellm's
-  `drop_params` is told to keep it). Whether a vLLM/NIM server honours that field — or needs
+  value reaches an on-prem endpoint as the OpenAI `reasoning_effort` field (litellm's
+  `drop_params` is told to keep it, on this path only; cloud providers get litellm's own
+  mapping). Whether a vLLM/NIM server honours that field — or needs
   a chat-template flag instead — is the endpoint's business; declare only what it honours.
 - A client's level never lowers the request's risk floor (CLAUDE.md rule 8): if only
   sub-floor models support it, the request is rejected, not served below the floor.
