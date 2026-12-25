@@ -734,7 +734,8 @@ POLICY_FIELDS: frozenset[str] = frozenset({
     "allowed_regions", "require_no_retention", "trajectory_mode",
     "tool_args_min_score", "risk_min_score", "model_aliases", "quality_floors", "quality_floor_mode",
     "adaptive_routing", "adaptive_routing_sample_rate", "content_guard",
-    "governance_narrowings"})
+    "governance_narrowings",
+    "reasoning_effort_routing", "reasoning_effort_sample_rate", "reasoning_effort_workloads"})
 
 
 async def upsert_policy(session: AsyncSession, app_id: str, **fields) -> AppPolicy:

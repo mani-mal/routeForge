@@ -831,6 +831,28 @@ Quality-floor routing is off by default. Reference:
 
 ---
 
+## Router-chosen reasoning effort on the admin API (B81 step 2a)
+
+Off by default at every level. Reference:
+[`per-app-config.md`](./per-app-config.md) `reasoning_effort_routing`.
+
+- **Per-app policy.** `PUT /admin/applications/{id}/policy` accepts
+  `reasoning_effort_routing` (`off | shadow | enforce`), `reasoning_effort_sample_rate`
+  (a number in `[0, 1]`) and `reasoning_effort_workloads` (a non-empty
+  `{workload: level}` map, each level inside the deployment's current `levels` range).
+  A stored `null` means inherit. A `null` or omitted value in the PUT body leaves the
+  stored value unchanged; to clear one, name it in `reset`. The policy read returns all
+  three as stored.
+- **`422`s, each naming the field:** a mode that is not one of the three values (case
+  matters); a sample rate that is not a finite number in `[0, 1]` (`true` and `"0.5"` are
+  refused); a workload map that is not a map, is empty, has a key outside the workload
+  grammar (`^[a-z0-9][a-z0-9._-]{0,63}$`), or has a value that is not a level or lies outside
+  `levels` (default `low..high`, so `xhigh` is refused). `enforce` under a lower deployment
+  ceiling is accepted and shown capped.
+- **`effective`.** The application read gains `effective.reasoning_effort_routing` (the
+  ceiling-capped mode; `off` when a stored value no longer parses) and
+  `effective.reasoning_effort_sample_rate`.
+
 ## `GET /metrics`
 
 No auth. A Prometheus scrape surface (in-process exporter; `503 metrics

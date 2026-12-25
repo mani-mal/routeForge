@@ -86,6 +86,15 @@ class AppPolicyView:
     # protection (CLAUDE.md rule 2a): no policy axis reads it.
     adaptive_routing: str | None = None
     adaptive_routing_sample_rate: float | None = None
+    # B81 step 2a: router-chosen reasoning effort -- off | shadow | enforce,
+    # the share of `enforce` requests treated (0..1), and this app's own
+    # {workload -> level} table as sorted pairs (hashable, like
+    # quality_floors). None = inherit. Resolved, and any unparseable value
+    # denied to `off`, by app/routing/effort.py::resolve_effort_policy. A
+    # routing preference, never placement or protection (CLAUDE.md rule 2a).
+    reasoning_effort_routing: str | None = None
+    reasoning_effort_sample_rate: float | None = None
+    reasoning_effort_workloads: tuple | None = None
     # Content guard (an input-side request blocker in step 2): the stored
     # config object, validated and compiled by app/policy/compile.py. None =
     # off; there is no deployment default and no preset. Kept out of repr
@@ -202,6 +211,17 @@ class AppPolicyView:
             fields["adaptive_routing"] = self.adaptive_routing
         if self.adaptive_routing_sample_rate is not None:
             fields["adaptive_routing_sample_rate"] = self.adaptive_routing_sample_rate
+        # B81 step 2a: the effort the router may send changes what a call
+        # costs and returns: same rule. `workload_map` never raises, so a
+        # hand-edited non-map row folds as its marker instead.
+        if self.reasoning_effort_routing is not None:
+            fields["reasoning_effort_routing"] = self.reasoning_effort_routing
+        if self.reasoning_effort_sample_rate is not None:
+            fields["reasoning_effort_sample_rate"] = self.reasoning_effort_sample_rate
+        if self.reasoning_effort_workloads is not None:
+            from app.routing.effort import workload_map  # lazy: avoid import cycle
+            fields["reasoning_effort_workloads"] = workload_map(
+                self.reasoning_effort_workloads)
         # Content guard: canonical JSON (key-order independent), same rule.
         # `total` so a corrupt stored value can never make version() raise.
         if self.content_guard is not None:
@@ -230,6 +250,23 @@ def floor_pairs(v) -> tuple[tuple[str, float], ...] | None:
         return None
     items = v.items() if isinstance(v, dict) else v
     return tuple(sorted((str(k), float(f)) for k, f in items))
+
+
+_SCALARS = (str, int, float, bool, type(None))
+
+
+def effort_pairs(v) -> tuple | None:
+    """A stored {workload: level} map as sorted `(workload, level)` pairs, so
+    the frozen view stays hashable. Never raises: a stored value that is not a
+    map (a hand-edited JSON column) becomes the 1-tuple `(repr,)`, which no
+    parser accepts, so the app denies to `off` (rule 5). A non-scalar level
+    becomes its repr, which is no level either."""
+    if v is None:
+        return None
+    if not isinstance(v, dict):
+        return (repr(v),)
+    return tuple(sorted(((str(k), lvl if isinstance(lvl, _SCALARS) else repr(lvl))
+                         for k, lvl in v.items()), key=lambda kv: kv[0]))
 
 
 def policy_view_from(app: Application) -> AppPolicyView:
@@ -272,6 +309,9 @@ def policy_view_from(app: Application) -> AppPolicyView:
         quality_floor_mode=p.quality_floor_mode,
         adaptive_routing=p.adaptive_routing,
         adaptive_routing_sample_rate=p.adaptive_routing_sample_rate,
+        reasoning_effort_routing=p.reasoning_effort_routing,
+        reasoning_effort_sample_rate=p.reasoning_effort_sample_rate,
+        reasoning_effort_workloads=effort_pairs(p.reasoning_effort_workloads),
         # NULL (every pre-guard row) reads as None: guard off.
         content_guard=p.content_guard,
         # B95: NULL (every pre-B95 row) = not opted in.

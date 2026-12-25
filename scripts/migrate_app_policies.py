@@ -110,6 +110,10 @@ COLUMNS: list[tuple[str, str, str]] = [
     # 2026-12-24 B95 -- governance-hint opt-in. NULL = not opted in (a request
     # carrying x-routeforge-governance is refused); every existing app is NULL.
     ("governance_narrowings", "JSON", "JSON"),
+    # 2026-12-25 B81 step 2a -- NULL = inherit
+    ("reasoning_effort_routing", "VARCHAR(8)", "VARCHAR(8)"),
+    ("reasoning_effort_sample_rate", "DOUBLE PRECISION", "FLOAT"),
+    ("reasoning_effort_workloads", "JSON", "JSON"),
 ]
 
 # The endpoint-side half of the same feature: what an operator DECLARED about

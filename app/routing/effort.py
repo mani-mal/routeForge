@@ -25,8 +25,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from app.models import REASONING_EFFORTS, EffortPolicy
-from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, INHERITED_CAP,  # noqa: F401
-                                  _min_mode, parse_mode, parse_sample_rate, sampled)
+from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, INHERITED_CAP, _min_mode,
+                                  parse_mode, parse_sample_rate)
+from app.routing.adaptive import sampled  # re-exported (see __all__) for choose_effort
 
 if TYPE_CHECKING:
     from app.apps.policy import AppPolicyView
@@ -118,6 +119,44 @@ def parse_effort_workloads(value, levels: tuple[str, str]
     return out, True
 
 
+def workload_map(value):
+    """A view's sorted `(workload, level)` pairs back as a dict. Anything that
+    is not a tuple of pairs (a dict, None, or the marker a non-map stored row
+    becomes) is returned unchanged, so `parse_effort_workloads` judges it."""
+    if isinstance(value, tuple) and all(isinstance(p, tuple) and len(p) == 2
+                                        for p in value):
+        return dict(value)
+    return value
+
+
+def effort_app_field_errors(mode, rate, workloads, *,
+                            levels: tuple[str, str]) -> list[str]:
+    """The write-time check for the three per-app fields, one line per bad
+    field, each starting with the field name. The same parsers the request
+    path uses, so what is accepted here is exactly what resolves; `levels` is
+    the deployment's CURRENT range. An empty map is refused (use `reset`).
+    `None` means "not in this write" and is never an error."""
+    errs: list[str] = []
+    if mode is not None and not parse_mode(mode)[1]:
+        errs.append(f"reasoning_effort_routing {mode!r} is not one of "
+                    f"{', '.join(EFFORT_ROUTING_MODES)}. Name it in `reset` to inherit.")
+    if rate is not None and not parse_sample_rate(rate)[1]:
+        errs.append(f"reasoning_effort_sample_rate must be a number >= 0 and <= 1, "
+                    f"got {rate!r}. Name it in `reset` to inherit (1.0).")
+    if workloads is not None:
+        levels_ok = (all(lvl in _LEVEL_RANK for lvl in levels)
+                     and _LEVEL_RANK[levels[0]] <= _LEVEL_RANK[levels[1]])
+        parsed = (parse_effort_workloads(workloads, levels)[1]
+                  if levels_ok and isinstance(workloads, dict) and workloads else False)
+        if not parsed:
+            errs.append(
+                "reasoning_effort_workloads must be a non-empty map of workload "
+                "(lowercase a-z 0-9 . _ -, at most 64 chars) to a level in "
+                f"{levels[0]}..{levels[1]}, got {workloads!r}. Name it in `reset` "
+                "to inherit the deployment's table.")
+    return errs
+
+
 def resolve_effort_policy(settings: "Settings", app_policy: "AppPolicyView | None",
                           workload: str | None) -> EffortPolicy:
     """The request's `EffortPolicy` (see module doc)."""
@@ -133,13 +172,16 @@ def resolve_effort_policy(settings: "Settings", app_policy: "AppPolicyView | Non
     if not levels_ok:
         return off
 
-    def _app(name: str):
-        return getattr(app_policy, name, None) if app_policy is not None else None
-
     # 2-4. The app's mode, rate and workload map; any unparseable value denies.
-    app_mode, ok_mode = parse_mode(_app("reasoning_effort_routing"))
-    rate, ok_rate = parse_sample_rate(_app("reasoning_effort_sample_rate"))
-    app_workloads, ok_wl = parse_effort_workloads(_app("reasoning_effort_workloads"), levels)
+    if app_policy is None:
+        stored_mode = stored_rate = stored_workloads = None
+    else:
+        stored_mode = app_policy.reasoning_effort_routing
+        stored_rate = app_policy.reasoning_effort_sample_rate
+        stored_workloads = workload_map(app_policy.reasoning_effort_workloads)
+    app_mode, ok_mode = parse_mode(stored_mode)
+    rate, ok_rate = parse_sample_rate(stored_rate)
+    app_workloads, ok_wl = parse_effort_workloads(stored_workloads, levels)
     if not (ok_mode and ok_rate and ok_wl):
         return off
     if app_mode is None:
@@ -165,6 +207,6 @@ def resolve_effort_policy(settings: "Settings", app_policy: "AppPolicyView | Non
 
 __all__ = [
     "EFFORT_ARMS", "EFFORT_REASONS", "EFFORT_SOURCES", "UNCAPPED_MAX",
-    "effort_config_errors", "level_rank", "parse_effort_workloads",
-    "resolve_effort_policy", "sampled",
+    "effort_app_field_errors", "effort_config_errors", "level_rank",
+    "parse_effort_workloads", "resolve_effort_policy", "sampled", "workload_map",
 ]

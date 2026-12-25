@@ -1453,6 +1453,72 @@ requests, every other app keeps shadowing:
 every request. The Helm charts still refuse a deployment `enforce` ceiling: enforce for
 real deployments waits for Switchyard 0.4.0 final (owner decision).
 
+## `reasoning_effort_routing`, `reasoning_effort_sample_rate`, `reasoning_effort_workloads` -- router-chosen reasoning effort (B81 step 2a)
+
+Whether the router may choose a `reasoning_effort` for this app's requests when the client
+sent none, and from which table. The design is
+`docs/features/b81-reasoning-effort/design.md` (local-only). A client-sent value is never
+changed on any path.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `reasoning_effort_routing` | `off \| shadow \| enforce \| null` | `off`: the router never chooses. `shadow`: the choice is computed and recorded, never sent. `enforce`: the choice is sent, on the sampled share of requests. `null` = inherit (see below). |
+| `reasoning_effort_sample_rate` | `number \| null` | `0..1`: the share of this app's `enforce` requests sent the chosen level. The rest are the control arm (recorded, not sent). `null` = `1.0`. |
+| `reasoning_effort_workloads` | `{workload: level} \| null` | This app's own entries, overriding the deployment table (`routing.yaml` `reasoning_effort_routing.workloads`) **key by key**. Each level must lie in the deployment's `levels` range. `null` = the deployment table only. |
+
+**Effective mode: min(ceiling, app setting).** The ceiling is `config/routing.yaml`
+`reasoning_effort_routing.mode`; an absent block means `off`. The matrix is B108's, ordered
+`off < shadow < enforce`:
+
+| Deployment ceiling | App `null` (inherit) | App `off` | App `shadow` | App `enforce` |
+|---|---|---|---|---|
+| `off` (default) | off | off | off | off |
+| `shadow` | **shadow** | off | shadow | shadow (capped) |
+| `enforce` | **shadow** | off | shadow | **enforce** |
+
+An app with no setting is capped at `shadow`, so `enforce` needs both an operator ceiling and
+an explicit app setting.
+
+**The level range.** `reasoning_effort_routing.levels: {min, max}` bounds every level the
+router may pick, ordered `none < minimal < low < medium < high < xhigh < max`. The default
+`low..high` never switches reasoning off (`none`, `minimal`) and never picks unbounded spend
+(`xhigh`, `max`) unless the operator widens it. The level for a request is the app's entry
+for its workload (`x-routeforge-workload`), else the deployment's entry, else the
+deployment `default`; with `default: null` the router abstains.
+
+**Not raise-only.** The app map overrides the deployment table key by key and may name a
+lower level than the deployment's (design D-6): effort is a cost/quality preference, not a
+safety value. Safety is held elsewhere: high-risk requests, `require_verification` requests
+and escalation-floored selections are a **hard abstain**, with no configuration that lets the
+router set any level on them, and the router only ever sends a level to an on-prem endpoint
+that declared `reasoning_efforts`.
+
+**Deny to `off` (rule 5).** A stored value that cannot be parsed denies the whole app to
+`off`: a mode outside the three values, a sample rate that is not a finite number in `[0, 1]`
+(including a boolean or a string), a workload map that is not a map, or a key or level the
+grammar refuses. So does a stored level that is **outside the current `levels` range**,
+which happens when the operator narrows the range after the app was saved: the app reads
+`off` (shown under `effective.reasoning_effort_routing`) and nothing raises. The admin API
+refuses all of these on write with a 422 naming the field.
+
+**Never placement, never protection (CLAUDE.md rule 2a).** Not a policy axis and not resolved
+by `compile_policy`. `app/routing/effort.py::resolve_effort_policy` runs once in
+`build_context`, after placement and eligibility are final, and its `EffortPolicy` is fed
+into neither. Set values are folded into `app_policy_version`; an app that sets none of the
+three keeps its hash.
+
+**Example.** A pilot app enforcing with a 20% control arm:
+
+```json
+{"reasoning_effort_routing": "enforce", "reasoning_effort_sample_rate": 0.8,
+ "reasoning_effort_workloads": {"claims": "low"}}
+```
+
+**Deploy.** Three nullable columns on `app_policies`; run the `ALTER`s in
+[Manual DB migration](#manual-db-migration-for-already-deployed-databases) (or
+`scripts/migrate_app_policies.py`) **before rolling the image**: the policy row is read on
+every request.
+
 ## Model eligibility is two-sided
 
 Worth restating here because it is asked as a policy question and answered in two places:
@@ -2003,6 +2069,9 @@ ALTER TABLE app_policies ADD COLUMN adaptive_routing_sample_rate FLOAT; -- 2026-
 ALTER TABLE app_policies ADD COLUMN max_tpm INTEGER;               -- 0.50.0 (B59)
 ALTER TABLE app_policies ADD COLUMN max_concurrent INTEGER;        -- 0.50.0 (B59)
 ALTER TABLE app_policies ADD COLUMN cost_estimate_stance VARCHAR(16); -- 0.50.0 (B64)
+ALTER TABLE app_policies ADD COLUMN reasoning_effort_routing VARCHAR(8); -- unreleased (B81 step 2a)
+ALTER TABLE app_policies ADD COLUMN reasoning_effort_sample_rate FLOAT;  -- unreleased (B81 step 2a)
+ALTER TABLE app_policies ADD COLUMN reasoning_effort_workloads JSON;     -- unreleased (B81 step 2a)
 ```
 
 The limiter's two tables (`admission_state`, `admission_leases`, B59) are new and are

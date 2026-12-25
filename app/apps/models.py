@@ -277,6 +277,15 @@ class AppPolicy(Base):
     # shipped: a deployed DB needs the ALTERs in docs/reference/per-app-config.md.
     adaptive_routing: Mapped[str | None] = mapped_column(String(16), nullable=True)
     adaptive_routing_sample_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # B81 step 2a router-chosen reasoning effort: mode (off | shadow | enforce),
+    # the share of `enforce` requests treated (0..1), and the app's own
+    # {workload -> level} table, overriding the deployment's key by key. Null =
+    # inherit (app/routing/effort.py). Not a placement or protection axis.
+    # Added after the table shipped: a deployed DB needs the ALTERs in
+    # docs/reference/per-app-config.md, run before rolling the image.
+    reasoning_effort_routing: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    reasoning_effort_sample_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reasoning_effort_workloads: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # Content guard config (input-side request blocker, step 2). NULL = mode
     # off. Added after the table's first release: scripts/migrate_app_policies.py.
     content_guard: Mapped[dict | None] = mapped_column(JSON, nullable=True)
