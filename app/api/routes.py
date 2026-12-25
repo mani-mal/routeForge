@@ -1949,38 +1949,54 @@ class _ReleasingResponse(Response):
 
 
 class _KeepaliveSettlement:
-    """B149: settles a keepalive stream's pipeline task exactly once, from
-    whichever runs first -- the body generator's `finally` or the response's
-    `__call__` `finally` (`_TaskBoundResponse`). A task still running is
-    cancelled and metered `cancelled` (usage row + routing outcome); a task
-    that already finished is only retrieved (its own path metered it)."""
+    """B149: meters a keepalive stream's pipeline task exactly once and
+    settles it, from whichever runs first -- the body generator or the
+    response's `__call__` `finally` (`_TaskBoundResponse`).
 
-    def __init__(self, task: "asyncio.Task[dict]",
-                 record: Callable[[], Awaitable[None]]) -> None:
+    Metering is tracked EXPLICITLY (`metered`), never inferred from
+    `task.done()`: a task that finished while `http.response.start` or the
+    first body send was blocked, and whose send then failed, is done but was
+    never finalized -- inferring "metered" from done would leave its backend
+    cost unrecorded and fail open on the spend cap. Each `meter_*` sets the
+    flag BEFORE awaiting, so a cancellation mid-write cannot cause a second
+    row. `settle()` then meters whatever is still unmetered by how the task
+    ended: served (`_finalize`, the real cost), raised
+    (`_record_exception_outcome`) or cancelled by us (`_record_cancelled`)."""
+
+    def __init__(self, task: "asyncio.Task[dict]", *,
+                 record_cancelled: Callable[[], Awaitable[None]],
+                 record_served: Callable[[dict], Awaitable[None]],
+                 record_exception: Callable[[BaseException], Awaitable[None]]) -> None:
         self.task = task
-        self._record = record
-        self.cancelled_recorded = False
+        self._cancelled = record_cancelled
+        self._served = record_served
+        self._exception = record_exception
+        self.metered = False
         self.settled = False
 
+    def _claim(self) -> bool:
+        if self.metered:
+            return False
+        self.metered = True
+        return True
+
     async def record_cancelled(self) -> None:
-        """The generator's disconnect poll: meter `cancelled` now (once)."""
-        if self.cancelled_recorded:
-            return
-        self.cancelled_recorded = True
-        await self._record()
+        if self._claim():
+            await self._cancelled()
+
+    async def meter_served(self, resp: dict) -> None:
+        if self._claim():
+            await self._served(resp)
+
+    async def meter_exception(self, e: BaseException) -> None:
+        if self._claim():
+            await self._exception(e)
 
     async def settle(self) -> None:
         if self.settled:
             return
         self.settled = True
-        # Snapshot before cancel: task.cancel() doesn't flip done() right
-        # away, so this is the one true read of "did the backend finish
-        # before the client left". Not done -> cancel it and meter
-        # `cancelled`. Done (success, error frame already sent, or a
-        # disconnect mid-answer-send after `_finalize` already recorded `ok`)
-        # -> nothing to cancel and nothing to re-meter.
-        was_done = self.task.done()
-        if not was_done:
+        if not self.task.done():
             self.task.cancel()
         # Shielded: on a real ASGI disconnect (uvicorn ASGI spec 2.3 +
         # Starlette 1.3.1), `StreamingResponse` runs `listen_for_disconnect`
@@ -1994,8 +2010,48 @@ class _KeepaliveSettlement:
             # Retrieve the outcome on every exit path, or asyncio logs "Task
             # exception was never retrieved".
             await asyncio.gather(self.task, return_exceptions=True)
-            if not was_done:
+            if self.metered:
+                return
+            if self.task.cancelled():
                 await self.record_cancelled()
+            elif self.task.exception() is not None:
+                e = self.task.exception()
+                metrics.observe_request(
+                    "-", "error" if _error_status_detail(e) is None else "rejected")
+                await self.meter_exception(e)
+            else:
+                # Served but never delivered: the backend was paid, so the
+                # row carries the real cost through the same `_finalize`.
+                await self.meter_served(self.task.result())
+
+
+def _keepalive_settlement(request: Request, task: "asyncio.Task[dict]", *,
+                          request_id: str, body: ChatRequest, tenant: str,
+                          app_policy: AppPolicyView, app_langfuse: object | None,
+                          profile: AppPrivacyProfile, session_id: str | None, s,
+                          started: float, internals: dict | None,
+                          started_ns: int | None, workload: str | None = None,
+                          workload_source: str = "none",
+                          outcome_session: str | None = None,
+                          requested_alias: str | None = None) -> _KeepaliveSettlement:
+    """The settlement for one keepalive stream, its three recorders bound to
+    the request (module globals read at call time, so test spies apply)."""
+    outcome = dict(workload=workload, workload_source=workload_source,
+                   outcome_session=outcome_session, requested_alias=requested_alias)
+    common = dict(tenant=tenant, request_id=request_id, s=s, internals=internals,
+                  started_ns=started_ns, **outcome)
+    return _KeepaliveSettlement(
+        task,
+        record_cancelled=lambda: _record_cancelled(
+            request, started=started, app_langfuse=app_langfuse,
+            session_id=session_id, **common),
+        record_served=lambda resp: _finalize(
+            request, resp, body=body, app_policy=app_policy,
+            app_langfuse=app_langfuse, profile=profile, session_id=session_id,
+            **common),
+        record_exception=lambda e: _record_exception_outcome(
+            request, e, started=started, app_langfuse=app_langfuse,
+            session_id=session_id, **common))
 
 
 class _TaskBoundResponse(StreamingResponse):
@@ -2342,12 +2398,11 @@ async def _serve_admitted(body: ChatRequest, request: Request, *, s, request_id:
             if not done:
                 # B149: the task is settled by the RESPONSE, not only by the
                 # generator -- one that never starts never runs its `finally`.
-                settlement = _KeepaliveSettlement(
-                    task, lambda: _record_cancelled(
-                        request, tenant=tenant, request_id=request_id,
-                        started=started, s=s, internals=internals,
-                        app_langfuse=app_langfuse, session_id=session_id,
-                        started_ns=started_ns, **outcome_kw))
+                settlement = _keepalive_settlement(
+                    request, task, request_id=request_id, body=body, tenant=tenant,
+                    app_policy=app_policy, app_langfuse=app_langfuse,
+                    profile=profile, session_id=session_id, s=s, started=started,
+                    internals=internals, started_ns=started_ns, **outcome_kw)
                 agen = _keepalive_stream(
                     request, task=task, keepalive_s=keepalive, request_id=request_id,
                     body=body, tenant=tenant, app_policy=app_policy,
@@ -2927,20 +2982,21 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
     -- so a still-running task is always cancelled and awaited (never leaving
     a dangling "Task exception was never retrieved" task), and a disconnect
     that happened before the answer was delivered is metered as `cancelled`,
-    never `ok`. The `_KeepaliveSettlement` keeps the two paths from
-    double-recording the same disconnect, and (B149) is shared with the
+    never `ok`. Every row goes through the `_KeepaliveSettlement`, whose
+    explicit `metered` flag (never `task.done()`) keeps the paths from
+    double-recording and meters a task that finished unrecorded; it is (B149)
+    shared with the
     `_TaskBoundResponse` that settles the task when this generator never ran
     or never reached its `finally`. Called with no `settlement` (direct
     callers), it builds its own."""
     if settlement is None:
-        settlement = _KeepaliveSettlement(task, lambda: _record_cancelled(
-            request, tenant=tenant, request_id=request_id,
-            started=started, s=s, internals=internals,
-            workload=workload, workload_source=workload_source,
-            outcome_session=outcome_session,
-            requested_alias=requested_alias,
-            app_langfuse=app_langfuse, session_id=session_id,
-            started_ns=started_ns))
+        settlement = _keepalive_settlement(
+            request, task, request_id=request_id, body=body, tenant=tenant,
+            app_policy=app_policy, app_langfuse=app_langfuse, profile=profile,
+            session_id=session_id, s=s, started=started, internals=internals,
+            started_ns=started_ns, workload=workload,
+            workload_source=workload_source, outcome_session=outcome_session,
+            requested_alias=requested_alias)
     try:
         yield SSE_KEEPALIVE  # one immediately: the route already waited one
                              # full interval before opening this stream, so
@@ -2984,15 +3040,9 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
             # disconnect landing mid-write must not lose the row. Same
             # recorder as the plain HTTP path (usage `error` row for a backend
             # failure; the routing outcome for every routing failure).
+            # Through the settlement, so it is never metered twice (B149).
             with anyio.CancelScope(shield=True):
-                await _record_exception_outcome(
-                    request, e, tenant=tenant, request_id=request_id,
-                    started=started, s=s, internals=internals,
-                    workload=workload, workload_source=workload_source,
-                    outcome_session=outcome_session,
-                    requested_alias=requested_alias,
-                    app_langfuse=app_langfuse, session_id=session_id,
-                    started_ns=started_ns)
+                await settlement.meter_exception(e)
             yield sse_error_frame(*mapped, extra=_error_extra(e))
             yield SSE_DONE
             return
@@ -3002,14 +3052,9 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
         # its awaited DB writes -- caught by `except Exception` there for a
         # normal error, but CancelledError is a BaseException and would skip
         # right past it, silently losing the row.
+        # Through the settlement (B149): the flag is set before the write.
         with anyio.CancelScope(shield=True):
-            await _finalize(request, resp, body=body, tenant=tenant, app_policy=app_policy,
-                            app_langfuse=app_langfuse, profile=profile,
-                            session_id=session_id, s=s, request_id=request_id,
-                            internals=internals, started_ns=started_ns,
-                            workload=workload, workload_source=workload_source,
-                            outcome_session=outcome_session,
-                            requested_alias=requested_alias)
+            await settlement.meter_served(resp)
         message = resp["choices"][0]["message"]
         async for frame in chunk_text(request_id, resp["model"], message["content"] or "",
                                       tool_calls=message.get("tool_calls"),
@@ -3017,9 +3062,10 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
                                       finish_reason=resp["choices"][0].get("finish_reason")):
             yield frame
     finally:
-        # Cancels a still-running task and meters it `cancelled`; retrieves a
-        # finished one. Exactly once across this `finally` and the response
-        # wrapper's (B149) -- see `_KeepaliveSettlement.settle`.
+        # Cancels a still-running task and retrieves a finished one; then
+        # meters whatever this generator did not (cancelled, served or
+        # raised). Exactly once across this `finally` and the response
+        # wrapper's (B149) -- see `_KeepaliveSettlement`.
         await settlement.settle()
 
 

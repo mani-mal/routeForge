@@ -184,3 +184,65 @@ def test_completed_keepalive_stream_is_metered_exactly_once(monkeypatch):
         assert [o.status for o in _rows(c, RoutingOutcome, application_id=app.app_id)] == ["ok"]
         assert "metered_cancelled" not in events and "backend_cancelled" not in events
         assert c.portal.call(c.app.state.admission.in_flight, app.app_id) == 0
+
+
+# --- the task FINISHED while the send was blocked, then the send failed --------
+# Done is not metered: the generator never reached `_finalize` /
+# `_record_exception_outcome`, so the settlement must meter it (security
+# review of B149: inferring "metered" from `task.done()` fails open on spend).
+
+def _send_blocks_then_fails(fail_on: str, *, hold_s: float = 0.6):
+    async def send(msg):
+        if msg["type"] == fail_on:
+            await asyncio.sleep(hold_s)  # the backend finishes meanwhile
+            raise OSError("client gone")
+    return send
+
+
+@pytest.mark.parametrize("fail_on", ["http.response.start", "http.response.body"])
+def test_task_done_while_send_blocked_is_metered_as_served(monkeypatch, fail_on):
+    with conformance_client() as c:
+        app, events = _setup(monkeypatch, c, f"b149-done-{fail_on[-5:]}",
+                             backend_delay=0.1)
+
+        async def go():
+            with pytest.raises(Exception):
+                await c.app(_scope(app), _receive_once(), _send_blocks_then_fails(fail_on))
+        c.portal.call(go)
+        usage = _rows(c, UsageRecord, application_id=app.app_id)
+        assert [u.status for u in usage] == ["ok"]
+        assert usage[0].cost_usd > 0  # the real backend cost, not a zero row
+        assert usage[0].completion_tokens > 0
+        outcomes = _rows(c, RoutingOutcome, application_id=app.app_id)
+        assert [o.status for o in outcomes] == ["ok"]
+        assert "metered_cancelled" not in events and "backend_cancelled" not in events
+        assert c.portal.call(c.app.state.admission.in_flight, app.app_id) == 0
+
+
+def test_task_that_raised_while_send_blocked_records_its_exception_once(monkeypatch):
+    with conformance_client() as c:
+        app, events = _setup(monkeypatch, c, "b149-raised", backend_delay=5.0)
+        from app.errors import BackendUnavailable
+
+        async def boom(*a, **k):
+            await asyncio.sleep(0.1)
+            raise BackendUnavailable("backend failed on all reachable candidates")
+        monkeypatch.setattr(c.app.state.pipeline, "run", boom)
+        recorded = []
+        real = routes._record_exception_outcome
+
+        async def spy(request, e, **k):
+            recorded.append(type(e).__name__)
+            events.append("metered_exception")
+            await real(request, e, **k)
+        monkeypatch.setattr(routes, "_record_exception_outcome", spy)
+
+        async def go():
+            with pytest.raises(Exception):
+                await c.app(_scope(app), _receive_once(),
+                            _send_blocks_then_fails("http.response.start"))
+        c.portal.call(go)
+        assert recorded == ["BackendUnavailable"]
+        assert "metered_cancelled" not in events
+        assert events.index("metered_exception") < events.index("released")
+        assert c.portal.call(c.app.state.admission.in_flight, app.app_id) == 0

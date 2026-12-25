@@ -13,8 +13,11 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   ASGI call, not only by the body generator: if `http.response.start` fails, a send fails
   mid-body, the body is never iterated, or the ASGI call is cancelled, the still-running
   task is cancelled and metered `cancelled` (usage row and routing outcome) exactly once,
-  and the concurrency slot is released only after that. A stream that completes is
-  metered once, as before. No wire-shape change. Tests:
+  and the concurrency slot is released only after that. Metering is tracked explicitly,
+  not inferred from the task having finished: a task that completed (or raised) while
+  the first send was blocked, and whose send then failed, is metered as served (`ok`,
+  real cost) or by its exception outcome, never left unrecorded. A stream that
+  completes is metered once, as before. No wire-shape change. Tests:
   `tests/test_keepalive_orphan_b149.py`.
 
 ## Unreleased - B67 (part) evaluation follow-ups 1-4

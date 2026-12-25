@@ -457,7 +457,7 @@ migration script entry and the ALTERs in `docs/reference/routing-outcomes.md`.
 
 ## B149 — A keepalive stream that is never iterated leaves its pipeline task running, unrecorded  ✅ FIXED (unreleased, fix/b149-orphaned-keepalive-task)
 
-**Fixed:** the keepalive response (`_TaskBoundResponse`) closes its body and settles the task in its ASGI `finally` -- cancelled and metered `cancelled` exactly once, before the B59 slot release (`tests/test_keepalive_orphan_b149.py`).
+**Fixed:** the keepalive response (`_TaskBoundResponse`) closes its body and settles the task in its ASGI `finally` -- an explicit `metered` flag meters it exactly once (cancelled, served with its real cost, or its exception outcome), before the B59 slot release (`tests/test_keepalive_orphan_b149.py`).
 
 **Severity:** low-medium (an orphaned backend call; no privacy effect).
 **Found:** 2026-12-24, B59 review (minor 7). Pre-existing; not changed by B59.
