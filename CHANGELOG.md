@@ -1,7 +1,7 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.50.0).
+(the lab was last deployed at 0.51.0).
 
 ## Unreleased - B65 item 3
 
@@ -17,7 +17,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   reproduce; the engine was sped up since). Measurement: `scripts/measure_bootstrap_cost.py`.
   Wording otherwise unchanged. B65 is now fixed in full.
 
-## Unreleased - B81 step 1
+## 0.51.0 - B81 step 1
 
 ### Fixed
 
@@ -53,7 +53,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   this change are keyed as "absent" (they serve only requests that send no effort).
 - Step 2 (routing over (endpoint, model, effort)) stays open.
 
-## Unreleased - B67 (part) evaluation follow-ups 1-4
+## 0.51.0 - B67 (part) evaluation follow-ups 1-4
 
 ### Added
 
@@ -91,7 +91,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   `label_mismatches` list and one more caveat; `check.json` shows the compiled groups,
   unjudged.
 
-## Unreleased - B66 (part)
+## 0.51.0 - B66 (part)
 
 ### Added
 
@@ -111,7 +111,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   and in the report's peak line (`peak X / p95 Y / avg Z`). Never alone; no arrival model.
 - Remaining B66 items (2-6, 8, 9) stay open.
 
-## Unreleased - B122
+## 0.51.0 - B122
 
 ### Added
 
@@ -130,7 +130,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   (`scripts/migrate_app_policies.py`, or `ALTER TABLE app_policies ADD COLUMN
   risk_min_score FLOAT;`) before rolling the image.
 
-## Unreleased - B125 negative "Saved" explained
+## 0.51.0 - B125 negative "Saved" explained
 
 ### Added
 
