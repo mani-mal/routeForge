@@ -5,7 +5,7 @@ one requirement (`app/policy/feasible.py::candidate_violations` /
 `app/routing/router.py`'s two budget ids). The **conflicting core** is the
 smallest set of requirement ids that meets every candidate's violation set --
 a minimum hitting set over that violation matrix, computed by exact search
-over the (at most 12-id, so at most 4096-subset) universe, in increasing
+over the (at most 13-id, so at most 8192-subset) universe, in increasing
 size, breaking ties by the fixed `REQUIREMENT_ORDER` (spec §2.1). A minimum
 hitting set is automatically irreducible: dropping any of its ids leaves some
 candidate violating nothing in the rest.
@@ -40,6 +40,7 @@ from app.policy.feasible import (
     REQ_ENDPOINT_APP_ALLOWLIST,
     REQ_GOVERNANCE_MAX_TIER,
     REQ_RAW_SENSITIVE,
+    REQ_REASONING_EFFORT,
     REQ_REQUESTED_MODEL,
     REQ_REQUIRE_NO_RETENTION,
     REQ_RESIDENCY,
@@ -70,6 +71,9 @@ REQUIREMENT_ORDER: tuple[str, ...] = (
     # B95: the client's own per-call cap. Not a security id: it is the
     # client's narrowing, so its hint may say "send a higher cap or none".
     REQ_GOVERNANCE_MAX_TIER,
+    # B81: the client's own reasoning effort against the models' declared
+    # levels. Not a security id: the client may send a different level.
+    REQ_REASONING_EFFORT,
     REQ_MAX_COST_USD_PER_REQUEST,
     REQ_RISK_FLOOR,
 )
@@ -109,6 +113,7 @@ DEFAULT_SOURCE: dict[str, str] = {
     REQ_ENDPOINT_APP_ALLOWLIST: "endpoint",
     REQ_REQUESTED_MODEL: "request",
     REQ_GOVERNANCE_MAX_TIER: "governance_hint",
+    REQ_REASONING_EFFORT: "request",
     REQ_MAX_COST_USD_PER_REQUEST: "app_policy",
     REQ_RISK_FLOOR: "risk_class",
 }
@@ -173,6 +178,7 @@ _LABEL_TEMPLATES: dict[str, object] = {
     REQ_ENDPOINT_APP_ALLOWLIST: "endpoint must allow this application",
     REQ_REQUESTED_MODEL: "request pins model {value}",
     REQ_GOVERNANCE_MAX_TIER: "tier must be at most {value} (governance hint)",
+    REQ_REASONING_EFFORT: "model must declare support for reasoning effort {value}",
     REQ_MAX_COST_USD_PER_REQUEST: "estimated cost must be at most ${cap:.4f} per request",
     REQ_RISK_FLOOR: _risk_floor_label,
 }
@@ -220,6 +226,9 @@ _HINT_TEMPLATES: dict[str, tuple[str, ...]] = {
     ),
     REQ_GOVERNANCE_MAX_TIER: (
         "The client's own governance hint caps the tier: onboard an endpoint at or below it that fits the other requirements, or send the call with a higher max_tier (RouteForge never lifts the cap itself).",
+    ),
+    REQ_REASONING_EFFORT: (
+        "Onboard an endpoint that supports this reasoning effort, or declare it in the reasoning_efforts of an endpoint that does, or send the call with a declared reasoning_effort (RouteForge never changes it).",
     ),
     REQ_MAX_COST_USD_PER_REQUEST: (
         "Lower max_tokens or shorten the prompt, or ask an administrator to review max_cost_usd_per_request.",

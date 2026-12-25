@@ -67,7 +67,7 @@ def test_outcome_ctx_populated_on_success():
     assert oc.keys() == {
         "sensitivity", "risk_class", "floor_risk_class", "risk_ignored_entities", "onprem_only",
         "detected_entity_types", "app_policy_version", "complexity",
-        "complexity_tier", "requested_model", "max_tokens", "routing_tokens",
+        "complexity_tier", "requested_model", "max_tokens", "reasoning_effort", "routing_tokens",
         "trajectory_key", "inherited_entity_types",
         "placement_raised_by", "placement_raised_to",
         "finish_reason", "reply_has_text", "reply_tool_calls", "reasoning_tokens",

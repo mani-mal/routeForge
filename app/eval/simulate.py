@@ -47,7 +47,7 @@ from app.errors import ContextWindowExceeded, NoEligibleCandidate
 from app.eval.outcomes import UNTAGGED_WORKLOAD, _fmt, _mean, _nearest_rank, _round6
 from app.eval.proposal import apply_proposal
 from app.eval.scenario import Scenario, build_scenario, close_scenario
-from app.models import Entity
+from app.models import REASONING_EFFORTS, Entity
 from app.policy.context import build_context
 from app.policy.feasible import CIRCUIT_OPEN, feasible_set
 from app.policy.governance import (
@@ -220,6 +220,11 @@ def _has_features(row: dict) -> bool:
                  or (isinstance(row["routing_tokens"], int)
                      and not isinstance(row["routing_tokens"], bool)
                      and row["routing_tokens"] >= 0))
+            # B81: absent (an export from before B81) or null means no
+            # effort was sent; otherwise one of the SDK's levels.
+            and (row.get("reasoning_effort") is None
+                 or (isinstance(row["reasoning_effort"], str)
+                     and row["reasoning_effort"] in REASONING_EFFORTS))
             # B97: absent (an export from before B95) or null means no hint.
             and _valid_hint(row)
             and _valid_ts(row.get("ts")))
@@ -530,7 +535,10 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
     # (app/policy/gate.py: `model: "auto"` -> None). A null or absent pin
     # replays unpinned. feasible_set and the router then admit only the
     # pinned model, so a proposal that drops it rejects the row.
-    ctx = ctx.model_copy(update={"requested_model": row.get("requested_model")})
+    # B81: likewise the recorded reasoning effort -- feasible-set stage 6b
+    # then excludes a model whose declared levels leave it out, as live.
+    ctx = ctx.model_copy(update={"requested_model": row.get("requested_model"),
+                                 "reasoning_effort": row.get("reasoning_effort")})
     # B150: the floor the live router read, when the row recorded it.
     floor_class = recorded_floor_class(row, ctx.risk_class)
     if floor_class is not None:

@@ -1766,7 +1766,42 @@ proposal's "uncertainty-aware routing". Add to its scope:
   coverage and all-in cost together. Then shadow it on live traffic. A negative result
   is reported, not hidden.
 
-## B81 — FEATURE: reasoning effort as a routing choice  🔴 OPEN
+## B81 — FEATURE: reasoning effort as a routing choice  🟡 STEP 1 DONE, STEP 2 OPEN
+
+> **Step 1 done (2026-12-25, feat/b81-reasoning-effort-step1)** -- pass-through verified,
+> declared per model, recorded. The check found the client's `reasoning_effort` never
+> reached an on-prem model: it was not forwarded, and litellm's `drop_params` drops it for
+> any model litellm does not know as a reasoning model. Now: a declared `ChatRequest` field
+> (the pinned openai SDK's enum `none|minimal|low|medium|high|xhigh|max`, else 422),
+> forwarded verbatim with `allowed_openai_params` (`app/models.py`,
+> `app/gateway/backends/litellm_backend.py`; `tests/test_openai_compat.py` incl. a
+> real-litellm wire test). Optional per-model `reasoning_efforts` declaration
+> (`onboarded_models`, admin API, console, config snapshot, registry version). Feasible-set
+> stage `reasoning_effort_unsupported` / requirement `reasoning_effort`
+> (`app/policy/feasible.py`, `app/policy/core.py`): declared-without-the-level = ineligible,
+> undeclared = eligible; after the endpoint app allowlist (no cross-tenant disclosure); the
+> client's level never lowers the hard floor (`Router._check_governance_cap`). Recorded on
+> the DecisionRecord, `sp.reasoning_effort`, `routing_outcomes.reasoning_effort`; the
+> simulator replays it. Tests: `tests/test_reasoning_effort.py`.
+>
+> **Step 2 open: routing over (endpoint, model, effort).** RouteForge still never CHOOSES
+> an effort -- it only honours the client's. Open questions:
+> - Is a candidate (endpoint, model, effort) a separate pool entry, or one candidate with an
+>   effort dimension the router picks after the model? Scoring, the risk floor, replay and
+>   the conflicting core all key on candidate names today.
+> - "Unless the app allows it": the per-app switch that lets RouteForge pick (or lower) the
+>   effort when the client sent one, and what it may pick when the client sent none.
+> - Per-pair price and latency: effort changes output (reasoning) tokens, not the per-token
+>   price, so cost estimation needs an expected-reasoning-tokens term per (model, effort),
+>   learned from `reasoning_tokens` on `routing_outcomes`.
+> - Quality calibration per pair from the start, or per model with an effort offset.
+> - How effort is passed per provider: OpenAI `reasoning_effort` is forwarded as-is today;
+>   vLLM/NIM chat-template flags (e.g. `enable_thinking`) and Bedrock/Anthropic thinking
+>   budgets need a per-endpoint mapping, which would be the first time RouteForge rewrites
+>   a client field.
+> - (Settled in step 1: the semantic cache keys on the requested effort; absent is its own
+>   key, distinct from `none`.)
+
 
 **Why.** Artificial Analysis reports one model (Opus 5.5) at about $1 per agentic task at
 low reasoning effort and about $21 at max. That is the largest single cost lever in their

@@ -30,6 +30,26 @@ DEFAULT_CONFIDENCE = 0.9
 _LITELLM_PREFIX = re.compile(r"^(?:litellm\.\w+: )*(?:\w+Exception - )?")
 
 
+def _keep_reasoning_effort(call: dict, *, onprem_openai: bool) -> None:
+    """B81: exempt the client's `reasoning_effort` from `drop_params` -- on the
+    on-prem OpenAI-compatible path ONLY.
+
+    litellm treats `reasoning_effort` as supported only for the OpenAI models
+    it knows to be reasoning models, so with `drop_params=True` it silently
+    removed the client's value for every onboarded on-prem model (any
+    `openai/<slug>`). There the client's value is forwarded verbatim; whether
+    the endpoint honours it is the endpoint's business (an operator records
+    that with the model's `reasoning_efforts` declaration).
+
+    Cloud providers are left to litellm's own mapping, exactly as before:
+    forcing the raw field through would send Bedrock a `reasoning_effort`
+    beside the `thinking` block litellm already maps it to, and a
+    non-reasoning Azure deployment would 400. A call without the field, or
+    any non-on-prem call, is left exactly as it was."""
+    if onprem_openai and "reasoning_effort" in call:
+        call["allowed_openai_params"] = ["reasoning_effort"]
+
+
 async def _acompletion(model: str, call: dict):
     """`acompletion`, with a context-window refusal translated into the
     backend-neutral `ContextWindowExceeded` so the gateway and API can tell
@@ -302,6 +322,16 @@ class LiteLLMBackend:
                 kwargs["user"] = user
         return litellm_model, kwargs
 
+    def _onprem_openai(self, model: str, litellm_model: str) -> bool:
+        """B81: is this the on-prem OpenAI-compatible path (an onboarded
+        `onprem` model reached as `openai/<slug>`)? The only path whose
+        `reasoning_effort` is exempted from `drop_params`."""
+        if not litellm_model.startswith("openai/"):
+            return False
+        pool = self._reg.effective_pool() if self._reg else self._s.routing.model_pool
+        cand = next((c for c in pool if c.name == model), None)
+        return cand is not None and cand.provider == "onprem"
+
     async def generate(self, model: str, messages: list[Message], price: PriceCfg,
                         tier: str, hint: dict,
                         tools: list[dict] | None = None,
@@ -341,6 +371,7 @@ class LiteLLMBackend:
             call["tool_choice"] = tool_choice
         for k, v in (params or {}).items():
             call.setdefault(k, v)   # never overrides model/messages/stream/tools
+        _keep_reasoning_effort(call, onprem_openai=self._onprem_openai(model, litellm_model))
         start = time.monotonic()
         resp = await _acompletion(model, call)
         latency_ms = (time.monotonic() - start) * 1000
@@ -405,6 +436,7 @@ class LiteLLMBackend:
             call["tool_choice"] = tool_choice
         for k, v in (params or {}).items():
             call.setdefault(k, v)   # never overrides model/messages/stream/tools
+        _keep_reasoning_effort(call, onprem_openai=self._onprem_openai(model, litellm_model))
         start = time.monotonic()
         parts: list[str] = []
         usage: dict = {}

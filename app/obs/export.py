@@ -902,6 +902,12 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                         for k in ("hop_index", "actual_cost_usd", "est_cost_usd", "latency_ms"):
                             if rec.get(k) is not None:
                                 sp.set_attribute(f"sp.{k}", float(rec[k]))
+                        if step == "router":
+                            # B81: the client's requested reasoning effort,
+                            # a closed enum, or "unset" when it sent none.
+                            sp.set_attribute("sp.reasoning_effort",
+                                             redact_value(str(rec.get("reasoning_effort")
+                                                              or "unset")))
                         if i in router_hop_idxs:
                             # EVERY router hop that chose a model is a
                             # generation, not just the one that served the

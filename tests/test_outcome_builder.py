@@ -182,6 +182,7 @@ def test_outcome_context_sorts_and_dedupes_entity_types():
         "app_policy_version": "apv-1",
         "requested_model": None,
         "max_tokens": None,
+        "reasoning_effort": None,
         "trajectory_key": None,
         "inherited_entity_types": [],
         "placement_raised_by": None,
