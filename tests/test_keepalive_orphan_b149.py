@@ -67,6 +67,13 @@ def _setup(monkeypatch, c, app_id: str, *, backend_delay: float):
         await real_record(*a, **k)
     monkeypatch.setattr(routes, "_record_cancelled", record)
 
+    real_finalize = routes._finalize
+
+    async def finalize(*a, **k):
+        events.append("metered_served")
+        await real_finalize(*a, **k)
+    monkeypatch.setattr(routes, "_finalize", finalize)
+
     real_release = routes.release_shielded
 
     async def release(ticket, pending=None):
@@ -216,10 +223,19 @@ def test_task_done_while_send_blocked_is_metered_as_served(monkeypatch, fail_on)
         outcomes = _rows(c, RoutingOutcome, application_id=app.app_id)
         assert [o.status for o in outcomes] == ["ok"]
         assert "metered_cancelled" not in events and "backend_cancelled" not in events
+        # Metered (the `ok` usage row) before the slot is released.
+        assert events.index("metered_served") < events.index("released")
+        assert events.count("metered_served") == 1
         assert c.portal.call(c.app.state.admission.in_flight, app.app_id) == 0
 
 
-def test_task_that_raised_while_send_blocked_records_its_exception_once(monkeypatch):
+def test_task_that_raised_while_send_blocked_records_its_exception_once(monkeypatch, caplog):
+    import logging
+    caplog.set_level(logging.WARNING, logger="serving.api")
+    no_eligible = []
+    real_log_no_eligible = routes._log_no_eligible
+    monkeypatch.setattr(routes, "_log_no_eligible", lambda e, rid: (
+        no_eligible.append(rid), real_log_no_eligible(e, rid)))
     with conformance_client() as c:
         app, events = _setup(monkeypatch, c, "b149-raised", backend_delay=5.0)
         from app.errors import BackendUnavailable
@@ -243,6 +259,61 @@ def test_task_that_raised_while_send_blocked_records_its_exception_once(monkeypa
                             _send_blocks_then_fails("http.response.start"))
         c.portal.call(go)
         assert recorded == ["BackendUnavailable"]
-        assert "metered_cancelled" not in events
+        assert "metered_cancelled" not in events and "metered_served" not in events
         assert events.index("metered_exception") < events.index("released")
         assert c.portal.call(c.app.state.admission.in_flight, app.app_id) == 0
+        # The rows, not only the recorder call: one `error` usage row (a
+        # backend failure) and one routing outcome, nothing else.
+        usage = _rows(c, UsageRecord, application_id=app.app_id)
+        assert [u.status for u in usage] == ["error"]
+        outcomes = _rows(c, RoutingOutcome, application_id=app.app_id)
+        assert len(outcomes) == 1 and outcomes[0].status not in ("ok", "cancelled")
+        assert outcomes[0].request_id == usage[0].request_id
+    # Same operator log as the generator path: the warning and the
+    # no-eligible log, once, for this request.
+    assert no_eligible == [usage[0].request_id]
+    assert any(r.levelno == logging.WARNING and usage[0].request_id in r.getMessage()
+               and "failed with" in r.getMessage() for r in caplog.records)
+
+
+def test_capped_credential_settles_once_to_the_served_cost_after_an_orphan(monkeypatch):
+    """B82: a capped token's reservation settles exactly once, after the
+    orphan was metered, and the spend counted equals the served cost."""
+    from app.apps.credential_cap import CredentialLedger
+    from app.apps.models import CredentialReservation
+    from tests.onboarding.harness import OnboardedApp, add_model, disable_seeded_models
+
+    with conformance_client() as c:
+        app, events = _setup(monkeypatch, c, "b149-capped", backend_delay=0.1)
+        disable_seeded_models(c)
+        add_model(c, "capm", tier="cheap", price_input=1.0, price_output=2.0)
+        r = c.post(f"/admin/applications/{app.app_id}/tokens",
+                   json={"name": "capped", "max_spend_usd": 5.0})
+        assert r.status_code in (200, 201), r.text
+        tid = r.json()["id"]
+        capped = OnboardedApp(c, app.app_id,
+                              {"Authorization": f"Bearer {r.json()['token']}"})
+        settled = []
+        real_settle = CredentialLedger._settle
+
+        async def settle(self, res):
+            settled.append(res)
+            events.append("credential_settled")
+            await real_settle(self, res)
+        monkeypatch.setattr(CredentialLedger, "_settle", settle)
+
+        async def go():
+            with pytest.raises(Exception):
+                await c.app(_scope(capped), _receive_once(),
+                            _send_blocks_then_fails("http.response.start"))
+            await asyncio.sleep(0.1)  # the shielded release task
+        c.portal.call(go)
+        usage = _rows(c, UsageRecord, application_id=app.app_id)
+        assert [u.status for u in usage] == ["ok"] and usage[0].cost_usd > 0
+        assert len(settled) == 1
+        assert events.index("metered_served") < events.index("credential_settled")
+        assert _rows(c, CredentialReservation, token_id=tid) == []
+        tok = next(t for t in c.get(f"/admin/applications/{app.app_id}").json()["tokens"]
+                   if t["id"] == tid)
+    assert tok["spent_usd"] == pytest.approx(usage[0].cost_usd)
+    assert tok["reserved_usd"] == 0.0

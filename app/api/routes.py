@@ -1948,6 +1948,27 @@ class _ReleasingResponse(Response):
             await release_shielded(self._ticket, self._pending)
 
 
+def _observe_keepalive_failure(e: BaseException,
+                               request_id: str) -> tuple[int, str, str | None]:
+    """The operator log and metric for a keepalive task that raised -- the
+    same whether the generator reports it as an error frame or the
+    settlement meters it after a failed send (B149). Returns the client
+    mapping (status, detail, code) for the error frame."""
+    mapped = _error_status_detail(e)
+    if mapped is None:
+        logging.getLogger("serving.api").error(
+            "unhandled error for %s after stream opened", request_id,
+            exc_info=scrubbed_exception(e))
+        metrics.observe_request("-", "error")
+        return (500, "internal error", CODE_INTERNAL_ERROR)
+    if mapped[0] >= 500:
+        logging.getLogger("serving.api").warning(
+            "request %s failed with %d: %s", request_id, mapped[0], mapped[1])
+    metrics.observe_request("-", "rejected")
+    _log_no_eligible(e, request_id)
+    return mapped
+
+
 class _KeepaliveSettlement:
     """B149: meters a keepalive stream's pipeline task exactly once and
     settles it, from whichever runs first -- the body generator or the
@@ -1963,11 +1984,12 @@ class _KeepaliveSettlement:
     ended: served (`_finalize`, the real cost), raised
     (`_record_exception_outcome`) or cancelled by us (`_record_cancelled`)."""
 
-    def __init__(self, task: "asyncio.Task[dict]", *,
+    def __init__(self, task: "asyncio.Task[dict]", *, request_id: str,
                  record_cancelled: Callable[[], Awaitable[None]],
                  record_served: Callable[[dict], Awaitable[None]],
                  record_exception: Callable[[BaseException], Awaitable[None]]) -> None:
         self.task = task
+        self.request_id = request_id
         self._cancelled = record_cancelled
         self._served = record_served
         self._exception = record_exception
@@ -2016,8 +2038,7 @@ class _KeepaliveSettlement:
                 await self.record_cancelled()
             elif self.task.exception() is not None:
                 e = self.task.exception()
-                metrics.observe_request(
-                    "-", "error" if _error_status_detail(e) is None else "rejected")
+                _observe_keepalive_failure(e, self.request_id)
                 await self.meter_exception(e)
             else:
                 # Served but never delivered: the backend was paid, so the
@@ -2041,7 +2062,7 @@ def _keepalive_settlement(request: Request, task: "asyncio.Task[dict]", *,
     common = dict(tenant=tenant, request_id=request_id, s=s, internals=internals,
                   started_ns=started_ns, **outcome)
     return _KeepaliveSettlement(
-        task,
+        task, request_id=request_id,
         record_cancelled=lambda: _record_cancelled(
             request, started=started, app_langfuse=app_langfuse,
             session_id=session_id, **common),
@@ -3023,19 +3044,7 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
         try:
             resp = task.result()
         except Exception as e:
-            mapped = _error_status_detail(e)
-            if mapped is None:
-                logging.getLogger("serving.api").error(
-                    "unhandled error for %s after stream opened", request_id,
-                    exc_info=scrubbed_exception(e))
-                metrics.observe_request("-", "error")
-                mapped = (500, "internal error", CODE_INTERNAL_ERROR)
-            else:
-                if mapped[0] >= 500:
-                    logging.getLogger("serving.api").warning(
-                        "request %s failed with %d: %s", request_id, mapped[0], mapped[1])
-                metrics.observe_request("-", "rejected")
-                _log_no_eligible(e, request_id)
+            mapped = _observe_keepalive_failure(e, request_id)
             # Shielded for the same reason `_finalize` is below: a
             # disconnect landing mid-write must not lose the row. Same
             # recorder as the plain HTTP path (usage `error` row for a backend
