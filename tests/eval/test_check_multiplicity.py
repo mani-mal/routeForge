@@ -197,3 +197,20 @@ def test_the_flag_judges_the_compiled_groups():
     assert {"scope": "compiled_placement=onprem_only", "metric": "pass_rate",
             "state": "regressed"} in flagged["regressed"]
     assert "judged" not in flagged["groups"]["compiled_placement"]["onprem_only"]
+
+
+@pytest.mark.parametrize("candidate_pass", [1.0, 0.0])
+def test_one_figure_holm_and_uncorrected_agree(candidate_pass):
+    """With one judged figure (one metric, groups below the minimum) Holm is
+    the uncorrected rule: same verdict, same states."""
+    ids = _ids(10)
+    keys = {i: {"placement": i, "protection": i, "application": i, "workload": i}
+            for i in ids}                                    # every group has 1 case
+    base = [_score(i) for i in ids]
+    cand = [_score(i, passed=candidate_pass if n < 5 else 1.0) for n, i in enumerate(ids)]
+    plain = _run(base, cand, keys, tolerances={"pass_rate": 0.05})
+    holm = _run(base, cand, keys, tolerances={"pass_rate": 0.05}, correction="holm")
+    assert plain["judged"]["figures"] == holm["judged"]["figures"] == 1
+    assert plain["verdict"] == holm["verdict"]
+    assert plain["overall"]["pass_rate"]["state"] == holm["overall"]["pass_rate"]["state"]
+    assert holm["judged"]["holm_demoted"] == 0

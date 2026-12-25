@@ -364,9 +364,13 @@ policy each case actually ran under, after the gate: `compiled_placement` (the r
 `model_input=raw,client_output=redact`). A tag and its compiled value can differ: a case
 tagged `placement: any` whose policy is `onprem_only` is in `placement=any` and in
 `compiled_placement=onprem_only`. `groups.json`'s `label_mismatches` (and a section of
-`groups.md`) lists every such case with a `cause`: `gate_raised` when the gate tightened
-placement on the request (a sensitivity rule fired on what it detected), `tag_differs`
-when the policy as written is not what the tag says. A tag outside the compiled vocabulary
+`groups.md`) lists every such case with a `cause`, judged against the policy **as
+written** (compiled before the gate), so an authoring mismatch is never hidden behind a
+gate raise: `tag_differs` when the policy as written is not what the tag says;
+`ceiling_forced` when the deployment ceiling overrode the protection the app asked for
+(e.g. `passthrough` without `allow_app_passthrough`); `gate_raised` when the tag matches
+the policy as written and the gate tightened placement on the request (a sensitivity rule
+fired on what it detected). A tag outside the compiled vocabulary
 (`us_only`, `escalated`) is not compared. On the starter suite the two SSN-bearing `any`
 cases show up as `gate_raised`.
 
@@ -490,8 +494,9 @@ Holm's step-down (family-wise, at the one-sided level of each figure's upper end
 evidence does not survive the correction reads `inconclusive (holm-demoted)` — which still
 exits non-zero. Holm never adds a regression. `within_tolerance` is not corrected: a
 `pass` already needs every figure within its tolerance. With the flag, `check.json`'s
-`plan` gains `correction: "holm"` and `judged` gains `holm_demoted`; without it the
-document is unchanged.
+`plan` gains `correction: "holm"` and `judged` gains `holm_demoted`; without the flag the
+document is unchanged by `--check-holm` (the compiled groups of §6.2 are still shown in
+it, unjudged).
 
 **Compiled groups in the check.** The check also shows the two compiled dimensions
 (§6.2): each group's figures with no tolerance applied (`not_checked`, `"judged": false` in

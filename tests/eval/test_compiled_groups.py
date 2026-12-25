@@ -130,3 +130,50 @@ def test_the_run_groups_by_the_compiled_policy(tmp_path):
          "compiled": "onprem_only", "cause": "tag_differs"}]
     md = (tmp_path / "out" / "groups.md").read_text()
     assert "| mislabeled | placement | any | onprem_only | tag_differs |" in md
+
+
+# --- review minor 1: the tag is compared with the policy as written ----------------
+
+def test_an_authoring_mismatch_is_not_hidden_behind_a_gate_raise():
+    """Tagged `any`, written `private_cloud_ok`, raised to `onprem_only` by the
+    gate: the tag was wrong before the gate ran, so the cause is
+    `tag_differs`, not `gate_raised`."""
+    tags = {"a": {"placement": "any"}}
+    compiled = {"a": {"compiled_placement": "onprem_only", "compiled_protection": "enforced",
+                      "written_placement": "private_cloud_ok",
+                      "written_protection": "enforced", "placement_raised": True}}
+    assert label_mismatches(tags, compiled) == [
+        {"case_id": "a", "dimension": "placement", "tag": "any",
+         "compiled": "onprem_only", "cause": "tag_differs"}]
+
+
+def test_a_tag_matching_the_written_policy_is_gate_raised():
+    tags = {"a": {"placement": "any"}}
+    compiled = {"a": {"compiled_placement": "onprem_only", "compiled_protection": "enforced",
+                      "written_placement": "any", "written_protection": "enforced",
+                      "placement_raised": True}}
+    assert [m["cause"] for m in label_mismatches(tags, compiled)] == ["gate_raised"]
+
+
+def test_a_ceiling_forced_protection_has_its_own_cause():
+    """Tagged (and written) `passthrough`, but the deployment ceiling forbids
+    raw I/O and compiled it to `enforced`."""
+    tags = {"a": {"protection": "passthrough"}}
+    compiled = {"a": {"compiled_placement": "any", "compiled_protection": "enforced",
+                      "written_placement": "any", "written_protection": "enforced",
+                      "protection_ceiling_forced": True}}
+    assert label_mismatches(tags, compiled) == [
+        {"case_id": "a", "dimension": "protection", "tag": "passthrough",
+         "compiled": "enforced", "cause": "ceiling_forced"}]
+
+
+def test_the_run_flags_an_authoring_mismatch_under_a_gate_raise(tmp_path):
+    case = _case("pc-ssn", "Summarise the claim for SSN 482-73-1946. Is it approved?",
+                 expected="approved", workload="claim", residency="private_cloud_ok",
+                 synthetic=True)
+    case["tags"]["placement"] = "any"
+    suite, eps = _write_inputs(tmp_path, [*json.loads(json.dumps(DEFAULT_CASES)), case])
+    doc = _run(suite, eps, tmp_path / "out", group_report=True, min_group_size=1).groups
+    (row,) = [m for m in doc["label_mismatches"] if m["case_id"] == "pc-ssn"]
+    assert row["cause"] == "tag_differs"
+    assert row["compiled"] == "onprem_only"

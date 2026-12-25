@@ -20,7 +20,8 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 - **Compiled-policy groups (B67 item 2).** `--group-report` and the router-version check
   also group by `compiled_placement` and `compiled_protection` -- the residency and
   protection each case ran under after the gate -- beside the author tags, and list every
-  case whose tag disagrees (`label_mismatches`, cause `gate_raised` or `tag_differs`). The
+  case whose tag disagrees (`label_mismatches`, cause `tag_differs`, `ceiling_forced` or `gate_raised`, judged against
+  the policy as written). The
   check shows the compiled groups but judges them only with `--judge-compiled-groups`, so
   no existing verdict changes; then it skips a compiled group holding the same cases as one
   already judged.
@@ -29,8 +30,8 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   are `inconclusive` (exit 4), never a pass; a hard failure at any seed exits 2.
 - **Multiplicity (B67 item 4).** The CLI prints the number of figures judged beside the
   verdict (`check.md` already did). `--check-holm` applies Holm's step-down to the
-  regression calls; a demoted call reads `inconclusive (holm-demoted)`. Without the flag
-  `check.json` is unchanged.
+  regression calls; a demoted call reads `inconclusive (holm-demoted)`. The default
+  `check.json` is unchanged by `--check-holm`'s addition.
 
 ### Changed
 

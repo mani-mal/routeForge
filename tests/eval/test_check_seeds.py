@@ -146,3 +146,9 @@ def test_cli_judge_compiled_groups_is_recorded_and_needs_a_candidate(tmp_path):
                 "--judge-compiled-groups")
     assert proc.returncode in (0, 4), proc.stderr
     assert json.loads((out / "check.json").read_text())["plan"]["judge_compiled_groups"]
+
+
+def test_the_seed_cap_boundary():
+    assert parse_seed_range("0-99") == list(range(100))      # exactly MAX_SEEDS
+    with pytest.raises(ValueError, match="at most 100"):
+        parse_seed_range("0-100")                             # one more

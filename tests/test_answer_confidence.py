@@ -208,3 +208,37 @@ def test_export_stamps_the_answer_confidence(monkeypatch):
     assert "sp.answer_confidence" not in hop.attributes
     assert "sp.answer_confidence_source" not in hop.attributes
     json.dumps(dict(hop.attributes))            # content-free and serializable
+
+
+# --- review minor 2: the streaming hop and a failed request ------------------------
+
+def test_the_streaming_router_hop_records_none_with_no_value():
+    gw = _gateway()
+
+    async def go():
+        stream, records = await gw.run_stream(
+            _ctx(), [Message(role="user", content="hi")], 10, 0.1, {})
+        await stream.aclose()
+        return records
+
+    (hop,) = [r for r in asyncio.run(go()) if r.step == "router"]
+    assert hop.answer_confidence_source == "none"
+    assert hop.answer_confidence is None
+    dumped = hop.model_dump()
+    assert dumped["answer_confidence_source"] == "none"
+    assert dumped["answer_confidence"] is None
+
+
+def test_a_backend_failed_row_has_null_confidence_fields():
+    from app.apps.outcomes import build_failure_outcome
+
+    failed_hop = DecisionRecord(
+        step="gateway", chosen=None, reason="local-8b failed; retrying peer/escalating",
+        attempted="local-8b", tier_target="cheap",
+        scoring={"candidates": [{"name": "local-8b"}]}).model_dump()
+    row = build_failure_outcome(
+        status="backend_failed", request_id="r", application_id="a", outcome_ctx={},
+        routing_policy_version="v", endpoint_registry_version=None, workload=None,
+        workload_source="none", attempts=("local-8b",), routing_trace=[failed_hop])
+    assert row["answer_confidence"] is None
+    assert row["answer_confidence_source"] is None

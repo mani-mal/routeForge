@@ -716,6 +716,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             # the post-gate context here is the one each pinned call gets.
             try:
                 det, rules, eff = pipeline._gate_inputs(app_policy, PROFILE)
+                written = eff   # the policy as written, before the gate's signals
                 ctx, reps, eff = gate.evaluate(
                     f"{case.id}:gate", TENANT_ID,
                     ChatRequest(model="auto", messages=messages),
@@ -729,7 +730,17 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                 "compiled_protection": protection_label(eff.protection.model_input,
                                                         eff.protection.client_output),
                 "placement_raised": any(src.startswith(("rule:", "governance:"))
-                                        for src in eff.placement.sources)}
+                                        for src in eff.placement.sources),
+                # B67 review minor 1: the pre-gate values the tag is compared
+                # with, and whether the deployment ceiling forced protection.
+                "written_placement": str(written.placement.residency),
+                "written_protection": protection_label(written.protection.model_input,
+                                                       written.protection.client_output),
+                "protection_ceiling_forced": any(
+                    written.protection.sources.get(axis) == "ceiling"
+                    and value == "redact"
+                    for axis, value in (("model_input", written.protection.model_input),
+                                        ("client_output", written.protection.client_output)))}
             post = feasible_set(settings, registry, ctx, tenant_id=TENANT_ID)
             pre_names = sorted(c.name for c in pre.eligible)
             post_names = sorted(c.name for c in post.eligible)

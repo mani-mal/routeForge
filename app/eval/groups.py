@@ -176,30 +176,47 @@ def dimensions_of(keys: dict[str, dict[str, str]]) -> tuple[str, ...]:
 #: why a tag and its compiled value differ (`label_mismatches`).
 CAUSE_GATE_RAISED = "gate_raised"   # the gate tightened placement on this request
 CAUSE_TAG = "tag_differs"           # the policy as written is not what the tag says
+CAUSE_CEILING = "ceiling_forced"    # the deployment ceiling overrode the protection asked for
 
 
 def label_mismatches(tags: dict[str, dict], compiled: dict[str, dict]) -> list[dict]:
     """Every case whose `placement` / `protection` tag names a compiled value
-    and disagrees with it, sorted by case id then dimension. A missing tag, or
-    one outside the compiled vocabulary, is not comparable and not listed.
+    and disagrees with the value the case RAN under, sorted by case id then
+    dimension. A missing tag, or one outside the compiled vocabulary, is not
+    comparable and not listed.
 
-    `cause` is `gate_raised` for a placement the gate tightened on the request
-    (a sensitivity rule or a governance hint: `compiled[...]["placement_raised"]`
-    is true), else `tag_differs` -- the policy as written is not what the tag
-    says."""
+    The cause compares the tag with the policy AS WRITTEN (the pre-gate
+    compiled policy, `compiled[...]["written_<dim>"]`), so an authoring
+    mismatch is never hidden behind a gate raise:
+
+    - `ceiling_forced` -- protection only: the tag differs from what was
+      compiled because the deployment ceiling overrode the mode the app asked
+      for (`protection_ceiling_forced`);
+    - `tag_differs` -- the policy as written is not what the tag says;
+    - `gate_raised` -- the tag matches the policy as written and the gate
+      tightened placement on the request (a sensitivity rule or a hint).
+
+    A caller that gives no `written_<dim>` gets the post-gate value compared,
+    with `placement_raised` deciding `gate_raised`."""
     out: list[dict] = []
     for case_id in sorted(compiled):
+        info = compiled[case_id]
         for dim in ("placement", "protection"):
             tag = (tags.get(case_id) or {}).get(_TAG[dim])
             if tag is None or str(tag) not in _COMPARABLE[dim]:
                 continue
-            value = compiled[case_id][COMPILED_OF[dim]]
-            if str(tag) != value:
-                raised = dim == "placement" and bool(
-                    compiled[case_id].get("placement_raised"))
-                out.append({"case_id": case_id, "dimension": dim, "tag": str(tag),
-                            "compiled": value,
-                            "cause": CAUSE_GATE_RAISED if raised else CAUSE_TAG})
+            value = info[COMPILED_OF[dim]]
+            if str(tag) == value:
+                continue
+            if dim == "protection" and info.get("protection_ceiling_forced"):
+                cause = CAUSE_CEILING
+            elif f"written_{dim}" in info:
+                cause = CAUSE_TAG if str(tag) != info[f"written_{dim}"] else CAUSE_GATE_RAISED
+            else:
+                raised = dim == "placement" and bool(info.get("placement_raised"))
+                cause = CAUSE_GATE_RAISED if raised else CAUSE_TAG
+            out.append({"case_id": case_id, "dimension": dim, "tag": str(tag),
+                        "compiled": value, "cause": cause})
     return out
 
 
@@ -390,9 +407,11 @@ def render_group_report(doc: dict, *, detail: str) -> str:
             lines += ["Cases whose placement or protection tag names a compiled value "
                       "other than the one the case ran under. They are grouped by "
                       "their tag under the tag dimension and by the compiled value "
-                      "under the compiled one. `gate_raised`: the gate tightened "
-                      "placement on the request (a sensitivity rule); `tag_differs`: "
-                      "the policy as written is not what the tag says.", "",
+                      "under the compiled one. `tag_differs`: the policy as written "
+                      "is not what the tag says; `gate_raised`: the tag matches the "
+                      "policy as written and the gate tightened placement on the "
+                      "request (a sensitivity rule); `ceiling_forced`: the deployment "
+                      "ceiling overrode the protection the app asked for.", "",
                       "| case | dimension | tag | compiled | cause |",
                       "|---|---|---|---|---|"]
             lines += [f"| {m['case_id']} | {m['dimension']} | {m['tag']} | "
