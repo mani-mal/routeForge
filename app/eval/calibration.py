@@ -80,8 +80,9 @@ _CI_HIGH_P = 1.0 - _CI_LOW_P
 
 # `cancelled` (B78): the client left before any answer -- no model output to judge.
 # The content guard's statuses: refused before any model answered.
+# `at_capacity` (B82): every eligible endpoint was busy -- no model answered.
 EXCLUDED_STATUSES = ("no_eligible", "backend_failed", "context_overflow", "cancelled",
-                     "content_blocked", "content_guard_unavailable")
+                     "content_blocked", "content_guard_unavailable", "at_capacity")
 PRIOR_SOURCES = ("published", "tier_default")
 OVERRIDE_SOURCES = ("calibrated", "customer")
 

@@ -370,11 +370,48 @@ def test_a_guard_only_request_whose_usage_write_failed_keeps_the_guard_part(monk
     assert spent == pytest.approx(guard_part)
 
 
-def test_settlement_with_no_rows_keeps_the_guard_part_when_the_guard_ran():
-    assert settled_cost(1.0, 0.001, [], dispatched=False, guard_dispatched=True,
-                        guard_reserved=0.2) == pytest.approx(0.2)
-    assert settled_cost(1.0, 0.001, [], dispatched=False,
-                        guard_reserved=0.2) == 0.0
+def test_settlement_with_no_rows_settles_the_guard_at_its_metered_spend():
+    """No usage row and no model call: the guard is charged what it metered
+    (carried in the settlement box), and the whole guard part only when the
+    guard's cost is unknown or the usage row's write failed."""
+    kw = dict(dispatched=False, guard_reserved=0.2)
+    assert settled_cost(1.0, 0.001, [], guard_metered_usd=0.0, **kw) == 0.0
+    assert settled_cost(1.0, 0.001, [], guard_metered_usd=0.03, **kw) == pytest.approx(0.03)
+    assert settled_cost(1.0, 0.001, [], guard_metered_usd=0.0, usage_write_failed=True,
+                        **kw) == pytest.approx(0.2)
+    assert settled_cost(1.0, 0.001, [], guard_metered_usd=0.0, guard_unknown=True,
+                        **kw) == pytest.approx(0.2)
+    assert settled_cost(1.0, 0.001, [], guard_metered_usd=0.5, guard_unknown=True,
+                        **kw) == pytest.approx(0.5)          # never below metered
+
+
+def test_a_guard_block_that_metered_nothing_settles_at_zero(monkeypatch):
+    """The guard ran (and allowed), its calls metered $0 (no billed tokens),
+    then the request was refused before any model call on a path that writes
+    no usage row of its own (a pinned-model refusal) -- and nothing failed. Settlement charges $0, not the
+    guard part of the reservation."""
+    from app.gateway.backends import litellm_backend
+    from tests._litellm_fake import make_response
+    from tests.test_credential_cap_http import _HI, _issue, _settled
+
+    async def backend(**kw):
+        if "lg" in str(kw.get("model")) or "lg/v1" in str(kw.get("api_base")):
+            return make_response(content="safe", prompt_tokens=0,
+                                 completion_tokens=0)
+        raise AssertionError("no model call expected")
+    monkeypatch.setattr(litellm_backend, "acompletion", backend)
+    with conformance_client() as c:
+        onboard(c, "g-zero", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)
+        r = c.put("/admin/applications/g-zero/policy",
+                  json={"content_guard": {"mode": "enforce",
+                                          "classifier": {"model": "lg"}}})
+        assert r.status_code == 200, r.text
+        app, tid = _issue(c, "g-zero", 5.0)
+        resp = app.chat({**_HI, "max_tokens": 10, "model": "judge-m"})
+        assert resp.status_code in (400, 403, 422), resp.text   # refused, no model call
+        assert _settled(c, "g-zero", tid) == 0.0
 
 
 def test_the_output_check_reserves_max_chunks_whatever_the_output_bound():
@@ -391,3 +428,41 @@ def test_the_output_check_reserves_max_chunks_whatever_the_output_bound():
         sv = c.app.state.settings.serving
         n, chars = int(sv.content_guard_max_chunks), int(sv.content_guard_max_scan_chars)
     assert both - inp >= n * (chars * 4) * 4.0 / 1e6
+
+
+def test_a_guard_then_refusal_whose_usage_write_failed_keeps_the_guard_part(monkeypatch):
+    """The same refusal with no model call, but the guard billed tokens and
+    its usage row failed to write: settlement keeps the guard part."""
+    from app.apps import store
+    from app.gateway.backends import litellm_backend
+    from tests._litellm_fake import make_response
+    from tests.test_credential_cap_http import _HI, _issue, _settled
+
+    async def backend(**kw):
+        if "lg" in str(kw.get("model")) or "lg/v1" in str(kw.get("api_base")):
+            return make_response(content="safe")
+        raise AssertionError("no model call expected")
+    monkeypatch.setattr(litellm_backend, "acompletion", backend)
+
+    async def broken(*a, **kw):
+        raise RuntimeError("usage write failed")
+    with conformance_client() as c:
+        onboard(c, "g-wf", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)
+        r = c.put("/admin/applications/g-wf/policy",
+                  json={"content_guard": {"mode": "enforce",
+                                          "classifier": {"model": "lg"}}})
+        assert r.status_code == 200, r.text
+        app, tid = _issue(c, "g-wf", 5.0)
+        monkeypatch.setattr(store, "record_usage", broken)
+        body = {**_HI, "max_tokens": 10, "model": "judge-m"}
+        resp = app.chat(body)
+        assert resp.status_code in (400, 403, 422), resp.text
+        spent = _settled(c, "g-wf", tid)
+        view = c.portal.call(lambda: _policy_view(c, "g-wf"))
+        from app.models import ChatRequest
+        guard_part = routes._credential_guard_worst_case(
+            _Req(c.app), view, ChatRequest(**body), 10, fallback_price=2.0)
+    assert guard_part > 0
+    assert spent == pytest.approx(guard_part)

@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import ContextVar
 import datetime as dt
 import hashlib
 import hmac
@@ -810,6 +811,7 @@ async def _record_cancelled(request: Request, *, tenant: str, request_id: str,
                 cost_estimated=_served_cost_estimated(served))
             await session.commit()
     except Exception:
+        _mark_usage_write_failed()
         logging.getLogger("serving.obs").exception(
             "cancelled-usage record failed (swallowed)")
     await _record_failure_outcome(
@@ -900,6 +902,7 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
                 cost_estimated=_served_cost_estimated(served))
             await session.commit()
     except Exception:
+        _mark_usage_write_failed()
         logging.getLogger("serving.obs").exception(
             "error-usage record failed (swallowed)")
     await _record_failure_outcome(
@@ -927,6 +930,18 @@ async def _record_failed(request: Request, *, tenant: str, request_id: str,
         session_forwarded=forwarded,
         request_shape=(internals or {}).get("request_shape"),
         guard=_guard_record(internals))
+
+
+#: B82: the request's settlement box; a swallowed usage-row write marks it,
+#: so a capped credential's settlement knows a missing row means a failed
+#: write (keep the guard part), not a request that metered nothing.
+_USAGE_WRITE_BOX: ContextVar[dict | None] = ContextVar("usage_write_box", default=None)
+
+
+def _mark_usage_write_failed() -> None:
+    box = _USAGE_WRITE_BOX.get()
+    if box is not None:
+        box["usage_write_failed"] = True
 
 
 async def _record_guard_spend_usage(request: Request, *, tenant: str,
@@ -974,6 +989,7 @@ async def _record_guard_spend_usage(request: Request, *, tenant: str,
                 cost_estimated=_served_cost_estimated(served))
             await session.commit()
     except Exception:
+        _mark_usage_write_failed()
         logging.getLogger("serving.obs").exception(
             "guard-spend usage record failed (swallowed)")
 
@@ -1038,6 +1054,7 @@ async def _record_usage_and_outcome(request: Request, usage: dict | None,
         if commit_attempted:
             # The commit's outcome is unknown: never rewrite the usage row (a
             # duplicate meter), retry only the outcome (its key is the request id).
+            _mark_usage_write_failed()
             log.exception("usage record failed (swallowed)")
             if outcome is not None:
                 await _record_outcome(request, outcome)
@@ -1062,6 +1079,7 @@ async def _record_usage(request: Request, usage: dict) -> None:
             await store.record_usage(session, **usage)
             await session.commit()
     except Exception:  # usage metering must never break serving
+        _mark_usage_write_failed()
         logging.getLogger("serving.obs").exception("usage record failed (swallowed)")
 
 
@@ -1331,6 +1349,7 @@ async def _record_guard_rejection(request: Request,
                 status="rejected", reason=status)
             await session.commit()
     except Exception:
+        _mark_usage_write_failed()
         logging.getLogger("serving.obs").exception(
             "guard-rejection usage record failed (swallowed)")
     await _record_failure_outcome(
@@ -1543,6 +1562,7 @@ async def _record_rate_limited(request: Request, tenant: str, request_id: str,
                 onprem_only=False, status="rejected", reason=reason)
             await session.commit()
     except Exception:
+        _mark_usage_write_failed()
         logging.getLogger("serving.obs").exception(
             "%s usage record failed (swallowed)", reason)
 
@@ -1684,7 +1704,7 @@ def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
         OUTPUT_CAPABLE_PROTOCOLS, _chat_messages, _chat_messages_response)
     from app.policy.guard.judge_prompt import build_judge_messages
     from app.policy.guard.scan import (
-        CHUNK_OVERLAP, chunk, request_definitions_message, scan_text,
+        chunk, request_definitions_message, scan_text,
         select_scan_messages)
 
     guard = compile_policy(app_policy, request.app.state.settings).protection
@@ -2037,8 +2057,10 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
             meter.get("internals"))
         reservation.guard_unknown = lambda: bool(
             (meter.get("internals") or {}).get("guard_unknown"))
-        reservation.guard_dispatched = lambda: bool(
-            (meter.get("internals") or {}).get("guard_dispatched"))
+        reservation.guard_metered = lambda: float(
+            _guard_spend(meter.get("internals")) or 0.0)
+        reservation.usage_write_failed = lambda: bool(meter.get("usage_write_failed"))
+        _USAGE_WRITE_BOX.set(meter)
         reservation.dispatched = lambda: bool(
             (meter.get("internals") or {}).get("attempted"))
     slots = request.app.state.endpoint_slots.request_handle(request_id)
@@ -2089,6 +2111,7 @@ async def _serve_admitted(body: ChatRequest, request: Request, *, s, request_id:
                         onprem_only=False, status="rejected", reason="budget")
                     await session.commit()
             except Exception:
+                _mark_usage_write_failed()
                 logging.getLogger("serving.obs").exception(
                     "rejected-usage record failed (swallowed)")
             metrics.observe_request("-", "budget_exceeded")
@@ -2714,6 +2737,7 @@ async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
             usage_row["cost_usd"] += float(carried.get("cost_usd") or 0.0)
             usage_row["cost_estimated"] = True
     except Exception:  # usage metering must never break serving
+        _mark_usage_write_failed()
         logging.getLogger("serving.obs").exception(
             "usage record failed (swallowed)")
     # The request's routing outcome (P2b-2): content-free, built from the

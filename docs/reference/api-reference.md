@@ -659,7 +659,7 @@ Admin session cookie required (`401` without). No new table.
 | Parameter | Default | Notes |
 |---|---|---|
 | `application_id` | all | filter to one application |
-| `reason` | all | one of `budget`, `content_blocked`, `content_guard_unavailable`, `pinned_model`, `no_eligible`, `context_overflow`, `verify_failed`, or `unknown` (rows with no recorded reason); anything else is `422` |
+| `reason` | all | one of `budget`, `content_blocked`, `content_guard_unavailable`, `pinned_model`, `no_eligible`, `context_overflow`, `verify_failed`, `rate_limited`, `credential_cap`, `at_capacity`, or `unknown` (rows with no recorded reason); anything else is `422` |
 | `since`, `until` | `until` = now, `since` = `until` minus 7 days | ISO-8601; a value with no offset is UTC; a bad value is `422`. The effective values are echoed in the response |
 | `include_errors` | `false` | `true` adds `status = error` rows (backend failures) to the `rejected` rows |
 | `limit` | `100` | capped at `1000`; below 1 is `422` |

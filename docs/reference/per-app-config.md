@@ -1845,9 +1845,13 @@ budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
   fewer concurrent requests; settlement still charges only what was metered. The shared
   estimate behind `max_tpm` and `cost_estimate_stance` is unchanged (it is reconciled at
   release).
-- **A guard that ran is never refunded.** When no model was called but a guard call went
-  out (the guard blocked, or a later refusal) and the usage row could not be written,
-  settlement keeps the guard part of the reservation.
+- **A guard that ran is settled at what it metered.** When no model was called and no
+  usage row exists (the guard allowed, then a refusal that writes no row of its own; or the
+  guard metered $0, so no row was needed), settlement keeps the guard spend the request
+  metered -- $0 for a guard that billed nothing. It keeps the whole guard part of the
+  reservation only when the guard's cost is unknown (a timed-out, cancelled or failed
+  call) or a usage-row write was swallowed, since the missing row may be the one that
+  carried the spend.
 - **Known limits.** The 32 768-token output bound is RouteForge's reservation bound only;
   it is not forwarded upstream as `max_tokens`, so a client that sends no cap can, once,
   overshoot by what the backend generates past it. Hidden reasoning tokens of an abandoned

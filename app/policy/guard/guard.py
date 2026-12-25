@@ -276,7 +276,8 @@ class _Run:
 #: been billed (`prompt_may_have_been_billed`) has an unknown, unmetered cost:
 #: the box gets `guard_unknown = True`, and a capped credential's settlement
 #: keeps the whole guard part of its reservation. `guard_dispatched = True`
-#: is set as the guard's model calls go out. None = nobody is counting.
+#: is set as the guard's model calls go out (diagnostic; settlement reads
+#: the metered guard spend instead). None = nobody is counting.
 GUARD_CALL_UNKNOWN: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "guard_call_unknown", default=None)
 

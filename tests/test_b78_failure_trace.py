@@ -181,3 +181,9 @@ def test_report_counts_cancelled_in_denominator_not_served():
     rows = [{"status": "ok", "latency_ms": 10.0, "cost_usd": 0.1},
             {"status": "cancelled", "latency_ms": 5.0, "cost_usd": 0.0}]
     assert _summarize_bucket(rows)["served_ok_rate"] == 0.5
+
+
+def test_calibration_excludes_at_capacity_rows():
+    """B82: an `at_capacity` request was refused before any backend answered."""
+    from app.eval.calibration import EXCLUDED_STATUSES
+    assert "at_capacity" in EXCLUDED_STATUSES

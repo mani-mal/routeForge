@@ -491,3 +491,22 @@ def test_report_states_agreement_as_na_when_not_computable():
     row = make_row("bf", "app-a", status="backend_failed", prompt_tokens=0, routing_tokens=200)
     report = _report([row], make_snapshot())
     assert "model n/a over 0 compared rows; outcome 100.0% over 1 simulated rows." in report
+
+
+# --- B82: `at_capacity` is transient endpoint load, never replayed ------------
+
+@pytest.mark.parametrize("status", ["at_capacity", "cancelled"])
+def test_an_at_capacity_row_is_excluded_like_cancelled_and_never_replayed(status, monkeypatch):
+    simulated: list[str] = []
+    real = simulate_mod.simulate_row
+
+    def spy(scn, row, observed):
+        simulated.append(row["request_id"])
+        return real(scn, row, observed)
+
+    monkeypatch.setattr(simulate_mod, "simulate_row", spy)
+    busy = _rejected_row("busy", status=status)
+    results, excluded = _run([busy, make_row("ok1", "app-a")], _snap(), _raise_cap())
+    assert [r.row["request_id"] for r in results] == ["ok1"]
+    assert excluded["unknown_status"] == 1                     # same reason as `cancelled`
+    assert "busy" not in simulated

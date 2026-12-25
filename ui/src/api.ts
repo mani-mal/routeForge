@@ -557,7 +557,8 @@ export interface UsageSummary {
   rejected_count: number;
   // B135: rejected_count split by reason (budget, content_blocked,
   // content_guard_unavailable, pinned_model, no_eligible, context_overflow,
-  // verify_failed; "unknown" for rows written before the column existed).
+  // verify_failed, rate_limited, credential_cap, at_capacity; "unknown" for
+  // rows written before the column existed).
   rejected_by_reason?: Record<string, number>;
   // Requests that failed on the backend (status "error", spec §4 / B38).
   // Counted here only -- never in count, spend, tokens or latency.

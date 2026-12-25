@@ -404,6 +404,7 @@ with the class of the recorded status:
 | `no_eligible` | rejected | the router found no candidate at the first decision |
 | `context_overflow` | rejected | every attempt was refused for size; replay models that as a `context_window` rejection |
 | `cancelled` | (excluded) | the client left before an answer. The simulator does not replay it: it is counted under `excluded.unknown_status`, which therefore includes `cancelled` rows (kept so existing reports stay byte-identical) |
+| `at_capacity` | (excluded) | every eligible endpoint was at its `max_concurrent` (B82). Transient endpoint load, which the simulator does not model: counted under `excluded.unknown_status`, like `cancelled` |
 
 `outcome_agreement` is the share that match. Two counts say which way it went wrong:
 `recorded_rejected_but_routed` (out of `recorded_rejected`) and
