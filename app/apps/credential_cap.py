@@ -24,6 +24,7 @@ the store. Content-free: ids, amounts, times.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import weakref
@@ -70,7 +71,8 @@ def _money(v: float) -> str:
 def settled_cost(reserved: float, floor: float, usage_rows, *,
                  failed_attempts: int = 0, refused_attempts: int = 0,
                  attempt: float | None = None, semantic_hit: bool = False,
-                 dispatched: bool = True) -> float:
+                 dispatched: bool = True, stream_failed_attempts: int = 0,
+                 stream_estimate_usd: float = 0.0) -> float:
     """What a finished request keeps against its credential, from its usage
     rows (`(status, reason, cost_usd, total_tokens, semantic_cache_saved_usd)`)
     and its backend calls the meter never saw (the gateway meters only calls
@@ -85,6 +87,11 @@ def settled_cost(reserved: float, floor: float, usage_rows, *,
       refusal) -- each keeps `floor`, one call's prompt at the highest
       reachable input price.
 
+    - `stream_failed_attempts`: real-token streams that ended without their
+      terminal chunk. Each keeps one `attempt` IN PLACE OF its partial
+      estimate (`stream_estimate_usd`, already in the metered cost), never
+      both -- or the estimate, if it is higher.
+
     Then, by usage rows:
 
     - none: the full reservation (the meter failed: nothing says it was
@@ -96,8 +103,9 @@ def settled_cost(reserved: float, floor: float, usage_rows, *,
       the full reservation, unless the request was a semantic-cache hit
       (`semantic_hit`, or a row with `semantic_cache_saved_usd > 0`), which
       made no model call and keeps its metered cost;
-    - only refusals before any dispatch (`PRE_DISPATCH_REASONS`): the metered
-      cost -- normally 0; a content-guard call that ran is kept;
+    - only refusal reasons from `PRE_DISPATCH_REASONS`: the metered cost plus
+      the unmetered calls -- normally 0; a content-guard call that ran, or a
+      call that failed before an output-guard block, is kept;
     - anything else (an error, a timeout, a cancellation, a refusal after a
       backend call): max(metered + the unmetered calls, `floor`).
     """
@@ -106,6 +114,9 @@ def settled_cost(reserved: float, floor: float, usage_rows, *,
         return float(reserved) if dispatched else 0.0
     per_call = float(reserved) if attempt is None else float(attempt)
     metered = sum(float(r[2] or 0.0) for r in rows)
+    if stream_failed_attempts > 0:
+        est = min(max(0.0, float(stream_estimate_usd)), metered)
+        metered = metered - est + max(est, int(stream_failed_attempts) * per_call)
     unmetered = (max(0, int(failed_attempts)) * per_call
                  + max(0, int(refused_attempts)) * float(floor))
     served = [r for r in rows if r[0] == "ok"]
@@ -117,7 +128,10 @@ def settled_cost(reserved: float, floor: float, usage_rows, *,
             return float(reserved)
         return metered + unmetered
     if all(r[0] == "rejected" and r[1] in PRE_DISPATCH_REASONS for r in rows):
-        return metered
+        # Normally 0 + 0. But a refusal can follow unmetered calls (a call
+        # timed out after sending, the failover was served, then the output
+        # guard blocked it): those calls are still kept.
+        return metered + unmetered
     return max(metered + unmetered, float(floor))
 
 
@@ -143,6 +157,9 @@ class Reservation:
         # Set by the route: calls whose failure shows nothing was generated
         # (each keeps `floor`).
         self.refused_attempts: Callable[[], int] = lambda: 0
+        # Set by the route: (streams that ended without a terminal chunk,
+        # their estimate already metered).
+        self.failed_streams: Callable[[], tuple[int, float]] = lambda: (0, 0.0)
         # Set by the route: did any backend call start? Defaults to True
         # (unknown counts as dispatched: the safe side for a cap).
         self.dispatched: Callable[[], bool] = lambda: True
@@ -164,6 +181,7 @@ class CredentialLedger:
         self._max_hold = max_hold_s
         self._clock = clock
         self._held: "weakref.WeakSet[Reservation]" = weakref.WeakSet()
+        self._pending: set = set()   # cancelled reservations being undone
 
     async def _lock(self, s, token_id: str) -> None:
         locked = await s.execute(
@@ -181,6 +199,29 @@ class CredentialLedger:
         error: fail closed)."""
         amount, floor = max(0.0, float(amount)), max(0.0, float(floor))
         per_call = None if attempt is None else min(max(0.0, float(attempt)), amount)
+        # Shielded: a cancel landing between the commit and the in-memory
+        # registration would leave a reservation row nothing renews or
+        # settles. The work finishes; whatever it reserved is released at 0.
+        task = asyncio.ensure_future(self._reserve_retrying(
+            token_id, request_id, cap, amount, floor, per_call))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._undo_cancelled)
+            raise
+
+    def _undo_cancelled(self, task: "asyncio.Future") -> None:
+        if task.cancelled() or task.exception() is not None:
+            return
+        res = task.result()
+        res.dispatched = lambda: False      # nothing was sent: settles at 0
+        undo = asyncio.ensure_future(res.release())
+        self._pending.add(undo)
+        undo.add_done_callback(self._pending.discard)
+
+    async def _reserve_retrying(self, token_id: str, request_id: str, cap: float,
+                                amount: float, floor: float,
+                                per_call: float | None) -> Reservation:
         for try_no in (1, 2):
             try:
                 res = await self._reserve_once(token_id, request_id, cap, amount, floor)
@@ -268,9 +309,11 @@ class CredentialLedger:
                 try:
                     failed = int(res.failed_attempts() or 0)
                     refused = int(res.refused_attempts() or 0)
+                    streams, stream_est = res.failed_streams()
                 except Exception:
                     # Unknown: settle at the reservation (the safe side).
                     failed, refused, res.attempt = 1, 0, None
+                    streams, stream_est = 0, 0.0
                 try:
                     dispatched = bool(res.dispatched())
                 except Exception:
@@ -284,6 +327,8 @@ class CredentialLedger:
                                           failed_attempts=failed,
                                           refused_attempts=refused,
                                           attempt=res.attempt, semantic_hit=hit,
+                                          stream_failed_attempts=int(streams or 0),
+                                          stream_estimate_usd=float(stream_est or 0.0),
                                           dispatched=dispatched)
                     await s.execute(update(CredentialSpend)
                                     .where(CredentialSpend.token_id == res.token_id)
@@ -299,6 +344,8 @@ class CredentialLedger:
     async def renew(self) -> int:
         """Push the lease of every reservation this replica holds (for less
         than `max_hold_s`) one TTL forward. Never raises."""
+        if not any(not r.released for r in list(self._held)):
+            return 0
         try:
             async with self._db.session() as s:
                 now = await db_now(s, self._clock)
@@ -336,8 +383,17 @@ class CredentialLedger:
                 .where(CredentialReservation.token_id.in_(ids),
                        CredentialReservation.lease_until > now)
                 .group_by(CredentialReservation.token_id))).all())
+            # A lapsed reservation is already owed at its full amount (the
+            # next admission on the token settles it): show it as spent.
+            lapsed = dict((await s.execute(
+                select(CredentialReservation.token_id,
+                       func.sum(CredentialReservation.reserved_usd))
+                .where(CredentialReservation.token_id.in_(ids),
+                       CredentialReservation.lease_until <= now)
+                .group_by(CredentialReservation.token_id))).all())
         for t in ids:
-            out[t] = (float(spent.get(t) or 0.0), float(reserved.get(t) or 0.0))
+            out[t] = (float(spent.get(t) or 0.0) + float(lapsed.get(t) or 0.0),
+                      float(reserved.get(t) or 0.0))
         return out
 
 

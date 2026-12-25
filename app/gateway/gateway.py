@@ -537,22 +537,23 @@ class Gateway:
                     cand.name, messages, price, cand.tier, hint,
                     tools=tools, tool_choice=tool_choice, params=params)
             except BaseException as exc:
-                # B82: free the slot before any failover acquires the next.
-                await release_shielded(slot)
-                if not isinstance(exc, Exception):
-                    # Cancelled mid-call: the provider may be generating, so
-                    # the output cost is unknown -- record it before leaving.
-                    if failed_dispatches is not None:
-                        failed_dispatches.append(cand.name)
-                    raise
-
-                last_error = _format_upstream_error(cand.name, exc)
-                backend_error = classify_backend_error(exc)
-                if prompt_may_have_been_billed(exc):
+                # B82: classify the call BEFORE the first await below: a
+                # cancel landing in the slot release must not lose it. A call
+                # cancelled mid-flight (not an Exception) or failed after
+                # sending has unknown output cost; one that proves nothing was
+                # generated keeps only the prompt.
+                if not isinstance(exc, Exception) or prompt_may_have_been_billed(exc):
                     if failed_dispatches is not None:
                         failed_dispatches.append(cand.name)
                 elif refused_dispatches is not None:
                     refused_dispatches.append(cand.name)
+                # Free the slot before any failover acquires the next.
+                await release_shielded(slot)
+                if not isinstance(exc, Exception):
+                    raise
+
+                last_error = _format_upstream_error(cand.name, exc)
+                backend_error = classify_backend_error(exc)
                 if self._signals is not None and counts_as_endpoint_unhealth(exc):
                     # This hop's model failed -- observe THAT model, not the
                     # peer that succeeds on the next iteration.
@@ -598,14 +599,15 @@ class Gateway:
                         last_error, overflow_errors, failover_attempts, attempted,
                         records) from exc
                 continue
-            await release_shielded(slot)   # B82: the call has returned
-
+            # Meter first (no await in between): a cancel landing in the slot
+            # release below must not lose a call that was paid for.
             if spend is not None:
                 spend["model"] = cand.name
                 spend["prompt_tokens"] = int(spend.get("prompt_tokens") or 0) + result.tokens_in
                 spend["completion_tokens"] = (int(spend.get("completion_tokens") or 0)
                                               + result.tokens_out)
                 spend["cost_usd"] = float(spend.get("cost_usd") or 0.0) + result.cost_usd
+            await release_shielded(slot)   # B82: the call has returned
             if self._signals is not None:
                 self._signals.observe_success(
                     cand.name, result.latency_ms,
@@ -658,7 +660,9 @@ class Gateway:
                          params: dict | None = None,
                          attempt_log: list[str] | None = None,
                          advisor_tier: str | None = None,
-                         spend: dict | None = None
+                         spend: dict | None = None,
+                         failed_dispatches: list[str] | None = None,
+                         refused_dispatches: list[str] | None = None,
                          ) -> tuple[AsyncIterator[StreamChunk], list[DecisionRecord]]:
         """Real streaming counterpart of `run()` for the direct (single-shot)
         path. Performs the SAME residency-clamped router selection and emits the
@@ -697,6 +701,13 @@ class Gateway:
         at the registry price, with `cost_estimated: True`. The terminal chunk
         replaces it with the backend's exact figures (`cost_estimated: False`).
         Content-free: a name and numbers.
+
+        `failed_dispatches` / `refused_dispatches` (B82): as in `run()`. A
+        stream that ends without its terminal chunk -- cancelled, closed
+        mid-stream (GeneratorExit), ended early, or failed after a chunk or
+        after the request may have been taken -- is a failed dispatch (output
+        cost unknown); one whose failure proves nothing was generated is a
+        refused one. Recorded before the slot release is awaited.
         """
         # B82: skip full endpoints exactly as `run()` does (no failover on a
         # stream, so capacity is the only reason to re-select here). The slot
@@ -751,6 +762,7 @@ class Gateway:
             ttft_ms: float | None = None
             emitted_tokens = 0
             got_chunk = False
+            finished = refused = False
             # B147: a backend that `marks_dispatch` flags this right before
             # its provider call; one that does not is assumed dispatched
             # (a local error then keeps the estimate -- budget-safe).
@@ -776,6 +788,7 @@ class Gateway:
                         _estimate_stream_spend(spend, cand.name, price,
                                                tokens_after, emitted_tokens)
                     if chunk.final is not None:
+                        finished = True
                         if spend is not None:
                             spend.update(
                                 model=cand.name,
@@ -794,12 +807,16 @@ class Gateway:
                     yield chunk
             except Exception as exc:
                 dispatched = marker.dispatched or not tracks_dispatch
-                if (spend is not None and not got_chunk
+                if (not got_chunk and not finished
                         and not prompt_may_have_been_billed(exc, dispatched=dispatched)):
                     # B147: the failure proves the provider never took the
                     # prompt (no connection, a local error before dispatch, a
                     # 4xx/429 refusal): nothing was billed, nothing is metered.
-                    spend.clear()
+                    refused = True
+                    if refused_dispatches is not None:
+                        refused_dispatches.append(cand.name)
+                    if spend is not None:
+                        spend.clear()
                 # B117: the failed stream's router record carries the class;
                 # the pipeline re-dumps it into the outcome row's trace.
                 record.backend_error = classify_backend_error(exc)
@@ -817,6 +834,10 @@ class Gateway:
                     raise
                 raise clean from None
             finally:
-                await release_shielded(slot)   # B82
+                # B82: no terminal chunk and not proven refused -> output cost
+                # unknown. Recorded BEFORE the release's await.
+                if not finished and not refused and failed_dispatches is not None:
+                    failed_dispatches.append(cand.name)
+                await release_shielded(slot)
 
         return _agen(), records

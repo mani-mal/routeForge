@@ -440,9 +440,13 @@ async def write_outcome(session: AsyncSession, row: dict) -> None:
             and row.get("cached_prompt_tokens") is not None
             and (row.get("trajectory_key") or row.get("session"))
             and "cache_miss_cause" not in row):
+        row = {**row, "ts": row.get("ts") or utcnow()}
         try:
-            row = {**row, "ts": row.get("ts") or utcnow()}
-            prev = await _previous_cache_row(session, row)
+            # A SAVEPOINT: on Postgres a failed statement aborts the whole
+            # transaction, which would cost the outcome row (and anything else
+            # the caller has pending). Rolled back on its own instead.
+            async with session.begin_nested():
+                prev = await _previous_cache_row(session, row)
             row["cache_miss_cause"] = classify_miss(row, prev)
         except Exception:
             logging.getLogger("serving.obs").warning(

@@ -307,3 +307,92 @@ def test_settle_error_is_swallowed(url):
         await res.release()   # never raises
         assert res.released
     run(go())
+
+
+# --- fix wave ---------------------------------------------------------------------
+
+def test_unmetered_attempts_are_kept_when_every_row_is_a_pre_dispatch_reason():
+    """Attempt 1 timed out after sending; the failover was served and then
+    output-blocked (B130, reason `content_blocked`): the first call is still
+    charged on top of the meter."""
+    rows = [("rejected", "content_blocked", 0.01, 0, 0.0)]
+    assert settled_cost(0.5, 0.05, rows, failed_attempts=1, attempt=0.1) == pytest.approx(0.11)
+    assert settled_cost(0.5, 0.05, rows, refused_attempts=1, attempt=0.1) == pytest.approx(0.06)
+    assert settled_cost(0.5, 0.05, rows) == pytest.approx(0.01)
+
+
+class _CommitGate:
+    """Makes the next commit wait until released, so a test can cancel the
+    caller between the commit and the in-memory registration."""
+
+    def __init__(self, monkeypatch):
+        from sqlalchemy.ext.asyncio import AsyncSession
+        self.armed = False
+        self.entered = asyncio.Event()
+        self.go = asyncio.Event()
+        real = AsyncSession.commit
+        gate = self
+
+        async def commit(sess):
+            out = await real(sess)
+            if gate.armed:          # committed; the caller is still awaiting
+                gate.armed = False
+                gate.entered.set()
+                await gate.go.wait()
+            return out
+        monkeypatch.setattr(AsyncSession, "commit", commit)
+
+
+def test_a_cancel_during_the_reserve_commit_leaves_nothing_behind(url, monkeypatch):
+    from sqlalchemy import select
+    from app.apps.models import CredentialReservation, CredentialSpend
+
+    async def go():
+        db, tok = await _db(url)
+        led = CredentialLedger(db, "r1")
+        gate = _CommitGate(monkeypatch)
+        await led.reserve(tok, _rid(), cap=1.0, amount=0.01, floor=0.0)   # lock row
+        gate.armed = True
+        task = asyncio.create_task(led.reserve(tok, _rid(), cap=1.0, amount=0.3, floor=0.0))
+        await gate.entered.wait()
+        task.cancel()
+        gate.go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+        async with db.session() as s:
+            rows = (await s.execute(select(CredentialReservation))).scalars().all()
+            spent = (await s.execute(select(CredentialSpend.spent_usd))).scalar_one()
+        assert [r.reserved_usd for r in rows] == [0.01]   # only the first one
+        assert spent == 0.0                               # the cancelled one cost nothing
+        assert all(r.reserved == 0.01 for r in led._held)
+    run(go())
+
+
+def test_renewal_does_not_touch_the_db_when_nothing_is_held(url):
+    async def go():
+        db, _tok = await _db(url)
+        led = CredentialLedger(db, "r1")
+
+        opened = []
+
+        def boom():
+            opened.append(True)
+            raise AssertionError("opened a session with nothing held")
+        db.session = boom
+        assert await led.renew() == 0
+        assert opened == []
+    run(go())
+
+
+def test_displayed_spend_includes_lapsed_reservations(url):
+    async def go():
+        db, tok = await _db(url)
+        clock = Clock()
+        dead = CredentialLedger(db, "dead", lease_ttl_s=60, clock=clock)
+        await dead.reserve(tok, _rid(), cap=1.0, amount=0.4, floor=0.0)
+        dead._held.clear()                 # the replica died
+        clock.t += 61
+        reader = CredentialLedger(db, "reader", clock=clock)
+        assert (await reader.spend([tok]))[tok] == (pytest.approx(0.4), 0.0)
+    run(go())

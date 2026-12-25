@@ -1376,18 +1376,30 @@ async def create_service_credential(app_id: str, body: ServiceCredentialIn,
                 "allowed_aliases": cred.allowed_aliases}
 
 
+#: B82: outcome rows one cache-report page covers (oldest first).
+CACHE_REPORT_MAX_ROWS = 5000
+
+
 @admin_router.get("/applications/{app_id}/cache-report")
 async def cache_report_route(app_id: str, request: Request, key: str,
-                             kind: str = "trajectory",
+                             kind: str = "trajectory", offset: int = 0,
                              _: str = Depends(require_admin)) -> dict:
     """B82: the prompt-cache report of one trajectory (`kind=trajectory`,
     `key` = the hashed `trajectory_key` on its outcome rows) or one client
     session (`kind=session`, `key` = the `x-routeforge-session` label): input,
     cached and re-sent tokens, realised cache saving vs. estimated uncached
     cost, misses by cause, semantic-cache hits, and a per-endpoint breakdown
-    labelled by cache kind (`app/apps/cache_miss.py`). Content-free."""
+    labelled by cache kind (`app/apps/cache_miss.py`). Content-free.
+
+    Paged, oldest first: one page covers at most `CACHE_REPORT_MAX_ROWS`
+    outcome rows from `offset`; `truncated` says more exist and
+    `next_offset` is where the next page starts (re-sent tokens are counted
+    within a page)."""
     if kind not in ("trajectory", "session"):
         raise HTTPException(422, "kind must be 'trajectory' or 'session'")
+    if offset < 0:
+        raise HTTPException(422, "offset must be >= 0")
+    limit = CACHE_REPORT_MAX_ROWS
     col = RoutingOutcome.trajectory_key if kind == "trajectory" else RoutingOutcome.session
     async with request.app.state.db.session() as session:
         if await store.get_application(session, app_id) is None:
@@ -1395,7 +1407,10 @@ async def cache_report_route(app_id: str, request: Request, key: str,
         outs = (await session.execute(
             select(RoutingOutcome).where(RoutingOutcome.application_id == app_id,
                                          col == key)
-            .order_by(RoutingOutcome.ts.asc()).limit(5000))).scalars().all()
+            .order_by(RoutingOutcome.ts.asc(), RoutingOutcome.request_id.asc())
+            .offset(offset).limit(limit + 1))).scalars().all()
+        truncated = len(outs) > limit
+        outs = outs[:limit]
         ids = [o.request_id for o in outs]
         usage_rows = (await session.execute(
             select(UsageRecord.request_id, UsageRecord.provider, UsageRecord.cost_usd,
@@ -1405,10 +1420,19 @@ async def cache_report_route(app_id: str, request: Request, key: str,
     cols = ("request_id", "ts", "status", "cache_hit", "chosen", "prompt_tokens",
             "cached_prompt_tokens", "cache_miss_cause")
     rows = [{c: getattr(o, c) for c in cols} for o in outs]
-    usage = {u.request_id: {"provider": u.provider, "cost_usd": u.cost_usd,
-                            "prompt_cache_saved_usd": u.prompt_cache_saved_usd}
-             for u in usage_rows}
+    # A request can have more than one usage row (e.g. a guard row beside the
+    # model's): money adds up; the provider is the first model row's.
+    usage: dict[str, dict] = {}
+    for u in usage_rows:
+        e = usage.setdefault(u.request_id, {"provider": None, "cost_usd": 0.0,
+                                            "prompt_cache_saved_usd": 0.0})
+        e["cost_usd"] += float(u.cost_usd or 0.0)
+        e["prompt_cache_saved_usd"] += float(u.prompt_cache_saved_usd or 0.0)
+        if e["provider"] in (None, "-") and u.provider:
+            e["provider"] = u.provider
     return {"application_id": app_id, "kind": kind, "key": key,
+            "offset": offset, "rows": len(rows), "truncated": truncated,
+            "next_offset": offset + len(rows) if truncated else None,
             **cache_report(rows, usage)}
 
 

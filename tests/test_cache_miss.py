@@ -270,3 +270,80 @@ def test_served_requests_record_the_cause_and_the_report_reads_it(monkeypatch):
     assert rep["resent_tokens"] == 4000
     assert rep["endpoints"][0]["cache_kind"] == "self_hosted_prefix_cache"
     assert missing.status_code == 422
+
+
+# --- fix wave ---------------------------------------------------------------------
+
+def test_a_failed_lookup_cannot_cost_the_outcome_row(monkeypatch):
+    """The predecessor lookup runs in a SAVEPOINT: whatever it did before
+    failing is rolled back on its own (on Postgres a failed statement aborts
+    the whole transaction), and the outcome row is still written."""
+    db = _db()
+
+    async def broken(session, row):
+        session.add(RoutingOutcome(**_outcome("junk", T0)))
+        await session.flush()
+        raise RuntimeError("lookup failed")
+    monkeypatch.setattr(store, "_previous_cache_row", broken)
+
+    async def go():
+        async with db.session() as s:
+            await store.write_outcome(s, _outcome("r1", T0))
+            await s.commit()
+        async with db.session() as s:
+            return (await s.get(RoutingOutcome, "r1")), (await s.get(RoutingOutcome, "junk"))
+    row, junk = asyncio.run(go())
+    assert row is not None and row.cache_miss_cause is None
+    assert junk is None
+
+
+def _seed_report(c, n_outcomes: int, usage_per_request: int = 1):
+    async def go():
+        async with c.app.state.db.session() as s:
+            for i in range(n_outcomes):
+                rid = f"rep-{i}"
+                s.add(RoutingOutcome(**_outcome(
+                    rid, T0 + dt.timedelta(seconds=i), session="sess-r",
+                    trajectory_key=None, application_id="cache-rep",
+                    cache_miss_cause="unknown" if i else None)))
+                for _ in range(usage_per_request):
+                    await store.record_usage(
+                        s, application_id="cache-rep", request_id=rid, model="ep-a",
+                        provider="onprem", tier="cheap", prompt_tokens=1,
+                        completion_tokens=1, total_tokens=2, cost_usd=0.25,
+                        baseline_usd=0.0, latency_ms=1.0, sensitivity="public",
+                        onprem_only=False, prompt_cache_saved_usd=0.5)
+            await s.commit()
+    c.portal.call(go)
+
+
+def test_report_adds_every_usage_row_of_a_request():
+    from tests.onboarding.harness import conformance_client, onboard
+    with conformance_client() as c:
+        onboard(c, "cache-rep")
+        _seed_report(c, 2, usage_per_request=2)
+        r = c.get("/admin/applications/cache-rep/cache-report",
+                  params={"key": "sess-r", "kind": "session"})
+    assert r.status_code == 200, r.text
+    rep = r.json()
+    assert rep["cost_usd"] == pytest.approx(4 * 0.25)
+    assert rep["realised_saving_usd"] == pytest.approx(4 * 0.5)
+    assert rep["truncated"] is False and rep["rows"] == 2
+
+
+def test_report_says_when_it_is_truncated(monkeypatch):
+    from app.api import admin_routes
+    from tests.onboarding.harness import conformance_client, onboard
+    monkeypatch.setattr(admin_routes, "CACHE_REPORT_MAX_ROWS", 3)
+    with conformance_client() as c:
+        onboard(c, "cache-rep")
+        _seed_report(c, 5)
+        first = c.get("/admin/applications/cache-rep/cache-report",
+                      params={"key": "sess-r", "kind": "session"}).json()
+        second = c.get("/admin/applications/cache-rep/cache-report",
+                       params={"key": "sess-r", "kind": "session",
+                               "offset": first["next_offset"]}).json()
+    assert first["truncated"] is True and first["rows"] == 3 and first["next_offset"] == 3
+    assert first["calls"] == 3
+    assert second["truncated"] is False and second["rows"] == 2
+    assert second["next_offset"] is None

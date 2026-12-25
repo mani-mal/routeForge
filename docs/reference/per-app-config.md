@@ -1751,8 +1751,26 @@ budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
   timeout, anything unproven) has an unknown output cost and keeps one full **attempt**,
   `(P × max_input_price + O × max_output_price) / 1e6`; a call whose failure shows nothing
   was generated (never connected, a 4xx refusal -- B147's classification) keeps the
-  **floor**, `P × max_input_price / 1e6`. A reservation whose replica died is settled at
-  its full amount when its 60 s lease lapses.
+  **floor**, `P × max_input_price / 1e6`. A real-token stream that ends without its
+  terminal usage chunk (cancelled, closed mid-stream, failed) keeps one full attempt **in
+  place of** its partial estimate (or the estimate, if higher), never both. These hold
+  even when the request then ends in a refusal (e.g. an output-guard block after a
+  failover). A reservation whose replica died is settled at its full amount when its
+  60 s lease lapses.
+- **Also reserved.** A stream in `stream_unverified` / `incremental_verify` reserves
+  `N + 1` attempts (it may fall back to the buffered pipeline). A guarded app adds the
+  content guard's worst case: `(P + O) ×` the highest price of its guard models `×` the
+  guard calls that apply (classifier and judge on the input, the classifier again on the
+  output under `check_output`); 0 for an unguarded app.
+- **Known limits.** The 32 768-token output bound is RouteForge's reservation bound only;
+  it is not forwarded upstream as `max_tokens`, so a client that sends no cap can, once,
+  overshoot by what the backend generates past it. Hidden reasoning tokens of an abandoned
+  stream are not counted (the attempt rule covers them only when the stream ended without
+  its terminal chunk). A stream disconnect may over-charge (one full attempt, the safe
+  direction). Under `cost_estimate_stance: calibrated` the prompt part of the worst case
+  is the calibrated estimate, which can be lower than RouteForge's own count. B59's
+  `max_tpm` admission charge still prefers `max_completion_tokens` when both caps are
+  sent; it is reconciled to the metered tokens at release.
 - **Refusal.** 429 `insufficient_quota` (`type: insufficient_quota`; the OpenAI SDK raises
   `RateLimitError`). When waiting cannot help (the cap is spent, or this request's worst
   case alone exceeds what is left -- send a smaller `max_tokens`) the response carries

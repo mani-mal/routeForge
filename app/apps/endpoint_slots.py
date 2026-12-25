@@ -20,6 +20,7 @@ touches the store. Content-free: slugs, ids, times.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from typing import Callable
@@ -79,13 +80,33 @@ class EndpointSlots:
         self._max_hold = max_hold_s
         self._clock = clock
         self._by_request: dict[str, set[Slot]] = {}
+        self._pending: set = set()   # cancelled acquisitions being undone
 
     def request_handle(self, request_id: str) -> RequestSlots:
         return RequestSlots(self, request_id)
 
     async def acquire(self, slug: str, request_id: str, limit: int) -> Slot | None:
         """A slot on `slug`, or None when it already has `limit` in flight.
-        Raises `AdmissionUnavailable` on a store error (fail closed)."""
+        Raises `AdmissionUnavailable` on a store error (fail closed).
+
+        Shielded: a cancel between the commit and the in-memory registration
+        would leave a slot row nothing renews or releases (it would block the
+        endpoint for a lease TTL). The work finishes and its slot is released."""
+        task = asyncio.ensure_future(self._acquire_retrying(slug, request_id, limit))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._undo_cancelled)
+            raise
+
+    def _undo_cancelled(self, task: "asyncio.Future") -> None:
+        if task.cancelled() or task.exception() is not None or task.result() is None:
+            return
+        undo = asyncio.ensure_future(self.release(task.result()))
+        self._pending.add(undo)
+        undo.add_done_callback(self._pending.discard)
+
+    async def _acquire_retrying(self, slug: str, request_id: str, limit: int) -> Slot | None:
         for attempt in (1, 2):
             try:
                 return await self._acquire_once(slug, request_id, int(limit))
@@ -142,6 +163,8 @@ class EndpointSlots:
 
     async def renew(self) -> int:
         """Push every held slot's lease one TTL forward. Never raises."""
+        if not self._by_request:
+            return 0
         try:
             async with self._db.session() as s:
                 now = await db_now(s, self._clock)

@@ -92,6 +92,13 @@ def _failed_dispatches(internals: dict | None) -> list[str] | None:
     return None if internals is None else internals.setdefault("failed_dispatches", [])
 
 
+def _failed_streams(internals: dict | None) -> list[str] | None:
+    """B82: real-token streams that ended without their terminal chunk (output
+    cost unknown). Settled at one full attempt in place of their partial
+    estimate. Names only."""
+    return None if internals is None else internals.setdefault("failed_streams", [])
+
+
 def _refused_dispatches(internals: dict | None) -> list[str] | None:
     """B82: the backend calls whose failure shows nothing was generated
     (B147: never connected, a 4xx refusal). Each keeps the prompt-only floor.
@@ -2167,7 +2174,9 @@ class Pipeline:
             ctx, comp.messages, comp.tokens_after, complexity, hint,
             tools=tools, tool_choice=tool_choice,
             params=request.generation_params(), attempt_log=_attempt_log(internals),
-            advisor_tier=advisor_tier, spend=served_usage)
+            advisor_tier=advisor_tier, spend=served_usage,
+            failed_dispatches=_failed_streams(internals),
+            refused_dispatches=_refused_dispatches(internals))
         # The router record is known eagerly here (records[0]); only its cost
         # and latency are patched in later, so the advice is folded in now.
         self._record_advice(request_id, advice, records, internals)

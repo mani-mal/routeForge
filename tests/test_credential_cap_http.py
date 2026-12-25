@@ -505,3 +505,191 @@ def test_two_replicas_share_one_cap(tmp_path, monkeypatch):
         a.portal.call(metered_free)
         a.portal.call(held.release)
         assert app_b.chat({**_HI, "max_tokens": 5}).status_code == 200
+
+
+def test_the_prompt_estimate_counts_non_ascii_fields_conservatively():
+    """Non-ASCII text in `response_format`, `stop` or a message `name` is
+    counted at the larger of its UTF-8 bytes and its JSON-escaped form
+    (`\\u00e9` is six characters): never fewer tokens than either. B59's TPM
+    charge shares this count."""
+    from app.models import ChatRequest
+    text = "é" * 400            # 400 chars, 800 UTF-8 bytes, 2400 escaped chars
+    p0 = routes._admission_prompt_tokens(ChatRequest(**_HI))
+    for extra in (
+        {"response_format": {"type": "json_schema",
+                             "json_schema": {"name": "x", "description": text}}},
+        {"stop": [text]},
+        {"stop": text},
+    ):
+        got = routes._admission_prompt_tokens(ChatRequest(**{**_HI, **extra}))
+        assert got - p0 >= 2400 // 4, extra
+    named = ChatRequest(model="auto", messages=[
+        {"role": "user", "content": "hi", "name": text}])
+    assert routes._admission_prompt_tokens(named) - p0 >= 2400 // 4
+
+
+# --- cancellation while the gateway frees the endpoint slot -----------------------
+
+def _limited_capm(c, n=5):
+    disable_seeded_models(c)
+    add_model(c, "capm", tier="cheap", price_input=1.0, price_output=2.0)
+
+    async def go():
+        from app.apps.models import OnboardedModel
+        async with c.app.state.db.session() as s:
+            (await s.get(OnboardedModel, "capm")).max_concurrent = n
+            await s.commit()
+        await c.app.state.registry.refresh(c.app.state.db)
+    c.portal.call(go)
+
+
+def _cancel_during_slot_release(monkeypatch, c):
+    """Cancel the pipeline task while the gateway awaits a slot release."""
+    import asyncio
+    releasing = []
+    slots = c.app.state.endpoint_slots
+    real = slots.release
+
+    async def slow_release(slot):
+        if slot is not None and not slot.released and not releasing:
+            releasing.append(True)
+            await asyncio.sleep(0.5)
+        return await real(slot)
+    monkeypatch.setattr(slots, "release", slow_release)
+
+    async def gone(task, *_a, **_kw):
+        for _ in range(500):
+            if releasing:
+                break
+            await asyncio.sleep(0.01)
+        assert releasing
+        task.cancel()
+        try:
+            await task
+        except BaseException:
+            pass
+        raise routes.ClientDisconnected()
+    monkeypatch.setattr(routes, "_await_unless_disconnected", gone)
+
+
+def test_a_failure_is_recorded_before_the_slot_release_can_be_cancelled(monkeypatch):
+    async def boom(**kw):
+        raise RuntimeError("5xx after sending")
+    monkeypatch.setattr(litellm_backend, "acompletion", boom)
+    body = {**_HI, "max_tokens": 4000}
+    with conformance_client() as c:
+        onboard(c, "cap-race-fail")
+        _limited_capm(c)
+        _cancel_during_slot_release(monkeypatch, c)
+        app, tid = _issue(c, "cap-race-fail", 5.0)
+        assert app.chat(body).status_code == 499
+        spent = _settled(c, "cap-race-fail", tid)
+    assert spent == pytest.approx(_attempt_usd(body))
+
+
+def test_a_served_call_is_metered_before_the_slot_release_can_be_cancelled(monkeypatch):
+    from tests._litellm_fake import make_response
+
+    async def ok(**kw):
+        return make_response(content="ok", prompt_tokens=10, completion_tokens=5)
+    monkeypatch.setattr(litellm_backend, "acompletion", ok)
+    with conformance_client() as c:
+        onboard(c, "cap-race-ok")
+        _limited_capm(c)
+        _cancel_during_slot_release(monkeypatch, c)
+        app, tid = _issue(c, "cap-race-ok", 5.0)
+        assert app.chat({**_HI, "max_tokens": 10}).status_code == 499
+        spent = _settled(c, "cap-race-ok", tid)
+    assert spent == pytest.approx((10 * 1.0 + 5 * 2.0) / 1e6)
+
+
+# --- streams (security review 3) ------------------------------------------------------
+
+def test_a_stream_that_may_fall_back_reserves_one_more_attempt():
+    """A live stream that fails before its first item falls back to the
+    buffered pipeline (up to N calls): N + 1 attempts are reserved."""
+    from app.models import ChatRequest
+    with conformance_client() as c:
+        onboard(c, "cap-wc-stream", stream_mode="stream_unverified")
+        _priced(c)
+        view = c.portal.call(lambda: _policy_view(c, "cap-wc-stream"))
+        streamed = ChatRequest(**{**_HI, "stream": True, "max_tokens": 50})
+        plain = ChatRequest(**{**_HI, "max_tokens": 50})
+        a_stream, _f, attempt = c.portal.call(
+            routes._credential_worst_case, _Req(c.app), streamed, view, "cap-wc-stream")
+        a_plain, _f2, _a2 = c.portal.call(
+            routes._credential_worst_case, _Req(c.app), plain, view, "cap-wc-stream")
+        s = c.app.state.settings.routing
+    n = 1 + s.max_failover_attempts + s.max_escalations
+    assert a_plain == pytest.approx(n * attempt)
+    assert a_stream == pytest.approx((n + 1) * attempt)
+
+
+def test_a_stream_failing_mid_body_keeps_the_attempt_not_the_estimate_too(monkeypatch):
+    from tests._litellm_fake import _FakeStreamChunk
+
+    async def dies(**kw):
+        async def gen():
+            yield _FakeStreamChunk(content="partial ")
+            raise RuntimeError("upstream 5xx mid-stream")
+        return gen()
+    monkeypatch.setattr(litellm_backend, "acompletion", dies)
+    body = {**_HI, "stream": True, "max_tokens": 4000}
+    with conformance_client() as c:
+        onboard(c, "cap-stream-die", stream_mode="stream_unverified")
+        _priced(c)
+        app, tid = _issue(c, "cap-stream-die", 5.0)
+        app.client.post("/v1/chat/completions", headers=app.headers, json=body)
+        spent = _settled(c, "cap-stream-die", tid)
+    assert spent == pytest.approx(_attempt_usd(body))
+
+
+# --- the content guard's worst case (review item 2) -----------------------------------
+
+def _guard_rows(c):
+    """`lg`: a llama_guard classifier (guard role, output-capable), priced
+    4/6; `judge-m`: a chat model for the judge, priced 3/5 (kept out of the
+    app's routing scope)."""
+    async def go():
+        from app.apps import store
+        async with c.app.state.db.session() as s:
+            await store.upsert_onboarded(
+                s, "lg", display_name="lg", provider="onprem", tier="cheap",
+                endpoint="http://lg/v1", price_input=4.0, price_output=6.0,
+                enabled=True, probe_status="healthy", role="guard",
+                guard_protocol="llama_guard")
+            await s.commit()
+        await c.app.state.registry.refresh(c.app.state.db)
+    c.portal.call(go)
+    add_model(c, "judge-m", tier="cheap", price_input=3.0, price_output=5.0)
+
+
+@pytest.mark.parametrize("guard,layers,top", [
+    ({"judge": {"model": "judge-m", "policy": "No weapons."}}, 1, 5.0),
+    ({"classifier": {"model": "lg"}}, 1, 6.0),
+    ({"classifier": {"model": "lg"}, "check_output": True}, 2, 6.0),
+    ({"classifier": {"model": "lg"}, "check_output": True,
+      "judge": {"model": "judge-m", "policy": "No weapons."}}, 3, 6.0),
+])
+def test_the_guard_worst_case_is_reserved(guard, layers, top):
+    """A guarded app's reservation adds (prompt + output bound) x the highest
+    guard price x the guard calls that apply: the classifier and the judge on
+    the input, and the classifier again on the output when `check_output`.
+    An unguarded app adds nothing (every other worst-case test)."""
+    from app.models import ChatRequest
+    with conformance_client() as c:
+        onboard(c, "cap-guard", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)
+        r = c.put("/admin/applications/cap-guard/policy",
+                  json={"content_guard": {"mode": "enforce", **guard}})
+        assert r.status_code == 200, r.text
+        view = c.portal.call(lambda: _policy_view(c, "cap-guard"))
+        body = ChatRequest(**{**_HI, "max_tokens": 100})
+        amount, _f, attempt = c.portal.call(
+            routes._credential_worst_case, _Req(c.app), body, view, "cap-guard")
+        s = c.app.state.settings.routing
+    n = 1 + s.max_failover_attempts + s.max_escalations
+    p = routes._admission_prompt_tokens(body)
+    assert attempt == pytest.approx((p * 1.0 + 100 * 2.0) / 1e6)
+    assert amount == pytest.approx(n * attempt + layers * (p + 100) * top / 1e6)

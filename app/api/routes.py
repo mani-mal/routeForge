@@ -1455,8 +1455,9 @@ def _admission_prompt_tokens(body: ChatRequest) -> int:
     return (sum(count_tokens(m.content) for m in body.messages)
             + sum(count_tokens(json.dumps(m.tool_calls))
                   for m in body.messages if m.tool_calls)
-            + sum(count_tokens(m.name) for m in body.messages if m.name)
-            + sum(count_tokens(m.tool_call_id) for m in body.messages if m.tool_call_id)
+            + sum(_serialized_tokens(m.name) for m in body.messages if m.name)
+            + sum(_serialized_tokens(m.tool_call_id) for m in body.messages
+                  if m.tool_call_id)
             + (count_tokens(json.dumps(body.tools)) if body.tools else 0)
             + _serialized_tokens(body.tool_choice)
             + sum(_serialized_tokens(v) for k, v in body.generation_params().items()
@@ -1469,16 +1470,20 @@ _COUNTED_PARAMS = ("response_format", "stop")
 
 
 def _serialized_tokens(value) -> int:
-    """Tokens of a client-supplied value as sent upstream (a string as-is,
-    anything else as JSON); 0 for nothing."""
+    """Tokens of a client-supplied value as sent upstream, counted
+    conservatively (B82 security review): a string at the larger of its UTF-8
+    byte length and its JSON-escaped length (`\u00e9` is six characters);
+    anything else as ASCII-escaped JSON (`ensure_ascii`, the default), which
+    is never shorter than its UTF-8 form. 0 for nothing."""
     if value is None:
         return 0
     if isinstance(value, str):
-        return count_tokens(value)
+        size = max(len(value.encode("utf-8")), len(json.dumps(value)) - 2)
+        return max(1, size // 4)
     try:
-        return count_tokens(json.dumps(value, ensure_ascii=False, default=str))
+        return count_tokens(json.dumps(value, default=str))
     except (TypeError, ValueError):
-        return count_tokens(str(value))
+        return _serialized_tokens(str(value))
 
 
 async def _admission_tokens(request: Request, body: ChatRequest,
@@ -1626,8 +1631,54 @@ async def _credential_worst_case(request: Request, body: ChatRequest,
     output = _credential_output_tokens(body)
     routing = request.app.state.settings.routing
     calls = 1 + int(routing.max_failover_attempts) + int(routing.max_escalations)
+    if body.stream and app_policy.stream_mode in ("stream_unverified", "incremental_verify"):
+        calls += 1   # a live stream that fails early falls back to `run()`
     attempt = (prompt * max_in + output * max_out) / 1e6
-    return calls * attempt, prompt * max_in / 1e6, attempt
+    guard = _credential_guard_worst_case(request, app_policy, prompt + output,
+                                         fallback_price=max(max_in, max_out))
+    return calls * attempt + guard, prompt * max_in / 1e6, attempt
+
+
+def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
+                                 tokens: int, *, fallback_price: float) -> float:
+    """B82: the content guard's worst case for a capped credential: `tokens`
+    (prompt + output bound) x the highest price of the app's guard models x
+    the guard calls that apply -- the classifier and the judge on the input,
+    the classifier again on the output under `check_output`. 0 for an
+    unguarded app. Read off the COMPILED policy (deployment ceiling, preset),
+    as the pipeline runs it. A guard model the registry cannot price is
+    priced at `fallback_price` (the highest reachable model price)."""
+    guard = compile_policy(app_policy, request.app.state.settings).protection
+    cfg = guard.content_guard
+    if guard.content_guard_mode == "off" or cfg is None:
+        return 0.0
+    models = [m.model for m in (cfg.classifier, cfg.judge) if m is not None]
+    calls = len(models) + (1 if cfg.check_output and cfg.classifier is not None else 0)
+    if not calls:
+        return 0.0
+    registry = request.app.state.registry
+    prices = []
+    for slug in models:
+        try:
+            price = registry.price_for(slug)
+            prices.append(max(float(price.input), float(price.output)))
+        except Exception:
+            prices.append(float(fallback_price))
+    return calls * tokens * max(prices) / 1e6
+
+
+def _failed_stream_charge(internals: dict | None) -> tuple[int, float]:
+    """B82: (real-token streams that ended without their terminal chunk, the
+    partial estimate they put in the meter). The estimate is the carried
+    fallback estimate when the stream fell back to the buffered pipeline,
+    else the stream's own accumulator. Settlement replaces it with a full
+    attempt."""
+    internals = internals or {}
+    n = len(internals.get("failed_streams") or ())
+    if not n:
+        return 0, 0.0
+    est = internals.get("stream_fallback_usage") or internals.get("served_usage") or {}
+    return n, float(est.get("cost_usd") or 0.0)
 
 
 def _credential_output_tokens(body: ChatRequest) -> int:
@@ -1809,6 +1860,8 @@ async def chat_completions(body: ChatRequest, request: Request) -> dict | Stream
             (meter.get("internals") or {}).get("failed_dispatches") or ())
         reservation.refused_attempts = lambda: len(
             (meter.get("internals") or {}).get("refused_dispatches") or ())
+        reservation.failed_streams = lambda: _failed_stream_charge(
+            meter.get("internals"))
         reservation.dispatched = lambda: bool(
             (meter.get("internals") or {}).get("attempted"))
     slots = request.app.state.endpoint_slots.request_handle(request_id)

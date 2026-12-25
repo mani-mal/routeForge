@@ -135,3 +135,56 @@ def test_store_error_fails_closed(url):
         with pytest.raises(AdmissionUnavailable):
             await slots.acquire("m", "req-1", 1)
     run(go())
+
+
+# --- fix wave ---------------------------------------------------------------------
+
+def test_a_cancel_during_the_acquire_commit_leaves_no_untracked_slot(url, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+    state = {"armed": False}
+    entered, go_on = None, None
+    real = AsyncSession.commit
+
+    async def commit(sess):
+        out = await real(sess)
+        if state["armed"]:          # committed; the caller is still awaiting
+            state["armed"] = False
+            entered.set()
+            await go_on.wait()
+        return out
+    monkeypatch.setattr(AsyncSession, "commit", commit)
+
+    async def go():
+        nonlocal entered, go_on
+        entered, go_on = asyncio.Event(), asyncio.Event()
+        db = Database(url=url)
+        await db.ensure_ready()
+        slots = EndpointSlots(db, "r1")
+        await slots.release(await slots.acquire("m", "req-0", 5))   # lock row
+        state["armed"] = True
+        task = asyncio.create_task(slots.acquire("m", "req-1", 5))
+        await entered.wait()
+        task.cancel()
+        go_on.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+        assert await slots.in_use("m") == 0
+        assert slots._by_request == {}
+    run(go())
+
+
+def test_renewal_does_not_touch_the_db_when_nothing_is_held(url):
+    async def go():
+        db = Database(url=url)
+        slots = EndpointSlots(db, "r1")
+
+        opened = []
+
+        def boom():
+            opened.append(True)
+            raise AssertionError("opened a session with nothing held")
+        db.session = boom
+        assert await slots.renew() == 0
+        assert opened == []
+    run(go())
