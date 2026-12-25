@@ -25,13 +25,20 @@ from tests.onboarding.harness import add_model, conformance_client, onboard
 from tests.test_credential_cap_http import _guard_rows, _policy_view, _priced, _Req
 
 
-def _bound(c, app_id, guard, prompt, output):
+def _body(prompt_tokens: int, text: str | None = None, **extra):
+    from app.models import ChatRequest
+    content = text if text is not None else "x" * (4 * prompt_tokens)
+    return ChatRequest(model="auto", messages=[{"role": "user", "content": content}],
+                       **extra)
+
+
+def _bound(c, app_id, guard, prompt, output, *, body=None):
     r = c.put(f"/admin/applications/{app_id}/policy",
               json={"content_guard": {"mode": "enforce", **guard}})
     assert r.status_code == 200, r.text
     view = c.portal.call(lambda: _policy_view(c, app_id))
     return routes._credential_guard_worst_case(
-        _Req(c.app), view, prompt, output, fallback_price=99.0)
+        _Req(c.app), view, body or _body(prompt), output, fallback_price=99.0)
 
 
 _JUDGE = {"judge": {"model": "judge-m", "policy": "No weapons."}}
@@ -63,7 +70,9 @@ def test_a_long_prompt_is_chunked_and_capped_at_max_chunks():
     step = max_chars - min(512, max_chars // 2)
     chunks = 1 + math.ceil((4 * p - max_chars) / step)
     assert chunks < max_chunks
-    assert six >= chunks * (max_chars // 4 * 3.0 + 64 * 5.0) / 1e6
+    # every scanned character is billed once per chunk it is in (overlap
+    # included), plus 64 output tokens per chunk
+    assert six >= ((4 * p) // 4 * 3.0 + chunks * 64 * 5.0) / 1e6
     assert huge == pytest.approx(huger)             # capped at max_chunks
     assert huge >= max_chunks * (max_chars // 4) * 3.0 / 1e6
 
@@ -73,8 +82,7 @@ def test_the_output_classifier_adds_its_chunks_and_context_tail():
         onboard(c, "g3", allowed_models=["capm"])
         _priced(c)
         _guard_rows(c)                              # lg: 4.0 in / 6.0 out
-        sv = c.app.state.settings.serving
-        tail = int(sv.content_guard_max_scan_chars) // 4 // 4
+        tail = 100                                  # the 400-char user turn, // 4
         inp = _bound(c, "g3", {"classifier": {"model": "lg"}}, 100, 400)
         both = _bound(c, "g3", {"classifier": {"model": "lg"}, "check_output": True},
                       100, 400)
@@ -87,7 +95,7 @@ def test_an_unguarded_app_adds_nothing():
         _priced(c)
         view = c.portal.call(lambda: _policy_view(c, "g4"))
         assert routes._credential_guard_worst_case(
-            _Req(c.app), view, 1000, 1000, fallback_price=99.0) == 0.0
+            _Req(c.app), view, _body(1000), 1000, fallback_price=99.0) == 0.0
 
 
 # --- a guard call with unknown cost ---------------------------------------------------
@@ -196,9 +204,72 @@ def test_a_timed_out_guard_call_keeps_the_guard_part_end_to_end(monkeypatch):
         spent = _settled(c, "g-e2e", tid)
         usage = _rows(c, UsageRecord, application_id="g-e2e", status="ok")
         view = c.portal.call(lambda: _policy_view(c, "g-e2e"))
-        p = routes._admission_prompt_tokens(ChatRequest(**body))
         guard_part = routes._credential_guard_worst_case(
-            _Req(c.app), view, p, 10, fallback_price=2.0)
+            _Req(c.app), view, ChatRequest(**body), 10, fallback_price=2.0)
     model_cost = sum((u.cost_usd or 0) - (u.guard_cost_usd or 0) for u in usage)
     assert guard_part > 0
     assert spent == pytest.approx(model_cost + guard_part)
+
+
+def test_the_guard_bound_counts_non_ascii_chunks_at_two_tokens_per_character():
+    text = "漢" * 1000
+    with conformance_client() as c:
+        onboard(c, "g-cjk", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)                              # judge-m: 3.0 in
+        ascii_ = _bound(c, "g-cjk", _JUDGE, 0, 10, body=_body(0, "x" * 1000))
+        cjk = _bound(c, "g-cjk", _JUDGE, 0, 10, body=_body(0, text))
+    assert cjk - ascii_ >= (2 * 1000 - 1000 // 4) * 3.0 / 1e6 - 1e-12
+
+
+def test_the_guard_bound_scans_the_definitions_too():
+    """`response_format` and tools are appended to the scanned text."""
+    schema = {"type": "json_schema", "json_schema": {
+        "name": "s", "schema": {"type": "object", "description": "word " * 800}}}
+    with conformance_client() as c:
+        onboard(c, "g-defs", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)
+        plain = _bound(c, "g-defs", _JUDGE, 10, 10, body=_body(10))
+        with_defs = _bound(c, "g-defs", _JUDGE, 10, 10,
+                           body=_body(10, response_format=schema))
+    assert with_defs - plain >= (4000 // 4) * 3.0 / 1e6
+
+
+def test_the_output_context_tail_is_counted_by_the_credential_rule():
+    with conformance_client() as c:
+        onboard(c, "g-tail", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)                              # lg: 4.0 in
+        g = {"classifier": {"model": "lg"}, "check_output": True}
+        ascii_ = _bound(c, "g-tail", g, 0, 100, body=_body(0, "x" * 1000))
+        cjk = _bound(c, "g-tail", g, 0, 100, body=_body(0, "漢" * 1000))
+    # input chunk and the output check's tail both grow by >= 1.75 tokens/char
+    assert cjk - ascii_ >= 2 * (2 * 1000 - 1000 // 4) * 4.0 / 1e6 - 1e-12
+
+
+def test_an_unknown_guard_never_settles_below_its_metered_spend():
+    rows = [("ok", None, 0.6, 30, 0.0, 0.5)]               # guard metered 0.5
+    got = settled_cost(1.0, 0.001, rows, guard_unknown=True, guard_reserved=0.2,
+                       attempt=0.1)
+    assert got == pytest.approx(0.1 + 0.5)                # never 0.1 + 0.2
+
+
+def test_no_reachable_model_still_reserves_the_guard():
+    """Routing will refuse, but the guard runs first: its worst case is the
+    whole reservation, priced at the highest configured guard price."""
+    from tests.test_credential_cap_http import _Req as Req
+    with conformance_client() as c:
+        onboard(c, "g-none", allowed_models=["nothing-here"])
+        _priced(c)
+        _guard_rows(c)
+        r = c.put("/admin/applications/g-none/policy",
+                  json={"content_guard": {"mode": "enforce",
+                                          "classifier": {"model": "lg"}}})
+        assert r.status_code == 200, r.text
+        view = c.portal.call(lambda: _policy_view(c, "g-none"))
+        amount, floor, attempt, guard = c.portal.call(
+            routes._credential_worst_case, Req(c.app), _body(100, max_tokens=10),
+            view, "g-none")
+    assert guard > 0 and amount == pytest.approx(guard)
+    assert floor == 0.0 and attempt == 0.0

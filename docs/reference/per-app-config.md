@@ -1821,13 +1821,22 @@ budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
   `N + 1` attempts (it may fall back to the buffered pipeline). A guarded app adds the
   content guard's worst case, from the real call shape: per model layer that applies (the
   classifier and the judge on the input, the classifier again on the output under
-  `check_output`), the chunks the text bound implies (`content_guard_max_scan_chars`
-  slices with 512 characters of overlap, at most `content_guard_max_chunks`) `×` (chunk
-  tokens + the layer's fixed prompt template -- the judge's policy included -- + the output
-  check's context tail) at that model's input price, plus 64 output tokens per chunk at its
-  output price; 0 for an unguarded app. If any guard call was dispatched and then timed
-  out, was cancelled, or failed after it may have been billed, settlement keeps the
-  **whole** guard part of the reservation in place of the metered guard spend.
+  `check_output`), the guard's own chunks of the text it will scan (the scanned messages
+  plus the tools / `response_format` definitions, separators included, cut into
+  `content_guard_max_scan_chars` slices with 512 characters of overlap, at most
+  `content_guard_max_chunks`; the output check's text, not known yet, is the output bound
+  × 4 ASCII characters), each priced at (chunk tokens + the layer's fixed prompt template
+  -- the judge's policy included -- + the output check's context tail) at that model's
+  input price, plus 64 output tokens per chunk at its output price; 0 for an unguarded
+  app. A request no model can serve still reserves the guard (it runs before routing
+  refuses), at the highest configured guard price. If any guard call was dispatched and
+  then timed out, was cancelled, or failed after it may have been billed, settlement keeps
+  the larger of the metered guard spend and the **whole** guard part of the reservation.
+- **Non-ASCII text.** For the credential worst case only (message content, guard chunks
+  and the guard's context tail), text is counted as ASCII characters // 4 + non-ASCII
+  characters × 2: CJK runs about one token per character, which the shared `len // 4`
+  estimate undercounts about 4×. The shared estimate behind `max_tpm` and
+  `cost_estimate_stance` is unchanged (it is reconciled at release).
 - **Known limits.** The 32 768-token output bound is RouteForge's reservation bound only;
   it is not forwarded upstream as `max_tokens`, so a client that sends no cap can, once,
   overshoot by what the backend generates past it. Hidden reasoning tokens of an abandoned

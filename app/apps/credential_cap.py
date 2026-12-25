@@ -122,7 +122,8 @@ def settled_cost(reserved: float, floor: float, usage_rows, *,
     def guarded(x: float) -> float:
         if not guard_unknown:
             return x
-        return x - min(guard_metered, x) + max(0.0, float(guard_reserved))
+        # Never below what was metered: max(metered guard, reserved guard).
+        return x - min(guard_metered, x) + max(guard_metered, float(guard_reserved))
 
     if not rows:
         return float(reserved) if dispatched else guarded(0.0)

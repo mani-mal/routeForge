@@ -1629,17 +1629,24 @@ async def _credential_worst_case(request: Request, body: ChatRequest,
         raise RuntimeError("model registry not loaded")
     prices = _credential_prices(request, body, app_policy, tenant)
     if not prices:
-        return 0.0, 0.0, 0.0, 0.0   # nothing reachable: refused before any dispatch
+        # Nothing reachable: routing refuses before any model call -- but the
+        # content guard still runs first, so its worst case is still reserved
+        # (at the highest configured guard price, else the highest pool price).
+        guard = _credential_guard_worst_case(
+            request, app_policy, body, _credential_output_tokens(body),
+            fallback_price=_guard_fallback_price(request))
+        return guard, 0.0, 0.0, guard
     max_in = max(float(p.input) for p in prices)
     max_out = max(float(p.output) for p in prices)
-    prompt = await _admission_prompt_estimate(request, body, app_policy, tenant)
+    prompt = (await _admission_prompt_estimate(request, body, app_policy, tenant)
+              + _credential_non_ascii_extra(body))
     output = _credential_output_tokens(body)
     routing = request.app.state.settings.routing
     calls = 1 + int(routing.max_failover_attempts) + int(routing.max_escalations)
     if body.stream and app_policy.stream_mode in ("stream_unverified", "incremental_verify"):
         calls += 1   # a live stream that fails early falls back to `run()`
     attempt = (prompt * max_in + output * max_out) / 1e6
-    guard = _credential_guard_worst_case(request, app_policy, prompt, output,
+    guard = _credential_guard_worst_case(request, app_policy, body, output,
                                          fallback_price=max(max_in, max_out))
     return calls * attempt + guard, prompt * max_in / 1e6, attempt, guard
 
@@ -1651,25 +1658,33 @@ _GUARD_REST_PROTOCOLS = frozenset({"nemoguard_jailbreak_detect", "sequence_class
 
 
 def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
-                                 prompt_tokens: int, output_tokens: int, *,
+                                 body: ChatRequest, output_tokens: int, *,
                                  fallback_price: float) -> float:
     """B82: the content guard's worst case for a capped credential, from the
     real call shape (`app/policy/guard/guard.py`). Per model layer that
     applies -- the classifier and the judge on the input, the classifier
-    again on the output under `check_output` (output-capable protocols only)
-    -- the chunks the text bound implies (`scan.chunk`: `max_scan_chars`
-    slices with `CHUNK_OVERLAP`, capped at `content_guard_max_chunks`), each
-    priced at (chunk tokens + the layer's fixed template -- the judge's
-    policy and categories included -- + the output check's context tail) x
-    input price + 64 output tokens x output price. REST classifiers cost 0
-    (they bill nothing). 0 for an unguarded app. Read off the COMPILED policy
-    (deployment ceiling, preset), as the pipeline runs it. A guard model the
-    registry cannot price is priced at `fallback_price`. Text bound: 4
-    characters per estimated token (the estimate's own ratio) plus slack."""
+    again on the output under `check_output` (output-capable protocols only):
+
+    - input: the text the guard scans -- `scan_text` over the scanned
+      messages plus the definitions pseudo-message (tools, response_format),
+      separators included, built from the request as received -- cut by
+      `scan.chunk` (overlap, capped at `content_guard_max_chunks`);
+    - output: the answer is not known yet, so `output_tokens` x 4 ASCII
+      characters, chunked the same way, each chunk with the real context tail
+      (the last user message's last `max_scan_chars // 4` characters).
+
+    Each chunk is priced at (its tokens + the layer's real template -- the
+    judge's policy and categories included -- + the tail) x input price + 64
+    output tokens x output price. Tokens are counted with the credential rule
+    (`_credential_text_tokens`: ASCII // 4, non-ASCII x 2). REST classifiers
+    cost 0. 0 for an unguarded app. Read off the COMPILED policy (deployment
+    ceiling, preset). A guard model the registry cannot price is priced at
+    `fallback_price`."""
     from app.policy.guard.adapters import (
         OUTPUT_CAPABLE_PROTOCOLS, _chat_messages, _chat_messages_response)
     from app.policy.guard.judge_prompt import build_judge_messages
-    from app.policy.guard.scan import CHUNK_OVERLAP
+    from app.policy.guard.scan import (
+        chunk, request_definitions_message, scan_text, select_scan_messages)
 
     guard = compile_policy(app_policy, request.app.state.settings).protection
     cfg = guard.content_guard
@@ -1680,27 +1695,26 @@ def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
     max_chunks = int(serving.content_guard_max_chunks)
     registry = request.app.state.registry
 
-    def chunks_for(chars: int) -> int:
-        if chars <= 0:
-            return 0
-        step = max(1, max_chars - min(CHUNK_OVERLAP, max_chars // 2))
-        n = 1 if chars <= max_chars else 1 + math.ceil((chars - max_chars) / step)
-        return min(n, max_chunks)
+    messages = list(body.messages)
+    defs = request_definitions_message(body.tools,
+                                       body.generation_params().get("response_format"))
+    if defs is not None:
+        messages.append(defs)
+    in_text = scan_text(select_scan_messages(messages, cfg.scan))
+    in_chunks, _ = chunk(in_text, max_chars, max_chunks)
+    out_chunks, _ = chunk("x" * (4 * int(output_tokens)), max_chars, max_chunks)
+    last_user = next((m.content or "" for m in reversed(body.messages)
+                      if m.role == "user"), "")
+    tail = _credential_text_tokens(last_user[-(max_chars // 4):])
 
-    def chunk_tokens(chars: int) -> int:
-        return math.ceil(min(chars, max_chars) / 4)
+    def template_tokens(msgs) -> int:
+        return sum(_credential_text_tokens(m.content) + 4 for m in msgs)
 
-    def template_tokens(messages) -> int:
-        return sum(_serialized_tokens(m.content or "") + 4 for m in messages)
-
-    def layer(chars: int, template: int, price_in: float, price_out: float,
+    def layer(pieces: list[str], template: int, price_in: float, price_out: float,
               extra: int = 0) -> float:
-        n = chunks_for(chars)
-        return n * ((chunk_tokens(chars) + template + extra) * price_in
-                    + GUARD_CALL_OUTPUT_TOKENS * price_out) / 1e6
+        return sum((_credential_text_tokens(p) + template + extra) * price_in
+                   + GUARD_CALL_OUTPUT_TOKENS * price_out for p in pieces) / 1e6
 
-    in_chars = 4 * int(prompt_tokens) + 64
-    out_chars = 4 * int(output_tokens) + 64
     total = 0.0
     if cfg.classifier is not None:
         gm = registry.guard_model(cfg.classifier.model)
@@ -1709,15 +1723,14 @@ def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
         p_in = float(price.input) if price is not None else float(fallback_price)
         p_out = float(price.output) if price is not None else float(fallback_price)
         if gm is None:
-            total += layer(in_chars, 0, float(fallback_price), float(fallback_price))
+            total += layer(in_chunks, 0, float(fallback_price), float(fallback_price))
         elif protocol in _GUARD_REST_PROTOCOLS:
             pass                                    # REST classifiers bill nothing
         else:
-            total += layer(in_chars, template_tokens(_chat_messages(protocol, "")),
+            total += layer(in_chunks, template_tokens(_chat_messages(protocol, "")),
                            p_in, p_out)
             if cfg.check_output and protocol in OUTPUT_CAPABLE_PROTOCOLS:
-                tail = math.ceil(max_chars // 4 / 4)
-                total += layer(out_chars,
+                total += layer(out_chunks,
                                template_tokens(_chat_messages_response(protocol, "", "")),
                                p_in, p_out, extra=tail)
     if cfg.judge is not None:
@@ -1729,7 +1742,7 @@ def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
         template = template_tokens(build_judge_messages(
             cfg.judge.policy, cfg.judge.prompt_categories or cfg.judge.categories,
             "", "0" * 16))
-        total += layer(in_chars, template, p_in, p_out)
+        total += layer(in_chunks, template, p_in, p_out)
     return total
 
 
@@ -1745,6 +1758,47 @@ def _failed_stream_charge(internals: dict | None) -> tuple[int, float]:
         return 0, 0.0
     est = internals.get("stream_fallback_usage") or internals.get("served_usage") or {}
     return n, float(est.get("cost_usd") or 0.0)
+
+
+def _credential_text_tokens(text: str | None) -> int:
+    """B82: text counted for the CREDENTIAL worst case only (message content,
+    guard chunks): ASCII characters // 4 + non-ASCII characters x 2 (CJK runs
+    about one token per character; `count_tokens`' len // 4 is ~4x low
+    there). The shared B59/B64 estimate keeps len // 4 (calibration ratios,
+    TPM release reconciliation)."""
+    text = text or ""
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    return (len(text) - non_ascii) // 4 + 2 * non_ascii
+
+
+def _credential_non_ascii_extra(body: ChatRequest) -> int:
+    """What `_credential_text_tokens` adds over the shared estimate's content
+    count (0 for ASCII-only content)."""
+    return sum(max(0, _credential_text_tokens(m.content) - count_tokens(m.content))
+               for m in body.messages)
+
+
+def _guard_fallback_price(request: Request) -> float:
+    """B82: a conservative non-zero price for a guard call nothing else
+    prices: the highest price of any guard model configured, else the
+    highest price in the pool."""
+    registry = request.app.state.registry
+    best = 0.0
+    try:
+        for slug in registry.guard_slugs():
+            gm = registry.guard_model(slug)
+            if gm is not None and gm.price is not None:
+                best = max(best, float(gm.price.input), float(gm.price.output))
+    except Exception:
+        pass
+    if best <= 0.0:
+        for cand in registry.effective_pool():
+            try:
+                price = registry.price_for(cand.name)
+                best = max(best, float(price.input), float(price.output))
+            except Exception:
+                continue
+    return best
 
 
 def _credential_output_tokens(body: ChatRequest) -> int:

@@ -690,3 +690,25 @@ def test_the_guard_worst_case_is_reserved(guard):
     assert attempt == pytest.approx((p * 1.0 + 100 * 2.0) / 1e6)
     assert guard_usd > 0
     assert amount == pytest.approx(n * attempt + guard_usd)
+
+
+# --- non-ASCII content in the credential worst case ----------------------------------
+
+def test_a_cjk_prompt_reserves_at_least_two_tokens_per_character():
+    """The shared estimate counts content at len // 4 (B59/B64 keep it). The
+    credential worst case alone counts non-ASCII characters at 2 tokens each
+    (CJK runs about 1 token per character), ASCII at len // 4."""
+    from app.models import ChatRequest
+    text = "漢字" * 500                              # 1000 non-ASCII characters
+    with conformance_client() as c:
+        onboard(c, "cap-cjk")
+        _priced(c, price_in=1.0, price_out=2.0)
+        view = c.portal.call(lambda: _policy_view(c, "cap-cjk"))
+        body = ChatRequest(model="auto", max_tokens=10,
+                           messages=[{"role": "user", "content": "hi " + text}])
+        _amount, floor, attempt, _g = c.portal.call(
+            routes._credential_worst_case, _Req(c.app), body, view, "cap-cjk")
+    assert floor * 1e6 >= 2 * 1000                 # prompt part: >= 2 tokens / char
+    assert attempt * 1e6 >= 2 * 1000 * 1.0 + 10 * 2.0
+    # the shared B59/B64 estimate is unchanged
+    assert routes._admission_prompt_tokens(body) < 1000
