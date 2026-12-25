@@ -45,6 +45,12 @@ class PoolCandidate(BaseModel):
     # none. Published on GET /v1/models, never used to gate a request --
     # RouteForge still does not pre-check prompt size (see B36).
     context_window: int | None = None
+    # B81: the reasoning-effort levels this model is DECLARED to support (an
+    # operator's onboarding declaration; never probed or verified). None =
+    # not declared = unknown: eligible for every request, effort forwarded
+    # as-is. app/policy/feasible.py excludes a declared model for a request
+    # whose effort the declaration leaves out.
+    reasoning_efforts: tuple[str, ...] | None = None
 
 
 class PromptOptCfg(BaseModel):

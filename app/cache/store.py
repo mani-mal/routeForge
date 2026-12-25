@@ -30,10 +30,15 @@ from typing import Callable, Protocol
 
 from app.api.history import _LOCAL_PROVIDERS
 
-# partition = (tenant_id, onprem_only, allowed_providers). A tuple of
-# immutable members is itself a frozen/hashable key -- no separate class
-# needed to make the partition "frozen".
-CachePartition = tuple[str, bool, frozenset[str]]
+# partition = (tenant_id, onprem_only, allowed_providers, reasoning_effort). A
+# tuple of immutable members is itself a frozen/hashable key -- no separate
+# class needed to make the partition "frozen".
+#
+# B81: the client's requested `reasoning_effort` is a requirement, so a hit
+# must never return an answer generated at a different level. `None` (the
+# client sent none) is its own partition, distinct from the real level
+# "none" -- and it is the partition every entry stored before B81 sits in.
+CachePartition = tuple[str, bool, frozenset[str], str | None]
 
 _WHITESPACE_RUN = re.compile(r"\s+")
 
@@ -77,11 +82,12 @@ def _key(query: str) -> str:
 
 
 def _partition(tenant_id: str, onprem_only: bool,
-               allowed_providers: frozenset[str]) -> CachePartition:
+               allowed_providers: frozenset[str],
+               reasoning_effort: str | None = None) -> CachePartition:
     if not tenant_id:
         raise ValueError("semantic cache requires a non-empty tenant_id (C2: "
                           "tenant isolation is not optional)")
-    return (tenant_id, onprem_only, frozenset(allowed_providers))
+    return (tenant_id, onprem_only, frozenset(allowed_providers), reasoning_effort)
 
 
 def _is_residency_consistent(onprem_only: bool, provider: str) -> bool:
@@ -108,11 +114,12 @@ class SemanticCacheBackend(Protocol):
 
     def lookup(self, *, tenant_id: str, onprem_only: bool,
                allowed_providers: frozenset[str],
-               query: str) -> CacheEntry | None: ...
+               query: str, reasoning_effort: str | None = None) -> CacheEntry | None: ...
 
     def store(self, *, tenant_id: str, onprem_only: bool,
               allowed_providers: frozenset[str], query: str,
-              response_text: str, model: str, provider: str) -> None: ...
+              response_text: str, model: str, provider: str,
+              reasoning_effort: str | None = None) -> None: ...
 
     @property
     def size(self) -> int: ...
@@ -138,7 +145,8 @@ class DeterministicSemanticCache:
 
     def store(self, *, tenant_id: str, onprem_only: bool,
               allowed_providers: frozenset[str], query: str,
-              response_text: str, model: str, provider: str) -> None:
+              response_text: str, model: str, provider: str,
+              reasoning_effort: str | None = None) -> None:
         # Opportunistic TTL sweep on every write, mirroring CCRStore, so the
         # cache stays bounded even in steady state where nothing ever looks
         # up (CLAUDE.md rule 6: enforced TTL, not an unbounded liability).
@@ -147,7 +155,7 @@ class DeterministicSemanticCache:
             # C3 write-side refusal: never let a cloud-produced entry enter
             # an onprem_only partition in the first place.
             return
-        part = _partition(tenant_id, onprem_only, allowed_providers)
+        part = _partition(tenant_id, onprem_only, allowed_providers, reasoning_effort)
         bucket = self._data.setdefault(part, {})
         bucket[_key(query)] = CacheEntry(
             response_text=response_text, model=model, provider=provider,
@@ -168,8 +176,8 @@ class DeterministicSemanticCache:
 
     def lookup(self, *, tenant_id: str, onprem_only: bool,
                allowed_providers: frozenset[str],
-               query: str) -> CacheEntry | None:
-        part = _partition(tenant_id, onprem_only, allowed_providers)
+               query: str, reasoning_effort: str | None = None) -> CacheEntry | None:
+        part = _partition(tenant_id, onprem_only, allowed_providers, reasoning_effort)
         bucket = self._data.get(part)
         if bucket is None:
             return None

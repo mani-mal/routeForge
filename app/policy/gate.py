@@ -680,6 +680,8 @@ class Gate:
                                if governance is not None else {}))
         ctx = ctx.model_copy(update={
             "requested_model": None if request.model == "auto" else request.model,
+            # B81: the client's effort, for feasible-set stage 6b and the records.
+            "reasoning_effort": getattr(request, "reasoning_effort", None),
         })
         # The SAME matched rule build_context used, so the compiled policy's
         # placement sources and `cross_axis_rules_fired` describe the placement

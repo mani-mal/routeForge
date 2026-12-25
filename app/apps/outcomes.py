@@ -156,6 +156,8 @@ def outcome_context(ctx, *, max_tokens: int | None = None,
         # A model slug and an int -- content-free.
         "requested_model": ctx.requested_model,
         "max_tokens": max_tokens,
+        # B81: the client's reasoning effort (None = not sent); a closed enum.
+        "reasoning_effort": getattr(ctx, "reasoning_effort", None),
         # B72: a hash and TYPES -- content-free.
         "trajectory_key": trajectory_key,
         "inherited_entity_types": sorted(set(getattr(ctx, "inherited_entities", ()) or ())),
@@ -477,6 +479,7 @@ def _policy_features(outcome_ctx: dict) -> dict:
         "detected_entity_types": list(outcome_ctx.get("detected_entity_types") or []),
         "requested_model": outcome_ctx.get("requested_model"),
         "max_tokens": outcome_ctx.get("max_tokens"),
+        "reasoning_effort": outcome_ctx.get("reasoning_effort"),
         "routing_tokens": outcome_ctx.get("routing_tokens"),
         "trajectory_key": outcome_ctx.get("trajectory_key"),
         "inherited_entity_types": list(outcome_ctx.get("inherited_entity_types") or []),

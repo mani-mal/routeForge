@@ -23,7 +23,16 @@ produces the operator-facing `reason` string the console already renders:
 | 4b| the client's governance `max_tier` (B95)| `governance_max_tier` | "excluded · governance max_tier" |
 | 5 | the request's pinned `model`            | `not_requested` | "not requested model" |
 | 6 | the registry's per-model gates          | `model_scope`   | "not permitted for application" / "disabled by admin" |
+| 6b| the request's `reasoning_effort` vs the model's declared `reasoning_efforts` (B81) | `reasoning_effort_unsupported` | "excluded · reasoning effort …" |
 | 7 | an open circuit (step-7 breaker)        | `circuit_open`  | "excluded · circuit open" |
+
+Stage 6b sits after the endpoint's app allowlist (stage 6's `allowed_app_ids`
+check) and before the disabled check, because its reason names the endpoint's
+declared levels: another application's scoped endpoint must read as "not
+permitted for application", never disclose its declaration.
+`candidate_violations` likewise reports `reasoning_effort` only for an
+endpoint the app's allowlist admits, so no core depends on another
+application's declaration.
 
 Stage 7 runs LAST, after every policy stage above it, so that every policy
 reason wins over it and `circuit_open` only ever labels a candidate that is
@@ -128,6 +137,10 @@ CIRCUIT_OPEN = "circuit_open"
 # Stage 4b (B95) -- the client's per-call `max_tier` governance narrowing.
 # Raise-only: it removes candidates above the cap and never adds one.
 GOVERNANCE_MAX_TIER = "governance_max_tier"
+# Stage 6b (B81) -- the request names a reasoning effort the model DECLARED it
+# does not support. Only a declaration excludes: an undeclared model is
+# unknown and stays eligible (the effort is forwarded as-is). Narrow-only.
+REASONING_EFFORT_UNSUPPORTED = "reasoning_effort_unsupported"
 # Stage 2 -- one code per data-handling rule (P1b design §4/§6). These join
 # `sp.candidates`' rejected set, so the certificate answers "why not that
 # endpoint" in the compliance officer's vocabulary rather than the router's.
@@ -148,6 +161,13 @@ REASON_NOT_REQUESTED = "not requested model"
 REASON_DISABLED = "disabled by admin"
 REASON_CIRCUIT_OPEN = "excluded · circuit open"
 REASON_GOVERNANCE_MAX_TIER = "excluded · governance max_tier"
+# B81: parameterised tail (the level asked for, the levels declared), so
+# matched by PREFIX in `app/routing/router.py::_fix_hint`.
+REASON_REASONING_EFFORT_PREFIX = "excluded · reasoning effort"
+REASONING_EFFORT_HINT = (
+    "the request's reasoning_effort is not among the model's declared "
+    "reasoning_efforts: declare it under Infrastructure if the endpoint "
+    "supports it, or send a declared level (RouteForge never changes it)")
 # Stage 2's reasons carry a parameterised tail (what was required, what the
 # endpoint declared) -- an operator cannot act on "excluded · region" alone.
 # `app/routing/router.py::_fix_hint` therefore matches these by PREFIX.
@@ -201,6 +221,7 @@ REQ_ALLOWED_MODELS = "allowed_models"
 REQ_ENDPOINT_APP_ALLOWLIST = "endpoint_app_allowlist"
 REQ_REQUESTED_MODEL = "requested_model"
 REQ_GOVERNANCE_MAX_TIER = "governance_max_tier"   # B95: the client's own cap
+REQ_REASONING_EFFORT = "reasoning_effort"          # B81: the client's own level
 
 # Facts about an endpoint or this request's history -- never policy, so never
 # a requirement and never in a core. `candidate_state` reports the first three;
@@ -664,6 +685,21 @@ def above_max_tier(c: PoolCandidate, max_tier: str | None) -> bool:
     return cap is None or tier is None or tier > cap
 
 
+def effort_unsupported(c: PoolCandidate, reasoning_effort: str | None) -> bool:
+    """Stage 6b (B81): the request names a reasoning effort and the model has
+    DECLARED its levels without it. `None` on either side never excludes: no
+    effort asked, or no declaration (unknown -- eligible, forwarded as-is)."""
+    declared = getattr(c, "reasoning_efforts", None)
+    return (reasoning_effort is not None and declared is not None
+            and reasoning_effort not in declared)
+
+
+def _effort_reason(c: PoolCandidate, reasoning_effort: str) -> str:
+    declared = ", ".join(c.reasoning_efforts or ()) or "(none)"
+    return (f"{REASON_REASONING_EFFORT_PREFIX} {reasoning_effort!r} not declared "
+            f"(declares: {declared})")
+
+
 def not_requested(c: PoolCandidate, requested_model: str | None) -> bool:
     """The request pins a different model."""
     return requested_model is not None and c.name != requested_model
@@ -677,7 +713,8 @@ def candidate_rejection(c: PoolCandidate, *, allowed_providers: frozenset[str] |
                         tenant_id: str,
                         data_handling: DataHandling,
                         open_circuits: frozenset[str] = frozenset(),
-                        max_tier: str | None = None) -> Rejection | None:
+                        max_tier: str | None = None,
+                        reasoning_effort: str | None = None) -> Rejection | None:
     """The seven stages, in order, for one candidate. `None` means eligible.
 
     `data_handling` is REQUIRED, with no default. A default would make stage 2
@@ -715,6 +752,12 @@ def candidate_rejection(c: PoolCandidate, *, allowed_providers: frozenset[str] |
         return _rejection(c, REASON_NOT_REQUESTED, NOT_REQUESTED)
     if not endpoint_allows_app(c, registry, tenant_id):
         return _rejection(c, REASON_APP, MODEL_SCOPE)
+    # Stage 6b (B81) runs AFTER the endpoint's app allowlist: its reason names
+    # the endpoint's declared levels, so it may only ever describe an endpoint
+    # this application is allowed to see (security review, cross-tenant).
+    if effort_unsupported(c, reasoning_effort):
+        return _rejection(c, _effort_reason(c, reasoning_effort),
+                          REASONING_EFFORT_UNSUPPORTED)
     if is_disabled(c, registry):
         return _rejection(c, REASON_DISABLED, MODEL_SCOPE)
     # Stage 7: a circuit the step-7 breaker holds open (app/gateway/breaker.py).
@@ -730,7 +773,8 @@ def candidate_violations(c: PoolCandidate, *, allowed_providers: frozenset[str] 
                          onprem_only: bool, scope: Scope, requested_model: str | None,
                          registry: "ModelRegistry | None", tenant_id: str,
                          data_handling: DataHandling,
-                         max_tier: str | None = None) -> frozenset[str]:
+                         max_tier: str | None = None,
+                         reasoning_effort: str | None = None) -> frozenset[str]:
     """EVERY requirement id (spec §2.1, minus the two budget ids) this
     candidate violates -- not just the first, as `candidate_rejection`
     reports. Never a state id: disabled / circuit_open / prior_failure are
@@ -764,6 +808,10 @@ def candidate_violations(c: PoolCandidate, *, allowed_providers: frozenset[str] 
         v.add(REQ_REQUESTED_MODEL)
     if not endpoint_allows_app(c, registry, tenant_id):
         v.add(REQ_ENDPOINT_APP_ALLOWLIST)
+    elif effort_unsupported(c, reasoning_effort):
+        # Stage 6b (B81), only for an endpoint this app may use: another
+        # application's declaration must never shape this app's core.
+        v.add(REQ_REASONING_EFFORT)
     return frozenset(v)
 
 
@@ -836,7 +884,8 @@ def violation_matrix(settings: Settings, registry: "ModelRegistry | None",
             c, allowed_providers=providers, onprem_only=onprem, scope=scope,
             requested_model=ctx.requested_model, registry=registry,
             tenant_id=tenant_id, data_handling=data_handling,
-            max_tier=ctx.governance_max_tier)
+            max_tier=ctx.governance_max_tier,
+            reasoning_effort=ctx.reasoning_effort)
     if registry is not None:
         disabled_rows = [slug for slug in registry.disabled_onboarded()
                          if registry.is_allowed_for_app(slug, tenant_id)]
@@ -899,6 +948,7 @@ def feasible_set(settings: Settings, registry: "ModelRegistry | None",
         ctx = ctx_or_policy
         requested_model = ctx.requested_model
         max_tier = ctx.governance_max_tier
+        reasoning_effort = ctx.reasoning_effort
         in_scope = _ctx_scope(ctx)
         if data_handling is None:
             data_handling = DataHandling.from_context(ctx)
@@ -908,6 +958,7 @@ def feasible_set(settings: Settings, registry: "ModelRegistry | None",
         # and reaches this function only through a context.
         requested_model = None
         max_tier = None   # a per-call hint reaches this seam only on a context
+        reasoning_effort = None   # likewise: the request's effort (B81)
         in_scope = _policy_scope(policy)
         if data_handling is None:
             data_handling = DataHandling.from_policy(settings, policy)
@@ -920,7 +971,7 @@ def feasible_set(settings: Settings, registry: "ModelRegistry | None",
             in_scope=in_scope, requested_model=requested_model,
             exclude=exclude, registry=registry, tenant_id=tenant_id,
             data_handling=data_handling, open_circuits=open_circuits,
-            max_tier=max_tier)
+            max_tier=max_tier, reasoning_effort=reasoning_effort)
         if r is None:
             eligible.append(c)
         else:
