@@ -1292,6 +1292,9 @@ is never served to a request planned at `low`. `none` is a real level and its ow
 planned `low` share entries, because both answers were produced at `low`. A hit whose key
 came from the plan stamps the response `policy` with `reasoning_effort` and
 `reasoning_effort_source: "router"`; a hit keyed by the client's value does not.
+The stamp describes this request, not the entry: a plan-keyed hit says `router` because
+the router planned that level for it, even when a client's own `low` request stored the
+entry.
 
 ## `model_aliases` -- stable names for pinned models
 
@@ -1545,8 +1548,13 @@ answer whose effort the router set is first re-sent to the **same model** at the
 that model declared, capped by `levels.max` (and by `medium` when the client set no output
 cap). The re-sent hop records reason `escalated`. It applies only when the confidence came
 from logprobs (`answer_confidence_source: logprob`; a default figure never triggers it), at
-most once per request, and it spends the same `routing.max_escalations` budget as a tier
-escalation, so a request never makes more calls than it would without it. With no higher
+most once per request, and only where a tier escalation would run today: the confidence is
+below `confidence_escalation_threshold`, the request has `routing.max_escalations` budget
+left (it spends the same budget), and the served model is not in the top tier
+(`frontier`). So a request never makes more calls than it would without it. If the same
+model cannot take the re-send (a backend error, or the endpoint is full), the answer
+already served is kept and the trace records `effort escalation skipped`; the re-send is
+never failed over to a peer at a freshly chosen level. With no higher
 declared level, a client-set effort, or the flag off, escalation moves up a tier exactly as
 before, and that higher-tier call carries no router-chosen effort (an escalation floor is a
 hard abstain).

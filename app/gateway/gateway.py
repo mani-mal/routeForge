@@ -380,6 +380,16 @@ def _effort_fields(ctx: ExecutionPolicyContext, decision) -> dict:
     return effort.record()
 
 
+def _keep_served(records: list[DecisionRecord], model: str, why: str) -> None:
+    """B81 step 2a: an effort-first re-send the same model could not take.
+    The answer already served is kept, exactly as when a tier escalation
+    finds nothing eligible; never a lateral call at a freshly chosen level."""
+    records.append(DecisionRecord(
+        step="gateway", chosen=None,
+        reason=f"effort escalation skipped: {why} on {model}; kept the served answer",
+        latency_ms=0.0, hop_index=len(records)))
+
+
 def _label_capacity(decision, at_capacity: set[str]) -> None:
     """A capacity skip reaches the router through `exclude`, which labels it
     a prior failure; say what it was."""
@@ -530,7 +540,14 @@ class Gateway:
         pending: RoutingDecision | None = None
 
         while True:
+            # True while THIS attempt is the effort-first re-send. It is never
+            # failed over or re-selected: if the same model cannot take it,
+            # the answer already served is kept (`_keep_served`).
+            resend = pending is not None
             if pending is not None:
+                # The re-send skips `select`, so a circuit another request
+                # opened on this model in the meantime is not consulted.
+                # Acceptable: this request was just served by it.
                 decision, pending = pending, None
             else:
                 try:
@@ -547,7 +564,8 @@ class Gateway:
                     # tier (e.g. it is over the per-request budget the served answer
                     # fell back under). Keep the answer already served -- and its
                     # cost, which is metered from `records` -- and say why.
-                    if result is not None and escalations > 0 and min_tier is not None:
+                    if (result is not None and escalations > 0
+                            and (min_tier is not None or effort_escalated)):
                         records.append(DecisionRecord(
                             step="gateway", chosen=None,
                             reason=f"escalation skipped: no eligible candidate at {min_tier} ({exc})",
@@ -566,6 +584,9 @@ class Gateway:
             cand = decision.chosen
             limited, slot = await self._acquire_slot(cand.name, ctx.request_id)
             if limited and slot is None:
+                if resend:
+                    _keep_served(records, cand.name, "endpoint at capacity")
+                    break
                 at_capacity.add(cand.name)
                 continue
             attempted.append(cand.name)
@@ -637,6 +658,11 @@ class Gateway:
                     session_forwarded=self._session_forwarded(cand, hint),
                     reasoning_effort=ctx.reasoning_effort,
                     **_effort_fields(ctx, decision)))
+                if resend:
+                    # `result` still holds the answer the first call served
+                    # (and paid for); the failed re-send is on the trace above.
+                    _keep_served(records, cand.name, "the re-send failed")
+                    break
                 failed_models.add(cand.name)
                 failover_attempts += 1
                 if failover_attempts > max_failover:
@@ -686,10 +712,13 @@ class Gateway:
             # For onprem_only requests the router clamps an out-of-reach tier back
             # down, so an escalation may re-issue the same tier — bounded by
             # max_escalations, never reaching cloud.
-            if result.confidence < threshold and escalations < max_esc:
+            if (result.confidence < threshold and escalations < max_esc
+                    and _NEXT[cand.tier] is not None):
                 # Effort-first (behind the flag; logprob only; once per
-                # request; it spends the same `max_escalations` budget, so the
-                # call bound is today's). Same candidate, next declared level.
+                # request). It runs only where a tier escalation would run
+                # today and spends the same `max_escalations` budget, so a
+                # request never makes more calls than without it (owner
+                # decision 2). Same candidate, next declared level.
                 nxt = None
                 effort = getattr(decision, "effort", None)
                 if (effort_first and not effort_escalated

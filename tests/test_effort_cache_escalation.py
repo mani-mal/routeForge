@@ -320,3 +320,143 @@ def test_call_bound_holds(max_esc, tmp_path, monkeypatch):
     if max_esc >= 2:
         # ... and the second is a tier escalation, never a second effort step.
         assert _slug(CALLS[2]) == "eff-b-mid" and efforts[2] is None
+
+
+# --- Review round 1 ----------------------------------------------------------
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_frontier_hop_never_effort_escalates(flag, tmp_path, monkeypatch):
+    """I1: effort-first runs only where a tier escalation would run today, so a
+    top-tier hop makes exactly one call with the flag on, as with it off."""
+    _overlay(tmp_path, monkeypatch, first=flag)
+    with conformance_client() as c:
+        disable_seeded_models(c)
+        add_model(c, "eff-t-top", tier="frontier", reasoning_efforts=["low", "medium"])
+        app = onboard(c, f"b81s2-t-top-{flag}".lower(), reasoning_effort_routing="enforce")
+        _backend(monkeypatch, _UNSURE, _SURE)
+        r = _post(app, max_tokens=400)
+        assert r.status_code == 200, r.text
+    assert len(CALLS) == 1
+    assert CALLS[0]["reasoning_effort"] == "low"
+
+
+def _escalating_app(c, app_id):
+    disable_seeded_models(c)
+    add_model(c, "eff-k-cheap", tier="cheap", reasoning_efforts=["low", "medium"])
+    # A same-tier peer the re-send must never turn into.
+    add_model(c, "eff-k-peer", tier="cheap", price_input=0.5, price_output=0.5,
+              reasoning_efforts=["low", "medium"])
+    return onboard(c, app_id, reasoning_effort_routing="enforce")
+
+
+def _assert_kept_first_answer(r):
+    assert r.status_code == 200, r.text
+    assert _content(r) == "UNSURE"
+    body = r.json()
+    hops = _router_hops(body)
+    assert [h["chosen"] for h in hops] == ["eff-k-cheap"]
+    skip = [h for h in body["trace"] if h["step"] == "gateway"
+            and "effort escalation skipped" in (h.get("reason") or "")]
+    assert len(skip) == 1, body["trace"]
+    assert body["policy"]["reasoning_effort"] == "low"
+    return body
+
+
+def test_failed_effort_resend_keeps_the_served_answer(tmp_path, monkeypatch):
+    """I2: the re-send raises -> the first answer is kept; no lateral call."""
+    _overlay(tmp_path, monkeypatch, first=True)
+    with conformance_client() as c:
+        app = _escalating_app(c, "b81s2-k-raise")
+        CALLS.clear()
+
+        async def second_fails(**kwargs):
+            CALLS.append(kwargs)
+            if len(CALLS) == 2:
+                raise RuntimeError("upstream connection reset")
+            return _UNSURE
+
+        monkeypatch.setattr(litellm_backend, "acompletion", second_fails)
+        r = _post(app, max_tokens=400)
+    assert len(CALLS) == 2
+    assert [_slug(k) for k in CALLS] == ["eff-k-cheap", "eff-k-cheap"]
+    assert [k["reasoning_effort"] for k in CALLS] == ["low", "medium"]
+    body = _assert_kept_first_answer(r)
+    failed = [h for h in body["trace"] if h["step"] == "gateway" and h.get("attempted")]
+    assert len(failed) == 1
+    assert failed[0]["attempted"] == "eff-k-cheap"
+    assert failed[0]["reasoning_effort_sent"] == "medium"
+    assert failed[0]["reasoning_effort_reason"] == "escalated"
+
+
+def test_full_endpoint_on_resend_keeps_the_served_answer(tmp_path, monkeypatch):
+    """I2: the endpoint is full when the re-send asks for a slot -> same."""
+    from app.gateway.gateway import Gateway
+    _overlay(tmp_path, monkeypatch, first=True)
+    seen: list[str] = []
+
+    async def slot(self, slug, request_id):
+        seen.append(slug)
+        return (True, None) if len(seen) == 2 else (False, None)
+
+    monkeypatch.setattr(Gateway, "_acquire_slot", slot)
+    with conformance_client() as c:
+        app = _escalating_app(c, "b81s2-k-full")
+        _backend(monkeypatch, _UNSURE)
+        r = _post(app, max_tokens=400)
+    assert seen == ["eff-k-cheap", "eff-k-cheap"]
+    assert len(CALLS) == 1
+    _assert_kept_first_answer(r)
+
+
+def test_shadow_answer_is_stored_under_absent(tmp_path, monkeypatch):
+    """M3: shadow sends nothing, plans nothing, so it stores under absent."""
+    _overlay(tmp_path, monkeypatch)
+    with conformance_client() as c:
+        disable_seeded_models(c)
+        add_model(c, "eff-s-shadow", tier="cheap", reasoning_efforts=["low"])
+        app = onboard(c, "b81s2-s-shadow", reasoning_effort_routing="shadow")
+        _backend(monkeypatch, make_response(content="SHADOW"))
+        r = _post(app, max_tokens=400)
+        assert r.status_code == 200, r.text
+        assert "reasoning_effort" not in CALLS[-1]
+        assert "effort_mismatch" not in _cache_rec(r.json())["bypass_reason"]
+        # An absent-keyed request (the app opted out) is served it ...
+        set_policy_direct(c, "b81s2-s-shadow", reasoning_effort_routing="off")
+        r = _post(app, max_tokens=400)
+        assert len(CALLS) == 1 and _content(r) == "SHADOW"
+        # ... and a request planned at `low` is not.
+        set_policy_direct(c, "b81s2-s-shadow", reasoning_effort_routing="enforce")
+        r = _post(app, max_tokens=400)
+        assert len(CALLS) == 2 and CALLS[-1]["reasoning_effort"] == "low"
+
+
+def test_planned_low_on_undeclared_candidate_stores_nothing(tmp_path, monkeypatch):
+    _overlay(tmp_path, monkeypatch)
+    with conformance_client() as c:
+        disable_seeded_models(c)
+        add_model(c, "eff-u-undecl", tier="cheap")
+        app = onboard(c, "b81s2-u-undecl", reasoning_effort_routing="enforce")
+        _backend(monkeypatch, make_response(content="X"))
+        r = _post(app, max_tokens=400)
+        assert r.status_code == 200, r.text
+        assert "reasoning_effort" not in CALLS[-1]
+        assert "effort_mismatch" in _cache_rec(r.json())["bypass_reason"]
+        assert c.app.state.cache.size == 0
+
+
+def test_planned_low_on_cloud_candidate_stores_nothing(tmp_path, monkeypatch):
+    (tmp_path / "routing.yaml").write_text(_routing())
+    (tmp_path / "serving.yaml").write_text(_SERVING + "providers:\n  azure: {enabled: true}\n")
+    monkeypatch.setenv("SP_CONFIG_OVERLAY_DIR", str(tmp_path))
+    with conformance_client() as c:
+        disable_seeded_models(c)
+        app = onboard(c, "b81s2-u-cloud", reasoning_effort_routing="enforce",
+                      allowed_providers=["azure"], max_cost_usd_per_request=5.0)
+        _backend(monkeypatch, make_response(content="X"))
+        r = _post(app, max_tokens=400)
+        assert r.status_code == 200, r.text
+        assert CALLS[-1]["model"].startswith("azure/")
+        assert "reasoning_effort" not in CALLS[-1]
+        assert _router_hops(r.json())[-1]["reasoning_effort_reason"] == "cloud_candidate"
+        assert "effort_mismatch" in _cache_rec(r.json())["bypass_reason"]
+        assert c.app.state.cache.size == 0
