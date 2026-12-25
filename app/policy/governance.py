@@ -243,3 +243,30 @@ def resolve_opt_in(value) -> tuple[frozenset[str] | None, bool]:
             or len(set(names)) != len(names):
         return None, False
     return frozenset(names), True
+
+
+def hint_from_record(state: str, narrowing) -> GovernanceHint:
+    """A hint rebuilt from what the outcome row (or a B97 scenario) RECORDS:
+    a label and a canonical narrowing list. Strict -- the narrowings go
+    through `parse_governance`, so an unknown, duplicate or malformed one
+    raises `GovernanceHintError`. The label is NOT re-validated against the
+    grammar: a recorded label was already redacted by the gate and may carry a
+    placeholder (`<CUSTOMER_NUMBER_1>`)."""
+    if not isinstance(narrowing, (list, tuple)) or not all(isinstance(t, str) for t in narrowing):
+        raise GovernanceHintError("governance narrowing must be a list of strings")
+    hint = parse_governance([", ".join(("state=x", *narrowing))])
+    return replace(hint, state=state)
+
+
+def merge_hints(base: GovernanceHint | None, extra: GovernanceHint) -> GovernanceHint:
+    """`base` (what a call recorded) with `extra` (what a forecast adds): the
+    union of the narrowings, the tighter `max_tier`, `base`'s label. Raise-only,
+    like the live fold -- `extra` can never loosen what `base` asked for."""
+    if base is None:
+        return extra
+    tiers = [t for t in (base.max_tier, extra.max_tier) if t is not None]
+    return replace(base,
+                   onprem_only=base.onprem_only or extra.onprem_only,
+                   max_tier=min(tiers, key=TIERS.index) if tiers else None,
+                   require_verification=base.require_verification or extra.require_verification,
+                   no_cache=base.no_cache or extra.no_cache)
