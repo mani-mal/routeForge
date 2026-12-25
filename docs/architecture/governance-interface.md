@@ -41,7 +41,7 @@ x-routeforge-governance: state=<label>[, <narrowing>]*
 
 | member | required | values |
 |---|---|---|
-| `state=<label>` | yes | 1-64 chars, first a letter, then `A-Z a-z 0-9 . _ : -`. The controller's own state name. RouteForge **records it and does not verify it.** Do not put personal data in it. |
+| `state=<label>` | yes | 1-64 chars, first a letter, then `A-Z a-z 0-9 . _ : -`, **at most 4 digits in total** (a state name, never an identifier). Recorded after the egress redactor, identically on the response, the outcome row and the trace. The controller's own state name. RouteForge **records it and does not verify it.** Do not put personal data in it. |
 | `placement=onprem_only` | no | The only accepted value: the call runs on an on-prem endpoint or is rejected. |
 | `max_tier=<tier>` | no | `cheap`, `mid` or `frontier`. No candidate above this tier. |
 | `require_verification` | no | A flag. Step 9 verifies the complete answer, and streams are floored to `verified_then_stream`. |
@@ -53,6 +53,12 @@ x-routeforge-governance: state=<label>[, <narrowing>]*
 - Each narrowing appears at most once, in any order.
 
 ### 1.2 It can only narrow
+
+The hint is a **second declared, raise-only cross-axis input**, beside `config/policy.yaml`'s
+`sensitivity_rules` (CLAUDE.md rule 2a names the rules as the declared cross-axis path; the
+hint follows the same contract: declared, raise-only, placement only, named on the response
+and trace). When it requests placement it is recorded in `cross_axis_rules_fired` as
+`governance:placement`. Amending rule 2a's wording to name it is the owner's call.
 
 Each narrowing reuses a mechanism RouteForge already enforces. None of them widens
 anything, so **a client that lies can only restrict itself**.

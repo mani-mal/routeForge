@@ -48,6 +48,10 @@ CODE_INVALID = "invalid_governance_hint"
 CODE_NOT_PERMITTED = "governance_hint_not_permitted"
 
 _LABEL = re.compile(r"[A-Za-z][A-Za-z0-9._:-]{0,63}")
+# At most this many digits in a label, in total: enough for "s1", "v2.10" or a
+# year, too few for an SSN, a phone number, a card or an account number. A
+# label is a state NAME, never an identifier.
+MAX_LABEL_DIGITS = 4
 _KEY = re.compile(r"[a-z][a-z0-9_]*")
 _VALUED = {"state", "placement", "max_tier"}
 _FLAGS = {"require_verification", "no_cache"}
@@ -93,6 +97,16 @@ class GovernanceHint:
         against."""
         return frozenset(t.split("=", 1)[0] for t in self.narrowing)
 
+    @property
+    def recorded_state(self) -> str:
+        """The label as every sink records it -- the response block, the
+        outcome row and the trace: passed through the SAME egress
+        `redact_value` the trace exporter uses, so all three agree and none
+        holds a value the detector flags. `state` itself stays as sent (it is
+        what `render()` round-trips)."""
+        from app.obs.redact import redact_value
+        return redact_value(self.state)
+
     def render(self) -> str:
         """The canonical header value (re-parses to an equal hint)."""
         return ", ".join((f"state={self.state}",) + self.narrowing)
@@ -101,7 +115,7 @@ class GovernanceHint:
         """The per-request policy version: the app's version with this hint
         folded in. NOT `app_policy_version`, which is per-app."""
         blob = json.dumps({"app_policy_version": app_policy_version,
-                           "governance_state": self.state,
+                           "governance_state": self.recorded_state,
                            "governance_narrowing": list(self.narrowing)},
                           sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
@@ -144,10 +158,11 @@ def parse_governance(values: list[str]) -> GovernanceHint | None:
     state = seen.get("state")
     if state is None:
         raise GovernanceHintError(f"{HEADER}: 'state' is required")
-    if not _LABEL.fullmatch(state):
+    if not _LABEL.fullmatch(state) or sum(ch.isdigit() for ch in state) > MAX_LABEL_DIGITS:
         raise GovernanceHintError(
-            f"{HEADER}: 'state' must be 1-64 characters, start with a letter, and use "
-            "only letters, digits and . _ : -")
+            f"{HEADER}: 'state' must be 1-64 characters, start with a letter, use "
+            f"only letters, digits and . _ : -, and contain at most {MAX_LABEL_DIGITS} "
+            "digits")
     placement = seen.get("placement")
     if "placement" in seen and placement != "onprem_only":
         raise GovernanceHintError(

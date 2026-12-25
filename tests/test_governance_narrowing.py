@@ -46,6 +46,31 @@ def _ctx(app, hint=None, entities=()):
 
 
 # --- the property ------------------------------------------------------------------
+#
+# Over a REAL mixed pool (M2): the test registry's on-prem cheap + mid models
+# (local-8b, local-32b) plus the cloud pool (azure mid, bedrock frontier), so
+# `onprem_only` has genuine candidates and "every eligible candidate is on-prem
+# under the hint" is a statement about a non-empty set, not a vacuous one.
+
+_REG = None
+
+
+def _reg():
+    global _REG
+    if _REG is None:
+        from tests._litellm_fake import make_test_registry
+        _REG = make_test_registry(S)
+    return _REG
+
+
+def _rctx(app, hint=None, entities=()):
+    return build_context(S, "r", "t", list(entities), None, app_policy=app,
+                         registry=_reg(), governance=hint)
+
+
+def _eligible(ctx):
+    return {(c.name, c.provider) for c in feasible_set(S, _reg(), ctx, tenant_id="t").eligible}
+
 
 _policies = st.builds(
     AppPolicyView,
@@ -59,19 +84,38 @@ _policies = st.builds(
                                        frozenset({"azure", "bedrock"})]),
     allowed_tiers=st.sampled_from([None, frozenset({"cheap"}),
                                    frozenset({"mid", "frontier"})]),
+    allowed_models=st.sampled_from([None, frozenset({"local-8b"}),
+                                    frozenset({"local-32b", "azure-gpt-mid"}),
+                                    frozenset({"bedrock-frontier"})]),
+    allowed_regions=st.sampled_from([None, frozenset({"eu-west"}),
+                                     frozenset({"us-east", "eu-west"})]),
+    require_no_retention=st.sampled_from([None, False, True]),
+    capture_io=st.sampled_from([None, "off", "redacted", "full"]),
+    stream_mode=st.sampled_from([None, "off", "verified_then_stream",
+                                 "stream_unverified", "incremental_verify"]),
     escalate_residency_on_detection=st.sampled_from([None, True, False]),
 )
 
 
-@hsettings(max_examples=150, deadline=None)
+def test_the_property_pool_has_real_onprem_and_cloud_candidates():
+    """Guards the property below against passing trivially (M2)."""
+    app = AppPolicyView(residency="any")
+    base = _eligible(_rctx(app))
+    assert {p for _, p in base} >= {"onprem", "azure", "bedrock"}
+    hinted = _eligible(_rctx(app, GovernanceHint(state="M", onprem_only=True)))
+    assert hinted and {p for _, p in hinted} == {"onprem"}
+    assert hinted < base
+
+
+@hsettings(max_examples=200, deadline=None)
 @given(_policies, st.booleans())
 def test_a_hint_never_widens_placement_or_touches_protection(app, with_ssn):
     entities = SSN if with_ssn else ()
-    base = _ctx(app, None, entities)
+    base = _rctx(app, None, entities)
     base_eff = compile_policy(app, S)
-    base_eligible = {c.name for c in feasible_set(S, None, base, tenant_id="t").eligible}
+    base_eligible = _eligible(base)
     for hint in _all_hints():
-        ctx = _ctx(app, hint, entities)
+        ctx = _rctx(app, hint, entities)
         eff = apply_governance(base_eff, hint)
         # protection: every axis byte-identical
         assert eff.protection == base_eff.protection
@@ -80,8 +124,11 @@ def test_a_hint_never_widens_placement_or_touches_protection(app, with_ssn):
         assert ctx.allowed_providers <= base.allowed_providers
         assert ctx.onprem_only >= base.onprem_only
         assert ctx.require_verification >= base.require_verification
-        eligible = {c.name for c in feasible_set(S, None, ctx, tenant_id="t").eligible}
+        eligible = _eligible(ctx)
         assert eligible <= base_eligible
+        if hint.onprem_only:
+            assert ctx.onprem_only is True
+            assert all(p == "onprem" for _, p in eligible), eligible
         # nothing else on the context moved
         for field in ("sensitivity", "risk_class", "detected_entities",
                       "content_integrity", "sends_raw_sensitive",

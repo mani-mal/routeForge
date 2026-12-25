@@ -44,6 +44,10 @@ def test_absent_header_is_none():
     "state",                              # valued key as a flag
     "state=1abc",                         # must start with a letter
     "state=482-73-1946",                  # an SSN-shaped label is refused
+    "state=a482-73-1946",                 # ... even behind a letter: > 4 digits (M1)
+    "state=s12345",                       # at most 4 digits in total
+    "state=a1.2.3.4.5",
+    "state=card4111-1111",
     "state=has space",
     "state=" + "a" * 65,                  # label too long
     "state=M, state=R",                   # duplicate key
@@ -67,6 +71,11 @@ def test_absent_header_is_none():
 def test_off_grammar_fails_closed(raw):
     with pytest.raises(GovernanceHintError):
         parse_governance([raw])
+
+
+@pytest.mark.parametrize("label", ["s1234", "a1.2.3.4", "phase2:v10", "M"])
+def test_up_to_four_digits_is_accepted(label):
+    assert parse_governance([f"state={label}"]).state == label
 
 
 def test_too_long_header_fails_closed():

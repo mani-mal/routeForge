@@ -1099,6 +1099,10 @@ x-routeforge-governance: state=M, placement=onprem_only, max_tier=mid, require_v
 | `require_verification` | step 9 verifies the complete answer | It sets `require_verification`, so a streaming app is floored to `verified_then_stream`. |
 | `no_cache` | the semantic cache is skipped, both lookup and store | bypass reason `governance_no_cache` |
 
+- **A declared cross-axis input.** The hint is a **second declared, raise-only cross-axis
+  input**, beside `sensitivity_rules`: it may only tighten placement, never a protection
+  axis, and when it requests placement it is named in `cross_axis_rules_fired` as
+  `governance:placement` (and in `placement_sources` when it moved placement).
 - **No protection axis moves.** `model_input`, `client_output`, `capture_io`,
   `pii_detection`, `content_integrity`, `stream_mode` and `tool_args_min_score` are compiled
   exactly as without the header. A property test checks this over every combination of the
@@ -1114,7 +1118,9 @@ x-routeforge-governance: state=M, placement=onprem_only, max_tier=mid, require_v
   carries none of these keys.
 - **RouteForge records the state, it does not verify it.** It is a label for the
   controller's own state, such as `M` or `regulated`: 1–64 characters, starting with a
-  letter, using `A–Z a–z 0–9 . _ : -`. **Do not put personal data in it.**
+  letter, using `A–Z a–z 0–9 . _ : -`, with at most 4 digits in total (so no SSN, phone
+  or card number fits). It passes through the egress redactor before it is recorded, so
+  the response, the outcome row and the trace hold the same value. **Do not put personal data in it.**
 - There is no "hold" narrowing. A task the harness has stopped simply does not call.
 
 See [`docs/architecture/governance-interface.md`](../architecture/governance-interface.md)

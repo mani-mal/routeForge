@@ -411,7 +411,8 @@ x-routeforge-governance: state=M, placement=onprem_only, max_tier=mid, require_v
 ```
 
 - Members are comma-separated, with optional spaces. `state=<label>` is **required**. The
-  label is 1–64 characters, starts with a letter, and uses `A–Z a–z 0–9 . _ : -`.
+  label is 1–64 characters, starts with a letter, uses `A–Z a–z 0–9 . _ : -`, and has at
+  most 4 digits in total. It is recorded after the egress redactor, identically everywhere.
   RouteForge records it and does not verify it. **Do not put personal data in it.**
 - The narrowings come from a fixed vocabulary. Each is optional and appears at most once:
   `placement=onprem_only`, `max_tier=cheap|mid|frontier`, `require_verification`,

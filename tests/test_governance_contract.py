@@ -368,6 +368,42 @@ def test_state_only_hint_records_without_narrowing(monkeypatch):
         assert _post(app, "state=S, no_cache").status_code == 422
 
 
+def test_a_flagged_label_is_redacted_identically_in_all_three_sinks(monkeypatch):
+    """M1: a label that passes the grammar but that the egress detector flags
+    reaches the response block, the outcome row and the trace in ONE
+    redacted form -- never raw in any of them."""
+    from app.obs import export, redact as redact_mod
+    from app.policy.detectors import Entity
+
+    class _FlagsZelda:
+        def analyze(self, text):
+            i = text.find("Zelda")
+            return [] if i < 0 else [Entity(type="PERSON", start=i, end=i + 5,
+                                           score=1.0, value="Zelda")]
+
+    monkeypatch.setattr(redact_mod, "_detector", _FlagsZelda())
+    with _client(monkeypatch) as c:
+        app = _app(c, "gov-redact")
+        r = _post(app, "state=ward.Zelda, placement=onprem_only")
+        assert r.status_code == 200, r.text
+        on_response = r.json()["policy"]["governance_state"]
+        row = next(o for o in _outcomes(c) if o.request_id == r.json()["id"])
+
+    class _Span:
+        def __init__(self):
+            self.attrs = {}
+
+        def set_attribute(self, k, v):
+            self.attrs[k] = v
+
+    root = _Span()
+    export._set_governance(root, r.json()["policy"])
+    assert on_response == "ward.<PERSON>"
+    assert row.governance_state == on_response
+    assert root.attrs["sp.governance_state"] == on_response
+    assert "Zelda" not in r.text
+
+
 def test_trace_attributes():
     from app.obs import export
 
