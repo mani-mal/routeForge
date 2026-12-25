@@ -89,9 +89,9 @@ def test_the_section_shows_each_stated_limit_per_arm_and_the_demand():
     text = render_capacity_section(_block({"workload": {"volume_scale": 2}}))
     assert ("Volume scale assumed by the proposal (proposed arm only, multiplying any stated "
             "for both arms): *=2.") in text
-    assert ("Peak load: current peak 240.0% / avg 106.7%, over 100% in 33.3% of 30 buckets "
+    assert ("Peak load: current peak 240.0% / avg 106.7% / p95 240.0%, over 100% in 33.3% of 30 buckets "
             "(local-cheap, output_tokens_per_minute, 60 s buckets); proposed peak 480.0% / "
-            "avg 213.3%, over 100% in 33.3% of 30 buckets (local-cheap, "
+            "avg 213.3% / p95 480.0%, over 100% in 33.3% of 30 buckets (local-cheap, "
             "output_tokens_per_minute, 60 s buckets).") in text
     assert "### local-cheap" in text
     assert ("Requests: current 160, proposed 320. Active buckets (an arrival or a request in "
@@ -123,8 +123,8 @@ def test_a_sparse_export_reads_as_sparse():
     block = _round6(capacity_block(synthetic(requests), CapacityPlan(
         limits={"e": {"max_concurrency": 1.0}})))
     text = render_capacity_section(block)
-    assert ("Peak load: current peak 100.0% / avg 2.1%, over 100% in 0.0% of 1323 buckets "
-            "(e, max_concurrency, 60 s buckets); proposed peak 100.0% / avg 2.1%, over 100% "
+    assert ("Peak load: current peak 100.0% / avg 2.1% / p95 0.0%, over 100% in 0.0% of 1323 buckets "
+            "(e, max_concurrency, 60 s buckets); proposed peak 100.0% / avg 2.1% / p95 0.0%, over 100% "
             "in 0.0% of 1323 buckets (e, max_concurrency, 60 s buckets).") in text
     assert "The window is 1323 bucket(s)" in text and "a request arrived in 12 of them" in text
     assert "current 36 of 1323, proposed 36 of 1323." in text
@@ -189,7 +189,7 @@ def test_a_limit_stated_in_one_arm_only_says_so_in_the_other():
     assert ("| max_concurrency | current | not stated | n/a | n/a | n/a | n/a | n/a | n/a |"
             in text)
     assert "| max_concurrency | proposed | 2 | 60.0% | 26.7% | 26.7% |" in text
-    assert ("Peak load: current not stated; proposed peak 60.0% / avg 26.7%, over 100% in "
+    assert ("Peak load: current not stated; proposed peak 60.0% / avg 26.7% / p95 60.0%, over 100% in "
             "0.0% of 30 buckets (local-cheap, max_concurrency, 60 s buckets).") in text
 
 
@@ -413,7 +413,7 @@ def test_c10_no_sentence_ranks_recommends_or_prescribes():                      
 #: What must follow every printed peak utilisation: the average over the
 #: window, then the share of the window's buckets above 100% and how many
 #: buckets that is a share of.
-_PEAK_CONTEXT = re.compile(r" / avg [\d.]+%, over 100% in [\d.]+% of \d+ buckets ")
+_PEAK_CONTEXT = re.compile(r" / avg [\d.]+%(?: / p95 [\d.]+%)?, over 100% in [\d.]+% of \d+ buckets ")
 
 
 def unpaired_peaks(text: str) -> list[str]:
@@ -451,7 +451,7 @@ def test_c20_no_sentence_prints_a_peak_without_the_average_and_the_share():     
         assert text.count(" / avg ") >= 2 and unpaired_peaks(text) == []
         for arm in ("current", "proposed"):
             assert re.fullmatch(
-                r"peak [\d.]+% / avg [\d.]+%, over 100% in [\d.]+% of \d+ buckets "
+                r"peak [\d.]+% / avg [\d.]+% / p95 [\d.]+%, over 100% in [\d.]+% of \d+ buckets "
                 r"\([\w-]+, \w+, 60 s buckets\)(; concurrency not computed for [\w-]+)*",
                 peak_text(block, arm))
     # The detector is not vacuous: a bare peak, a peak with the average and
@@ -483,7 +483,7 @@ def test_the_headline_tells_often_over_the_limit_from_rarely():
         stated = block["endpoints"]["e"]["current"]["limits"]["max_concurrency"]
         assert block["peak"]["current"]["buckets_over_share"] == stated["buckets_over_share"]
         assert stated["buckets_over_share"] == round(stated["buckets_over"] / buckets, 6)
-    assert seen[1.0] == (f"peak 355.2% / avg 59.3%, over 100% in 17.6% of {buckets} buckets "
+    assert seen[1.0] == (f"peak 355.2% / avg 59.3% / p95 150.0%, over 100% in 17.6% of {buckets} buckets "
                          "(e, max_concurrency, 60 s buckets)")
-    assert seen[2.0] == (f"peak 177.6% / avg 29.6%, over 100% in 1.2% of {buckets} buckets "
+    assert seen[2.0] == (f"peak 177.6% / avg 29.6% / p95 75.0%, over 100% in 1.2% of {buckets} buckets "
                          "(e, max_concurrency, 60 s buckets)")

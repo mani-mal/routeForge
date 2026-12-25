@@ -2772,14 +2772,20 @@ See also B46 (weak test oracles) and research §14.4 (what online exploration wo
 "FeasibleRouteBench wired in as a pre-apply gate" there is this check, run by hand or in
 CI — still not wired into anything).
 
-## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🔴 OPEN
+## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1 and 7 shipped; the rest OPEN)
 
 **Severity:** low (the capacity section works from a hand-written file; these make it less
 manual and less coarse).
 **Found:** 2026-10-07, the P3c-4 design
 (the p3c4-capacity design spec §13, as amended in §15).
 
-1. **Capacity declared on the onboarded endpoint.** Today the limits live in a
+**Status (Unreleased - B66 part): items 1 and 7 are built; items 2-6, 8 and 9 remain OPEN.**
+Item 1: `requests_per_minute`, `tokens_per_minute`, `output_tokens_per_minute` on
+`onboarded_models` (declaration only), exported with `max_concurrent` (B82, enforced, read by
+the simulator as `max_concurrency`) in the config snapshot; a `--capacity` file wins per
+endpoint. Item 7: `p95` (nearest rank, empty buckets as 0) beside every peak.
+
+1. **Capacity declared on the onboarded endpoint** *(built — see status)*. Today the limits live in a
    `--capacity` file the operator writes by hand, keyed by slug. An optional declaration on
    `POST /admin/infra/models` (the four limits of `app/eval/proposal.py::CAPACITY_LIMITS`),
    exported in `GET /admin/config-snapshot`, would let the simulator read it. Needs columns
@@ -2807,7 +2813,7 @@ manual and less coarse).
 6. **Tokens spread over the generation.** Token demand is counted at arrival; a long
    completion is produced over the whole service time. Matters only for a
    generation-throughput limit with responses longer than a bucket.
-7. **A p95-bucket figure beside the peak** (final review, 2026-10-07). The peak is a maximum
+7. **A p95-bucket figure beside the peak** *(built — see status)* (final review, 2026-10-07). The peak is a maximum
    over buckets and grows with the length of the export; a high quantile of the bucket
    averages needs no arrival model and is stable in the window. On a steady synthetic
    stream (Poisson 0.5/s, 4 s service, 60 s buckets) the 95th percentile of the bucket

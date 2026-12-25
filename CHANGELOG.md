@@ -3,6 +3,26 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.50.0).
 
+## Unreleased - B66 (part)
+
+### Added
+
+- **Capacity declared on the onboarded endpoint (B66 item 1).** `POST`/`PUT
+  /admin/infra/models` take optional `requests_per_minute`, `tokens_per_minute` and
+  `output_tokens_per_minute` (finite numbers > 0; full-replace; three new nullable
+  `onboarded_models` columns, added to `scripts/migrate_app_policies.py`), shown in the
+  console's onboard/edit form and exported -- with `max_concurrent` -- on each `onboarded`
+  row of `GET /admin/config-snapshot` (same schema version; older snapshots still load).
+  **They are declarations: nothing at request time reads them.** `max_concurrent` stays
+  B82's one *enforced* limit and is what the simulator reads as `max_concurrency`.
+  `scripts/policy_simulate.py` uses the declarations as the base limits of its capacity
+  section (when a proposal is given); a `--capacity` file wins per endpoint, and the block's
+  new `limit_sources` says which source each endpoint's limits came from.
+- **A p95 beside every capacity peak (B66 item 7).** `p95` (nearest rank over the window's
+  buckets, empty ones counted as 0) in each limit's and demand's figures, in `peak.<arm>`,
+  and in the report's peak line (`peak X / p95 Y / avg Z`). Never alone; no arrival model.
+- Remaining B66 items (2-6, 8, 9) stay open.
+
 ## Unreleased - B125 negative "Saved" explained
 
 ### Added

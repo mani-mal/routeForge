@@ -1537,7 +1537,7 @@ So no output prints a peak alone. Beside every peak are:
 and the report and the comparison table print the first and third together with the peak:
 
 ```
-peak 355.2% / p95 148.0% / avg 59.3%, over 100% in 17.6% of 10081 buckets (local-llama, max_concurrency, 60 s buckets)
+peak 355.2% / avg 59.3% / p95 148.0%, over 100% in 17.6% of 10081 buckets (local-llama, max_concurrency, 60 s buckets)
 ```
 
 (The p95 figure in that line is illustrative.)

@@ -846,12 +846,17 @@ VOLUME_NOTE = (
 
 #: Says which bucket set each of the two averages is over (spec §6.2).
 AVERAGES_NOTE = (
-    "`p95` is the 95th percentile of the window's bucket values by the nearest-rank rule "
-    "(the value at rank ceil(0.95 x buckets) of the buckets in ascending order, empty buckets "
-    "counted as 0): it is never printed without the peak, and it is not an expected peak. "
     "`avg (window)` is over every bucket of the window, empty ones included: the "
     "time-average. `avg (active)` is over the buckets in which the endpoint had an arrival "
     "or a request in service; that count is printed with it."
+)
+
+#: Says what `p95` is (B66): printed once, after the averages note.
+P95_NOTE = (
+    "`p95` is the smallest bucket value that at least 19 in 20 of the window's buckets are at or "
+    "under (the value at position ceil(0.95 x buckets) of the window's buckets in ascending "
+    "order, empty ones counted as 0): a value some bucket had, never an interpolation. It sits "
+    "beside the peak and is not an expected peak."
 )
 
 #: A share of an endpoint's service time from replay's latency for the
@@ -954,8 +959,8 @@ def peak_text(block: dict, arm: str) -> str:
         return "n/a" + left_out if left_out else "not stated"
     cut_off = "".join(f"; {_pct(share)} of service time on {slug} falls after the window"
                       for slug, share in _after_window(block["endpoints"], arm))
-    return (f"peak {_pct(peak['utilisation'])} / p95 {_pct(peak['p95'])} / "
-            f"avg {_pct(peak['mean_window'])}, over 100% "
+    return (f"peak {_pct(peak['utilisation'])} / avg {_pct(peak['mean_window'])} / "
+            f"p95 {_pct(peak['p95'])}, over 100% "
             f"in {_pct(peak['buckets_over_share'])} of {peak['buckets']} buckets "
             f"({peak['endpoint']}, {peak['limit']}, {peak['bucket_seconds']} s buckets)"
             + cut_off + left_out)
@@ -974,7 +979,7 @@ def window_lines(block: dict) -> list[str]:
              "request" + (f" ({window['first_bucket']} to {window['last_bucket']})"
                           if window["buckets"] else "")
              + f"; a request arrived in {window['arrival_buckets']} of them; "
-             f"{rows['simulated']} simulated row(s).", "", AVERAGES_NOTE, ""]
+             f"{rows['simulated']} simulated row(s).", "", AVERAGES_NOTE, "", P95_NOTE, ""]
     if block["volume_scale"]["base"]:
         lines += ["Volume scale stated for both arms: "
                   f"{_scale_text(block['volume_scale']['base'])}.", ""]
@@ -1015,17 +1020,18 @@ def _limit_rows(slug: str, entry: dict, window_buckets: int) -> list[str]:
             if stated is None:
                 if limit in entry["current"]["limits"] or limit in entry["proposed"]["limits"]:
                     rows.append(f"| {limit} | {arm} | not stated | n/a | n/a | n/a | n/a | n/a "
-                                "| n/a |")
+                                "| n/a | n/a |")
                 continue
             if stated["not_computed"]:
                 rows.append(f"| {limit} | {arm} | {_num(stated['limit'])} | "
-                            f"{_no_service_time_text(slug, arm)} | n/a | n/a | n/a | n/a | n/a |")
+                            f"{_no_service_time_text(slug, arm)} | n/a | n/a | n/a | n/a | n/a | n/a |")
                 continue
             rows.append(
                 f"| {limit} | {arm} | {_num(stated['limit'])} | {_pct(stated['peak'])} | "
                 f"{_pct(stated['mean_window'])} | {_pct(stated['mean_active'])} | "
                 f"{stated['buckets_over']} of {window_buckets} | "
-                f"{_pct(stated['requests_over_share'])} | {stated['peak_bucket'] or 'n/a'} |")
+                f"{_pct(stated['requests_over_share'])} | {stated['peak_bucket'] or 'n/a'} | "
+                f"{_pct(stated['p95'])} |")
     return rows
 
 
@@ -1076,8 +1082,8 @@ def endpoint_lines(slug: str, entry: dict, block: dict, *, depth: int) -> list[s
     limit_rows = _limit_rows(slug, entry, window_buckets)
     if limit_rows:
         lines += ["| limit | arm | stated | peak | avg (window) | avg (active) | "
-                  "buckets over 100% | requests arriving in those buckets | peak bucket |",
-                  "|---|---|---|---|---|---|---|---|---|", *limit_rows, ""]
+                  "buckets over 100% | requests arriving in those buckets | peak bucket | p95 |",
+                  "|---|---|---|---|---|---|---|---|---|---|", *limit_rows, ""]
     else:
         lines += ["No limit is stated for this endpoint; demand only.", ""]
     lines += ["| demand | arm | peak | avg (window) | avg (active) |", "|---|---|---|---|---|"]
