@@ -66,6 +66,8 @@ from app.eval.groups import (
     DEFAULT_MIN_GROUP_SIZE,
     case_keys,
     group_report as build_group_report,
+    label_mismatches,
+    protection_label,
     render_group_report,
 )
 from app.eval.oracle import (
@@ -686,6 +688,9 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         (out / stale).unlink(missing_ok=True)
 
     case_infos: list[CaseInfo] = []
+    # B67 item 2: the compiled residency and protection each case ran under
+    # (post-gate), for the group report's compiled dimensions.
+    compiled: dict[str, dict[str, str]] = {}
     case_summaries: list[dict] = []
     rows: list[MatrixRow] = []
     choices: list[Choice] = []
@@ -713,6 +718,12 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                 print(f"feasible_bench: gate failed for case {case.id!r}: "
                       f"{type(exc).__name__}: {exc}", file=sys.stderr)
                 return RunResult(exit_code=1, out_dir=out_dir, metrics={})
+            compiled[case.id] = {
+                "compiled_placement": str(eff.placement.residency),
+                "compiled_protection": protection_label(eff.protection.model_input,
+                                                        eff.protection.client_output),
+                "placement_raised": any(src.startswith(("rule:", "governance:"))
+                                        for src in eff.placement.sources)}
             post = feasible_set(settings, registry, ctx, tenant_id=TENANT_ID)
             pre_names = sorted(c.name for c in pre.eligible)
             post_names = sorted(c.name for c in post.eligible)
@@ -891,7 +902,9 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         run_stamp["notes"][floor_fit.ARM] = FLOOR_ARM_NOTE
     groups_doc: dict | None = None
     check_doc: dict | None = None
-    keys = {case.id: case_keys(case.tags, case.app_policy) for case in cases}
+    keys = {case.id: case_keys(case.tags, case.app_policy, compiled=compiled.get(case.id))
+            for case in cases}
+    mismatches = label_mismatches({case.id: case.tags for case in cases}, compiled)
     if candidate is not None:
         arms = (HEADLINE_ROUTER, f"{HEADLINE_ROUTER}:{CANDIDATE_ARM}")
         chains = tuple({c.case_id: c.attempts for c in choices if c.strategy == arm}
@@ -902,7 +915,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             keys, chains, check_plan, arms=arms,
             candidate_doc={"id": candidate.id, "name": candidate.name,
                            "routing": candidate.routing},
-            run_exit_code=exit_code, mode=run_stamp["mode"])))
+            run_exit_code=exit_code, mode=run_stamp["mode"], mismatches=mismatches)))
         (out / "check.json").write_text(_dump(check_doc), encoding="utf-8")
         (out / "check.md").write_text(render_check(check_doc), encoding="utf-8")
         # The process exit code. `metrics.json`'s `exit_code` stays the bench
@@ -914,7 +927,8 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     if group_report:
         scores = {n: case_scores(case_infos, rows, choices, n) for n in strategy_names}
         groups_doc = json.loads(_dump(build_group_report(
-            scores, keys, min_size=min_group_size, mode=run_stamp["mode"])))
+            scores, keys, min_size=min_group_size, mode=run_stamp["mode"],
+            mismatches=mismatches)))
         (out / "groups.json").write_text(_dump(groups_doc), encoding="utf-8")
         (out / "groups.md").write_text(
             render_group_report(groups_doc, detail=HEADLINE_ROUTER), encoding="utf-8")

@@ -29,8 +29,23 @@ choices merely changed was labelled `regressed` in 66-100% of synthetic
 draws on a 22-case suite: five-case groups were being judged on their point
 estimate. A figure whose point is beyond the tolerance while its range is
 not carries `point_beyond_tolerance: true` and is `inconclusive` -- which
-still exits non-zero. No correction is made for the number of figures
-judged (`CHECK_MULTIPLICITY`).
+still exits non-zero. By default no correction is made for the number of
+figures judged (`CHECK_MULTIPLICITY`); every verdict states that number
+(`verdict_count_line`, B67 item 4).
+
+**Holm** (`CheckPlan.correction = "holm"`, `--check-holm`; B67 item 4). A
+`regressed` call is the union of many one-sided tests: ANY figure whose
+whole range is beyond its tolerance regresses the check, so the chance that
+an identical-in-truth candidate reads `regressed` grows with the number of
+figures. Holm's step-down controls that family-wise, at the same one-sided
+level each figure's upper end already uses (`(1 - interval) / 2`): figures
+are ordered by `p` -- the share of a figure's resamples at or below its
+tolerance -- and the k-th smallest of `m` is a regression only if it clears
+level `alpha / (m - k + 1)` and every smaller one did (`holm_regressions`).
+A call Holm does not keep becomes `inconclusive` with `holm_demoted: true`;
+Holm never adds a regression. `within_tolerance` is not corrected: a `pass`
+needs EVERY figure within its tolerance (an intersection of tests), which
+holds its level without a correction.
 
 A range that includes 0 decides nothing on its own: it is reported as
 `change: "not_detectable"` beside whichever state the rule gave.
@@ -49,9 +64,10 @@ import json
 import math
 from dataclasses import dataclass, field
 
-from app.eval.groups import DIMENSIONS, INSUFFICIENT, bench_caveats, partition
+from app.eval.groups import (COMPILED_DIMENSIONS, DIMENSIONS, INSUFFICIENT,
+                             bench_caveats, dimensions_of, partition)
 from app.eval.oracle import _SCORE_FIELD, CaseScore, _mean, _round_value
-from app.eval.uncertainty import MAX_REPLICATES, draw_indices, interval_of
+from app.eval.uncertainty import MAX_REPLICATES, draw_indices, interval_of, tail_index
 
 SCHEMA = "routeforge.router-version-check/v1"
 METHOD = "paired_case_bootstrap"
@@ -89,6 +105,14 @@ CHECK_MULTIPLICITY = (
     "No correction is made for the number of figures judged. Every named metric is "
     "judged overall and in every group with enough cases, each at the same level, so "
     "the more figures are judged the more likely one is inconclusive by chance alone.")
+CHECK_HOLM = (
+    "Regression calls are corrected for the number of figures judged (Holm's "
+    "step-down, family-wise, at the one-sided level of each figure's upper end). A "
+    "figure whose whole range is beyond its tolerance but whose evidence does not "
+    "survive the correction is inconclusive, marked holm-demoted. Within-tolerance "
+    "calls are not corrected: a pass already needs every figure within its tolerance.")
+#: `CheckPlan.correction` values.
+CORRECTIONS = ("none", "holm")
 CHECK_CONDITIONAL_METRICS = (
     "Cost regret and latency regret are means over the cases whose served answer "
     "passed, and that set can differ between the two arms. A candidate that fails "
@@ -99,9 +123,10 @@ CHECK_NO_TOLERANCE = (
     "below are shown, not judged.")
 
 
-def check_caveats(mode: str) -> list[str]:
+def check_caveats(mode: str, correction: str = "none") -> list[str]:
     return [CHECK_NO_EFFECT, *bench_caveats(mode), CHECK_CONDITIONAL, CHECK_RANGE,
-            CHECK_MULTIPLICITY, CHECK_CONDITIONAL_METRICS]
+            CHECK_HOLM if correction == "holm" else CHECK_MULTIPLICITY,
+            CHECK_CONDITIONAL_METRICS]
 
 
 @dataclass(frozen=True)
@@ -113,8 +138,13 @@ class CheckPlan:
     interval: float = 0.90
     seed: int = 0
     min_group_size: int = 5
+    #: B67 item 4: "none" (default) or "holm" (`--check-holm`).
+    correction: str = "none"
 
     def __post_init__(self) -> None:
+        if self.correction not in CORRECTIONS:
+            raise ValueError(f"correction must be one of {list(CORRECTIONS)}; "
+                             f"got {self.correction!r}")
         for metric, tol in self.tolerances.items():
             if metric not in CHECK_METRICS:
                 raise ValueError(f"tolerance for unknown metric {metric!r} "
@@ -223,7 +253,7 @@ def change_of(identical: bool, lo: float | None, hi: float | None) -> str:
 
 
 def compare(baseline: list[CaseScore], candidate: list[CaseScore], scope: str,
-            plan: CheckPlan) -> dict[str, dict]:
+            plan: CheckPlan, samples_out: dict | None = None) -> dict[str, dict]:
     """Every `CHECK_METRICS` figure for one scope (`"overall"` or
     `"<dimension>=<group>"`), keyed by metric.
 
@@ -235,7 +265,11 @@ def compare(baseline: list[CaseScore], candidate: list[CaseScore], scope: str,
 
     A figure whose denominator is below `plan.min_group_size` in either arm
     is `{"state": "insufficient_cases", ...}`: it keeps its `support` and
-    carries no value, no worsening and no range."""
+    carries no value, no worsening and no range.
+
+    `samples_out`, when given, receives each figure's resampled worsenings
+    under `(scope, metric)` -- only for a figure that has a finite value and
+    range (what `holm_regressions` reads)."""
     base = sorted(baseline, key=lambda s: s.case_id)
     cand = sorted(candidate, key=lambda s: s.case_id)
     if [s.case_id for s in base] != [s.case_id for s in cand]:
@@ -274,6 +308,8 @@ def compare(baseline: list[CaseScore], candidate: list[CaseScore], scope: str,
                 figure.update({k: v if _finite(v) else None
                                for k, v in (("baseline", b_value),
                                             ("candidate", c_value))})
+            if samples_out is not None and lo is not None and w is not None:
+                samples_out[(scope, metric)] = list(values)
             figure.update(
                 worsening=w, lo=lo, hi=hi,
                 change=change_of(bcol == ccol, lo, hi),
@@ -283,6 +319,57 @@ def compare(baseline: list[CaseScore], candidate: list[CaseScore], scope: str,
                 figure["point_beyond_tolerance"] = True
         out[metric] = figure
     return out
+
+
+# --- multiplicity (B67 item 4) ---------------------------------------------------
+
+def holm_regressions(samples: dict[tuple[str, str], list[float] | None],
+                     tolerances: dict[tuple[str, str], float], *,
+                     interval: float) -> set[tuple[str, str]]:
+    """The figures Holm's step-down keeps as regressions. `samples` holds
+    every JUDGED figure (the family; `m = len(samples)`), each its resampled
+    worsenings or `None` (no range: it counts in `m` and is never rejected).
+
+    With `alpha = (1 - interval) / 2` and `c` a figure's count of resamples
+    at or below its tolerance (rounded to 12 dp, as `decide` rounds), figures
+    are taken in order of `c / N` (ties by key), and the k-th of `m` (1-based)
+    is rejected iff `c <= tail_index(N, 1 - 2 * alpha / (m - k + 1))` --
+    exactly the uncorrected `lo > tol` at that level; the first figure that
+    is not rejected stops the procedure. With `m = 1` it is the uncorrected
+    rule."""
+    alpha = (1.0 - interval) / 2.0
+    m = len(samples)
+    ordered: list[tuple[float, tuple[str, str], int, int]] = []
+    for key, values in samples.items():
+        if not values:
+            ordered.append((1.0, key, 0, 0))
+            continue
+        tol = tolerances[key]
+        count = sum(1 for v in values if round(v, _DP) <= tol)
+        ordered.append((count / len(values), key, count, len(values)))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    kept: set[tuple[str, str]] = set()
+    for k, (_, key, count, n) in enumerate(ordered):
+        if n == 0:
+            break
+        level = 1.0 - 2.0 * alpha / (m - k)
+        if count > tail_index(n, level):
+            break
+        kept.add(key)
+    return kept
+
+
+def verdict_count_line(doc: dict) -> str:
+    """The line stated beside every verdict: how many figures were judged
+    and at what level, and whether a correction was made for that number."""
+    plan = doc["plan"]
+    n = doc["judged"]["figures"]
+    if plan.get("correction") == "holm":
+        alpha = (1.0 - plan["interval"]) / 2.0
+        return (f"figures judged: {n}; Holm family-wise correction across them at "
+                f"{alpha:g} one-sided")
+    return (f"figures judged: {n}, each at the {plan['interval']:g} level; "
+            "no multiplicity correction")
 
 
 # --- the whole check -----------------------------------------------------------
@@ -305,7 +392,8 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
               keys: dict[str, dict[str, str]],
               chains: tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]],
               plan: CheckPlan, *, arms: tuple[str, str], candidate_doc: dict,
-              run_exit_code: int, mode: str) -> dict:
+              run_exit_code: int, mode: str,
+              mismatches: list[dict] | None = None) -> dict:
     """The `check.json` document.
 
     `chains` is `(baseline, candidate)`: each arm's attempt chain per case
@@ -319,30 +407,55 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
     hard_failed = violations > 0 or run_exit_code != 0
     changed = sum(1 for i in ids if tuple(chains[0].get(i, ())) != tuple(chains[1].get(i, ())))
 
-    overall = compare(baseline, candidate, "overall", plan)
+    samples: dict | None = {} if plan.correction == "holm" else None
+    overall = compare(baseline, candidate, "overall", plan, samples)
     # Overall: every named metric is judged; one that cannot be is inconclusive.
-    judged: list[tuple[str, str, str]] = [
-        ("overall", m, f["state"]) for m, f in overall.items() if f["tolerance"] is not None]
+    # Each entry keeps its figure, so a Holm demotion below updates both.
+    judged_figs: list[tuple[str, str, dict]] = [
+        ("overall", m, f) for m, f in overall.items() if f["tolerance"] is not None]
     groups: dict[str, dict[str, dict]] = {}
-    for dim in DIMENSIONS:
+    # B67 item 2: a compiled group holding exactly the cases of a group listed
+    # before it is not judged again -- same cases, same figures, no information.
+    seen: dict[tuple[str, ...], str] = {}
+    for dim in dimensions_of(keys):
         groups[dim] = {}
         for label, members in partition(ids, keys, dim).items():
+            scope = f"{dim}={label}"
             block: dict = {"n_cases": len(members)}
-            if len(members) < plan.min_group_size:
+            same = seen.get(tuple(members))
+            if dim in COMPILED_DIMENSIONS and same is not None:
+                block["same_cases_as"] = same
+            elif len(members) < plan.min_group_size:
                 block["state"] = INSUFFICIENT
             else:
-                scope = f"{dim}={label}"
                 block["metrics"] = compare([by_base[i] for i in members],
-                                           [by_cand[i] for i in members], scope, plan)
+                                           [by_cand[i] for i in members], scope, plan,
+                                           samples)
                 # A group: a figure with too few BASELINE cases behind it is
                 # listed, not judged ("any sufficiently large group"). One the
                 # candidate thinned below the minimum is judged, and is
                 # inconclusive: the candidate caused the shortfall.
-                judged += [(scope, m, f["state"]) for m, f in block["metrics"].items()
-                           if f["tolerance"] is not None
-                           and not (f["state"] == INSUFFICIENT
-                                    and f["support"]["baseline"] < plan.min_group_size)]
+                judged_figs += [(scope, m, f) for m, f in block["metrics"].items()
+                                if f["tolerance"] is not None
+                                and not (f["state"] == INSUFFICIENT
+                                         and f["support"]["baseline"] < plan.min_group_size)]
+            seen.setdefault(tuple(members), scope)
             groups[dim][label] = block
+
+    demoted = 0
+    if samples is not None:
+        family = {(scope, m): samples.get((scope, m)) for scope, m, _ in judged_figs}
+        kept = holm_regressions(family, {(scope, m): f["tolerance"]
+                                         for scope, m, f in judged_figs},
+                                interval=plan.interval)
+        for scope, m, f in judged_figs:
+            if f["state"] == "regressed" and (scope, m) not in kept:
+                f["state"] = "inconclusive"
+                f["holm_demoted"] = True
+                if f["worsening"] is not None and round(f["worsening"], _DP) > f["tolerance"]:
+                    f["point_beyond_tolerance"] = True
+                demoted += 1
+    judged = [(scope, m, f["state"]) for scope, m, f in judged_figs]
 
     verdict = verdict_of(hard_failed, [state for _, _, state in judged],
                          bool(plan.tolerances))
@@ -359,9 +472,20 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
         return [{"scope": scope, "metric": metric, "state": state}
                 for scope, metric, state in judged if state in states]
 
-    caveats = check_caveats(mode)
+    caveats = check_caveats(mode, plan.correction)
     if not plan.tolerances:
         caveats.append(CHECK_NO_TOLERANCE)
+    plan_doc = {"method": METHOD, "tolerances": dict(sorted(plan.tolerances.items())),
+                "replicates": plan.replicates, "interval": plan.interval,
+                "seed": plan.seed, "min_group_size": plan.min_group_size}
+    judged_doc = {"figures": len(judged), "metrics_named": len(plan.tolerances),
+                  "metrics_available": len(CHECK_METRICS)}
+    extra: dict = {}
+    if dimensions_of(keys) != DIMENSIONS:   # B67 item 2: compiled groups present
+        extra["label_mismatches"] = list(mismatches or [])
+    if plan.correction != "none":      # the default document keeps its keys
+        plan_doc["correction"] = plan.correction
+        judged_doc["holm_demoted"] = demoted
     return _round_value({
         "schema": SCHEMA,
         "verdict": verdict,
@@ -369,9 +493,7 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
         "effect": "none",
         "arms": {"baseline": arms[0], "candidate": arms[1]},
         "candidate": candidate_doc,
-        "plan": {"method": METHOD, "tolerances": dict(sorted(plan.tolerances.items())),
-                 "replicates": plan.replicates, "interval": plan.interval,
-                 "seed": plan.seed, "min_group_size": plan.min_group_size},
+        "plan": plan_doc,
         "hard": {"failed": hard_failed, "candidate_violations": violations,
                  "candidate_served_on_empty": served_on_empty,
                  "run_exit_code": run_exit_code},
@@ -379,13 +501,12 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
                     "share": changed / len(ids) if ids else None},
         "overall": overall,
         "groups": groups,
-        "judged": {"figures": len(judged),
-                   "metrics_named": len(plan.tolerances),
-                   "metrics_available": len(CHECK_METRICS)},
+        "judged": judged_doc,
         "notes": notes,
         "regressed": named("regressed"),
         "inconclusive": named("inconclusive", "undefined", INSUFFICIENT),
         "caveats": caveats,
+        **extra,
     })
 
 
@@ -426,13 +547,14 @@ def _figure_row(scope: str, metric: str, f: dict) -> str:
             f"{_num(f['worsening'])} | {rng} | {f['change']} | {_num(f['tolerance'])} | "
             f"{f['state']}"
             + (" (point beyond tolerance)" if f.get("point_beyond_tolerance") else "")
+            + (" (holm-demoted)" if f.get("holm_demoted") else "")
             + " |")
 
 
 def render_check(doc: dict) -> str:
     """`check.md`: the fixed text, the verdict, the hard checks, every
     overall figure, then each group's figures for the metrics a tolerance was
-    named for. Rows follow `DIMENSIONS`, label and `CHECK_METRICS` order;
+    named for. Rows follow the document's dimension, label and `CHECK_METRICS` order;
     nothing is sorted by size."""
     plan = doc["plan"]
     level = plan["interval"]
@@ -443,7 +565,10 @@ def render_check(doc: dict) -> str:
     lines += ["", "## Verdict", "", _VERDICT_LINE[doc["verdict"]], "",
               f"Figures judged: {judged['figures']} ({judged['metrics_named']} of "
               f"{judged['metrics_available']} metrics have a tolerance; the rest are "
-              "shown, not judged).", ""]
+              "shown, not judged)."
+              + (f" Holm correction across them: {judged['holm_demoted']} regression "
+                 "call(s) demoted to inconclusive." if "holm_demoted" in judged else ""),
+              ""]
     lines += [f"Note: {note}" for note in doc["notes"]]
     lines += [""] if doc["notes"] else []
     lines += [f"- **baseline arm**: `{doc['arms']['baseline']}` (the routing config as "
@@ -469,6 +594,10 @@ def render_check(doc: dict) -> str:
               f"- **bench run exit code**: {hard['run_exit_code']}", ""]
     header = ["| scope | metric | baseline | candidate | worsening | range | change | "
               "tolerance | state |", "|---|---|---|---|---|---|---|---|---|"]
+    if "label_mismatches" in doc:
+        lines += [f"- **cases whose placement/protection tag disagrees with the compiled "
+                  f"policy**: {len(doc['label_mismatches'])} (listed in `check.json`; the "
+                  "compiled_* groups below group by the compiled value)", ""]
     lines += ["## Overall", "",
               "`worsening` is candidate minus baseline in the direction that is worse "
               "for that metric (for `pass_rate`, baseline minus candidate). Positive "
@@ -478,9 +607,14 @@ def render_check(doc: dict) -> str:
     lines += ["", "## Groups", "",
               "Only the metrics a tolerance was named for; `check.json` holds every "
               "metric for every group.", "", *header]
-    for dim in DIMENSIONS:
-        for label, block in doc["groups"][dim].items():
+    for dim, blocks in doc["groups"].items():
+        for label, block in blocks.items():
             scope = f"{dim}={label}"
+            if "same_cases_as" in block:
+                lines.append(f"| {scope} | all | n/a | n/a | same cases as "
+                             f"{block['same_cases_as']} (n = {block['n_cases']}) | n/a | "
+                             "n/a | n/a | not judged again |")
+                continue
             if "metrics" not in block:
                 lines.append(f"| {scope} | all | n/a | n/a | insufficient cases "
                              f"(n = {block['n_cases']}) | n/a | n/a | n/a | "
