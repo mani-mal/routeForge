@@ -665,7 +665,7 @@ the model's cost for the answer being checked is not.
 every existing non-ok row has `cost_usd == guard_cost_usd` or 0, which needs its own
 verification), and stash the served model on the 503 path so the row carries it.
 
-## B125 — Lab "Saved" is −220% because the on-prem mid model is priced above the frontier baseline, and its cached tokens bill at the full input rate  🔴 OPEN (needs owner decision)
+## B125 — Lab "Saved" is −220% because the on-prem mid model is priced above the frontier baseline, and its cached tokens bill at the full input rate  ✅ RESOLVED (unreleased, feat/b125-savings-warning)
 
 **Found 2026-11-26** while filing B124. Over 30 days the DGX lab console shows spend of $15,425
 against an all-frontier baseline of about $4,821, so Saved is −$10,605 (−220%). Every app
@@ -693,6 +693,14 @@ baseline on every cache hit, even though vLLM prefix-caches just as Bedrock does
    baseline's, or when the baseline has a cached rate and the model does not? Either way
    the Saved figure is then explained instead of silently negative. B121 already plans to
    report cost both ways (cached priced explicitly).
+
+**Resolution (owner decision 2026-12-25):** no lab price changes and no billing-math change
+(full-rate cached billing for a model with no cached price stays: it is the truthful default).
+Instead the Saved figure is explained: `GET /admin/pricing-warnings` flags a pool model priced
+above the baseline's input/output, or lacking a cached-input price while serving cached tokens
+when the baseline has one; the fleet console shows a "Why negative?" note linking to the
+warning, and Infrastructure → edit model shows the same hint. Content-free, no new table.
+See `docs/guides/reading-the-dashboard-and-trace.md`.
 
 ## B124 — Fleet overview: the Saved column's percentage overflows into the PII column (looks like garbled characters)  ✅ RESOLVED (2026-11-26, fix/b124-fleet-saved-overflow)
 

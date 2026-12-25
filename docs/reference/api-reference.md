@@ -649,6 +649,15 @@ response text. Line format, columns and an example:
 
 Content-free: counts, endpoint names, money. At most 5 000 rows per key.
 
+## `GET /admin/pricing-warnings` (admin) (B125)
+
+`?hours=` (1-8760, default 720). Explains a negative Saved figure from prices alone:
+`{window_hours, baseline: {model, input, output, cached_input}, warnings: [{model, kind,
+fields, message}]}`. `kind` is `price_above_baseline` (the model's input and/or output price
+exceeds the baseline's) or `no_cached_price` (the baseline has a cached-input rate, the model
+has none and served cached tokens in the window; those bill at the full input rate). Pool
+models only (YAML cloud rows plus enabled onboarded rows). Content-free, read-only.
+
 ## `GET /admin/rejections` (admin)
 
 Refused requests, newest first (B128). Request history stores served requests only; this
