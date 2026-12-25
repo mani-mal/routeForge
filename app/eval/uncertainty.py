@@ -508,12 +508,18 @@ def run_bootstrap(results: list[RowResult], plan: UncertaintyPlan, *,
 
 # --- what a bootstrap will cost (spec §11) -------------------------------------------
 
-#: Two ROUGH unit costs of one bootstrap pass, in seconds, for the line the
-#: CLI prints before it starts. Pure Python on one laptop core (docs/reference/
-#: policy-simulator.md §10.9 says which); another machine can be several times
-#: faster or slower. They are an order of magnitude, never a promise.
-ROW_SECONDS = 0.4e-6          # per replicate, per row drawn
-STRATUM_SECONDS = 30e-6       # per replicate, per stratum drawn: a seeded generator and its figures
+#: Three ROUGH unit costs of one bootstrap pass, in seconds, for the line the
+#: CLI prints before it starts, fitted to the grid in docs/reference/
+#: policy-simulator.md §10.9 (`scripts/measure_bootstrap_cost.py`). Pure Python on
+#: one laptop core; another machine can be several times faster or slower. They
+#: are an order of magnitude, never a promise -- which is why the line prints a
+#: RANGE, `estimate / RANGE_FACTOR` to `estimate x RANGE_FACTOR`.
+ROW_SECONDS = 0.2e-6          # per replicate, per row drawn
+STRATUM_SECONDS = 24e-6       # per replicate, per stratum drawn: a seeded generator and its figures
+SETUP_ROW_SECONDS = 12e-6     # once per pass, per row: building the strata and the class table
+#: Worst `actual / estimate` over the measured grid is 1.21 (and 0.83 the other
+#: way); 1.5 leaves room for run-to-run noise (the same shape varied by about 1.5x).
+RANGE_FACTOR = 1.5
 
 
 def _strata_count(sizes: list[int], min_rows: int) -> int:
@@ -529,21 +535,35 @@ def _strata_count(sizes: list[int], min_rows: int) -> int:
 def estimate_seconds(plan: UncertaintyPlan, passes: list[list[int]]) -> float:
     """A rough duration for bootstrapping each of `passes` -- one list of
     per-app row counts per pass (a proposal, a scenario, a relaxation's rows
-    in scope). `replicates x (rows x ROW_SECONDS + strata x
-    STRATUM_SECONDS)`, summed: the cost is linear in replicates x rows AND
-    has a term per application that is its own stratum."""
+    in scope). Per pass: `rows x SETUP_ROW_SECONDS + replicates x (rows x
+    ROW_SECONDS + strata x STRATUM_SECONDS)`, summed: the cost is linear in
+    replicates x rows, has a term per application that is its own stratum,
+    and a one-off setup per row."""
     total = 0.0
     for sizes in passes:
         strata = _strata_count(sizes, plan.min_rows)
         if strata:
-            total += plan.replicates * (sum(sizes) * ROW_SECONDS + strata * STRATUM_SECONDS)
+            rows = sum(sizes)
+            total += rows * SETUP_ROW_SECONDS + plan.replicates * (
+                rows * ROW_SECONDS + strata * STRATUM_SECONDS)
     return total
 
 
-def _duration(seconds: float) -> str:
-    if seconds < 1:
+def estimate_range(plan: UncertaintyPlan, passes: list[list[int]]) -> tuple[float, float]:
+    """`estimate_seconds` as the range the line prints: `/ RANGE_FACTOR` to
+    `x RANGE_FACTOR`."""
+    seconds = estimate_seconds(plan, passes)
+    return seconds / RANGE_FACTOR, seconds * RANGE_FACTOR
+
+
+def _duration(low: float, high: float) -> str:
+    """`low`-`high` seconds in words: "under 1 s" when even `high` is, else
+    "about A-B s" (or minutes from 2 min up, judged on `high`)."""
+    if high < 1:
         return "under 1 s"
-    return f"about {seconds:.0f} s" if seconds < 120 else f"about {seconds / 60:.0f} min"
+    if high < 120:
+        return f"about {low:.0f}\u2013{high:.0f} s"
+    return f"about {low / 60:.0f}\u2013{high / 60:.0f} min"
 
 
 def cost_line(plan: UncertaintyPlan, passes: list[list[int]], *,
@@ -558,9 +578,10 @@ def cost_line(plan: UncertaintyPlan, passes: list[list[int]], *,
     else:
         work = f"{rows[0] if rows else 0} rows x {count}"
     return (f"policy_simulate: uncertainty: {plan.replicates} resamples x {work}: "
-            f"{_duration(estimate_seconds(plan, passes))} (a rough estimate from two unit "
+            f"{_duration(*estimate_range(plan, passes))} (a rough estimate from three unit "
             f"costs measured on one laptop core: {ROW_SECONDS * 1e6:g} microseconds per "
-            f"resample per row and {STRATUM_SECONDS * 1e6:g} per resample per stratum)")
+            f"resample per row, {STRATUM_SECONDS * 1e6:g} per resample per stratum and "
+            f"{SETUP_ROW_SECONDS * 1e6:g} per row once)")
 
 
 def app_sizes(results: list[RowResult]) -> list[int]:

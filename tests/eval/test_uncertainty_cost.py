@@ -21,57 +21,101 @@ PREFIX = "policy_simulate: uncertainty: "
 
 # --- the estimate ----------------------------------------------------------------------
 
+def _sz(rows: int, apps: int) -> list[int]:
+    return [rows // apps + (1 if k < rows % apps else 0) for k in range(apps)]
+
+
+def _one_pass(sizes: list[int], replicates: int = 1000, min_rows: int = 30) -> float:
+    strata = unc._strata_count(sizes, min_rows)
+    rows = sum(sizes)
+    return rows * unc.SETUP_ROW_SECONDS + replicates * (
+        rows * unc.ROW_SECONDS + strata * unc.STRATUM_SECONDS)
+
+
 def test_f4_the_estimate_has_a_row_term_and_a_per_application_term():
     """Cost is not simply replicates x rows: every stratum that is drawn
     costs a seeded generator and a set of figures per replicate."""
     one = unc.estimate_seconds(PLAN, [[40_000]])
     many = unc.estimate_seconds(PLAN, [[40] * 1000])
-    assert one == pytest.approx(1000 * (40_000 * unc.ROW_SECONDS + 1 * unc.STRATUM_SECONDS))
-    assert many == pytest.approx(1000 * (40_000 * unc.ROW_SECONDS + 1000 * unc.STRATUM_SECONDS))
+    assert one == pytest.approx(_one_pass([40_000]))
+    assert many == pytest.approx(_one_pass([40] * 1000))
     assert many > 1.5 * one
-    # Linear in replicates and in passes.
-    assert unc.estimate_seconds(UncertaintyPlan(replicates=2000), [[40] * 1000]) == \
-        pytest.approx(2 * many)
+    # Linear in passes; replicates scale everything but the one-off setup.
     assert unc.estimate_seconds(PLAN, [[40] * 1000] * 3) == pytest.approx(3 * many)
+    assert unc.estimate_seconds(UncertaintyPlan(replicates=2000), [[40] * 1000]) == \
+        pytest.approx(_one_pass([40] * 1000, replicates=2000))
 
 
 def test_f4_pooled_applications_cost_one_stratum():
     """10,000 three-row apps are one pooled stratum, not 10,000 draws."""
-    pooled = unc.estimate_seconds(PLAN, [[3] * 10_000])
-    assert pooled == pytest.approx(1000 * (30_000 * unc.ROW_SECONDS + 1 * unc.STRATUM_SECONDS))
+    assert unc.estimate_seconds(PLAN, [[3] * 10_000]) == pytest.approx(_one_pass([3] * 10_000))
+    assert unc._strata_count([3] * 10_000, 30) == 1
     # ...unless --min-rows makes each of them its own stratum.
-    own = unc.estimate_seconds(UncertaintyPlan(min_rows=1), [[3] * 10_000])
-    assert own == pytest.approx(1000 * (30_000 * unc.ROW_SECONDS + 10_000 * unc.STRATUM_SECONDS))
+    assert unc._strata_count([3] * 10_000, 1) == 10_000
+    assert unc.estimate_seconds(UncertaintyPlan(min_rows=1), [[3] * 10_000]) == \
+        pytest.approx(_one_pass([3] * 10_000, min_rows=1))
 
 
 def test_f4_nothing_is_drawn_below_min_rows():
     assert unc.estimate_seconds(PLAN, [[5, 7]]) == 0.0
-    assert unc.estimate_seconds(PLAN, [[5, 7], [60]]) == pytest.approx(
-        1000 * (60 * unc.ROW_SECONDS + unc.STRATUM_SECONDS))
+    assert unc.estimate_seconds(PLAN, [[5, 7], [60]]) == pytest.approx(_one_pass([60]))
+
+
+#: B65 item 3: measured seconds of `results_block` at 1000 resamples (setup + 1000 x the
+#: per-resample slope), by `scripts/measure_bootstrap_cost.py`, Python 3.12, one core.
+#: (rows, apps, measured seconds). Constants, never timed here.
+MEASURED_GRID = [
+    (1_000, 1, 0.24), (1_000, 10, 0.39), (1_000, 1_000, 0.24),
+    (10_000, 1, 1.74), (10_000, 10, 2.20), (10_000, 1_000, 1.99),
+    (50_000, 1, 12.62), (50_000, 10, 11.08), (50_000, 1_000, 37.46),
+]
+
+
+@pytest.mark.parametrize("rows,apps,measured", MEASURED_GRID)
+def test_b65_the_printed_range_covers_the_measured_figure(rows, apps, measured):
+    low, high = unc.estimate_range(PLAN, [_sz(rows, apps)])
+    assert low <= measured <= high
+    # ...and the point estimate is within the fit's own error (worst grid ratio 1.21).
+    assert 1 / 1.3 <= unc.estimate_seconds(PLAN, [_sz(rows, apps)]) / measured <= 1.3
+
+
+def test_b65_the_few_applications_large_export_is_not_under_predicted():
+    """The shape the backlog entry named: a big export, few applications."""
+    low, high = unc.estimate_range(PLAN, [_sz(50_000, 1)])
+    assert high >= 12.62 and low <= 12.62
+    assert unc.estimate_range(PLAN, [[5, 7]]) == (0.0, 0.0)
+
+
+def test_b65_the_range_is_symmetric_in_ratio():
+    low, high = unc.estimate_range(PLAN, [[40] * 1000])
+    assert high / unc.estimate_seconds(PLAN, [[40] * 1000]) == pytest.approx(unc.RANGE_FACTOR)
+    assert low * high == pytest.approx(unc.estimate_seconds(PLAN, [[40] * 1000]) ** 2)
 
 
 def test_f4_cost_line_wording():
     line = unc.cost_line(PLAN, [[60, 6, 45]])
     assert line.startswith(PREFIX + "1000 resamples x 111 rows x 1 pass: under 1 s (a rough ")
-    assert "about under" not in line
     assert "rough estimate" in line and "per resample per row" in line \
-        and "per resample per stratum" in line
+        and "per resample per stratum" in line and "per row once" in line
     assert unc.cost_line(PLAN, [[60, 6, 45]] * 3).startswith(
-        PREFIX + "1000 resamples x 111 rows x 3 passes: under 1 s (")
+        PREFIX + "1000 resamples x 111 rows x 3 passes: ")
     # Passes over different rows (shadow-price relaxations): the total is given.
     mixed = unc.cost_line(PLAN, [[60], [45], [60, 6, 45]], upper_bound=True)
     assert mixed.startswith(PREFIX + "1000 resamples x up to 3 passes (216 rows in all): ")
     big = unc.cost_line(PLAN, [[40] * 1000])
-    assert PREFIX + "1000 resamples x 40000 rows x 1 pass: about 46 s (a rough " in big
+    low, high = unc.estimate_range(PLAN, [[40] * 1000])
+    assert PREFIX + (f"1000 resamples x 40000 rows x 1 pass: about {low:.0f}\u2013{high:.0f} s "
+                     "(a rough ") in big
     assert "\n" not in line and "\n" not in mixed
+    assert "about" not in unc.cost_line(PLAN, [[5, 7]]).split(" (a rough")[0]
 
 
-@pytest.mark.parametrize("seconds,text", [
-    (0.0, "under 1 s"), (0.4, "under 1 s"), (1.0, "about 1 s"), (59.4, "about 59 s"),
-    (119.9, "about 120 s"), (120.0, "about 2 min"), (3000.0, "about 50 min"),
-    (36000.0, "about 600 min")])
-def test_f4_duration_text(seconds, text):
-    assert unc._duration(seconds) == text
+@pytest.mark.parametrize("low,high,text", [
+    (0.0, 0.0, "under 1 s"), (0.2, 0.6, "under 1 s"), (0.7, 1.4, "about 1\u20131 s"),
+    (10.0, 22.0, "about 10\u201322 s"), (80.0, 119.9, "about 80\u2013120 s"),
+    (90.0, 120.0, "about 2\u20132 min"), (1200.0, 4500.0, "about 20\u201375 min")])
+def test_f4_duration_text(low, high, text):
+    assert unc._duration(low, high) == text
 
 
 # --- the CLI prints it, once per bootstrap phase, on stderr -----------------------------
