@@ -47,6 +47,7 @@ from app.eval.simulate import (
     _route_changed,
     _window,
     observed_latencies,
+    recorded_floor_class,
     select_rows,
     simulate_row,
 )
@@ -287,7 +288,10 @@ def _replay_risk_class(doc: dict, entry: dict, row: dict) -> str:
         policy=PolicyCfg.model_validate(doc["settings"]["policy"]))
     rules = app_rules(entry, settings)
     etypes = set(row.get("detected_entity_types") or [])
-    return match_sensitivity_rule(settings, rules, etypes).risk_class
+    replayed = match_sensitivity_rule(settings, rules, etypes).risk_class
+    # B150: the floor the live router actually read, when the row records it
+    # (lower-only; NULL rows fall back to the replay above).
+    return recorded_floor_class(row, replayed) or replayed
 
 
 def _applies_risk_floor(doc: dict, entry: dict, app_rows: list[dict]) -> bool:

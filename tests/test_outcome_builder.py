@@ -175,6 +175,8 @@ def test_outcome_context_sorts_and_dedupes_entity_types():
     assert got == {
         "sensitivity": "internal",
         "risk_class": "low",
+        "floor_risk_class": "low",
+        "risk_ignored_entities": {},
         "onprem_only": True,
         "detected_entity_types": ["EMAIL_ADDRESS", "US_SSN"],
         "app_policy_version": "apv-1",

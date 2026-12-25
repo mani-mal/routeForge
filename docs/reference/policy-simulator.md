@@ -718,7 +718,16 @@ enforces it: a bool `false`, or any string that is `false` once stripped and low
 `"true"`). `risk_floor` is a candidate when a row's risk floor is above `cheap`, using the
 risk class replay derives from the row's `detected_entity_types` and the app's resolved
 sensitivity rules in the baseline doc — never the recorded `risk_class`, so a `--proposal`
-rule change is respected. Candidates are enumerated deterministically: app id, then
+rule change is respected. Since B150 a row's recorded `floor_risk_class` (the class the live
+router's floor read, which an app's `risk_min_score` can set below `risk_class`) is used
+instead of the derived class when two things hold: it is lower than the derived class, and
+the derived class is not above the row's recorded `risk_class` (the proposal did not raise
+it). A proposal that raises a rule (say PERSON to `high`) replays the derived class, never
+the recorded lower floor (rule 8); a missing or unknown `risk_class` or floor applies
+nothing, and a row without the column (NULL or absent) replays exactly as above. Replay has
+no detector scores, so it cannot re-derive the floor; a proposal cannot edit
+`risk_min_score` today, so otherwise the recorded floor stands in both arms. Without the
+column, an opted-in app's forecast over-predicts mid-tier traffic. Candidates are enumerated deterministically: app id, then
 `REQUIREMENT_ORDER`, then endpoint slug. `--max-relaxations N` (default 50) caps how many
 are evaluated; when the cap cuts the list short, `skipped_by_cap` in the block and the
 report footer say how many.

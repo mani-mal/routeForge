@@ -20,6 +20,20 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   completes is metered once, as before. No wire-shape change. Tests:
   `tests/test_keepalive_orphan_b149.py`.
 
+## Unreleased - B150
+
+### Added
+
+- **`routing_outcomes` records the floor's risk class (B150).** Two nullable, content-free
+  columns: `floor_risk_class` (the class the router's tier floor used; equals `risk_class`
+  unless the app's `risk_min_score` lowered it) and `risk_ignored_entities`
+  (`{TYPE: span count}` the bar set aside; never a value or score). Both are in
+  `GET /admin/outcomes/export`. The policy simulator and the shadow-price replay now prefer
+  the recorded floor (lower-only; rows without it replay as before), so the forecast for an
+  app that opted into `risk_min_score` no longer over-predicts mid-tier traffic. **Release
+  note: run the two ALTERs in `docs/reference/routing-outcomes.md` (or
+  `scripts/migrate_app_policies.py`) before rolling the image.**
+
 ## Unreleased - B65 item 3
 
 ### Fixed
