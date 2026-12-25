@@ -189,14 +189,17 @@ you say this endpoint can take. Console: **Declared capacity** in the onboard/ed
 
 The three `declared_*` rate limits are finite numbers > 0 (`0`, negatives, `NaN`/`Infinity`, strings and
 booleans are `422`); `null`/omitted = not declared, and like `max_concurrent` they
-**full-replace** on `PUT`. RouteForge records them and **enforces nothing with them** and
-cannot verify them: a request is never refused or rerouted because of one. The `declared_` prefix is there so a declaration is never mistaken for the enforced `max_concurrent`. Concurrency has a
+**full-replace** on `PUT`. RouteForge records them, **enforces nothing with them** and
+cannot verify them: a request is never refused or rerouted because of one.
+
+The `declared_` prefix is there so a declaration is never mistaken for the enforced
+`max_concurrent`. Concurrency has a
 single owner — `max_concurrent` — so there is no second concurrency column and the number
 the gateway enforces is the number the simulator measures. They are exported in
 `GET /admin/config-snapshot` (as `max_concurrent`, `declared_requests_per_minute`,
 `declared_tokens_per_minute`, `declared_output_tokens_per_minute` on each onboarded row; snapshots exported
 before B66 lack them and still load). An explicit `--capacity` file still wins, per
-endpoint, over what the snapshot declares.
+slug, over what the snapshot declares.
 
 ## (b3) Endpoint API keys — two ways, exactly one per model
 

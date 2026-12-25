@@ -3,10 +3,12 @@ the capacity model reads (an explicit `--capacity` file wins per slug), and a
 p95 of bucket averages is reported beside every peak."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from app.eval.capacity import (CapacityError, CapacityPlan, SCHEMA, build_plan,
-                               declared_limits, peak_text, render_capacity_section)
+                               declared_limits, peak_text, render_capacity_section, too_short_text)
 from tests.eval.sim_fixtures import app_entry, make_snapshot, onboarded_row
 from tests.eval.test_capacity import block_for, one_endpoint, traffic
 
@@ -107,3 +109,12 @@ def test_p95_is_repeatable():
     pattern = [2] * 90 + [4] * 9 + [12]
     assert _p95_block(pattern, {"requests_per_minute": 10.0}) == _p95_block(
         pattern, {"requests_per_minute": 10.0})
+
+
+def test_p95_is_absent_from_a_window_too_short_block():
+    block = block_for(traffic([2] * 3), one_endpoint(),
+                      limits={"local-cheap": {"requests_per_minute": 10.0}})   # 3 < 10 buckets
+    assert block["window_too_short"] is True
+    assert block["endpoints"] == {} and block["peak"] == {"current": None, "proposed": None}
+    assert "p95" not in json.dumps(block)
+    assert "p95" not in too_short_text(block)

@@ -63,3 +63,15 @@ def test_snapshot_exports_declarations_and_max_concurrent(admin):
     row = next(o for o in doc["onboarded"] if o["slug"] == "ep-decl")
     assert row["max_concurrent"] == 4 and row["declared_requests_per_minute"] == 600
     assert row["declared_tokens_per_minute"] is None and row["declared_output_tokens_per_minute"] is None
+
+
+def test_a_put_omitting_the_declared_fields_clears_them(admin):
+    body = {**BODY, "declared_requests_per_minute": 600, "declared_tokens_per_minute": 90000,
+            "declared_output_tokens_per_minute": 12000}
+    assert admin.post("/admin/infra/models", json=body).status_code == 200
+    assert all(_listed(admin)[k] is not None for k in DECLARED)
+    assert admin.put("/admin/infra/models/ep-decl", json=BODY).status_code == 200
+    assert all(_listed(admin)[k] is None for k in DECLARED)
+    snap = next(o for o in admin.get("/admin/config-snapshot").json()["onboarded"]
+                if o["slug"] == "ep-decl")
+    assert all(snap[k] is None for k in DECLARED)
