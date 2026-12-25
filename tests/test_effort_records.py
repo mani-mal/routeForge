@@ -114,10 +114,11 @@ def test_trace_attributes(monkeypatch):
     assert b["sp.reasoning_effort_sent"] == "unset"
     for k in ("reason", "shadow", "arm"):
         assert f"sp.reasoning_effort_{k}" not in b
-    # Ceiling off: the hop has no field at all -> source defaults to "none".
+    # Ceiling off: the hop has no field at all -> no attribute at all (final
+    # review F3: a non-opted app's span gains nothing; this used to default
+    # the source to "none").
     c = _spans_for(monkeypatch, {})
-    assert c["sp.reasoning_effort_source"] == "none"
-    assert c["sp.reasoning_effort_sent"] == "unset"
+    assert not [k for k in c if k.startswith("sp.reasoning_effort_")]
 
 
 def test_failover_row_names_the_served_hop(tmp_path, monkeypatch):

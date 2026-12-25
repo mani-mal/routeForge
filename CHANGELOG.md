@@ -7,9 +7,12 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 
 **Ships OFF.** The `reasoning_effort_routing` block in `config/routing.yaml` is shipped
 commented out, so the mode is `off`, the shipped `routing_policy_version` is unchanged on
-upgrade, and an app that does not opt in is byte-identical to step 1: same decisions,
-wire bodies, trace attributes, outcome rows and cache keys. A client-sent
-`reasoning_effort` is never changed, on any path.
+upgrade, and an app that does not opt in is identical to step 1 in its decisions,
+response, wire bodies, trace attributes and cache keys. Its outcome rows do gain the five
+new columns: `reasoning_effort_arm`, `_shadow` and `_reason` are NULL, and
+`reasoning_effort_source` is `client` (with `reasoning_effort_sent` the client's level)
+when the client sent a level, else `none`. A client-sent `reasoning_effort` is never
+changed, on any path.
 
 ### Added
 
@@ -57,8 +60,12 @@ wire bodies, trace attributes, outcome rows and cache keys. A client-sent
     Switchyard advisor report price a changed level the same way and print the same
     counts.
   - **Sampled arms and the effort report.** Under `enforce`,
-    `reasoning_effort_sample_rate` assigns each eligible request by a hash of its request
-    id: `treatment` is sent the level, `control` is sent nothing and records the shadow
+    `reasoning_effort_sample_rate` assigns each eligible request by a hash of
+    `"effort:" + request_id` (salted, so it is independent of B108's adaptive arm at equal
+    rates). The arm belongs to the REQUEST: it is fixed before any candidate is known and
+    recorded on every outcome row of the request -- served, failed over to a cloud or
+    undeclared model, failed, or a semantic-cache hit -- so treatment's failures stay in
+    the comparison. `treatment` is sent the level, `control` is sent nothing and records the shadow
     choice. New `scripts/effort_report.py` (`app/eval/effort_report.py`) reads
     `GET /admin/outcomes/export` and compares the arms per (app, workload), pre-treatment
     strata only (the served model is a descriptive outcome, never a stratum): cost,

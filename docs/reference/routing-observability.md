@@ -920,7 +920,7 @@ reads it back into routing, and the escalation rule is unchanged.
 |---|---|---|
 | `step="router"` `DecisionRecord` | `answer_confidence`, `answer_confidence_source` | the figure THIS hop's answer carried, and `logprob` / `default` / `none` |
 | Trace, each router hop's span | `sp.answer_confidence` (float; absent when there is no figure), `sp.answer_confidence_source` | the same two, emitted regardless of `capture_io` |
-| Trace, each router hop's span (and a failed gateway hop that carries the fields) | `sp.reasoning_effort_source` (`router` / `client` / `none`; `none` when the hop has no field, i.e. the ceiling is `off`), `sp.reasoning_effort_sent` (`unset` when nothing was sent), `sp.reasoning_effort_reason`, `sp.reasoning_effort_shadow`, `sp.reasoning_effort_arm` (only when set) | B81 step 2a, closed enums, emitted regardless of `capture_io` |
+| Trace, each router hop's span and each failed gateway hop's span, only when the hop carries the fields (never under an `off` ceiling, so a non-opted app's spans gain no attribute) | `sp.reasoning_effort_source` (`router` / `client` / `none`), `sp.reasoning_effort_sent` (`unset` when nothing was sent), `sp.reasoning_effort_reason`, `sp.reasoning_effort_shadow`, `sp.reasoning_effort_arm` (only when set) | B81 step 2a, closed enums, emitted regardless of `capture_io` |
 | `routing_outcomes` row and the export | `answer_confidence`, `answer_confidence_source` | the FIRST answering router hop's two -- the figure the threshold was compared with (`docs/reference/routing-outcomes.md` §3.2) |
 
 `logprob` is a measurement. `default` is a fixed stand-in, not a measurement: the provider

@@ -8,10 +8,14 @@ recorded as `reasoning_effort_shadow`).
 
 **Only the hashed sample-rate arms are compared.** Under `enforce`,
 `reasoning_effort_sample_rate` assigns each eligible request to an arm by a
-hash of its `request_id`, independent of content (design §9.1). A row with no
-`reasoning_effort_arm` -- written before step 2a, by an app not under
-`enforce`, or by a request that abstained before the sample split -- is
-excluded and counted, never compared. Within a group the two arms draw the
+salted hash of its `request_id` (`app/routing/effort.py::effort_sampled`),
+independent of content (design §9.1). The arm is the REQUEST's: it is fixed
+before any candidate is known and written on every row of the request, so a
+treatment request that failed over to a cloud or undeclared model, failed, or
+was served from the semantic cache is compared in its arm, never dropped. A row
+with no `reasoning_effort_arm` -- written before step 2a, by an app not under
+`enforce`, or by a request with a client level, a hard abstain or no level for
+its workload -- is excluded and counted, never compared. Within a group the two arms draw the
 same kind of request to the same model over the same period, so the
 comparison is causal: the one exception to the "descriptive, not causal"
 caveat of `routing-outcomes.md` §11.

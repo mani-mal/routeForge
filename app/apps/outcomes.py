@@ -162,6 +162,10 @@ def outcome_context(ctx, *, max_tokens: int | None = None,
         "max_tokens": max_tokens,
         # B81: the client's reasoning effort (None = not sent); a closed enum.
         "reasoning_effort": getattr(ctx, "reasoning_effort", None),
+        # B81 step 2a: the request's randomised effort arm (`request_arm`),
+        # known before any candidate is. Added only when the request has one,
+        # so a non-opted context is exactly what it was before.
+        **_request_arm(ctx),
         # B72: a hash and TYPES -- content-free.
         "trajectory_key": trajectory_key,
         "inherited_entity_types": sorted(set(getattr(ctx, "inherited_entities", ()) or ())),
@@ -176,6 +180,36 @@ def outcome_context(ctx, *, max_tokens: int | None = None,
             "governance_narrowing": list(ctx.governance_narrowing)}
            if getattr(ctx, "governance_state", None) is not None else {}),
     }
+
+
+def _request_arm(ctx) -> dict:
+    policy = getattr(ctx, "effort_policy", None)
+    if policy is None:
+        return {}
+    from app.routing.effort import request_arm  # lazy: effort imports this module
+    arm = request_arm(policy, ctx)
+    return {"reasoning_effort_arm": arm} if arm is not None else {}
+
+
+def _request_effort(row: dict, outcome_ctx: dict) -> dict:
+    """B81 step 2a: the effort columns that describe the REQUEST, applied last
+    by both builders over what the hop gave.
+
+    - `reasoning_effort_arm` is the request's arm (`outcome_context`), on
+      every row of the request -- served, failed over, failed, cache hit -- so
+      the A/B never loses a treatment failure as `no_arm`.
+    - `reasoning_effort_source` is `client` when the client sent a level, on
+      any ceiling (with `reasoning_effort_sent` that level, the value on the
+      wire); a hop that says `router` or `client` is kept as it is.
+    """
+    arm = outcome_ctx.get("reasoning_effort_arm")
+    if arm is not None:
+        row["reasoning_effort_arm"] = arm
+    client = outcome_ctx.get("reasoning_effort")
+    if client is not None and row.get("reasoning_effort_source") in (None, "none"):
+        row["reasoning_effort_source"] = "client"
+        row["reasoning_effort_sent"] = client
+    return row
 
 
 # --- trace parsing (build_ok_outcome helpers) --------------------------
@@ -470,7 +504,7 @@ def build_ok_outcome(resp: dict, *, request_id: str, application_id: str,
     }
     row.update(trace_features(trace, outcome_ctx.get("complexity_tier"),
                                   applied_advisor_tier(outcome_ctx)))
-    return row
+    return _request_effort(row, outcome_ctx)
 
 
 # B104/B105: outcome-row column -> key of the advisor record the pipeline
@@ -640,7 +674,9 @@ def trace_features(trace: list[dict], complexity_tier: str | None = None,
         # B81 step 2a: the router-chosen effort, read off the FIRST served hop
         # (the first decision hop when nothing served: a failed request).
         # Closed enums, content-free. A hop without the field (ceiling off)
-        # reads source "none" and leaves the other four NULL.
+        # reads source "none" and leaves the other four NULL. The builders
+        # then lay the REQUEST's arm and a client's value over it
+        # (`_request_effort`).
         **_effort_columns(chosen_hops[0] if chosen_hops
                           else (decision_hops[0] if decision_hops else None)),
     }
@@ -781,4 +817,4 @@ def build_failure_outcome(*, status: str, request_id: str, application_id: str,
             "completion_tokens": completion_tokens,
             "prompt_tokens_bucket": prompt_bucket(prompt_tokens),
         })
-    return row
+    return _request_effort(row, outcome_ctx)

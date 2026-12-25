@@ -908,12 +908,13 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                             sp.set_attribute("sp.reasoning_effort",
                                              redact_value(str(rec.get("reasoning_effort")
                                                               or "unset")))
-                        if step in ("router", "gateway") and (
-                                step == "router"
-                                or rec.get("reasoning_effort_source") is not None):
+                        if (step in ("router", "gateway")
+                                and rec.get("reasoning_effort_source") is not None):
                             # B81 step 2a: the router-chosen effort -- closed
                             # enums, content-free, regardless of `capture_io`.
-                            # A hop without the field (ceiling off) reads "none".
+                            # Only on a hop that carries the fields: under an
+                            # `off` ceiling no hop does, so a non-opted app's
+                            # span gains no attribute.
                             sp.set_attribute(
                                 "sp.reasoning_effort_source",
                                 redact_value(str(rec.get("reasoning_effort_source")

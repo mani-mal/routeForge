@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 from app.models import REASONING_EFFORTS, EffortPolicy
 from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, INHERITED_CAP, _min_mode,
                                   parse_mode, parse_sample_rate)
-from app.routing.adaptive import sampled  # re-exported (see __all__) for choose_effort
+from app.routing.adaptive import sampled
 
 if TYPE_CHECKING:
     from app.apps.policy import AppPolicyView
@@ -50,6 +50,10 @@ EFFORT_ARMS: tuple[str, ...] = ("treatment", "control")
 UNCAPPED_MAX = "medium"
 
 EFFORT_ROUTING_MODES = ADAPTIVE_ROUTING_MODES
+#: Salt for the effort arm's hash. B108's adaptive arm hashes the bare
+#: request id; without a salt two features at equal rates would treat the
+#: SAME requests, and neither comparison would be independent of the other.
+EFFORT_ARM_SALT = "effort:"
 _LEVEL_RANK = {lvl: i for i, lvl in enumerate(REASONING_EFFORTS)}
 
 
@@ -157,6 +161,46 @@ def effort_app_field_errors(mode, rate, workloads, *,
                 f"{levels[0]}..{levels[1]}, got {workloads!r}. Name it in `reset` "
                 "to inherit the deployment's table.")
     return errs
+
+
+def effort_sampled(request_id: str, rate: float) -> bool:
+    """The effort arm's deterministic split: `sampled` over
+    `"effort:" + request_id` (`EFFORT_ARM_SALT`). The ONE function every
+    effort arm caller uses -- `request_arm`, `choose_effort`,
+    `planned_effort`, and through them the simulator's replay -- so live and
+    replay assign the same arm, independent of B108's adaptive arm."""
+    return sampled(EFFORT_ARM_SALT + request_id, rate)
+
+
+def _hard_abstain(ctx: "ExecutionPolicyContext") -> bool:
+    """Rule 8 / owner decision 3, read off the request alone: high risk (either
+    class -- a B122 `risk_min_score` may lower the FLOOR's class, never this)
+    or `require_verification`."""
+    return (ctx.require_verification or ctx.risk_class == "high"
+            or ctx.risk_class_for_floor == "high")
+
+
+def request_arm(policy: EffortPolicy, ctx: "ExecutionPolicyContext") -> str | None:
+    """The request's randomised arm (design §9.1): `treatment`, `control`, or
+    None. A property of the REQUEST, not of any hop: computed from what is
+    known before any candidate is (the same inputs `planned_effort` reads), so
+    a treatment request that fails over to a cloud or undeclared model, fails
+    outright, or is served from the semantic cache keeps its arm on its
+    outcome row, and treatment's failures never drop out of the A/B.
+
+    Only under `enforce`: shadow sends nothing in either arm, so an arm there
+    would compare two identical treatments. None also when the client set a
+    level (it always wins, so both arms would be the same), on a hard abstain,
+    or when the workload has no level. Each of those is fixed before the arm
+    is assigned, so excluding them cannot unbalance the arms. A candidate's
+    own abstain (cloud, undeclared, level not declared, a met floor) still
+    lands in its arm; the per-hop `reasoning_effort_*` fields say what the hop
+    did."""
+    if ctx.reasoning_effort is not None or policy.mode != "enforce":
+        return None
+    if _hard_abstain(ctx) or policy.level is None:
+        return None
+    return "treatment" if effort_sampled(ctx.request_id, policy.sample_rate) else "control"
 
 
 def resolve_effort_policy(settings: "Settings", app_policy: "AppPolicyView | None",
@@ -269,8 +313,7 @@ def choose_effort(policy: EffortPolicy, ctx: "ExecutionPolicyContext",
     # 3. Rule 8 / owner decision 3: never on high-risk, verified or
     #    escalation-floored requests. Both risk classes are read: a B122
     #    `risk_min_score` may lower the FLOOR's class, never this abstain.
-    if (ctx.require_verification or ctx.risk_class == "high"
-            or ctx.risk_class_for_floor == "high" or min_tier is not None):
+    if _hard_abstain(ctx) or min_tier is not None:
         return EffortChoice(source="none", reason="risk_floor")
     # 4. Owner decision 1: never for a cloud candidate.
     if not onprem_openai:
@@ -301,10 +344,11 @@ def choose_effort(policy: EffortPolicy, ctx: "ExecutionPolicyContext",
     if (floor_record is not None and floor_record.get("mode") == "enforce"
             and floor_record.get("status") == "met"):
         return EffortChoice(source="none", reason="quality_floor")
-    # 9. Shadow records; enforce splits treatment / control deterministically.
+    # 9. Shadow records; enforce splits treatment / control deterministically,
+    #    by the same salted hash as the request's arm (`request_arm`).
     if policy.mode == "shadow":
         return EffortChoice(source="none", reason=reason, shadow=level)
-    if sampled(ctx.request_id, policy.sample_rate):
+    if effort_sampled(ctx.request_id, policy.sample_rate):
         return EffortChoice(source="router", sent=level, reason=reason,
                             shadow=level, arm="treatment")
     return EffortChoice(source="none", reason="sample_out", shadow=level, arm="control")
@@ -332,24 +376,24 @@ def planned_effort(policy: EffortPolicy, ctx: "ExecutionPolicyContext", *,
                    output_capped: bool) -> str | None:
     """The level the router PLANS to send, before any candidate is known --
     the semantic-cache lookup key when the client sent none (design §8.1,
-    D-14). Set only in `enforce`, in the treatment arm, and when the request
-    is not a hard abstain (§4.3); clamped by the uncapped rule. Never rounded:
-    rounding up needs a candidate, and a request whose served hop sends
-    anything else stores nothing (`effort_mismatch`), so the planned key can
-    only ever hold answers produced at exactly that level.
+    D-14). Set only for a request in the `treatment` arm (`request_arm`:
+    `enforce`, no client value, not a hard abstain, a level for the
+    workload); clamped by the uncapped rule. Never rounded: rounding up needs
+    a candidate, and a request whose served hop sends anything else stores
+    nothing (`effort_mismatch`), so the planned key can only ever hold answers
+    produced at exactly that level.
+
+    It ignores `min_tier`: the gateway's FIRST select runs with
+    `min_tier=None`, which is the select the plan stands for. A caller that
+    starts from a pre-set escalation floor must re-check -- `choose_effort`
+    abstains (`risk_floor`) under any floor, so such a hop sends nothing and
+    stores nothing.
 
     A met `enforce` quality floor abstains in `choose_effort`, and which model
     the floor picks is not known here, so an app under an enforced floor
     plans nothing: its lookup stays on the absent key, and a router-sent
     answer is then a mismatch and never stored -- conservative, never a leak."""
-    if ctx.reasoning_effort is not None or policy.mode != "enforce":
-        return None
-    if (ctx.require_verification or ctx.risk_class == "high"
-            or ctx.risk_class_for_floor == "high"):
-        return None
-    if policy.level is None or ctx.quality_floor_mode == "enforce":
-        return None
-    if not sampled(ctx.request_id, policy.sample_rate):
+    if request_arm(policy, ctx) != "treatment" or ctx.quality_floor_mode == "enforce":
         return None
     return min(policy.level, _upper(policy.levels_max, output_capped), key=level_rank)
 
@@ -375,9 +419,9 @@ def escalate_effort(choice: EffortChoice, declared: tuple[str, ...] | None,
 
 
 __all__ = [
-    "EFFORT_ARMS", "attempt_params", "EFFORT_REASONS", "EFFORT_SOURCES", "UNCAPPED_MAX",
+    "EFFORT_ARMS", "EFFORT_ARM_SALT", "attempt_params", "EFFORT_REASONS", "EFFORT_SOURCES", "UNCAPPED_MAX",
     "EffortChoice", "choose_effort", "escalate_effort", "onprem_openai_path",
-    "planned_effort",
+    "effort_sampled", "planned_effort", "request_arm",
     "effort_app_field_errors", "effort_config_errors", "level_rank",
-    "parse_effort_workloads", "resolve_effort_policy", "sampled", "workload_map",
+    "parse_effort_workloads", "resolve_effort_policy", "workload_map",
 ]

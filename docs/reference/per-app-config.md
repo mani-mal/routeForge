@@ -2114,9 +2114,9 @@ ALTER TABLE app_policies ADD COLUMN adaptive_routing_sample_rate FLOAT; -- 2026-
 ALTER TABLE app_policies ADD COLUMN max_tpm INTEGER;               -- 0.50.0 (B59)
 ALTER TABLE app_policies ADD COLUMN max_concurrent INTEGER;        -- 0.50.0 (B59)
 ALTER TABLE app_policies ADD COLUMN cost_estimate_stance VARCHAR(16); -- 0.50.0 (B64)
-ALTER TABLE app_policies ADD COLUMN reasoning_effort_routing VARCHAR(8); -- unreleased (B81 step 2a)
-ALTER TABLE app_policies ADD COLUMN reasoning_effort_sample_rate FLOAT;  -- unreleased (B81 step 2a)
-ALTER TABLE app_policies ADD COLUMN reasoning_effort_workloads JSON;     -- unreleased (B81 step 2a)
+ALTER TABLE app_policies ADD COLUMN IF NOT EXISTS reasoning_effort_routing VARCHAR(8); -- unreleased (B81 step 2a)
+ALTER TABLE app_policies ADD COLUMN IF NOT EXISTS reasoning_effort_sample_rate DOUBLE PRECISION; -- unreleased (B81 step 2a)
+ALTER TABLE app_policies ADD COLUMN IF NOT EXISTS reasoning_effort_workloads JSON; -- unreleased (B81 step 2a)
 ```
 
 The limiter's two tables (`admission_state`, `admission_leases`, B59) are new and are

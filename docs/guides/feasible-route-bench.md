@@ -738,8 +738,10 @@ uv run python scripts/effort_report.py --export outcomes.ndjson --out results/ef
 It reads the same export as §8 and compares the two randomised arms an app gets under
 `enforce` with `reasoning_effort_sample_rate` below 1.0: `treatment` (sent the chosen
 level) and `control` (sent nothing). Only rows with a `reasoning_effort_arm` are compared;
-the rest (pre-2a rows, apps not on `enforce`, requests that abstained before the split)
-are excluded and their count is printed. Arms are compared only within a group of
+the arm is the request's, so a treatment request that failed over to cloud, failed or was a
+cache hit is still compared in its arm. The rest (pre-2a rows, apps not on `enforce`,
+requests with a client level, a hard abstain or no level for the workload) are excluded and
+their count is printed. Arms are compared only within a group of
 **pre-treatment** properties, `(application_id, workload)`, both fixed before the arm is
 assigned. The served model is not a stratum: it is set after assignment, and a treatment
 row that escalated, went effort-first or failed over to another model would otherwise
