@@ -678,7 +678,23 @@ export interface RejectionsParams {
   offset?: number;
 }
 
+// B125: why Saved can be negative (GET /admin/pricing-warnings).
+export type PricingWarning = {
+  model: string;
+  kind: "price_above_baseline" | "no_cached_price";
+  fields: string[];
+  message: string;
+};
+export type PricingWarningsResponse = {
+  window_hours: number;
+  baseline: { model: string; input: number; output: number; cached_input: number | null };
+  warnings: PricingWarning[];
+};
+
 export const adminApi = {
+  pricingWarnings: (hours?: number) =>
+    fetch(hours ? `/admin/pricing-warnings?hours=${hours}` : `/admin/pricing-warnings`, { credentials: "same-origin" })
+      .then(j<PricingWarningsResponse>),
   me: () => fetch("/admin/me", { credentials: "same-origin" }).then(j<AdminMe>),
   login: (email: string, password: string) =>
     fetch("/admin/login", opts("POST", { email, password })).then(j<{ email: string }>),
@@ -1059,6 +1075,8 @@ export type OnboardedModel = {
   // B75: derived from served traffic -- "not_reported" means the endpoint
   // returns no prompt_tokens_details. Listing (GET) only; optional elsewhere.
   cache_reporting?: "reported" | "not_reported" | "unknown";
+  // USD/1M for provider-cached prompt tokens; null = none declared (bills at price_input).
+  price_cached_input?: number | null;
   // Content guard: a `guard` row is a classifier endpoint, never routed for
   // user traffic. Older servers omit both (read as chat / null).
   role?: ModelRole;

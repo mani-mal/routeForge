@@ -3,7 +3,8 @@
 // that app (wired by the caller via `onOpenApp`).
 import { useEffect, useState } from "react";
 import { api, adminApi, TIER_COLOR } from "../api";
-import type { AdminApp, FleetRow } from "../api";
+import type { AdminApp, FleetRow, PricingWarning } from "../api";
+import { PRICE_WARNINGS_ANCHOR, whyNegativeNote } from "./priceWarnings";
 import { savedPct as pctSaved, savedUsd } from "./savings";
 import { Panel, StatTile, TierDot, formatUsd, formatUsdFleet, formatMs } from "../components/common";
 
@@ -153,6 +154,7 @@ export function FleetOverview({ onOpenApp }: { onOpenApp: (appId: string) => voi
   const [apps, setApps] = useState<AdminApp[]>([]);
   const [fleet, setFleet] = useState<FleetRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [priceWarnings, setPriceWarnings] = useState<PricingWarning[]>([]);
   const [windowHours, setWindowHours] = useState<number | undefined>(24 * 30);
   const [sortKey, setSortKey] = useState<SortKey>("requests");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
@@ -170,6 +172,12 @@ export function FleetOverview({ onOpenApp }: { onOpenApp: (appId: string) => voi
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
+
+    // B125: why Saved can be negative. Best-effort; no warnings on failure.
+    adminApi
+      .pricingWarnings(windowHours ?? 8760)
+      .then((r) => !cancelled && setPriceWarnings(r.warnings))
+      .catch(() => {});
 
     // Fleet stats move fast (live traffic); apps (names/policy) don't need
     // to be re-fetched on the same cadence.
@@ -203,6 +211,8 @@ export function FleetOverview({ onOpenApp }: { onOpenApp: (appId: string) => voi
   const savedPct = pctSaved(totalBaseline, totalSpend, totalGuard);
   const totalServedOnprem = fleet.reduce((a, r) => a + r.served_onprem_count, 0);
   const totalRequiredOnprem = fleet.reduce((a, r) => a + r.required_onprem_count, 0);
+
+  const whyNote = whyNegativeNote(totalSaved, priceWarnings);
 
   const rows = sortRows(joinRows(apps, fleet), sortKey, sortDir);
 
@@ -258,6 +268,27 @@ export function FleetOverview({ onOpenApp }: { onOpenApp: (appId: string) => voi
           sub={`${totalRequiredOnprem.toLocaleString()} required by policy`}
         />
       </div>
+
+      {whyNote && (
+        <a href={`#${PRICE_WARNINGS_ANCHOR}`} className="text-xs text-frontier hover:underline">
+          {whyNote}
+        </a>
+      )}
+
+      {priceWarnings.length > 0 && (
+        <div id={PRICE_WARNINGS_ANCHOR}>
+          <Panel title={`Pricing warnings (${priceWarnings.length})`}>
+            <ul className="flex flex-col gap-1 text-xs text-gray-400">
+              {priceWarnings.map((w) => (
+                <li key={`${w.model}-${w.kind}`}>{w.message}</li>
+              ))}
+            </ul>
+            <p className="mt-2 text-[11px] text-gray-500">
+              Fix the price in Infrastructure → edit model. RouteForge never changes a price itself.
+            </p>
+          </Panel>
+        </div>
+      )}
 
       <Panel title="Applications" right={tierLegend}>
         {loading ? (
