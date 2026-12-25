@@ -31,6 +31,13 @@ tier per app and workload, the role split, fallback causes, and the counterfactu
 cost of following the advisor -- a fixed-feature replay (tier, model and cost; not
 task success). See `app/eval/advisor_report.py` and docs/reference/policy-simulator.md.
 
+With `--narrow` / `--match-*` or `--narrowing-scenario` (B97) it instead forecasts a
+narrowing policy -- "calls matching X carry narrowing Y" -- and writes `narrowing.json`
+plus `report.md`: routes moved, new rejections with their conflicting cores, on-prem load
+per endpoint and cost. A **fixed-feature replay**: it does not predict how a harness's
+trajectory would change. See `app/eval/narrowing.py`. Every mode now also replays each
+row's recorded governance hint (B95), so a call that was narrowed live replays narrowed.
+
 With `--uncertainty` (P3c-3) every figure also gets a range: a percentile
 interval from a bootstrap over the simulated rows, written under one new
 `uncertainty` key (and `shadow_prices.uncertainty`). It is sampling
@@ -78,6 +85,10 @@ from app.eval.capacity import (  # noqa: E402
     capacity_block, load_capacity, render_capacity_section, sets_volume, states_capacity,
 )
 from app.eval.capacity import plan_inputs as capacity_inputs  # noqa: E402
+from app.eval.narrowing import (  # noqa: E402
+    NarrowingScenarioError, forecast, forecast_doc, load_scenario, parse_scenario,
+    render_forecast,
+)
 from app.eval.outcomes import _round6, load_export  # noqa: E402
 from app.eval.proposal import (  # noqa: E402
     ProposalError, apply_proposal, assumptions_block, load_proposal, normalized_edits,
@@ -134,6 +145,28 @@ def _parser() -> argparse.ArgumentParser:
                         "cost only, not task success). Writes switchyard.json and "
                         "switchyard.md. Not combinable with --proposal, --scenarios, "
                         "--shadow-prices or --fail-on-new-rejections")
+    p.add_argument("--narrowing-scenario", default=None, metavar="FILE",
+                   help="B97: routeforge.narrowing-scenario/v1 JSON file -- forecast "
+                        "\"calls matching X carry narrowing Y\" (a fixed-feature replay: "
+                        "routes, rejections, on-prem load and cost; not how a harness's "
+                        "trajectory would change). Writes narrowing.json and report.md. "
+                        "Not combinable with --narrow/--match-*, --proposal, --scenarios, "
+                        "--shadow-prices, --switchyard-report or --capacity")
+    p.add_argument("--narrow", action="append", default=None, metavar="NARROWING",
+                   help="B97: a narrowing the matched calls carry, from the governance "
+                        "vocabulary: placement=onprem_only, max_tier=(cheap|mid|frontier), "
+                        "require_verification, no_cache. Repeatable; needs a --match-* flag")
+    p.add_argument("--match-app", action="append", default=None, metavar="GLOB",
+                   help="B97: match calls of this application id (glob; repeatable)")
+    p.add_argument("--match-state", default=None, metavar="GLOB",
+                   help="B97: match calls whose RECORDED governance_state matches (exact or "
+                        "glob); a call that sent no hint never matches")
+    p.add_argument("--match-workload", default=None, metavar="SLUG",
+                   help="B97: match calls of this workload slug (\"(untagged)\" for none)")
+    p.add_argument("--match-share", type=float, default=None, metavar="F",
+                   help="B97: of the otherwise-matching calls, a deterministic fraction in "
+                        "(0, 1] chosen by a hash of the request_id -- for a deployment that "
+                        "records no hints yet")
     p.add_argument("--out", required=True, help="output directory")
     p.add_argument("--config-dir", default="config",
                    help="base config directory the snapshot is overlaid onto (default: config)")
@@ -294,6 +327,61 @@ def _switchyard_report(args: argparse.Namespace, *, records: list[dict], warning
     return 0
 
 
+def _narrowing_scenario(args: argparse.Namespace):
+    """B97: the narrowing scenario from `--narrowing-scenario FILE` or the
+    inline `--narrow` / `--match-*` flags, or `(None, None)` when neither is
+    given. Raises `NarrowingScenarioError` for anything invalid."""
+    inline = {"app": args.match_app, "state": args.match_state,
+              "workload": args.match_workload, "share": args.match_share}
+    inline = {k: v for k, v in inline.items() if v is not None}
+    if args.narrowing_scenario is not None:
+        if inline or args.narrow:
+            raise NarrowingScenarioError(
+                "--narrowing-scenario cannot be combined with --narrow or --match-*")
+        return load_scenario(args.narrowing_scenario)
+    if not inline and not args.narrow:
+        return None, None
+    doc = {"schema": "routeforge.narrowing-scenario/v1", "match": inline,
+           "narrowing": args.narrow or []}
+    return parse_scenario(doc), hashlib.sha256(
+        json.dumps(doc, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _narrowing_forecast(args: argparse.Namespace, *, records: list[dict], warnings: list[str],
+                        snapshot: dict, scn, base, since, plan: UncertaintyPlan | None,
+                        inputs: dict) -> int:
+    """B97: replay the scenario, write `narrowing.json` + `report.md`."""
+    try:
+        results, excluded, matched = asyncio.run(
+            forecast(records, snapshot, scn, base=base, since=since))
+    except (SnapshotError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    doc = forecast_doc(results, excluded, matched, scn, inputs=inputs)
+    if args.min_agreement is not None and not agreement_ok(doc["baseline"], args.min_agreement):
+        return _below_min_agreement(doc["baseline"], args.min_agreement)
+    report = render_forecast(doc)
+    if plan is not None:
+        block = plan_block(plan)
+        _note(cost_line(plan, [app_sizes(results)]))
+        block.update(results_block(results, plan, days=window_days(doc["inputs"]["window"])))
+        doc["uncertainty"] = block
+        report += "\n" + render_uncertainty_section(block)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    json_path, md_path = out / "narrowing.json", out / "report.md"
+    json_path.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(report, encoding="utf-8")
+    print(f"policy_simulate: narrowing forecast (fixed-feature replay), "
+          f"{doc['matched']['rows']} of {doc['rows']['simulated']} rows matched "
+          f"({len(warnings)} export warnings) -> {out}")
+    print(str(json_path))
+    print(str(md_path))
+    if args.fail_on_new_rejections and doc["totals"]["newly_rejected"] > 0:
+        return 3
+    return 0
+
+
 def _compare_scenarios(args: argparse.Namespace, *, records: list[dict], warnings: list[str],
                        snapshot: dict, scenarios_doc: dict, inputs: dict, base,
                        since, plan: UncertaintyPlan | None,
@@ -355,6 +443,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
 
+    narrowing_flags = [f for f, v in (
+        ("--narrowing-scenario", args.narrowing_scenario), ("--narrow", args.narrow),
+        ("--match-app", args.match_app), ("--match-state", args.match_state),
+        ("--match-workload", args.match_workload), ("--match-share", args.match_share))
+        if v is not None]
+    if narrowing_flags and (args.proposal or args.scenarios or args.shadow_prices
+                            or args.switchyard_report or args.capacity is not None
+                            or args.capacity_bucket is not None
+                            or args.capacity_min_buckets is not None):
+        parser.error(f"{', '.join(narrowing_flags)} (the narrowing forecast) cannot be combined "
+                     "with --proposal, --scenarios, --shadow-prices, --switchyard-report or "
+                     "--capacity")
     if args.switchyard_report and (args.proposal or args.scenarios or args.shadow_prices
                                    or args.fail_on_new_rejections):
         parser.error("--switchyard-report cannot be combined with --proposal, --scenarios, "
@@ -362,9 +462,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.scenarios and (args.proposal or args.shadow_prices):
         # Shadow prices of N scenarios is out of scope (P3c-2 spec §6).
         parser.error("--scenarios cannot be combined with --proposal or --shadow-prices")
-    if not (args.shadow_prices or args.proposal or args.scenarios or args.switchyard_report):
-        parser.error("--proposal is required unless --shadow-prices, --scenarios or "
-                     "--switchyard-report is given")
+    if not (args.shadow_prices or args.proposal or args.scenarios or args.switchyard_report
+            or narrowing_flags):
+        parser.error("--proposal is required unless --shadow-prices, --scenarios, "
+                     "--switchyard-report or a narrowing forecast (--narrowing-scenario, "
+                     "--narrow with --match-*) is given")
+    try:
+        narrowing, narrowing_sha256 = _narrowing_scenario(args)
+    except (NarrowingScenarioError, ValueError, OSError) as exc:
+        print(f"error: narrowing scenario: {exc}", file=sys.stderr)
+        return 2
 
     if args.max_relaxations < 1:
         print("error: --max-relaxations must be >= 1", file=sys.stderr)
@@ -467,6 +574,21 @@ def main(argv: list[str] | None = None) -> int:
     serving_policy = {k: snapshot["settings"]["serving_policy"][k]
                       for k in SERVING_POLICY_FIELDS
                       if k in snapshot["settings"]["serving_policy"]}
+    if narrowing is not None:
+        return _narrowing_forecast(
+            args, records=records, warnings=warnings, snapshot=snapshot, scn=narrowing,
+            base=base, since=since, plan=plan,
+            inputs={
+                "export_sha256": export_sha256,
+                "snapshot_sha256": snapshot_sha256,
+                "narrowing_scenario_sha256": narrowing_sha256,
+                "routing_policy_version": snapshot["routing_policy_version"],
+                "registry_version": snapshot["registry_version"],
+                "snapshot_generated_at": snapshot["generated_at"],
+                "serving_policy": serving_policy,
+                "since": since.isoformat() if since is not None else None,
+                **uncertainty_inputs,
+            })
     if args.switchyard_report:
         return _switchyard_report(
             args, records=records, warnings=warnings, snapshot=snapshot, base=base,

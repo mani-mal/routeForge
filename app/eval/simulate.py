@@ -50,6 +50,9 @@ from app.eval.scenario import Scenario, build_scenario, close_scenario
 from app.models import Entity
 from app.policy.context import build_context
 from app.policy.feasible import CIRCUIT_OPEN, feasible_set
+from app.policy.governance import (
+    GovernanceHint, GovernanceHintError, hint_from_record, merge_hints,
+)
 from app.routing.pricing import price_call
 from app.routing.router import complexity_tier, expected_output_tokens
 
@@ -144,6 +147,35 @@ class RowResult:
     proposed: ArmResult
 
 
+def recorded_hint(row: dict) -> GovernanceHint | None:
+    """The governance hint a row RECORDS (B95: `governance_state` +
+    `governance_narrowing`), rebuilt through the same strict parser the
+    header goes through; None when the call sent no hint. A state with a null
+    narrowing (never written, but tolerated) is a state-only hint. Raises
+    `GovernanceHintError` for a malformed record -- `_has_features` turns that
+    into a counted `missing_features` exclusion, so replay never sees one."""
+    state = row.get("governance_state")
+    if state is None:
+        return None
+    return hint_from_record(state, row.get("governance_narrowing") or [])
+
+
+def _valid_hint(row: dict) -> bool:
+    state = row.get("governance_state")
+    if state is not None and not (isinstance(state, str) and state):
+        return False
+    narrowing = row.get("governance_narrowing")
+    if narrowing is not None and not _is_str_list(narrowing):
+        return False
+    if state is None and narrowing:
+        return False                    # a narrowing with no hint to carry it
+    try:
+        recorded_hint(row)
+    except GovernanceHintError:
+        return False
+    return True
+
+
 def _is_str_list(value) -> bool:
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
@@ -187,6 +219,8 @@ def _has_features(row: dict) -> bool:
                  or (isinstance(row["routing_tokens"], int)
                      and not isinstance(row["routing_tokens"], bool)
                      and row["routing_tokens"] >= 0))
+            # B97: absent (an export from before B95) or null means no hint.
+            and _valid_hint(row)
             and _valid_ts(row.get("ts")))
 
 
@@ -438,7 +472,8 @@ def advisor_complexity(thresholds: dict, tier: str) -> float:
 
 
 def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
-                 advisor_tier: str | None = None) -> ArmResult:
+                 advisor_tier: str | None = None,
+                 extra_hint: GovernanceHint | None = None) -> ArmResult:
     """One row's routing decision under one scenario: the first decision,
     then -- only when the pick's declared context window is too small -- the
     same exclude-and-reselect the live gateway does (P3c-2 spec §5).
@@ -446,7 +481,13 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
     `advisor_tier` (B105 counterfactual, replay only) replaces the
     length-derived tier target with the advisor's tier, via
     `advisor_complexity`; the live router is untouched. None (the default,
-    and every existing caller) replays the row as recorded."""
+    and every existing caller) replays the row as recorded.
+
+    B97: the row's RECORDED governance hint (`recorded_hint`) is folded in at
+    step 3 through `build_context`, as live -- in every arm of every mode, so a
+    row narrowed on-prem or tier-capped live replays narrowed. `extra_hint` is
+    the forecast scenario's hypothetical narrowing, merged raise-only on top
+    of it (`merge_hints`); None (every other caller) adds nothing."""
     app = scn.apps[row["application_id"]]
     # Placeholder entities: only `.type` is read on the context path.
     entities = [Entity(type=t, start=0, end=0, value="")
@@ -457,7 +498,9 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
         escalate_residency=app.eff.escalate_residency_on_detection,
         content_integrity=app.eff.protection.content_integrity,
         model_input=app.eff.protection.model_input,
-        workload=row.get("workload"))
+        workload=row.get("workload"),
+        governance=(recorded_hint(row) if extra_hint is None
+                    else merge_hints(recorded_hint(row), extra_hint)))
     # B55: re-apply the client's recorded pin exactly as the gate does
     # (app/policy/gate.py: `model: "auto"` -> None). A null or absent pin
     # replays unpinned. feasible_set and the router then admit only the

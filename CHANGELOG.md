@@ -15,6 +15,28 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   and shadow-trial candidates. Recommendations only: it never onboards, disables, promotes
   or edits anything, and reads files only. See `docs/reference/roster-advisor.md`.
 
+## Unreleased - B97 narrowing forecast
+
+### Added
+
+- **Narrowing forecast in the policy simulator (B97).** `scripts/policy_simulate.py
+  --match-app/--match-state/--match-workload/--match-share ... --narrow <narrowing>` (or
+  `--narrowing-scenario FILE`) answers "calls matching X carry narrowing Y": routes moved
+  (by endpoint and tier), new rejections with their conflicting cores, on-prem load per
+  endpoint (calls, tokens) and cost, with the existing `--uncertainty` ranges. It writes
+  `narrowing.json` and `report.md`, labelled a **fixed-feature replay**: it does not predict
+  how a harness's trajectory would change. The scenario is validated strictly (unknown
+  narrowing: exit 2) and a declared share is sampled deterministically by `request_id` hash.
+  See `docs/reference/policy-simulator.md` §13.
+
+### Fixed
+
+- **Replay now applies a call's recorded governance hint (B97).** Every simulator mode
+  re-decides a row with the `governance_state` / `governance_narrowing` it was recorded
+  with, so a call narrowed on-prem or tier-capped live no longer replays as if it had sent
+  no hint. Exports with no recorded hint replay byte-for-byte as before; a malformed
+  recorded hint is counted under `missing_features`.
+
 ## Unreleased - governance narrowing (B95, B96)
 
 > **Migration -- run `scripts/migrate_app_policies.py` BEFORE rolling the image.** It
