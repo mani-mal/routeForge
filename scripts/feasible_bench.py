@@ -28,7 +28,13 @@ bounds must have been fitted on this suite (`suite_hash`). Its comparison lands 
 `--candidate FILE` is the offline router-version check: it scores a candidate
 routing overlay beside the current routing config over the same sweep and
 writes `check.json` and `check.md`. It applies nothing and promotes nothing --
-an operator still edits `config/routing.yaml` by hand.
+an operator still edits `config/routing.yaml` by hand. The verdict line is
+followed by the number of figures judged. `--check-holm` corrects the
+regression calls for that number (Holm, family-wise). `--check-seeds A-B`
+runs the check at every simulation seed from A to B (each into
+`seed-<seed>/`, exactly the single run at that seed) and writes `seeds.json` /
+`seeds.md`: when the seeds disagree the verdict is inconclusive (exit 4),
+never a pass; a hard failure at any seed exits 2. Not with `--seed` or `--live`.
 
 Exit codes: 0 ok; 1 load/usage error (or a declined live run); 2 policy
 violation, empty-set mismatch, post-gate widening or pinned-served mismatch
@@ -59,9 +65,16 @@ from app.config.loader import load_settings  # noqa: E402
 from app.eval.cases import SuiteError, load_suite  # noqa: E402
 from app.eval.endpoints import EndpointFileError, load_endpoints  # noqa: E402
 from app.eval.groups import DEFAULT_MIN_GROUP_SIZE  # noqa: E402
-from app.eval.runner import run_bench  # noqa: E402
+from app.eval.runner import run_bench, run_check_seeds  # noqa: E402
 from app.eval.strategies import DEFAULT_SECONDS_PER_CASE  # noqa: E402
-from app.eval.version_check import CHECK_METRICS, CheckPlan, parse_tolerances  # noqa: E402
+from app.eval.version_check import (  # noqa: E402
+    CHECK_METRICS,
+    CheckPlan,
+    parse_seed_range,
+    parse_tolerances,
+    seeds_text,
+    verdict_count_line,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -72,7 +85,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--endpoints", required=True, help="endpoint file (YAML)")
     p.add_argument("--out", default=None,
                    help="output directory (default: results/<utc timestamp>)")
-    p.add_argument("--seed", type=int, default=0, help="simulation seed (default 0)")
+    p.add_argument("--seed", type=int, default=None, help="simulation seed (default 0)")
     p.add_argument("--live", action="store_true",
                    help="call the real endpoints (costs money; asks first)")
     p.add_argument("--yes", action="store_true",
@@ -110,6 +123,13 @@ def _parser() -> argparse.ArgumentParser:
                    help="with --candidate: the range's level (default 0.90)")
     p.add_argument("--check-seed", type=int, default=None,
                    help="with --candidate: the resampling seed (default 0)")
+    p.add_argument("--check-holm", action="store_true",
+                   help="with --candidate: correct the regression calls for the number "
+                        "of figures judged (Holm's step-down, family-wise)")
+    p.add_argument("--check-seeds", default=None, metavar="A-B",
+                   help="with --candidate: run the check at every simulation seed from "
+                        "A to B and report the spread of verdicts; seeds that disagree "
+                        "are inconclusive (exit 4), never a pass. Not with --seed/--live")
     p.add_argument("--floor-bounds", default=None,
                    help="a routeforge.floor-bounds/v1 file (scripts/floor_fit.py): "
                         "adds the router_floor arm -- the router with quality floors "
@@ -153,12 +173,29 @@ def main(argv: list[str] | None = None) -> int:
               "or --candidate", file=sys.stderr)
         return 1
     check_flags = {"--tolerance": args.tolerance, "--check-replicates": args.check_replicates,
-                   "--check-interval": args.check_interval, "--check-seed": args.check_seed}
+                   "--check-interval": args.check_interval, "--check-seed": args.check_seed,
+                   "--check-holm": args.check_holm or None,
+                   "--check-seeds": args.check_seeds}
     given = [flag for flag, value in check_flags.items() if value is not None]
     if given and args.candidate is None:
         print(f"feasible_bench: load error: {', '.join(given)} needs --candidate",
               file=sys.stderr)
         return 1
+    seeds: list[int] | None = None
+    if args.check_seeds is not None:
+        if args.seed is not None:
+            print("feasible_bench: load error: --check-seeds and --seed are exclusive "
+                  "(the range names the seeds)", file=sys.stderr)
+            return 1
+        if args.live:
+            print("feasible_bench: load error: --check-seeds varies the simulated draw "
+                  "and cannot be used with --live", file=sys.stderr)
+            return 1
+        try:
+            seeds = parse_seed_range(args.check_seeds)
+        except ValueError as exc:
+            print(f"feasible_bench: load error: {exc}", file=sys.stderr)
+            return 1
     check_plan: CheckPlan | None = None
     if args.candidate is not None:
         defaults = CheckPlan()
@@ -169,7 +206,8 @@ def main(argv: list[str] | None = None) -> int:
                             else args.check_replicates),
                 interval=(defaults.interval if args.check_interval is None
                           else args.check_interval),
-                seed=defaults.seed if args.check_seed is None else args.check_seed)
+                seed=defaults.seed if args.check_seed is None else args.check_seed,
+                correction="holm" if args.check_holm else defaults.correction)
         except ValueError as exc:
             print(f"feasible_bench: load error: {exc}", file=sys.stderr)
             return 1
@@ -185,8 +223,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"feasible_bench: load error: {exc}", file=sys.stderr)
             return 1
 
-    result = asyncio.run(run_bench(
-        args.suite, args.endpoints, out_dir=out, seed=args.seed, live=args.live,
+    common = dict(
+        live=args.live,
         keep_text=args.keep_text, variants_path=args.variants,
         parity_tol=args.parity_tol, fixed=args.fixed,
         seconds_per_case=args.seconds_per_case,
@@ -195,12 +233,30 @@ def main(argv: list[str] | None = None) -> int:
                         else args.min_group_size),
         candidate_path=args.candidate, check_plan=check_plan,
         floor_bounds_path=args.floor_bounds, floor_split=args.floor_split,
-        split_seed=args.split_seed, floor_allow_unsplit=args.floor_allow_unsplit))
+        split_seed=args.split_seed, floor_allow_unsplit=args.floor_allow_unsplit)
+    if seeds is not None:
+        result = asyncio.run(run_check_seeds(
+            args.suite, args.endpoints, out_dir=out, seeds=seeds, **common))
+    else:
+        result = asyncio.run(run_bench(
+            args.suite, args.endpoints, out_dir=out,
+            seed=0 if args.seed is None else args.seed, **common))
     if result.exit_code != 1:
         print(f"feasible_bench: results in {result.out_dir} (exit {result.exit_code})")
-    if result.check is not None:
+    if result.check is not None and seeds is not None:
+        doc = result.check
+        spread = ", ".join(f"{v} {n}" for v, n in doc["spread"].items())
+        print(f"feasible_bench: router-version check over seeds {seeds_text(doc)}: "
+              f"{doc['verdict']} (seeds {'agree' if doc['agree'] else 'disagree'}: "
+              f"{spread}) (nothing was applied)")
+        figures = sorted({r["figures_judged"] for r in doc["per_seed"]})
+        counts = (str(figures[0]) if len(figures) == 1
+                  else f"{figures[0]} to {figures[-1]}")
+        print(f"feasible_bench: figures judged per seed: {counts}")
+    elif result.check is not None:
         print(f"feasible_bench: router-version check: {result.check['verdict']} "
               "(nothing was applied)")
+        print(f"feasible_bench: {verdict_count_line(result.check)}")
     return result.exit_code
 
 

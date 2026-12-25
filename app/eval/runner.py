@@ -83,7 +83,13 @@ from app.eval.oracle import (
     worst_groups,
 )
 from app.eval.simulated import SimulatedBackend
-from app.eval.version_check import CheckPlan, render_check, run_check
+from app.eval.version_check import (
+    CheckPlan,
+    render_check,
+    render_seed_spread,
+    run_check,
+    seed_spread,
+)
 from app.eval.strategies import (
     DEFAULT_SECONDS_PER_CASE,
     AttemptStrategy,
@@ -936,6 +942,37 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     (out / "report.md").write_text(_report(metrics, run_stamp), encoding="utf-8")
     return RunResult(exit_code=exit_code, out_dir=str(out), metrics=metrics,
                      groups=groups_doc, check=check_doc)
+
+
+async def run_check_seeds(suite_path: str, endpoints_path: str, *, out_dir: str,
+                          seeds: list[int], **kwargs) -> RunResult:
+    """B67 item 3: the router-version check at every seed in `seeds`.
+
+    Seed `s` is `run_bench(..., out_dir=<out_dir>/seed-<s>, seed=s, **kwargs)`
+    -- exactly the single run at that seed, so each seed's files are the
+    single run's. `kwargs` must name a `candidate_path`. Then `seeds.json` /
+    `seeds.md` in `out_dir` hold the spread of the verdicts
+    (`version_check.seed_spread`): disagreeing seeds are `inconclusive`
+    (exit 4), never a pass; a hard failure at any seed is exit 2. A load
+    error at any seed stops the run with exit 1.
+
+    The returned `check` is the `seeds.json` document."""
+    if kwargs.get("candidate_path") is None:
+        print("feasible_bench: load error: check seeds need a candidate", file=sys.stderr)
+        return RunResult(exit_code=1, out_dir=out_dir, metrics={})
+    results: list[tuple[int, dict]] = []
+    for seed in seeds:
+        result = await run_bench(suite_path, endpoints_path,
+                                 out_dir=str(Path(out_dir) / f"seed-{seed}"),
+                                 seed=seed, **kwargs)
+        if result.exit_code == 1 or result.check is None:
+            return RunResult(exit_code=1, out_dir=out_dir, metrics={})
+        results.append((seed, result.check))
+    doc = json.loads(_dump(seed_spread(results)))
+    out = Path(out_dir)
+    (out / "seeds.json").write_text(_dump(doc), encoding="utf-8")
+    (out / "seeds.md").write_text(render_seed_spread(doc), encoding="utf-8")
+    return RunResult(exit_code=doc["exit_code"], out_dir=str(out), metrics={}, check=doc)
 
 
 # The baselines the `router_floor` section compares against, and the

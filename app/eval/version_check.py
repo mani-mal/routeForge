@@ -623,3 +623,93 @@ def render_check(doc: dict) -> str:
             lines += [_figure_row(scope, m, block["metrics"][m]) for m in named]
     lines.append("")
     return "\n".join(lines)
+
+
+# --- a check over several seeds (B67 item 3) -------------------------------------
+
+SEEDS_SCHEMA = "routeforge.router-version-check-seeds/v1"
+#: The most seeds one `--check-seeds` run may name (each is a full sweep).
+MAX_SEEDS = 100
+
+CHECK_SEEDS = (
+    "Each seed is one draw of the simulated outcomes, and each seed's check is exactly "
+    "the single check at that seed (its own directory). The verdict over the seeds is "
+    "theirs when they all agree; when they disagree it is inconclusive, never a pass; "
+    "a hard failure at any seed is a hard failure. The spread says how much the "
+    "verdict rests on the draw, and nothing about live traffic.")
+
+
+def parse_seed_range(text: str) -> list[int]:
+    """`"A-B"` (inclusive) or `"A"` -> the seeds, in order. Raises
+    `ValueError` on anything else, on `B < A`, a negative seed, or more than
+    `MAX_SEEDS` seeds."""
+    parts = [p.strip() for p in str(text).split("-")]
+    if len(parts) not in (1, 2) or not all(p.isdigit() for p in parts):
+        raise ValueError(f"seed range {text!r} is not A-B (two seeds >= 0) or A")
+    lo, hi = int(parts[0]), int(parts[-1])
+    if hi < lo:
+        raise ValueError(f"seed range {text!r}: the last seed is below the first")
+    if hi - lo + 1 > MAX_SEEDS:
+        raise ValueError(f"seed range {text!r} names {hi - lo + 1} seeds; "
+                         f"at most {MAX_SEEDS}")
+    return list(range(lo, hi + 1))
+
+
+def seed_spread(results: list[tuple[int, dict]]) -> dict:
+    """The `seeds.json` document from `(seed, check.json document)` pairs.
+
+    Verdict: `hard_fail` (exit 2) if any seed hard-failed; else the seeds'
+    verdict when every seed agrees; else `inconclusive` (exit 4) -- a check
+    whose verdict changes with the draw has not shown a pass."""
+    per_seed = [{"seed": seed, "verdict": doc["verdict"], "exit_code": doc["exit_code"],
+                 "figures_judged": doc["judged"]["figures"],
+                 "regressed": len(doc["regressed"]),
+                 "inconclusive": len(doc["inconclusive"])}
+                for seed, doc in sorted(results, key=lambda r: r[0])]
+    verdicts = [r["verdict"] for r in per_seed]
+    spread: dict[str, int] = {}
+    for v in verdicts:
+        spread[v] = spread.get(v, 0) + 1
+    agree = len(spread) == 1
+    if "hard_fail" in spread:
+        verdict = "hard_fail"
+    elif agree:
+        verdict = verdicts[0]
+    else:
+        verdict = "inconclusive"
+    first = results[0][1] if results else {}
+    return {
+        "schema": SEEDS_SCHEMA,
+        "verdict": verdict,
+        "exit_code": _EXIT[verdict],
+        "effect": "none",
+        "agree": agree,
+        "seeds": [r["seed"] for r in per_seed],
+        "spread": dict(sorted(spread.items())),
+        "per_seed": per_seed,
+        "plan": first.get("plan"),
+        "caveats": [CHECK_NO_EFFECT, CHECK_SEEDS],
+    }
+
+
+def seeds_text(doc: dict) -> str:
+    """`A-B` for a contiguous run of seeds (always, from `parse_seed_range`)."""
+    seeds = doc["seeds"]
+    return str(seeds[0]) if len(seeds) == 1 else f"{seeds[0]}-{seeds[-1]}"
+
+
+def render_seed_spread(doc: dict) -> str:
+    """`seeds.md`: the fixed text, the verdict and its spread, one row per seed."""
+    lines = ["# Router-version check over seeds (offline)", ""]
+    lines += [f"> {text}" for text in doc["caveats"]]
+    spread = ", ".join(f"{v} {n}" for v, n in doc["spread"].items())
+    agreement = "the seeds agree" if doc["agree"] else "the seeds DISAGREE"
+    lines += ["", "## Verdict", "",
+              f"**{doc['verdict'].upper()}** (exit {doc['exit_code']}) over seeds "
+              f"{seeds_text(doc)}: {agreement} ({spread}).", "",
+              "| seed | verdict | exit | figures judged | regressed | inconclusive |",
+              "|---|---|---|---|---|---|"]
+    lines += [f"| {r['seed']} | {r['verdict']} | {r['exit_code']} | {r['figures_judged']} | "
+              f"{r['regressed']} | {r['inconclusive']} |" for r in doc["per_seed"]]
+    lines += ["", "Each seed's own `check.json` / `check.md` is in `seed-<seed>/`.", ""]
+    return "\n".join(lines)
