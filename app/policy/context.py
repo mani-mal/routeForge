@@ -18,6 +18,7 @@ from app.policy.feasible import (  # noqa: F401  (re-exported: app/pipeline.py i
     _ctx_scope,
     _placement_providers,
     candidate_rejection,
+    endpoint_allows_app,
     feasible_set,
     registry_permits,
 )
@@ -73,6 +74,11 @@ def pinned_model_reason(pool, ctx: ExecutionPolicyContext, registry: "ModelRegis
     c = next((c for c in pool if c.name == name), None)
     not_found = "it is not onboarded, or is disabled (see GET /v1/models)"
     if c is None:
+        return not_found
+    # A model scoped to other applications reads exactly like an unknown slug,
+    # BEFORE any stage whose reason describes the endpoint (B81 security
+    # review: the reasoning-effort reason names its declared levels).
+    if not endpoint_allows_app(c, registry, tenant_id):
         return not_found
     # Narrow exactly as `feasible_set` does (B52): under onprem_only only the
     # on-prem provider is placeable, whatever `allowed_providers` says, so a

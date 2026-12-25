@@ -21,9 +21,14 @@ produces the operator-facing `reason` string the console already renders:
 | 3 | prior failure on this request           | `prior_failure` | "excluded · prior failure" |
 | 4 | the app's allowed_tiers / allowed_models| `app_scope`     | "not permitted for application" |
 | 4b| the client's governance `max_tier` (B95)| `governance_max_tier` | "excluded · governance max_tier" |
-| 4c| the request's `reasoning_effort` vs the model's declared `reasoning_efforts` (B81) | `reasoning_effort_unsupported` | "excluded · reasoning effort …" |
 | 5 | the request's pinned `model`            | `not_requested` | "not requested model" |
 | 6 | the registry's per-model gates          | `model_scope`   | "not permitted for application" / "disabled by admin" |
+| 6b| the request's `reasoning_effort` vs the model's declared `reasoning_efforts` (B81) | `reasoning_effort_unsupported` | "excluded · reasoning effort …" |
+
+Stage 6b sits after the endpoint's app allowlist (stage 6's `allowed_app_ids`
+check) and before the disabled check, because its reason names the endpoint's
+declared levels: another application's scoped endpoint must read as "not
+permitted for application", never disclose its declaration.
 | 7 | an open circuit (step-7 breaker)        | `circuit_open`  | "excluded · circuit open" |
 
 Stage 7 runs LAST, after every policy stage above it, so that every policy
@@ -740,13 +745,16 @@ def candidate_rejection(c: PoolCandidate, *, allowed_providers: frozenset[str] |
         return _rejection(c, REASON_APP, APP_SCOPE)
     if above_max_tier(c, max_tier):
         return _rejection(c, REASON_GOVERNANCE_MAX_TIER, GOVERNANCE_MAX_TIER)
-    if effort_unsupported(c, reasoning_effort):
-        return _rejection(c, _effort_reason(c, reasoning_effort),
-                          REASONING_EFFORT_UNSUPPORTED)
     if not_requested(c, requested_model):
         return _rejection(c, REASON_NOT_REQUESTED, NOT_REQUESTED)
     if not endpoint_allows_app(c, registry, tenant_id):
         return _rejection(c, REASON_APP, MODEL_SCOPE)
+    # Stage 4c (B81) runs AFTER the endpoint's app allowlist: its reason names
+    # the endpoint's declared levels, so it may only ever describe an endpoint
+    # this application is allowed to see (security review, cross-tenant).
+    if effort_unsupported(c, reasoning_effort):
+        return _rejection(c, _effort_reason(c, reasoning_effort),
+                          REASONING_EFFORT_UNSUPPORTED)
     if is_disabled(c, registry):
         return _rejection(c, REASON_DISABLED, MODEL_SCOPE)
     # Stage 7: a circuit the step-7 breaker holds open (app/gateway/breaker.py).

@@ -334,3 +334,36 @@ def test_trace_router_span_carries_the_effort_or_unset(monkeypatch):
 
     assert spans_for({"reasoning_effort": "xhigh"})["serving.router"]["sp.reasoning_effort"] == "xhigh"
     assert spans_for({})["serving.router"]["sp.reasoning_effort"] == "unset"
+
+
+# --- security: another app's scoped endpoint is never disclosed ---------------
+
+def test_pinning_another_apps_model_reads_exactly_like_an_unknown_slug(served):
+    """A model scoped to another application, whose declaration leaves out
+    the requested level, must answer exactly as a slug that does not exist --
+    no 'reasoning effort' reason naming its declared levels."""
+    add_model(served, "eff-secret", tier="cheap", allowed_app_ids=["someone-else"],
+              reasoning_efforts=["xhigh"])
+    add_model(served, "eff-public", tier="cheap")
+    app = onboard(served, "b81-sec-pin")
+    scoped = _post(app, model="eff-secret", reasoning_effort="high")
+    unknown = _post(app, model="eff-nosuch", reasoning_effort="high")
+    assert scoped.status_code == unknown.status_code == 422
+    s_err, u_err = v1_error(scoped), v1_error(unknown)
+    assert s_err["code"] == u_err["code"]
+    assert s_err["message"].replace("eff-secret", "X") == u_err["message"].replace("eff-nosuch", "X")
+    assert "xhigh" not in scoped.text and "reasoning effort" not in scoped.text
+
+
+def test_conflicting_core_and_explanation_never_show_another_apps_endpoint(served):
+    add_model(served, "eff-secret", tier="cheap", allowed_app_ids=["someone-else"],
+              reasoning_efforts=["xhigh"])
+    add_model(served, "eff-mine", tier="cheap", reasoning_efforts=["low"])
+    app = onboard(served, "b81-sec-core")
+    r = _post(app, reasoning_effort="high")
+    assert r.status_code == 422, r.text
+    err = v1_error(r)
+    assert "eff-secret" not in r.text and "xhigh" not in r.text
+    # exactly one effort exclusion is explained: this app's own model
+    assert err["message"].count("excluded · reasoning effort") == 1
+    assert "reasoning_effort" in [q["id"] for q in err["conflicting_core"]["requirements"]]
