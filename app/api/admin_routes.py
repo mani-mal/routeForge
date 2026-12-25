@@ -17,10 +17,10 @@ import time
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, SecretStr, StrictInt, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.apps import store
 from app.apps.admin_auth import SESSION_COOKIE, require_admin
@@ -44,6 +44,7 @@ from app.api.routes import _sanitize_session_id
 from app.config.schema import QUALITY_FLOOR_MODES
 from app.policy.compile import (TELEMETRY_IOS, PolicyViolation, check_invariants, compile_policy,
                                 validate_effective)
+from app.routing.pricing import savings_price_warnings
 from app.routing.calibration import COST_ESTIMATE_STANCES
 from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, parse_mode as parse_adaptive_mode,
                                   parse_sample_rate as parse_adaptive_rate,
@@ -1445,6 +1446,35 @@ async def cache_report_route(app_id: str, request: Request, key: str,
             "offset": offset, "rows": len(rows), "truncated": truncated,
             "next_offset": offset + len(rows) if truncated else None,
             **cache_report(rows, usage)}
+
+
+@admin_router.get("/pricing-warnings")
+async def pricing_warnings_route(request: Request,
+                                 hours: int = Query(720, ge=1, le=8760),
+                                 _: str = Depends(require_admin)) -> dict:
+    """B125: why the console's Saved figure can be negative -- every pool model
+    priced above the savings baseline, and every pool model with no cached-input
+    price that served cached tokens in the window while the baseline has one.
+    Prices come from the registry and `pricing.yaml`; the only usage read is a
+    per-model cached-token sum. Content-free; nothing is stored or changed."""
+    settings = request.app.state.settings
+    registry = request.app.state.registry
+    await registry.ensure_loaded(request.app.state.db)
+    pricing = settings.pricing
+    baseline = pricing.models[pricing.baseline_model]
+    models = {c.name: registry.price_for(c.name) for c in registry.effective_pool()}
+    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
+    async with request.app.state.db.session() as session:
+        rows = (await session.execute(
+            select(UsageRecord.model, func.sum(UsageRecord.cached_prompt_tokens))
+            .where(UsageRecord.ts >= since, UsageRecord.status == "ok")
+            .group_by(UsageRecord.model))).all()
+    cached = {m: int(n or 0) for m, n in rows}
+    return {"window_hours": hours,
+            "baseline": {"model": pricing.baseline_model, "input": baseline.input,
+                         "output": baseline.output, "cached_input": baseline.cached_input},
+            "warnings": savings_price_warnings(pricing.baseline_model, baseline,
+                                               models, cached)}
 
 
 @admin_router.get("/applications/{app_id}/service-credentials")
