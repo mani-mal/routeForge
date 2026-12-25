@@ -40,7 +40,8 @@ def add_model(client: TestClient, slug: str, *, tier: str = "cheap",
               allowed_app_ids: list[str] | None = None, enabled: bool = True,
               region: str | None = None, prompt_retention: str | None = None,
               accepts_raw_sensitive: bool | None = None,
-              context_window: int | None = None) -> None:
+              context_window: int | None = None,
+              reasoning_efforts: list[str] | None = None) -> None:
     app = client.app
 
     async def go():
@@ -53,7 +54,8 @@ def add_model(client: TestClient, slug: str, *, tier: str = "cheap",
                 notes=None,
                 enabled=enabled, probe_status="healthy" if enabled else "unreachable",
                 probe_error=None, region=region, prompt_retention=prompt_retention,
-                accepts_raw_sensitive=accepts_raw_sensitive)
+                accepts_raw_sensitive=accepts_raw_sensitive,
+                reasoning_efforts=reasoning_efforts)
             await session.commit()
         await app.state.registry.refresh(app.state.db)
 

@@ -17,6 +17,42 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   reproduce; the engine was sped up since). Measurement: `scripts/measure_bootstrap_cost.py`.
   Wording otherwise unchanged. B65 is now fixed in full.
 
+## Unreleased - B81 step 1
+
+### Fixed
+
+- **`reasoning_effort` now reaches on-prem models (B81).** It was dropped on the floor:
+  not forwarded, and litellm's `drop_params` would have removed it anyway for every
+  onboarded `openai/<slug>` model. It is now a declared `/v1/chat/completions` field
+  (`none | minimal | low | medium | high | xhigh | max`, the pinned openai SDK's enum),
+  forwarded verbatim to on-prem OpenAI-compatible models on the plain and streaming paths
+  (exempted from `drop_params` there only). Cloud providers get litellm's own mapping
+  (e.g. Bedrock thinking), with `drop_params` as before. RouteForge never changes it. Any other value is `422 invalid_request`. A request without
+  it is unchanged on the wire.
+
+### Added
+
+- **Per-model `reasoning_efforts` declaration.** Optional on `POST`/`PUT
+  /admin/infra/models` (non-empty list; full-replace; new nullable
+  `onboarded_models.reasoning_efforts` JSON column via `scripts/migrate_app_policies.py`),
+  console checkboxes, folded into `sp.endpoint_registry_version` when declared, exported in
+  `GET /admin/config-snapshot`. Undeclared = eligible for every request.
+- **Feasible-set stage `reasoning_effort_unsupported`.** A model whose declaration leaves
+  out the request's level is ineligible; an empty set is a `422` whose conflicting core
+  names the new non-security requirement `reasoning_effort` (source `request`). It runs
+  after the endpoint's app allowlist, so another application's endpoint is never described.
+  The client's level never lowers the risk/escalation floor: if only sub-floor models
+  support it the request is rejected (core `reasoning_effort` + `risk_floor`).
+- **Recorded.** `reasoning_effort` on router/gateway `DecisionRecord`s (absent when not
+  sent), `sp.reasoning_effort` on router spans (`unset` when not sent), and a nullable
+  `routing_outcomes.reasoning_effort` column (run the ALTER in
+  `docs/reference/routing-outcomes.md` before rolling), in the export; the policy simulator
+  replays it.
+- **The semantic cache keys on the requested `reasoning_effort`.** Same prompt at a different
+  level is a miss; "absent" is its own key, distinct from `none`. Cache entries made before
+  this change are keyed as "absent" (they serve only requests that send no effort).
+- Step 2 (routing over (endpoint, model, effort)) stays open.
+
 ## Unreleased - B67 (part) evaluation follow-ups 1-4
 
 ### Added

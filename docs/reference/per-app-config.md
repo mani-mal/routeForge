@@ -1257,6 +1257,17 @@ like any other request; only the real-token streaming modes (`stream_unverified`
 [`docs/guides/onboarding-models.md`](../guides/onboarding-models.md#session-affinity-for-serving-routers)
 for what RouteForge forwards to the backend.
 
+### The semantic cache keys on the requested `reasoning_effort` (B81)
+
+A client's `reasoning_effort` is a requirement, so the semantic cache never serves an answer
+generated at a different level: the requested level is part of the cache partition
+(`app/cache/store.py::_partition`, beside tenant, `onprem_only` and `allowed_providers`).
+The same prompt at `low` and then `high` is a miss; at the same level it hits. **A request
+that sends no `reasoning_effort` is its own key, distinct from the real level `none`.**
+Entries stored before this change are keyed as "absent", so they can still serve requests
+that send no effort and never serve one that names a level. Apps that vary the effort per
+call get a lower hit rate.
+
 ## `model_aliases` -- stable names for pinned models
 
 `model_aliases` is a per-application map `{alias -> model slug}`. A client sends the alias

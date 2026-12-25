@@ -42,6 +42,7 @@ from app.apps.snapshot import build_config_snapshot
 from app.apps.tokens import new_service_credential, new_token
 from app.api.routes import _sanitize_session_id
 from app.config.schema import QUALITY_FLOOR_MODES
+from app.models import REASONING_EFFORTS, ReasoningEffort
 from app.policy.compile import (TELEMETRY_IOS, PolicyViolation, check_invariants, compile_policy,
                                 resolve_risk_min_score_ceiling, validate_effective)
 from app.routing.pricing import savings_price_warnings
@@ -199,7 +200,9 @@ def _onboarded_dict(m) -> dict:
             # B66: declared capacity (declaration only; null = not declared).
             "declared_requests_per_minute": getattr(m, "declared_requests_per_minute", None),
             "declared_tokens_per_minute": getattr(m, "declared_tokens_per_minute", None),
-            "declared_output_tokens_per_minute": getattr(m, "declared_output_tokens_per_minute", None)}
+            "declared_output_tokens_per_minute": getattr(m, "declared_output_tokens_per_minute", None),
+            # B81: declared reasoning-effort levels (null = not declared).
+            "reasoning_efforts": getattr(m, "reasoning_efforts", None)}
 
 
 def _circuit_dict(st, now: float) -> dict:
@@ -630,6 +633,24 @@ class OnboardIn(BaseModel):
     # see `_resolved_accepts_raw_sensitive` below for why, and do not "fix"
     # this back into consistency with the other fields.
     accepts_raw_sensitive: bool | None = None
+    # B81: the reasoning-effort levels this endpoint supports, as the operator
+    # DECLARES them (not probed, not verified). None = undeclared = unknown:
+    # every request is eligible and its effort is forwarded as-is. A request
+    # naming a level a declaration leaves out makes this model ineligible
+    # (app/policy/feasible.py). Full-replace like region/prompt_retention.
+    # Stored de-duplicated in the SDK's canonical order; an empty list is
+    # refused -- omit the field to declare nothing.
+    reasoning_efforts: list[ReasoningEffort] | None = None
+
+    @field_validator("reasoning_efforts")
+    @classmethod
+    def _canonical_efforts(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        if not v:
+            raise ValueError("list at least one level, or omit reasoning_efforts "
+                             "to leave it undeclared")
+        return [e for e in REASONING_EFFORTS if e in set(v)]
 
 
 class RecognizerIn(BaseModel):
@@ -2213,6 +2234,7 @@ async def onboard_model(body: OnboardIn, request: Request,
             declared_requests_per_minute=body.declared_requests_per_minute,
             declared_tokens_per_minute=body.declared_tokens_per_minute,
             declared_output_tokens_per_minute=body.declared_output_tokens_per_minute,
+            reasoning_efforts=body.reasoning_efforts,
             accepts_raw_sensitive=_resolved_accepts_raw_sensitive(body, existing))
         await session.commit()
     await reg.refresh(request.app.state.db)
@@ -2274,6 +2296,7 @@ async def edit_onboarded_model(slug: str, body: OnboardIn, request: Request,
             declared_requests_per_minute=body.declared_requests_per_minute,
             declared_tokens_per_minute=body.declared_tokens_per_minute,
             declared_output_tokens_per_minute=body.declared_output_tokens_per_minute,
+            reasoning_efforts=body.reasoning_efforts,
             accepts_raw_sensitive=_resolved_accepts_raw_sensitive(body, existing))
         await session.commit()
     await reg.refresh(request.app.state.db)

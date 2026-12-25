@@ -1344,7 +1344,8 @@ _ONBOARDED_FIELDS = {
     "probe_status", "probe_error", "notes",
     "region", "prompt_retention", "accepts_raw_sensitive",
     "role", "guard_protocol", "max_concurrent",
-    "declared_requests_per_minute", "declared_tokens_per_minute", "declared_output_tokens_per_minute"}
+    "declared_requests_per_minute", "declared_tokens_per_minute", "declared_output_tokens_per_minute",
+    "reasoning_efforts"}
 
 
 async def list_onboarded(session: AsyncSession) -> list[OnboardedModel]:

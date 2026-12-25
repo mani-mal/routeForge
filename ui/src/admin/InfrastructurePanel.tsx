@@ -5,6 +5,9 @@ import { priceHint } from "../console/priceWarnings";
 import { Panel, TierDot } from "../components/common";
 
 const TIERS = ["cheap", "mid", "frontier"] as const;
+// B81: the server's reasoning-effort levels (app/models.py::REASONING_EFFORTS,
+// the pinned openai SDK's enum), in its canonical order.
+export const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 function Toggle({ on, onToggle, label }: { on: boolean; onToggle: () => void; label: string }) {
   return (
@@ -130,6 +133,10 @@ type ModelFormFields = {
   requestsPerMinute: string;
   tokensPerMinute: string;
   outputTokensPerMinute: string;
+  // B81: declared reasoning-effort levels; none checked = not declared
+  // (eligible for every request). A declaration is enforced: a request
+  // naming a level left out here is never routed to this model.
+  reasoningEfforts: string[];
   appIds: string[];
   notes: string;
   // P1b data-handling declarations (design §2/§8): what the operator
@@ -149,6 +156,7 @@ const EMPTY_FIELDS: ModelFormFields = {
   slug: "", displayName: "", tier: "mid", endpoint: "", keyMode: "none", apiKeyEnv: "", apiKey: "",
   priceInput: "", priceOutput: "", quality: "", contextWindow: "", maxConcurrent: "",
   requestsPerMinute: "", tokensPerMinute: "", outputTokensPerMinute: "",
+  reasoningEfforts: [],
   appIds: [], notes: "",
   region: "", promptRetention: "unknown", acceptsRawSensitive: "unknown",
   role: "chat", guardProtocol: "",
@@ -173,6 +181,7 @@ export function fieldsOf(m: OnboardedModel): ModelFormFields {
     tokensPerMinute: m.declared_tokens_per_minute == null ? "" : String(m.declared_tokens_per_minute),
     outputTokensPerMinute:
       m.declared_output_tokens_per_minute == null ? "" : String(m.declared_output_tokens_per_minute),
+    reasoningEfforts: m.reasoning_efforts ?? [],
     appIds: m.allowed_app_ids ?? [],
     notes: m.notes ?? "",
     // `undefined` (the server doesn't send these back yet -- see the
@@ -218,6 +227,8 @@ export function toBody(f: ModelFormFields, enabled: boolean): OnboardIn {
     declared_tokens_per_minute: f.tokensPerMinute.trim() ? Number(f.tokensPerMinute) : null,
     declared_output_tokens_per_minute: f.outputTokensPerMinute.trim()
       ? Number(f.outputTokensPerMinute) : null,
+    reasoning_efforts: f.reasoningEfforts.length > 0
+      ? REASONING_EFFORTS.filter((e) => f.reasoningEfforts.includes(e)) : null,
     allowed_app_ids: f.appIds.length > 0 ? f.appIds : null,
     notes: f.notes.trim() ? f.notes.trim() : null,
     enabled,
@@ -485,6 +496,29 @@ function ModelFields({
           />
         </label>
       </div>
+
+      <fieldset
+        className="flex flex-col gap-1 text-xs text-gray-500"
+        title="The reasoning_effort levels this endpoint supports, as you declare them (not probed). None checked = not declared: every request may use this model and its reasoning_effort is forwarded as-is. Once declared, a request naming a level not checked here is never routed to this model."
+      >
+        <legend>reasoning efforts supported (declared, optional; none checked = not declared)</legend>
+        <div className="flex flex-wrap gap-3">
+          {REASONING_EFFORTS.map((e) => (
+            <label key={e} className="flex items-center gap-1">
+              <input
+                type="checkbox"
+                checked={fields.reasoningEfforts.includes(e)}
+                onChange={(ev) => set({
+                  reasoningEfforts: ev.target.checked
+                    ? [...fields.reasoningEfforts, e]
+                    : fields.reasoningEfforts.filter((x) => x !== e),
+                })}
+              />
+              {e}
+            </label>
+          ))}
+        </div>
+      </fieldset>
 
       <label className="flex flex-col gap-1 text-xs text-gray-500">
         applications (none selected = all apps)

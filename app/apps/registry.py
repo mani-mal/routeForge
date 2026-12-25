@@ -82,6 +82,8 @@ class _OnboardedRow:
     guard_protocol: str | None = None
     # B82: concurrency admission across every app (None = no limit).
     max_concurrent: int | None = None
+    # B81: declared reasoning-effort levels (None = not declared).
+    reasoning_efforts: tuple[str, ...] | None = None
 
 
 class ModelRegistry:
@@ -158,6 +160,8 @@ class ModelRegistry:
             role=getattr(r, "role", None) or "chat",
             guard_protocol=getattr(r, "guard_protocol", None),
             max_concurrent=getattr(r, "max_concurrent", None),
+            reasoning_efforts=(tuple(r.reasoning_efforts)
+                               if getattr(r, "reasoning_efforts", None) is not None else None),
             probe_status=probe_status, **cred)
 
     def _credential(self, r) -> dict:
@@ -278,7 +282,8 @@ class ModelRegistry:
             display_name=r.display_name, quality=r.quality,
             region=region, prompt_retention=retention,
             accepts_raw_sensitive=raw, data_handling_source=src,
-            context_window=r.context_window)
+            context_window=r.context_window,
+            reasoning_efforts=r.reasoning_efforts)
 
     def guard_model(self, slug: str) -> GuardModel | None:
         """The onboarded guard row `slug`, enabled or not; None for an unknown
@@ -321,7 +326,11 @@ class ModelRegistry:
         items = sorted(
             ({"name": c.name, "provider": c.provider, "tier": c.tier,
               "region": c.region, "prompt_retention": c.prompt_retention,
-              "accepts_raw_sensitive": c.accepts_raw_sensitive}
+              "accepts_raw_sensitive": c.accepts_raw_sensitive,
+              # B81: also gates eligibility. Added only when declared, so a
+              # pool that declares none hashes exactly as it did before.
+              **({"reasoning_efforts": list(c.reasoning_efforts)}
+                 if c.reasoning_efforts is not None else {})}
              for c in self.effective_pool()),
             key=lambda d: (d["name"], d["provider"]))
         blob = json.dumps(items, sort_keys=True, default=str)

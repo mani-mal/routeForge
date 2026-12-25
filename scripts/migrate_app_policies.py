@@ -146,6 +146,9 @@ MODEL_COLUMNS: list[tuple[str, str, str]] = [
     ("declared_requests_per_minute", "DOUBLE PRECISION", "FLOAT"),
     ("declared_tokens_per_minute", "DOUBLE PRECISION", "FLOAT"),
     ("declared_output_tokens_per_minute", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-25 B81 -- declared reasoning-effort levels. NULL = not declared:
+    # every existing endpoint stays eligible for every request.
+    ("reasoning_efforts", "JSON", "JSON"),
 ]
 
 # 2026-09-19 P2a cached-token accounting. Nullable with no default: an existing
@@ -229,6 +232,9 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     # NULL = no hint sent (every existing row).
     ("governance_state", "VARCHAR(64)", "VARCHAR(64)"),
     ("governance_narrowing", "JSON", "JSON"),
+    # 2026-12-25 B81 -- the client's requested reasoning_effort (a closed
+    # enum). NULL = not sent (every existing row).
+    ("reasoning_effort", "VARCHAR(16)", "VARCHAR(16)"),
     # 2026-12-25 B67 item 1 -- the first answer's confidence and its source
     # (logprob | default | none). NULL = not recorded (every existing row).
     ("answer_confidence", "DOUBLE PRECISION", "FLOAT"),

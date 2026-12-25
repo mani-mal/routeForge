@@ -23,7 +23,16 @@ MAX_OUTPUT_TOKENS = 1_000_000
 FORWARDED_PARAMS = (
     "max_tokens", "max_completion_tokens", "temperature", "top_p", "stop", "seed",
     "presence_penalty", "frequency_penalty", "response_format", "parallel_tool_calls",
+    # B81: the client's reasoning effort -- a requirement, forwarded verbatim.
+    "reasoning_effort",
 )
+
+#: B81: the OpenAI `reasoning_effort` values, exactly the pinned openai SDK's
+#: `openai.types.shared.ReasoningEffort` (tests/test_reasoning_effort.py pins
+#: the two together). Anything else is a 422. "none" is a real client value
+#: (reason not at all), distinct from sending no `reasoning_effort`.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 
 # B123: content-part types, a CLOSED set. A part's `type` is a client-supplied
@@ -159,6 +168,10 @@ class ChatRequest(BaseModel):
     # allocation or an absurd reservation; no model generates 1M tokens.
     max_tokens: int | None = Field(None, ge=1, le=MAX_OUTPUT_TOKENS)
     max_completion_tokens: int | None = Field(None, ge=1, le=MAX_OUTPUT_TOKENS)
+    # B81: declared (not left to extra="allow") so an unknown value is a clean
+    # 422 and the gate can carry it onto the context for the feasible set.
+    # Never changed by RouteForge; None = the client did not send it.
+    reasoning_effort: ReasoningEffort | None = None
     # B123: per content-part-type counts of the messages AS RECEIVED, taken
     # before `Message` flattens them (flattening is where non-text parts are
     # lost). `(content_parts, dropped_parts)`; closed-set keys, counts only.
@@ -495,6 +508,10 @@ class ExecutionPolicyContext(BaseModel):
     governance_narrowing: tuple[str, ...] = ()   # canonical, e.g. ("max_tier=cheap",)
     governance_onprem: bool = False              # the hint requested onprem_only (core source)
     governance_max_tier: str | None = None       # feasible-set stage 4b cap
+    # B81: the client's `reasoning_effort` (None = not sent). A requirement:
+    # forwarded verbatim, never changed; feasible-set stage 6b excludes a
+    # model whose declared `reasoning_efforts` leaves it out.
+    reasoning_effort: str | None = None
     governance_no_cache: bool = False            # semantic-cache bypass, lookup AND store
     request_policy_version: str | None = None    # app_policy_version with the hint folded in
 
@@ -582,6 +599,11 @@ class DecisionRecord(BaseModel):
     # as headers / `user` (on-prem only). A flag, never the id. Dropped from
     # the dump when False so records serialize as before.
     session_forwarded: bool = False
+    # B81: the client's requested `reasoning_effort` on a router / failed
+    # gateway hop -- a value from REASONING_EFFORTS, content-free. None (the
+    # client sent none) is dropped from the dump, so a record serializes
+    # exactly as it did before; the trace stamps "unset" for it.
+    reasoning_effort: str | None = None
     # B67 item 1: on a step="router" hop, the confidence of THIS hop's answer
     # (`GenerationResult.confidence`, the figure the escalation rule read) and
     # where it came from: "logprob" | "default" | "none" (no figure: the
@@ -601,6 +623,8 @@ class DecisionRecord(BaseModel):
                 data.pop("backend_error", None)
             if not data.get("session_forwarded"):
                 data.pop("session_forwarded", None)
+            if data.get("reasoning_effort", ...) is None:
+                data.pop("reasoning_effort", None)
             if data.get("answer_confidence_source", ...) is None:
                 data.pop("answer_confidence", None)
                 data.pop("answer_confidence_source", None)
