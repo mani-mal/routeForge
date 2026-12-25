@@ -80,6 +80,8 @@ class _OnboardedRow:
     # column reads as `chat`.
     role: str = "chat"
     guard_protocol: str | None = None
+    # B82: concurrency admission across every app (None = no limit).
+    max_concurrent: int | None = None
 
 
 class ModelRegistry:
@@ -155,6 +157,7 @@ class ModelRegistry:
             context_window=r.context_window,
             role=getattr(r, "role", None) or "chat",
             guard_protocol=getattr(r, "guard_protocol", None),
+            max_concurrent=getattr(r, "max_concurrent", None),
             probe_status=probe_status, **cred)
 
     def _credential(self, r) -> dict:
@@ -334,6 +337,12 @@ class ModelRegistry:
                             cached_input=r.price_cached_input,
                             tier=r.tier, provider=r.provider)
         raise KeyError(slug)
+
+    def max_concurrent_for(self, slug: str) -> int | None:
+        """B82: the onboarded endpoint's `max_concurrent`, or None (no limit,
+        and every YAML cloud-pool entry). An in-memory read."""
+        r = self._onboarded().get(slug)
+        return r.max_concurrent if r is not None else None
 
     def endpoint_for(self, slug: str) -> tuple[str, str | None] | None:
         r = self._onboarded().get(slug)

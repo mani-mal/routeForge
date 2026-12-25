@@ -85,11 +85,17 @@ SECURITY_IDS: frozenset[str] = frozenset({
 })
 
 # Facts about an endpoint or this request's history -- never in the core.
+# B82: an endpoint at its `max_concurrent` for this request -- endpoint
+# state, never a requirement (defined here, not in app/policy/feasible.py:
+# the feasible set never sees capacity; the gateway applies it at dispatch).
+STATE_AT_CAPACITY = "at_capacity"
+
 STATE_ORDER: tuple[str, ...] = (
     STATE_NO_ENDPOINTS,
     STATE_DISABLED,
     STATE_CIRCUIT_OPEN,
     STATE_PRIOR_FAILURE,
+    STATE_AT_CAPACITY,
 )
 
 DEFAULT_SOURCE: dict[str, str] = {

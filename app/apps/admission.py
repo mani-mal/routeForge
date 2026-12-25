@@ -86,7 +86,7 @@ ADMISSION_OUTPUT_CAP = 8192
 # backend, so it keeps max(metered, estimate).
 PRE_DISPATCH_REASONS = frozenset({
     "budget", "content_blocked", "content_guard_unavailable", "pinned_model",
-    "no_eligible", "rate_limited"})
+    "no_eligible", "rate_limited", "credential_cap", "at_capacity"})
 
 _DB_NOW_SQL = {
     # julianday('now') has millisecond resolution and is stable within a
@@ -95,6 +95,18 @@ _DB_NOW_SQL = {
     "sqlite": "SELECT (julianday('now') - 2440587.5) * 86400.0",
     "postgresql": "SELECT EXTRACT(EPOCH FROM clock_timestamp())",
 }
+
+
+async def db_now(session, clock: Callable[[], float] | None = None) -> float:
+    """Epoch seconds from the DATABASE's clock, read inside `session`'s
+    transaction, so replicas with skewed clocks share one timeline. `clock`
+    is a test hook that replaces the read. Shared by every DB-held ledger
+    (B59 admission, B82 credential spend and endpoint slots)."""
+    if clock is not None:
+        return clock()
+    dialect = session.get_bind().dialect.name
+    sql = _DB_NOW_SQL.get(dialect, "SELECT EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)")
+    return float((await session.execute(text(sql))).scalar_one())
 
 
 @dataclass(frozen=True)
@@ -167,14 +179,17 @@ class AdmissionLimiter:
         self._clock = clock
         self._held: "weakref.WeakSet[AdmissionTicket]" = weakref.WeakSet()
         self._task: asyncio.Task | None = None
+        # B82: other DB-held lease ledgers (credential reservations, endpoint
+        # slots) renewed by this replica's one loop. Each never raises.
+        self._renewers: list[Callable[[], object]] = []
+
+    def add_renewer(self, renew: Callable[[], object]) -> None:
+        """Renew another lease ledger on this limiter's schedule."""
+        self._renewers.append(renew)
 
     async def _now(self, session) -> float:
         """Epoch seconds from the database's clock (the test hook overrides)."""
-        if self._clock is not None:
-            return self._clock()
-        dialect = session.get_bind().dialect.name
-        sql = _DB_NOW_SQL.get(dialect, "SELECT EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)")
-        return float((await session.execute(text(sql))).scalar_one())
+        return await db_now(session, self._clock)
 
     @staticmethod
     def _tpm_charges(app_id: str, now: float, since: float):
@@ -411,6 +426,11 @@ class AdmissionLimiter:
         while True:
             await asyncio.sleep(self._renew_every)
             await self.renew()
+            for renew in list(self._renewers):
+                try:
+                    await renew()
+                except Exception:
+                    log.warning("lease renewal hook failed", exc_info=True)
 
     # --- reads (tests, admin) ---------------------------------------------
 

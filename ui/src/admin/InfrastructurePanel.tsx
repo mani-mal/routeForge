@@ -123,6 +123,7 @@ type ModelFormFields = {
   priceOutput: string;
   quality: string;
   contextWindow: string;
+  maxConcurrent: string;        // B82: "" = no limit
   appIds: string[];
   notes: string;
   // P1b data-handling declarations (design §2/§8): what the operator
@@ -140,7 +141,7 @@ type ModelFormFields = {
 
 const EMPTY_FIELDS: ModelFormFields = {
   slug: "", displayName: "", tier: "mid", endpoint: "", keyMode: "none", apiKeyEnv: "", apiKey: "",
-  priceInput: "", priceOutput: "", quality: "", contextWindow: "",
+  priceInput: "", priceOutput: "", quality: "", contextWindow: "", maxConcurrent: "",
   appIds: [], notes: "",
   region: "", promptRetention: "unknown", acceptsRawSensitive: "unknown",
   role: "chat", guardProtocol: "",
@@ -160,6 +161,7 @@ function fieldsOf(m: OnboardedModel): ModelFormFields {
     priceOutput: String(m.price_output),
     quality: m.quality === null ? "" : String(m.quality),
     contextWindow: m.context_window === null ? "" : String(m.context_window),
+    maxConcurrent: m.max_concurrent == null ? "" : String(m.max_concurrent),
     appIds: m.allowed_app_ids ?? [],
     notes: m.notes ?? "",
     // `undefined` (the server doesn't send these back yet -- see the
@@ -200,6 +202,7 @@ function toBody(f: ModelFormFields, enabled: boolean): OnboardIn {
     price_output: Number(f.priceOutput),
     quality: f.quality.trim() ? Number(f.quality) : null,
     context_window: f.contextWindow.trim() ? Number(f.contextWindow) : null,
+    max_concurrent: f.maxConcurrent.trim() ? Number(f.maxConcurrent) : null,
     allowed_app_ids: f.appIds.length > 0 ? f.appIds : null,
     notes: f.notes.trim() ? f.notes.trim() : null,
     enabled,
@@ -398,6 +401,20 @@ function ModelFields({
                 ? "Read from the endpoint's /v1/models (max_model_len). Type a value to override it."
                 : undefined
             }
+            className={inputCls}
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-xs text-gray-500">
+          max concurrent (optional)
+          <input
+            type="number"
+            step="1"
+            min={1}
+            max={100000}
+            value={fields.maxConcurrent}
+            onChange={(e) => set({ maxConcurrent: e.target.value })}
+            placeholder="(no limit)"
+            title="Most requests in flight on this endpoint across every application and replica. When it is full, requests route to another eligible endpoint, or get a 503 with Retry-After."
             className={inputCls}
           />
         </label>

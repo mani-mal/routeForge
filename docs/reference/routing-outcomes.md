@@ -338,6 +338,7 @@ Source: `app/apps/models.py::RoutingOutcome`, built by `app/apps/outcomes.py`
 | `verify_failed` | 422 | Step 9 failed closed (`response failed verification`). A model **was** served before step 9 refused it, so the row is attributed like an `ok` row (§3.5). |
 | `no_eligible` | 422 | The candidate set was empty: after the eligibility filters, or after the router's per-request budget filter (`no_eligible_model`). |
 | `context_overflow` | 400 | Every attempt refused on context length (`context_length_exceeded`). |
+| `at_capacity` | 503 | Every endpoint that could serve the request was at its `max_concurrent` (B82) and no backend call failed (`endpoint_capacity_exhausted`). `conflicting_core` carries no requirements and state `at_capacity`; `rejected` lists the full endpoints with code `at_capacity`. A usage row with reason `at_capacity` is written beside it. |
 | `cancelled` | 499 | The client disconnected before an answer (non-stream, and the keepalive stream). No model is attributed (`chosen` is null, `attempts` empty). A usage row with `status="cancelled"` is written beside it. Consumers must treat the status set as open: parse unknown values rather than rejecting them. |
 
 **No row is written** for requests that never reached a routing decision, or whose failure
@@ -484,6 +485,35 @@ A `verify_failed` row follows the same rules. `Pipeline.run` stashes the trace o
 served attempt, with every free-text `reason` removed, in the route's `internals`
 out-parameter before it raises (`app/apps/outcomes.py::outcome_trace`); the route builds
 the row from it through the same reader as an `ok` row (`trace_features`).
+
+### 3.6 `cache_miss_cause`: why a prompt-cache miss happened (B82)
+
+Nullable `VARCHAR(32)`, written with the row (`app/apps/cache_miss.py`). Three caches stay
+apart: `cached_prompt_tokens` measures the **provider prompt cache** (a non-`onprem`
+endpoint) or the **self-hosted prefix cache** (vLLM/Dynamo, an `onprem` endpoint); the
+**semantic cache** (`cache_hit` rows) is RouteForge's own and is never a prompt-cache miss.
+
+A served row is classified against its **predecessor**: the latest earlier `ok`,
+non-semantic-cache-hit row of the same application with the same `trajectory_key` (else
+the same `session` label). It is a **miss** when the endpoint reported cached counts
+(never guessed when it did not), the expected prefix `min(previous prompt, this prompt)` is
+at least 1 024 tokens, and fewer than half of it came back cached. Cause, first match:
+
+| cause | when |
+|---|---|
+| `endpoint_switch_policy` | another endpoint served, and the previous one was not in this request's eligible set (policy, residency, capacity, an open circuit) or failed on this request |
+| `endpoint_switch_score` | another endpoint served though the previous one was eligible: the score chose it |
+| `provider_or_config_change` | same endpoint, but `endpoint_registry_version` or `routing_policy_version` changed |
+| `ttl_expired` | same endpoint and config, more than 300 s since the predecessor (a self-hosted prefix cache evicts by LRU, so a long gap there reads this too) |
+| `prefix_changed` | the prompt is shorter than the predecessor's (history compacted or rewritten) |
+| `unknown` | none of the above |
+
+Null: not a miss, no predecessor, no key, an endpoint that reports no counts, a
+semantic-cache hit, any non-`ok` status. The per-key report is
+`GET /admin/applications/{app_id}/cache-report` (api-reference). Content-free: endpoint
+names, version hashes, counts and times only. A deployed DB needs
+`ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS cache_miss_cause VARCHAR(32);`
+(`scripts/migrate_app_policies.py` adds it).
 
 ## 4. Workload tagging
 

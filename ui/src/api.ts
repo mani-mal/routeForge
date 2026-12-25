@@ -348,6 +348,11 @@ export interface AdminToken {
   created_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
+  // B82: lifetime spend cap (null = none), settled spend and in-flight
+  // reservations (null when not read).
+  max_spend_usd?: number | null;
+  spent_usd?: number | null;
+  reserved_usd?: number | null;
 }
 
 export type CostEstimateStance = "conservative" | "calibrated";
@@ -552,7 +557,8 @@ export interface UsageSummary {
   rejected_count: number;
   // B135: rejected_count split by reason (budget, content_blocked,
   // content_guard_unavailable, pinned_model, no_eligible, context_overflow,
-  // verify_failed; "unknown" for rows written before the column existed).
+  // verify_failed, rate_limited, credential_cap, at_capacity; "unknown" for
+  // rows written before the column existed).
   rejected_by_reason?: Record<string, number>;
   // Requests that failed on the backend (status "error", spec §4 / B38).
   // Counted here only -- never in count, spend, tokens or latency.
@@ -699,8 +705,10 @@ export const adminApi = {
       .then(j<AdminApp & { verified: boolean; langfuse: LangfuseSummary }>),
   deleteLangfuseCreds: (id: string) =>
     fetch(`/admin/applications/${id}/langfuse`, opts("DELETE")).then(j<AdminApp>),
-  createToken: (id: string, name: string) =>
-    fetch(`/admin/applications/${id}/tokens`, opts("POST", { name })).then(j<{ token: string; id: string; prefix: string }>),
+  createToken: (id: string, name: string, maxSpendUsd?: number | null) =>
+    fetch(`/admin/applications/${id}/tokens`,
+          opts("POST", maxSpendUsd != null ? { name, max_spend_usd: maxSpendUsd } : { name }))
+      .then(j<{ token: string; id: string; prefix: string; max_spend_usd: number | null }>),
   revokeToken: (tokenId: string) =>
     fetch(`/admin/tokens/${tokenId}/revoke`, opts("POST")).then(j<{ ok: boolean }>),
   usage: (applicationId?: string, hours?: number) => {
@@ -1022,6 +1030,8 @@ export type OnboardedModel = {
   api_key_hint?: string | null;
   price_input: number; price_output: number;
   quality: number | null; context_window: number | null;
+  // B82: concurrency admission across every app (null = no limit).
+  max_concurrent?: number | null;
   // B50: where `context_window` came from — "operator" (a human typed it),
   // "probed" (captured from the endpoint's own `max_model_len` on onboard or
   // edit), or null when context_window is null. Server-derived only — never
@@ -1064,6 +1074,7 @@ export type OnboardIn = {
   slug: string; display_name: string; tier: string; endpoint: string;
   api_key_env?: string | null; price_input: number; price_output: number;
   quality?: number | null; context_window?: number | null;
+  max_concurrent?: number | null;
   allowed_app_ids?: string[] | null; notes?: string | null;
   enabled?: boolean;
   // B68: the endpoint key itself (stored encrypted; needs ENCRYPTION_KEY on

@@ -50,6 +50,8 @@ class AuthEntry:
     # B143: the token's scope, so a cache hit enforces what the database row does.
     workload: str | None = None
     allowed_aliases: tuple[str, ...] | None = None
+    # B82: the token's lifetime spend cap (fixed at issue, so caching it is exact).
+    max_spend_usd: float | None = None
 
 
 class AuthCache:

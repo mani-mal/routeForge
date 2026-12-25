@@ -27,7 +27,9 @@ import re
 # `content_blocked` / `content_guard_unavailable`: step 2's content guard
 # refused the request (or could not check it) before any routing decision.
 STATUSES = ("ok", "backend_failed", "verify_failed", "no_eligible", "context_overflow",
-            "cancelled", "content_blocked", "content_guard_unavailable")
+            "cancelled", "content_blocked", "content_guard_unavailable",
+            # B82: every eligible endpoint was at its max_concurrent.
+            "at_capacity")
 VERIFY_MODES = ("not_required", "verified", "failed", "waived_stream", "incremental")
 BUCKETS = ("<1k", "1k-4k", "4k-16k", "16k-64k", ">64k")
 

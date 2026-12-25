@@ -12,7 +12,8 @@ from app.apps.admin_auth import require_admin
 from app.apps.models import AppPolicy
 from app.metrics import external as ext
 from app.metrics.compute import (apply_placement, filter_workload, make_placement_of,
-                                 app_view, model_rows, page_alerts, summarize)
+                                 app_view, cache_counts_stopped, model_rows,
+                                 page_alerts, summarize)
 from app.metrics.load import load_observations, load_usage, load_window
 
 metrics_router = APIRouter(prefix="/admin/metrics", tags=["admin"])
@@ -93,7 +94,8 @@ async def metrics_summary(
     now = dt.datetime.now(dt.timezone.utc)
     alerts = page_alerts(pricing, today=now.date(),
                          excluded_rows=current["savings"]["excluded_rows"], models=rows,
-                         snapshot=snapshot)
+                         snapshot=snapshot,
+                         cache_stopped=cache_counts_stopped(cur[0], prev[0]))
     return {"window": _window_json(hours, since, until), "current": current,
             "previous": previous, "alerts": alerts,
             "published": None if snapshot is None else {

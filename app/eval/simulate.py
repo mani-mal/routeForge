@@ -65,8 +65,9 @@ SIMULATED_STATUSES = frozenset({"ok", "backend_failed", "verify_failed",
 #: every arm's figures keep their meaning.
 #: The content guard's two statuses are refused in step 2, before any routing
 #: decision, so there is nothing for an arm to reproduce either.
+#: `at_capacity` (B82) is transient endpoint load, which replay does not model.
 NOT_REPLAYED_STATUSES = frozenset({"cancelled", "content_blocked",
-                                   "content_guard_unavailable"})
+                                   "content_guard_unavailable", "at_capacity"})
 
 #: The outcome each status's FIRST routing decision had (B60), which is what an
 #: arm's `outcome` is compared with. `verify_failed` and `backend_failed` were

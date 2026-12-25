@@ -1704,7 +1704,7 @@ one). `0`, a negative number, a fraction, `true` or a string is a 422. Each is f
 **What `max_tpm` counts.** Each admitted request has one charge, at one instant:
 
 1. **At admission** it is charged an estimate: the prompt (RouteForge's own count of the
-   message text + replayed tool-call arguments + tool schemas, or the calibrated estimate,
+   message text and `name` / `tool_call_id` + replayed tool-call arguments + tool schemas + `tool_choice` + serialized `response_format` and `stop` (B82), or the calibrated estimate,
    see `cost_estimate_stance`) **plus** an output estimate: the request's own
    `max_completion_tokens` (else `max_tokens`), capped at **8192**, else 0. While the
    request is in flight (not released, lease not expired) its estimate counts **for as
@@ -1753,7 +1753,7 @@ most real completions; release reconciles to the truth either way.
   daily budget, the gate, the router). Its TPM charge follows the rules above.
 - **Where it runs.** After the token is authenticated and scoped, before the daily budget,
   alias resolution and the gate. The admission estimate is RouteForge's own count of the
-  request as received (message text + replayed tool-call arguments + tool schemas): local
+  request as received (message text and `name` / `tool_call_id` + replayed tool-call arguments + tool schemas + `tool_choice` + serialized `response_format` and `stop`): local
   arithmetic, nothing leaves the process (CLAUDE.md rule 1).
 - **Concurrency slots are leases.** A slot is released on every exit path -- a served
   answer, any error, a client disconnect, the end of a stream however it ends. As a
@@ -1769,6 +1769,109 @@ most real completions; release reconciles to the truth either way.
   `routeforge_admission_rejected_total{limit="rpm"|"tpm"|"concurrency"|"unavailable"}`.
 - **Known gap.** A served (`ok`) usage row carries the final answer's tokens, so a request
   that failed over or escalated is reconciled to the final call's tokens only.
+
+### Per-credential spend cap -- `max_spend_usd` on a token (B82)
+
+Not an app-policy field: a cap on **one API token**, set when it is issued
+(`POST /admin/applications/{id}/tokens` with `max_spend_usd`, by an admin or the app's
+service credential; console **Access → spend cap**). The token may spend at most that much
+USD over its lifetime. A harness that mints one token per attempt gets that attempt's model
+budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
+
+- **Value.** A finite amount, `0 < max_spend_usd ≤ 1 000 000`; anything else is a 422.
+  Fixed at issue: to change a cap, issue a new token and revoke the old one. `null` (the
+  default) = no cap, and the request path is exactly as before (no ledger access).
+- **Reserve, then settle.** Before a capped request is dispatched, RouteForge reserves its
+  **worst case**:
+  `N × (P × max_input_price + O × max_output_price) / 1e6`, where
+  `N = 1 + routing.max_failover_attempts + routing.max_escalations` (every backend call one
+  request can make; 4 by default), `P` the admission prompt estimate (RouteForge's own
+  count of every client field sent upstream -- message text and `name` / `tool_call_id`,
+  replayed tool calls, tool schemas, `tool_choice`, serialized `response_format` and
+  `stop` -- or the calibrated one under `cost_estimate_stance: calibrated`), `O` the
+  **larger** of the client's `max_completion_tokens` and `max_tokens` when both are sent
+  (either may be the one the backend honours), else **32 768**, and the prices the highest over
+  the endpoints the request could reach (the pinned model, else the pool narrowed by the
+  app's allowed models/providers/tiers and `onprem_only`). The request is admitted only if
+  settled spend + every in-flight reservation of the token + this worst case fits the cap,
+  so concurrent requests on one token cannot overshoot it together, on any replica.
+  When the request ends, however it ends, the reservation is replaced by what was metered:
+
+  | the request | keeps |
+  |---|---|
+  | served, with tokens | its metered `cost_usd` (a $0 endpoint stays free) + the unmetered calls before the served one (below) |
+  | served, 0 tokens, not a semantic-cache hit | the full reservation (the meter's stash failed: a served call is never free) |
+  | a semantic-cache hit | its metered cost (normally $0) |
+  | refused before any dispatch | its metered cost (normally $0; a content-guard call is kept) |
+  | failed / cancelled / refused after a backend call | max(metered + the unmetered calls, one floor) |
+  | no usage row although a backend call started | the full reservation |
+
+  **Unmetered calls** (the gateway meters only a call that returns): a call cancelled in
+  flight (client disconnect) or that failed after the request went out (5xx, read
+  timeout, anything unproven) has an unknown output cost and keeps one full **attempt**,
+  `(P × max_input_price + O × max_output_price) / 1e6`; a call whose failure shows nothing
+  was generated (never connected, a 4xx refusal -- B147's classification) keeps the
+  **floor**, `P × max_input_price / 1e6`. A real-token stream that ends without its
+  terminal usage chunk (cancelled, closed mid-stream, failed) keeps one full attempt **in
+  place of** its partial estimate (or the estimate, if higher), never both. These hold
+  even when the request then ends in a refusal (e.g. an output-guard block after a
+  failover). A reservation whose replica died is settled at its full amount when its
+  60 s lease lapses.
+- **Also reserved.** A stream in `stream_unverified` / `incremental_verify` reserves
+  `N + 1` attempts (it may fall back to the buffered pipeline). A guarded app adds the
+  content guard's worst case, from the real call shape: per model layer that applies (the
+  classifier and the judge on the input, the classifier again on the output under
+  `check_output`), the guard's own chunks of the text it will scan (the scanned messages
+  plus the tools / `response_format` definitions, separators included, cut into
+  `content_guard_max_scan_chars` slices with 512 characters of overlap, at most
+  `content_guard_max_chunks`; the output check's answer is not known yet, so any output bound > 0
+  reserves `content_guard_max_chunks` output calls of `content_guard_max_scan_chars` × 4
+  bytes each), each priced at (chunk tokens + the layer's fixed prompt template
+  -- the judge's policy included -- + the output check's context tail) at that model's
+  input price, plus 64 output tokens per chunk at its output price; 0 for an unguarded
+  app. A request no model can serve still reserves the guard (it runs before routing
+  refuses), at the highest configured guard price. If any guard call was dispatched and
+  then timed out, was cancelled, or failed after it may have been billed, settlement keeps
+  the larger of the metered guard spend and the **whole** guard part of the reservation.
+- **A true upper bound on text.** For the credential worst case only, every client text
+  the backend or the guard is sent -- message content, `name`, `tool_call_id`, replayed
+  tool calls, tool schemas, `tool_choice`, `response_format`, `stop`, and each guard chunk
+  as the exact messages sent for it (judge prompt, classifier template, neutralisation
+  included) plus each message's role and 8 tokens of framing per message, tool call and
+  tool definition -- is counted at its **UTF-8 byte length**: a BPE token is at least one byte,
+  so this cannot undercount (CJK, emoji, any script). The prompt part is the larger of
+  that and the shared estimate. Cost of this choice: for English text a capped token
+  reserves up to ~4× more than the shared `len // 4` estimate, so near its cap it admits
+  fewer concurrent requests; settlement still charges only what was metered. The shared
+  estimate behind `max_tpm` and `cost_estimate_stance` is unchanged (it is reconciled at
+  release).
+- **A guard that ran is settled at what it metered.** When no model was called and no
+  usage row exists (the guard allowed, then a refusal that writes no row of its own; or the
+  guard metered $0, so no row was needed), settlement keeps the guard spend the request
+  metered -- $0 for a guard that billed nothing. It keeps the whole guard part of the
+  reservation only when the guard's cost is unknown (a timed-out, cancelled or failed
+  call) or a usage-row write was swallowed, since the missing row may be the one that
+  carried the spend.
+- **Known limits.** The 32 768-token output bound is RouteForge's reservation bound only;
+  it is not forwarded upstream as `max_tokens`, so a client that sends no cap can, once,
+  overshoot by what the backend generates past it. Hidden reasoning tokens of an abandoned
+  stream are not counted (the attempt rule covers them only when the stream ended without
+  its terminal chunk). A stream disconnect may over-charge (one full attempt, the safe
+  direction). Under `cost_estimate_stance: calibrated` the prompt part of the worst case
+  is the calibrated estimate, which can be lower than RouteForge's own count. B59's
+  `max_tpm` admission charge still prefers `max_completion_tokens` when both caps are
+  sent; it is reconciled to the metered tokens at release.
+- **Refusal.** 429 `insufficient_quota` (`type: insufficient_quota`; the OpenAI SDK raises
+  `RateLimitError`). When waiting cannot help (the cap is spent, or this request's worst
+  case alone exceeds what is left -- send a smaller `max_tokens`) the response carries
+  `x-should-retry: false` and no `Retry-After`; when only the token's in-flight requests
+  stand in the way, `Retry-After: 5`. A `rejected` usage row with reason `credential_cap`,
+  and `routeforge_admission_rejected_total{limit="credential_spend"}`.
+- **Fail closed.** If the ledger or the registry cannot be read for a capped token: 503
+  `admission_unavailable`, `Retry-After: 5`.
+- **Visible.** Every token in `GET /admin/applications[/{id}]` carries `max_spend_usd`,
+  `spent_usd` (settled) and `reserved_usd` (in flight).
+- **Order.** After B59's app admission, before the daily app budget.
 
 ### `cost_estimate_stance` -- conservative or calibrated (B64)
 

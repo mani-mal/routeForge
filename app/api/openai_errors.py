@@ -56,6 +56,9 @@ CODE_CONTENT_GUARD_UNAVAILABLE = "content_guard_unavailable"
 # B59: the admission limiter's store failed; the request is refused (503,
 # fail closed) rather than admitted past the app's limits.
 CODE_ADMISSION_UNAVAILABLE = "admission_unavailable"
+# B82: every endpoint that could serve the request is at its max_concurrent
+# (503 with Retry-After: shared deployment capacity, not the client's rate).
+CODE_ENDPOINT_CAPACITY_EXHAUSTED = "endpoint_capacity_exhausted"
 # B95: the `x-routeforge-governance` hint. Off-grammar -> invalid; a hint (or
 # one of its narrowings) the application has not opted into -> not permitted.
 # Both 422, both fail closed: a hint is never dropped or ignored.

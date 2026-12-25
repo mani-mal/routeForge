@@ -1094,8 +1094,8 @@ export function AppConfig({ appId, onChanged }: { appId: string; onChanged?: () 
     onChanged?.();
   }
 
-  async function addToken() {
-    const r = await adminApi.createToken(appId, "manual");
+  async function addToken(maxSpendUsd: number | null) {
+    const r = await adminApi.createToken(appId, "manual", maxSpendUsd);
     setNewToken(r.token);
     await refresh();
   }
@@ -1161,7 +1161,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
   open: Set<number>;
   toggle: (n: number) => void;
   onSaved: () => void;
-  tokens: { add: () => void; revoke: (id: string) => void; newToken: string | null; summary: string };
+  tokens: { add: (maxSpendUsd: number | null) => void; revoke: (id: string) => void; newToken: string | null; summary: string };
   privacy: { mounted: boolean; summary: string };
 }) {
   const [p, setP] = useState<AdminPolicy>(
@@ -1178,6 +1178,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
     });
   const [modelsText, setModelsText] = useState((app.policy?.allowed_models ?? []).join(", "));
   const [busy, setBusy] = useState(false);
+  const [capInput, setCapInput] = useState("");   // B82: next token's spend cap
   const [err, setErr] = useState<string | null>(null);
   // null = follow the posture: the Detection & narrowing group opens with the
   // step under `enforced` (it is the substance of that posture) and stays
@@ -1525,6 +1526,13 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
               <code className="font-mono text-gray-300">{t.prefix}</code>
               <span className="text-gray-600">{t.name}</span>
               <span className={t.status === "active" ? "text-cheap text-xs" : "text-gray-600 text-xs"}>{t.status}</span>
+              {t.max_spend_usd != null && (
+                <span className="text-xs text-gray-500" title="B82 spend cap: settled spend (+ in-flight reservations) of this token's lifetime cap">
+                  ${(t.spent_usd ?? 0).toFixed(4)}
+                  {t.reserved_usd ? ` (+$${t.reserved_usd.toFixed(4)} in flight)` : ""}
+                  {" "}/ ${t.max_spend_usd.toFixed(2)} cap
+                </span>
+              )}
               {t.status === "active" && (
                 <button type="button" onClick={() => tokens.revoke(t.id)}
                   aria-label={`Revoke token ${t.prefix}`}
@@ -1537,12 +1545,23 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
           {app.tokens.length === 0 && <li className="text-xs text-gray-600">No tokens yet.</li>}
         </ul>
         <div className="flex flex-wrap items-center gap-2">
-          <button type="button" onClick={tokens.add} className={linkBtnCls}>+ issue token</button>
+          <label className="flex items-center gap-1 text-xs text-gray-500">
+            spend cap $
+            <input type="number" step="any" min={0} value={capInput}
+              onChange={(e) => setCapInput(e.target.value)} placeholder="(none)"
+              aria-label="Spend cap in USD for the next token"
+              className="w-24 rounded border border-gray-700 bg-gray-900 px-1 py-0.5 text-xs" />
+          </label>
+          <button type="button"
+            onClick={() => tokens.add(capInput.trim() ? Number(capInput) : null)}
+            className={linkBtnCls}>+ issue token</button>
           <span className={hintCls}>Applications authenticate with these bearer tokens.</span>
           <Help label="tokens">
             A token is shown exactly once, when it is minted — copy it then; it is stored hashed and
             cannot be shown again. Revoking is immediate and cannot be undone: issue the replacement
-            first, roll the caller over, then revoke the old one.
+            first, roll the caller over, then revoke the old one. An optional spend cap limits what
+            the token may ever spend (USD, enforced across replicas; each request reserves its worst
+            case first). It is fixed at issue: to change it, issue a new token.
           </Help>
         </div>
         {tokens.newToken && <TokenReveal token={tokens.newToken} />}

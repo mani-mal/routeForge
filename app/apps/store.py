@@ -25,6 +25,7 @@ from app.apps.models import (
 from app.api.history import _LOCAL_PROVIDERS
 from app.apps.privacy import AppPrivacyProfile, SensitivityRuleView
 from app.apps.tokens import hash_token, token_prefix
+from app.apps.cache_miss import classify_miss
 from app.policy.recognizers import CustomRecognizer
 from app.routing.observations import Observation
 
@@ -400,9 +401,57 @@ async def prune_observations(session: AsyncSession, *,
 # tests/test_outcome_store.py's schema test).
 
 
+_CACHE_ROW_COLUMNS = ("status", "cache_hit", "cached_prompt_tokens", "prompt_tokens",
+                      "chosen", "eligible", "attempts", "endpoint_registry_version",
+                      "routing_policy_version", "ts")
+
+
+async def _previous_cache_row(session: AsyncSession, row: dict) -> dict | None:
+    """B82: the request's predecessor for prompt-cache classification -- the
+    latest earlier served, non-semantic-cache-hit row of the same app with the
+    same trajectory key (else the same client session label). One indexed
+    SELECT; None when there is none."""
+    if row.get("trajectory_key"):
+        key = RoutingOutcome.trajectory_key == row["trajectory_key"]
+    else:
+        key = RoutingOutcome.session == row["session"]
+    stmt = (select(*(getattr(RoutingOutcome, c) for c in _CACHE_ROW_COLUMNS))
+            .where(RoutingOutcome.application_id == row["application_id"], key,
+                   RoutingOutcome.status == "ok",
+                   or_(RoutingOutcome.cache_hit.is_(False),
+                       RoutingOutcome.cache_hit.is_(None)),
+                   RoutingOutcome.request_id != row["request_id"]))
+    if row.get("ts") is not None:
+        stmt = stmt.where(RoutingOutcome.ts < row["ts"])
+    found = (await session.execute(
+        stmt.order_by(RoutingOutcome.ts.desc()).limit(1))).first()
+    return dict(zip(_CACHE_ROW_COLUMNS, found)) if found is not None else None
+
+
 async def write_outcome(session: AsyncSession, row: dict) -> None:
     """Persist one routing outcome row (caller commits). `row` is a plain
-    dict of RoutingOutcome column values, keyed by column name."""
+    dict of RoutingOutcome column values, keyed by column name.
+
+    B82: a served row with a trajectory key or session label gets its
+    `cache_miss_cause` (`app/apps/cache_miss.py`) from its predecessor, in
+    this same session. Best effort: a classification failure leaves it null
+    and never costs the row."""
+    if (row.get("status") == "ok" and not row.get("cache_hit")
+            and row.get("cached_prompt_tokens") is not None
+            and (row.get("trajectory_key") or row.get("session"))
+            and "cache_miss_cause" not in row):
+        row = {**row, "ts": row.get("ts") or utcnow()}
+        try:
+            # A SAVEPOINT: on Postgres a failed statement aborts the whole
+            # transaction, which would cost the outcome row (and anything else
+            # the caller has pending). Rolled back on its own instead.
+            async with session.begin_nested():
+                prev = await _previous_cache_row(session, row)
+            row["cache_miss_cause"] = classify_miss(row, prev)
+        except Exception:
+            logging.getLogger("serving.obs").warning(
+                "cache-miss classification failed request=%s", row.get("request_id"),
+                exc_info=True)
     session.add(RoutingOutcome(**row))
 
 
@@ -619,7 +668,8 @@ async def add_token(session: AsyncSession, *, application_id: str, raw_token: st
                     session_binding: str | None = None,
                     issued_by: str | None = None,
                     workload: str | None = None,
-                    allowed_aliases: list[str] | None = None) -> AppToken:
+                    allowed_aliases: list[str] | None = None,
+                    max_spend_usd: float | None = None) -> AppToken:
     """Store the hash of `raw_token` for an application (caller commits).
     The plaintext is the caller's to hand to the app owner — never persisted.
     `expires_at` / `session_binding` are optional limits (see
@@ -636,6 +686,7 @@ async def add_token(session: AsyncSession, *, application_id: str, raw_token: st
         issued_by=issued_by,
         workload=workload,
         allowed_aliases=allowed_aliases,
+        max_spend_usd=max_spend_usd,
     )
     session.add(token)
     return token
@@ -1292,7 +1343,7 @@ _ONBOARDED_FIELDS = {
     "context_window", "context_window_source", "enabled", "allowed_app_ids",
     "probe_status", "probe_error", "notes",
     "region", "prompt_retention", "accepts_raw_sensitive",
-    "role", "guard_protocol"}
+    "role", "guard_protocol", "max_concurrent"}
 
 
 async def list_onboarded(session: AsyncSession) -> list[OnboardedModel]:

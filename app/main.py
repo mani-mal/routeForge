@@ -28,6 +28,8 @@ from app.apps.snapshot_writer import SnapshotWriter
 from app.apps.bootstrap import seed_all
 from app.apps.db import Database, missing_schema_columns, too_narrow_schema_columns
 from app.apps.admission import AdmissionLimiter
+from app.apps.credential_cap import CredentialLedger
+from app.apps.endpoint_slots import EndpointSlots
 from app.apps import store as apps_store
 from app.api.routes import router
 from app.api.ui_routes import router as ui_router
@@ -480,6 +482,16 @@ def create_app() -> FastAPI:
     # alive past a cancelled request.
     app.state.admission = AdmissionLimiter(app.state.db, app.state.replica_id)
     app.state.admission_pending = set()
+    # B82: per-credential spend caps -- the same shared-DB machinery; a token
+    # with no cap never touches it. Its reservations are renewed by the
+    # admission limiter's one renewal loop.
+    app.state.credential_ledger = CredentialLedger(app.state.db, app.state.replica_id)
+    app.state.admission.add_renewer(app.state.credential_ledger.renew)
+    # B82: per-endpoint concurrency slots, acquired by the gateway at dispatch
+    # for an endpoint with `max_concurrent` (never touched otherwise).
+    app.state.endpoint_slots = EndpointSlots(app.state.db, app.state.replica_id)
+    app.state.admission.add_renewer(app.state.endpoint_slots.renew)
+    gateway.endpoint_slots = app.state.endpoint_slots
     # B86: the console snapshot write is off the response path -- buffered and
     # written in batches, pruned every 100 writes, flushed on shutdown and
     # before this process's own console reads (app/apps/snapshot_writer.py).
@@ -512,6 +524,8 @@ def create_app() -> FastAPI:
         if task is not None:
             task.cancel()
         await app.state.admission.stop()
+        await app.state.endpoint_slots.release_all()
+        await app.state.credential_ledger.release_all()
 
     @app.on_event("shutdown")
     async def _stop_snapshot_writer() -> None:

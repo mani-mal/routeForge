@@ -153,6 +153,27 @@ Two behaviours worth knowing:
   scripted display-name update was written against an older body shape would
   overstate spend with no operator action.
 
+## (b4) `max_concurrent` — per-endpoint concurrency admission (B82)
+
+Optional on onboard and edit (`max_concurrent`, a whole number 1–100 000; console:
+**max concurrent**). It caps the requests in flight on this endpoint across **every
+application and every RouteForge replica** (held in the deployment's database:
+`endpoint_slot_state` / `endpoint_slots`, 60 s leases renewed every 20 s, so a crashed
+replica's slots free themselves). Empty = no limit, and the endpoint is admitted exactly as
+before (no database access).
+
+When the endpoint is full, it is treated as temporarily ineligible **for that request
+only**: the router moves to the next eligible candidate. Eligibility is never relaxed -- a
+full endpoint never lowers a request below its risk floor and never moves an `onprem_only`
+request off-prem. If no candidate has capacity, the client gets
+503 `endpoint_capacity_exhausted` with `Retry-After: 1`. There is no queue: a waiting
+request would hold its other admissions (B59 slot, spend reservation) while it waits, and
+OpenAI-compatible clients retry a 503 with `Retry-After`. The slot is released when the
+backend call returns or fails (before any failover takes the next endpoint's slot), when a
+stream ends however it ends, and on every error path. Only onboarded endpoints carry the
+field; cloud providers enforce their own rate limits. RouteForge still deploys and scales
+nothing: this only stops it sending more than the operator's endpoint can take.
+
 ## (b3) Endpoint API keys — two ways, exactly one per model
 
 An endpoint started with a key (vLLM `--api-key`, NIM, a gateway in front of

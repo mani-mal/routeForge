@@ -15,6 +15,8 @@ const REASON_LABELS: Record<string, string> = {
   context_overflow: "Context too long",
   verify_failed: "Output verification failed",
   rate_limited: "Rate limited (rpm / tpm / in flight)",
+  credential_cap: "Token spend cap reached",
+  at_capacity: "Endpoints at capacity",
   unknown: "Not recorded",
 };
 

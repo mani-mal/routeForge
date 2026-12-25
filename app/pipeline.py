@@ -85,6 +85,28 @@ def _attempt_log(internals: dict | None) -> list[str] | None:
     return None if internals is None else internals.setdefault("attempted", [])
 
 
+def _failed_dispatches(internals: dict | None) -> list[str] | None:
+    """B82: the backend calls with unknown output cost -- cancelled in flight
+    or failed after sending (never metered: the gateway meters only calls that
+    return). A capped credential's settlement charges each one full attempt.
+    Names only."""
+    return None if internals is None else internals.setdefault("failed_dispatches", [])
+
+
+def _failed_streams(internals: dict | None) -> list[str] | None:
+    """B82: real-token streams that ended without their terminal chunk (output
+    cost unknown). Settled at one full attempt in place of their partial
+    estimate. Names only."""
+    return None if internals is None else internals.setdefault("failed_streams", [])
+
+
+def _refused_dispatches(internals: dict | None) -> list[str] | None:
+    """B82: the backend calls whose failure shows nothing was generated
+    (B147: never connected, a 4xx refusal). Each keeps the prompt-only floor.
+    Names only."""
+    return None if internals is None else internals.setdefault("refused_dispatches", [])
+
+
 class _DetectorBuildNeeded(Exception):
     """Raised by `Pipeline._detector_for(..., build=False)` when the mode's
     detector is not cached yet and building it is expensive (Presidio). Caught
@@ -747,8 +769,13 @@ class Pipeline:
                 if internals is not None:
                     def on_cancel(rec: GuardRecord) -> None:
                         internals["guard_record"] = rec
-                record = await self._content_guard.evaluate(
-                    cfg, ctx, guard_messages, detector=det, on_cancel=on_cancel)
+                from app.policy.guard.guard import GUARD_CALL_UNKNOWN
+                unknown_tok = GUARD_CALL_UNKNOWN.set(internals)   # B82
+                try:
+                    record = await self._content_guard.evaluate(
+                        cfg, ctx, guard_messages, detector=det, on_cancel=on_cancel)
+                finally:
+                    GUARD_CALL_UNKNOWN.reset(unknown_tok)
             except (ContentBlocked, ContentGuardUnavailable):
                 raise
             except Exception as exc:  # noqa: BLE001 -- fail closed, class name only
@@ -828,10 +855,15 @@ class Pipeline:
                 raise ContentGuardUnavailable(record)
             return record
         try:
-            record = await self._content_guard.evaluate_output(
-                cfg, ctx, context=self._last_user_text(model_messages),
-                answer=answer, detector=det,
-                on_cancel=stash if internals is not None else None)
+            from app.policy.guard.guard import GUARD_CALL_UNKNOWN
+            unknown_tok = GUARD_CALL_UNKNOWN.set(internals)   # B82
+            try:
+                record = await self._content_guard.evaluate_output(
+                    cfg, ctx, context=self._last_user_text(model_messages),
+                    answer=answer, detector=det,
+                    on_cancel=stash if internals is not None else None)
+            finally:
+                GUARD_CALL_UNKNOWN.reset(unknown_tok)
         except ContentGuardUnavailable as e:
             stash(e.record)
             raise
@@ -1589,7 +1621,8 @@ class Pipeline:
             ctx, comp.messages, comp.tokens_after, complexity, hint,
             tools=tools, tool_choice=tool_choice, params=request.generation_params(),
             attempt_log=_attempt_log(internals), advisor_tier=advisor_tier,
-            spend=served_usage)
+            spend=served_usage, failed_dispatches=_failed_dispatches(internals),
+            refused_dispatches=_refused_dispatches(internals))
         self._record_advice(request_id, advice, records, internals)
         if internals is not None:
             internals["outcome_ctx"].update(reply_shape(result))
@@ -2196,7 +2229,9 @@ class Pipeline:
             ctx, comp.messages, comp.tokens_after, complexity, hint,
             tools=tools, tool_choice=tool_choice,
             params=request.generation_params(), attempt_log=_attempt_log(internals),
-            advisor_tier=advisor_tier, spend=served_usage)
+            advisor_tier=advisor_tier, spend=served_usage,
+            failed_dispatches=_failed_streams(internals),
+            refused_dispatches=_refused_dispatches(internals))
         # The router record is known eagerly here (records[0]); only its cost
         # and latency are patched in later, so the advice is folded in now.
         self._record_advice(request_id, advice, records, internals)
