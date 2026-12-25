@@ -1061,6 +1061,9 @@ export type OnboardedModel = {
   declared_requests_per_minute?: number | null;
   declared_tokens_per_minute?: number | null;
   declared_output_tokens_per_minute?: number | null;
+  // B81: reasoning-effort levels the operator DECLARED this endpoint
+  // supports (null/absent = not declared: eligible for every request).
+  reasoning_efforts?: string[] | null;
   // B50: where `context_window` came from — "operator" (a human typed it),
   // "probed" (captured from the endpoint's own `max_model_len` on onboard or
   // edit), or null when context_window is null. Server-derived only — never
@@ -1109,6 +1112,7 @@ export type OnboardIn = {
   declared_requests_per_minute?: number | null;
   declared_tokens_per_minute?: number | null;
   declared_output_tokens_per_minute?: number | null;
+  reasoning_efforts?: string[] | null;
   allowed_app_ids?: string[] | null; notes?: string | null;
   enabled?: boolean;
   // B68: the endpoint key itself (stored encrypted; needs ENCRYPTION_KEY on
