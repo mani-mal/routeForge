@@ -1641,7 +1641,15 @@ on every response's `policy` block (`sp.detected_entity_types`,
 class), add only those, keep them content-free, and document them as the controller's
 evidence contract in B94's spec. No new state is kept.
 
-## B97 — FEATURE (SMARt G2): forecast a narrowing policy in the policy simulator  🔴 OPEN
+## B97 — FEATURE (SMARt G2): forecast a narrowing policy in the policy simulator  ✅ RESOLVED (0.50.0)
+
+> **Resolved (0.50.0, feat/b97-narrowing-forecast).** Evidence: `app/eval/narrowing.py` and
+> `scripts/policy_simulate.py` (`--narrow`, `--match-*`, `--narrowing-scenario`; writes
+> `narrowing.json` + `report.md`); replay of a recorded hint in `app/eval/simulate.py`
+> (`recorded_hint`, `simulate_row`) with `hint_from_record` / `merge_hints` in
+> `app/policy/governance.py`. Tests: `tests/eval/test_narrowing_*.py`. Docs:
+> `docs/reference/policy-simulator.md` §6, §13. Labelled a fixed-feature replay; it does not
+> predict a harness's trajectory. The Shape below is kept as history.
 
 **Shape.** Extend `scripts/policy_simulate.py` / `app/eval/simulate.py` with a scenario:
 "calls matching X carry narrowing Y". Example: every call an app makes in state M is
