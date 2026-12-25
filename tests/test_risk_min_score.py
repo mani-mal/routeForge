@@ -85,7 +85,7 @@ def test_unparseable_value_denies_to_zero_and_is_refused(bad):
     s = _settings(1.0)
     eff = compile_policy(AppPolicyView(risk_min_score=bad), s)
     assert eff.protection.risk_min_score == 0.0
-    assert eff.protection.sources["risk_min_score"] == "ceiling"
+    assert eff.protection.sources["risk_min_score"] == "rejected"
     with pytest.raises(PolicyViolation) as exc:
         validate_effective(eff, s, has_own_langfuse_project=False)
     assert exc.value.code == "RISK_MIN_SCORE_INVALID"
@@ -247,3 +247,33 @@ def test_unscored_and_custom_matches_are_never_ignored():
     assert risk_floor_ignored([weak, unscored], 0.5, bar, frozenset()) == {}
     assert risk_floor_ignored([weak, custom], 0.5, bar, frozenset()) == {}
     assert risk_floor_ignored([weak], 0.0, bar, frozenset()) == {}
+
+
+def _high_person_settings():
+    """An operator whose rules declare a noisy type high-risk (e.g. PERSON as
+    PHI -- the hospital persona)."""
+    from app.config.schema import SensitivityRule
+    s = _settings(0.6)
+    s.policy.sensitivity_rules = [
+        SensitivityRule(entities=["US_SSN", "PERSON"], sensitivity="restricted",
+                        residency="onprem_only", risk_class="high",
+                        require_verification=True),
+        *s.policy.sensitivity_rules[1:],
+    ]
+    return s
+
+
+def test_a_high_floor_is_never_lowered():
+    # Rule 8: the axis lowers medium -> low only; a rule that puts the
+    # request at `high` is left exactly where it is, weak spans or not.
+    ctx, _, _ = _gate(CODE, AppPolicyView(risk_min_score=0.5), _high_person_settings())
+    assert ctx.risk_class == "high"
+    assert ctx.risk_class_for_floor == "high"
+    assert ctx.floor_risk_class is None
+    assert ctx.risk_ignored_entities == ()
+    assert ctx.onprem_only is True and ctx.require_verification is True
+
+
+def test_unparseable_value_is_labelled_rejected():
+    eff = compile_policy(AppPolicyView(risk_min_score="0.5"), _settings(1.0))
+    assert eff.protection.sources["risk_min_score"] == "rejected"

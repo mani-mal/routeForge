@@ -12,7 +12,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   traffic `confidential` / risk `medium`, so the medium floor sent it to the mid tier. An app
   may now set `risk_min_score` (0–1, default `0.0`): a span of a `policy.tool_args_bar_types`
   type scoring below it is ignored when the request's **risk floor** (minimum tier) is
-  derived — nothing else. Placement, detection, redaction, `sensitivity` and
+  derived — nothing else, and only `medium` → `low` (a `high` floor is never lowered). Placement, detection, redaction, `sensitivity` and
   `require_verification` still see every span; `US_SSN`, regex and custom-recognizer matches
   are never ignored. Capped by the new deployment ceiling `serving.yaml`
   `policy.max_risk_min_score`, **default `0.0` (axis off)**; above it is a 422 naming the

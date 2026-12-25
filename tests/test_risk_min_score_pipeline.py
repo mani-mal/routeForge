@@ -92,6 +92,12 @@ def _chat(client, headers, content: str) -> dict:
     return body
 
 
+def _wire_model() -> str:
+    """The model the backend was actually called with, minus the LiteLLM
+    provider prefix (`openai/local-8b` -> `local-8b`)."""
+    return str(CALLS[-1]["model"]).rsplit("/", 1)[-1]
+
+
 def _wire() -> str:
     return json.dumps(CALLS[-1]["messages"])
 
@@ -102,6 +108,7 @@ def test_code_snippet_with_axis_set_lands_on_cheap_tier(raised):
     headers = _app(raised, "code-app", risk_min_score=0.5)
     body = _chat(raised, headers, CODE)
     assert body["model"] == "local-8b"                       # cheap tier
+    assert _wire_model() == "local-8b"                       # ...and on the wire
     wire = _wire()
     assert "getUserName" not in wire                         # still redacted
     p = body["policy"]
@@ -123,6 +130,7 @@ def test_ssn_in_the_same_request_still_floors_and_redacts(raised):
     assert p["floor_risk_class"] == "high"
     # high floors to frontier, clamped to the best ALLOWED (on-prem) tier.
     assert body["model"] == "local-32b"
+    assert _wire_model() == "local-32b"
     wire = _wire()
     assert SSN not in wire and "getUserName" not in wire
 
@@ -131,6 +139,7 @@ def test_axis_unset_behaviour_and_policy_block_unchanged(raised):
     headers = _app(raised, "code-unset")
     body = _chat(raised, headers, CODE)
     assert body["model"] == "local-32b"                      # medium floor -> mid
+    assert _wire_model() == "local-32b"
     assert "getUserName" not in _wire()
     p = body["policy"]
     for key in ("risk_min_score", "risk_class", "floor_risk_class",

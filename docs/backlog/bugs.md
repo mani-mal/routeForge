@@ -443,6 +443,18 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
+## B150 — FEATURE: record `floor_risk_class` and `risk_ignored_entities` on `routing_outcomes`  🔴 OPEN
+
+**Found 2026-12-25 (B122 review).** B122's per-app `risk_min_score` lowers the tier floor
+from detector scores, but `routing_outcomes` stores only entity types and the full
+`risk_class`. `scripts/policy_simulate.py` and `app/eval/shadow.py::_replay_risk_class`
+replay the floor from every recorded type, so for an app that opts in their forecasts
+over-predict mid-tier traffic.
+**Fix:** add two nullable, content-free columns, `floor_risk_class` (the class the router's
+floor used) and `risk_ignored_entities` (`{TYPE: span count}`), written from the context;
+have the simulator and shadow replay prefer `floor_risk_class` when present. Needs the
+migration script entry and the ALTERs in `docs/reference/routing-outcomes.md`.
+
 ## B149 — A keepalive stream that is never iterated leaves its pipeline task running, unrecorded  🔴 OPEN
 
 **Severity:** low-medium (an orphaned backend call; no privacy effect).

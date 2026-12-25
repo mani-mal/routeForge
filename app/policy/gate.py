@@ -708,9 +708,16 @@ class Gate:
         detection, and touches only `floor_risk_class` /
         `risk_ignored_entities` -- residency, `onprem_only`,
         `allowed_providers`, `sensitivity`, `require_verification` and the
-        context's own `risk_class` are exactly what they were. Lower-only: a
+        context's own `risk_class` are exactly what they were. A `high` risk
+        class is never lowered (rule 8). Lower-only: a
         rule list ordered oddly can never make the floor STRICTER here."""
         p = eff.protection
+        # Rule 8: never lower a floor the full rule puts at `high`. An operator
+        # rule that declares noisy types high-risk (PERSON + DATE_TIME as PHI,
+        # the hospital persona) is left exactly where it is; the axis lowers
+        # medium -> low only.
+        if ctx.risk_class == "high":
+            return ctx
         ignored = risk_floor_ignored(entities, p.risk_min_score,
                                      p.tool_args_bar_types, inherited_entity_types)
         if not ignored:

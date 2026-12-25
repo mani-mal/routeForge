@@ -190,7 +190,9 @@ class Protection:
     #: else: placement, detection, redaction, `sensitivity` and
     #: `require_verification` still see every span. 0.0 (the default) ignores
     #: nothing. Capped by the deployment ceiling `max_risk_min_score` (default
-    #: 0.0); `sources["risk_min_score"]` names the rung.
+    #: 0.0); `sources["risk_min_score"]` names the rung (`deployment_default`
+    #: | `app_policy` | `ceiling` when clamped | `rejected` when unparseable).
+    #: Never lowers a `high` floor (rule 8): medium -> low only.
     risk_min_score: float = 0.0
     #: Content guard (spec §5.2): the compiled mode, and the validated,
     #: regex-compiled config it runs. `off` with `None` when the app names no
@@ -713,7 +715,9 @@ def compile_policy(app_policy, deployment: Settings) -> EffectivePolicy:
         stored_risk, resolve_risk_min_score_ceiling(deployment))
     if risk_outcome == "rejected":
         rejected.append(("risk_min_score", str(stored_risk)))
-        sources["risk_min_score"] = _CEILING
+        # Labelled `rejected`, not `ceiling`: the ceiling did not decide
+        # this, an unparseable stored value did.
+        sources["risk_min_score"] = "rejected"
     elif risk_outcome == "clamped":
         clamped.append(("risk_min_score", str(stored_risk)))
         sources["risk_min_score"] = _CEILING

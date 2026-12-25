@@ -901,9 +901,10 @@ above the bar counts as usual.
 
 | | |
 |---|---|
-| **Values** | a number from `0.0` to the ceiling, or `null` (= `0.0`, ignore nothing). Outside `[0, 1]` is a 422 (`risk_min_score … out of range`); a stored value that cannot be parsed denies to `0.0` (`RISK_MIN_SCORE_INVALID`). |
+| **Values** | a number from `0.0` to the ceiling, or `null` (= `0.0`, ignore nothing). Outside `[0, 1]` is a 422 (`risk_min_score … out of range`); a stored value that cannot be parsed denies to `0.0` (`RISK_MIN_SCORE_INVALID`) and its source reads `rejected`. |
 | **Ceiling** | `serving.yaml` `policy.max_risk_min_score`, default `0.0`. An app value **above** it is refused with a 422 that names the ceiling (`RISK_MIN_SCORE_ABOVE_CEILING`) — never silently clamped at write time. A row stored before the ceiling was lowered runs at the ceiling, and the ceiling is then folded into its `app_policy_version`. A ceiling outside `[0, 1]` is a named boot failure (`MAX_RISK_MIN_SCORE_OUT_OF_RANGE`) and denies to `0.0`. |
-| **Changes** | only the risk class the router's **risk floor** reads (`floor_risk_class`). Lower-only: it can never raise a floor. |
+| **Changes** | only the risk class the router's **risk floor** reads (`floor_risk_class`), and only **`medium` → `low`**. Lower-only: it can never raise a floor. |
+| **Never lowers `high`** | if the full set of detections matches a rule with `risk_class: high`, the axis does nothing — even when that rule names noisy types. An operator who declares `PERSON` + `DATE_TIME` high-risk (PHI, the hospital persona) keeps the high floor and its `require_verification` exactly as configured (CLAUDE.md rule 8). The cost: a code app whose own rules put noisy types at `high` gets no saving from this axis. |
 | **Does not change** | placement — residency, `onprem_only`, the `sensitivity_rules` escalation and `allowed_providers` still see every detection (CLAUDE.md rules 2a/3). Detection and redaction — the spans are still redacted for the model, the client and telemetry. The request's `sensitivity` label, `require_verification` and `risk_class` (which the compression and memory bypasses read). |
 | **Never exempts** | `US_SSN` (cannot be in the list, and the bar never exempts it); every **unscored** match (all `pii_detection: regex` matches); every **custom-recognizer** match; any type inherited from the trajectory envelope (it has no score in this request). |
 | **Never silent** | when the axis is above `0.0`, every response's `policy` block carries `risk_min_score`, `risk_class` (what every detection implies), `floor_risk_class` (what the floor used) and `risk_ignored_entities` (`{TYPE: span count}` — types and counts, never values); the trace carries `sp.risk_min_score`, `sp.risk_class`, `sp.floor_risk_class` and `sp.risk_ignored_entities` (`"PERSON:2,URL:1"`). With the axis unset the policy block is byte-for-byte what it was. |
@@ -913,7 +914,7 @@ To clear it send `{"reset": ["risk_min_score"]}`.
 
 **Not reproduced by the policy simulator.** The outcome row stores entity types, not
 detector scores, so `scripts/policy_simulate.py` cannot tell which spans this axis
-ignored; it replays the risk floor from every recorded type.
+ignored; it replays the risk floor from every recorded type (B150 tracks the fix).
 
 A deployed database needs the column before this field can be set — see
 [Manual DB migration](#manual-db-migration-for-already-deployed-databases).
