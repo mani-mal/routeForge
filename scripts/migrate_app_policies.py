@@ -139,6 +139,11 @@ MODEL_COLUMNS: list[tuple[str, str, str]] = [
     # 2026-12-24 B82 -- per-endpoint concurrency admission. NULL = no limit:
     # every existing endpoint is admitted exactly as before.
     ("max_concurrent", "INTEGER", "INTEGER"),
+    # 2026-12-25 B66 -- declared capacity limits for the offline simulator.
+    # NULL = not declared; declaration only, nothing enforces them.
+    ("requests_per_minute", "DOUBLE PRECISION", "FLOAT"),
+    ("tokens_per_minute", "DOUBLE PRECISION", "FLOAT"),
+    ("output_tokens_per_minute", "DOUBLE PRECISION", "FLOAT"),
 ]
 
 # 2026-09-19 P2a cached-token accounting. Nullable with no default: an existing

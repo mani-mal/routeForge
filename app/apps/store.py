@@ -1343,7 +1343,8 @@ _ONBOARDED_FIELDS = {
     "context_window", "context_window_source", "enabled", "allowed_app_ids",
     "probe_status", "probe_error", "notes",
     "region", "prompt_retention", "accepts_raw_sensitive",
-    "role", "guard_protocol", "max_concurrent"}
+    "role", "guard_protocol", "max_concurrent",
+    "requests_per_minute", "tokens_per_minute", "output_tokens_per_minute"}
 
 
 async def list_onboarded(session: AsyncSession) -> list[OnboardedModel]:

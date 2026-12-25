@@ -841,6 +841,14 @@ class OnboardedModel(Base):
     # replica (null = no limit). Added after the table's first release:
     # scripts/migrate_app_policies.py.
     max_concurrent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # B66: capacity limits an operator DECLARES for the offline capacity
+    # simulator -- DECLARATION ONLY, nothing at request time reads them (unlike
+    # max_concurrent above, which is enforced admission and is also what the
+    # simulator reads for `max_concurrency`). NULL = not declared. Added after
+    # the table's first release: scripts/migrate_app_policies.py.
+    requests_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tokens_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
+    output_tokens_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
     probe_status: Mapped[str] = mapped_column(String(16), default="unknown")
     probe_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
