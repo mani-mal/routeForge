@@ -180,6 +180,9 @@ def _validate_serving_policy(block) -> None:
         raise SnapshotError(f"{where}.tool_args_min_score", "must be a number")
     if "tool_args_bar_types" in block and not _is_str_list(block["tool_args_bar_types"]):
         raise SnapshotError(f"{where}.tool_args_bar_types", "must be a list of strings")
+    # B122 key: optional (older snapshots lack it -> the 0.0 schema default).
+    if "max_risk_min_score" in block and not _is_number(block["max_risk_min_score"]):
+        raise SnapshotError(f"{where}.max_risk_min_score", "must be a number")
 
 
 def _validate_structure(doc: dict) -> None:

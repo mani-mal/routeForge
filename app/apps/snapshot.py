@@ -39,7 +39,10 @@ SERVING_POLICY_FIELDS = ("pii_detection", "allow_app_pii_downgrade",
                          "default_policy_mode", "allow_app_passthrough",
                          # B69: the tool-argument bar's deployment values, so
                          # the simulator compiles with this deployment's.
-                         "tool_args_min_score", "tool_args_bar_types")
+                         "tool_args_min_score", "tool_args_bar_types",
+                         # B122: the risk_min_score ceiling, so an app's
+                         # stored value compiles as it does on the deployment.
+                         "max_risk_min_score")
 #: The subset a snapshot MUST carry. Snapshots exported before B69 lack the
 #: two tool-argument keys; they stay loadable (the simulator then uses the
 #: schema defaults -- the bar is rewriting-only and never affects routing).

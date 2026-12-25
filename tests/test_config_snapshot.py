@@ -125,6 +125,8 @@ def test_snapshot_carries_live_serving_policy(monkeypatch):
         # B69: the tool-argument bar's deployment values.
         "tool_args_min_score": live.tool_args_min_score,
         "tool_args_bar_types": list(live.tool_args_bar_types),
+        # B122: the risk_min_score ceiling.
+        "max_risk_min_score": live.max_risk_min_score,
     }
 
 
