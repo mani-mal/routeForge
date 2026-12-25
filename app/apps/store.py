@@ -619,7 +619,8 @@ async def add_token(session: AsyncSession, *, application_id: str, raw_token: st
                     session_binding: str | None = None,
                     issued_by: str | None = None,
                     workload: str | None = None,
-                    allowed_aliases: list[str] | None = None) -> AppToken:
+                    allowed_aliases: list[str] | None = None,
+                    max_spend_usd: float | None = None) -> AppToken:
     """Store the hash of `raw_token` for an application (caller commits).
     The plaintext is the caller's to hand to the app owner — never persisted.
     `expires_at` / `session_binding` are optional limits (see
@@ -636,6 +637,7 @@ async def add_token(session: AsyncSession, *, application_id: str, raw_token: st
         issued_by=issued_by,
         workload=workload,
         allowed_aliases=allowed_aliases,
+        max_spend_usd=max_spend_usd,
     )
     session.add(token)
     return token

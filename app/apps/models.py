@@ -97,6 +97,11 @@ class AppToken(Base):
     # the token may request.
     workload: Mapped[str | None] = mapped_column(String(64), nullable=True)
     allowed_aliases: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    # B82: lifetime spend cap of this credential in USD (null = no cap). Set
+    # at issue, never changed (revoke and reissue). Enforced by
+    # app/apps/credential_cap.py. Added after the table's first release:
+    # scripts/migrate_app_policies.py.
+    max_spend_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     application: Mapped[Application] = relationship(back_populates="tokens")
 
@@ -311,6 +316,8 @@ USAGE_REASONS: frozenset[str] = frozenset({
     "context_overflow",           # request exceeds the context window (400)
     "verify_failed",              # step 9 refused a served answer (422)
     "rate_limited",               # B59: max_rpm / max_tpm / max_concurrent (429)
+    "credential_cap",             # B82: the token's max_spend_usd (429)
+    "at_capacity",                # B82: every eligible endpoint at max_concurrent (503)
 })
 
 
@@ -413,6 +420,63 @@ class AdmissionLease(Base):
     # `admitted_at`. Added after the table's first commit:
     # scripts/migrate_app_policies.py.
     charged_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    replica_id: Mapped[str] = mapped_column(String(32))
+
+
+class CredentialSpend(Base):
+    """B82: one row per capped token that has been used -- its settled spend,
+    and the per-token lock row: every reservation and settlement's first
+    statement is an UPDATE of it, which serializes one token's ledger across
+    replicas. Content-free: an id, a number."""
+
+    __tablename__ = "credential_spend"
+
+    token_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("app_tokens.id", ondelete="CASCADE"), primary_key=True)
+    spent_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class CredentialReservation(Base):
+    """B82: one row per in-flight request of a capped token: the worst case
+    reserved before dispatch (`reserved_usd`) and the least it keeps if it
+    fails after dispatch (`floor_usd`). Deleted when settled. A lease like
+    B59's: a row whose `lease_until` passed (its replica died) is settled at
+    `reserved_usd`. Times are epoch seconds from the DATABASE's clock."""
+
+    __tablename__ = "credential_reservations"
+
+    request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    token_id: Mapped[str] = mapped_column(String(64), index=True)
+    reserved_usd: Mapped[float] = mapped_column(Float)
+    floor_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    admitted_at: Mapped[float] = mapped_column(Float)
+    lease_until: Mapped[float] = mapped_column(Float)
+    replica_id: Mapped[str] = mapped_column(String(32))
+
+
+class EndpointSlotState(Base):
+    """B82: one lock row per onboarded endpoint with a `max_concurrent`.
+    Every slot acquisition's first statement is an UPDATE of it."""
+
+    __tablename__ = "endpoint_slot_state"
+
+    slug: Mapped[str] = mapped_column(String(100), primary_key=True)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class EndpointSlot(Base):
+    """B82: one row per held concurrency slot on an endpoint, across every
+    application. Deleted on release; a lapsed lease (a dead replica) is
+    deleted by the next acquisition. Content-free: ids and times."""
+
+    __tablename__ = "endpoint_slots"
+
+    slot_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    slug: Mapped[str] = mapped_column(String(100), index=True)
+    request_id: Mapped[str] = mapped_column(String(64))
+    acquired_at: Mapped[float] = mapped_column(Float)
+    lease_until: Mapped[float] = mapped_column(Float)
     replica_id: Mapped[str] = mapped_column(String(32))
 
 
@@ -586,6 +650,13 @@ class RoutingOutcome(Base):
     # Closed-set keys and counts only. Null on rows written before the column
     # existed. Deployed DBs need the ALTER in docs/reference/routing-outcomes.md.
     request_shape: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # B82: why this request's prompt missed the prompt cache its predecessor
+    # (same app + trajectory key, else session label) had warmed -- one of
+    # `app/apps/cache_miss.py::CACHE_MISS_CAUSES`. Null when not a miss, when
+    # the endpoint reports no cached counts, or with no predecessor.
+    # Content-free. Added after the table shipped:
+    # scripts/migrate_app_policies.py.
+    cache_miss_cause: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class OutcomeFeedback(Base):
@@ -754,6 +825,10 @@ class OnboardedModel(Base):
     role: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # Required when role=guard; one of app/policy/guard/adapters.py::GUARD_PROTOCOLS.
     guard_protocol: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # B82: the most requests in flight on this endpoint across every app and
+    # replica (null = no limit). Added after the table's first release:
+    # scripts/migrate_app_policies.py.
+    max_concurrent: Mapped[int | None] = mapped_column(Integer, nullable=True)
     probe_status: Mapped[str] = mapped_column(String(16), default="unknown")
     probe_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)

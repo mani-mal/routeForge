@@ -133,6 +133,9 @@ MODEL_COLUMNS: list[tuple[str, str, str]] = [
     # so every existing row is unchanged.
     ("role", "VARCHAR(16)", "VARCHAR(16)"),
     ("guard_protocol", "VARCHAR(40)", "VARCHAR(40)"),
+    # 2026-12-24 B82 -- per-endpoint concurrency admission. NULL = no limit:
+    # every existing endpoint is admitted exactly as before.
+    ("max_concurrent", "INTEGER", "INTEGER"),
 ]
 
 # 2026-09-19 P2a cached-token accounting. Nullable with no default: an existing
@@ -209,6 +212,9 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     ("cached_prompt_tokens", "INTEGER", "INTEGER"),
     # 2026-12-24 B134 -- content guard spend inside cost_usd; NULL = not recorded.
     ("guard_cost_usd", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-24 B82 -- why a prompt-cache miss happened; NULL = not a miss /
+    # not classified (every existing row).
+    ("cache_miss_cause", "VARCHAR(32)", "VARCHAR(32)"),
 ]
 
 APPLICATIONS_TABLE = "applications"
@@ -226,6 +232,10 @@ TOKENS_COLUMNS: list[tuple[str, str, str]] = [
     # 2026-12-15 B143 -- workload / alias scope; NULL = unscoped.
     ("workload", "VARCHAR(64)", "VARCHAR(64)"),
     ("allowed_aliases", "JSON", "JSON"),
+    # 2026-12-24 B82 -- the credential's lifetime spend cap; NULL = no cap.
+    # The ledger tables (credential_spend, credential_reservations,
+    # endpoint_slot_state, endpoint_slots) are new: create_all builds them.
+    ("max_spend_usd", "DOUBLE PRECISION", "FLOAT"),
 ]
 
 SERVICE_CREDENTIALS_TABLE = "service_credentials"

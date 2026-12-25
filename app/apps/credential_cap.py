@@ -1,0 +1,285 @@
+"""B82: a per-credential spend cap, enforced atomically across replicas.
+
+A token issued with `max_spend_usd` may spend at most that much over its
+lifetime. Before a request of a capped token is dispatched, the request's
+WORST CASE is reserved (`app/api/routes.py::_credential_worst_case` computes
+it); after it ends -- on every exit path -- the reservation is replaced by
+what the meter recorded for it (`settled_cost`). A request is admitted only if
+settled spend + every in-flight reservation + its own worst case fits the cap,
+so concurrent requests on one token can never overshoot it together.
+
+The store is the deployment's own database, like B59's admission ledger
+(`app/apps/admission.py`), and reuses its machinery: two tables
+(`app/apps/models.py`) -- `credential_spend`, one lock + settled-spend row per
+token, and `credential_reservations`, one row per in-flight request -- each
+reservation and settlement one transaction whose FIRST statement is an UPDATE
+of the token's lock row, timestamps from the DATABASE's clock (`db_now`), and
+reservations held as leases renewed by the replica's one renewal loop. A
+reservation whose lease lapsed (its replica died mid-request) is settled at its
+FULL amount by the next reservation on that token: nothing says it was cheaper.
+
+Fail closed (CLAUDE.md rule 5): a store error while reserving raises
+`AdmissionUnavailable` (the route's 503). A token with no cap never touches
+the store. Content-free: ids, amounts, times.
+"""
+from __future__ import annotations
+
+import logging
+import math
+import weakref
+from typing import Callable, Iterable
+
+from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy.exc import IntegrityError
+
+from app.apps.admission import (
+    LEASE_TTL_S, MAX_HOLD_S, PRE_DISPATCH_REASONS, AdmissionUnavailable, db_now,
+)
+from app.apps.models import CredentialReservation, CredentialSpend, UsageRecord
+
+log = logging.getLogger("serving.admission")
+
+#: Retry-After when only this token's in-flight reservations stand in the way.
+INFLIGHT_RETRY_AFTER_S = 5
+#: The output part of the worst case when the client sets no output cap.
+CREDENTIAL_OUTPUT_BOUND = 32_768
+#: The largest cap a token may be issued with (USD).
+MAX_CREDENTIAL_SPEND_USD = 1_000_000.0
+_EPS = 1e-12
+
+
+class CapExhausted(Exception):
+    """The request does not fit the credential's cap. `permanent` when
+    waiting cannot help (settled spend reached the cap, or this request's
+    worst case alone exceeds what is left); else `retry_after` seconds."""
+
+    def __init__(self, message: str, *, permanent: bool,
+                 retry_after: int | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.permanent = permanent
+        self.retry_after = retry_after
+
+
+def _money(v: float) -> str:
+    return f"${v:.6f}".rstrip("0").rstrip(".") if v < 1 else f"${v:.2f}"
+
+
+def settled_cost(reserved: float, floor: float, usage_rows) -> float:
+    """What a finished request keeps against its credential, from its usage
+    rows (`(status, reason, cost_usd)`):
+
+    - no usage row: the full reservation (nothing says it was cheaper);
+    - a served (`ok`) row: the metered cost (a free endpoint stays free);
+    - only refusals before any dispatch (`PRE_DISPATCH_REASONS`): the metered
+      cost -- normally 0; a content-guard call that ran is kept;
+    - anything else (an error, a timeout, a cancellation, a refusal after a
+      backend call): max(metered, `floor`) -- a backend may have billed the
+      prompt without the meter seeing it.
+    """
+    rows = list(usage_rows)
+    if not rows:
+        return float(reserved)
+    metered = sum(float(r[2] or 0.0) for r in rows)
+    if any(r[0] == "ok" for r in rows):
+        return metered
+    if all(r[0] == "rejected" and r[1] in PRE_DISPATCH_REASONS for r in rows):
+        return metered
+    return max(metered, float(floor))
+
+
+class Reservation:
+    """One reserved request. `release()` settles it; idempotent, never raises."""
+
+    def __init__(self, ledger: "CredentialLedger", token_id: str, request_id: str,
+                 reserved: float, floor: float, admitted_at: float) -> None:
+        self._ledger = ledger
+        self.token_id = token_id
+        self.request_id = request_id
+        self.reserved = reserved
+        self.floor = floor
+        self.admitted_at = admitted_at
+        self.released = False
+
+    async def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        await self._ledger._settle(self)
+
+
+class CredentialLedger:
+    def __init__(self, db, replica_id: str, *, lease_ttl_s: float = LEASE_TTL_S,
+                 max_hold_s: float = MAX_HOLD_S,
+                 clock: Callable[[], float] | None = None) -> None:
+        self._db = db
+        self._replica = replica_id[:32]
+        self._ttl = lease_ttl_s
+        self._max_hold = max_hold_s
+        self._clock = clock
+        self._held: "weakref.WeakSet[Reservation]" = weakref.WeakSet()
+
+    async def _lock(self, s, token_id: str) -> None:
+        locked = await s.execute(
+            update(CredentialSpend).where(CredentialSpend.token_id == token_id)
+            .values(seq=CredentialSpend.seq + 1))
+        if locked.rowcount == 0:
+            await s.execute(insert(CredentialSpend).values(
+                token_id=token_id, spent_usd=0.0, seq=1))
+
+    async def reserve(self, token_id: str, request_id: str, *, cap: float,
+                      amount: float, floor: float) -> Reservation:
+        """Reserve `amount` USD of `token_id`'s `cap` for `request_id`, or
+        raise `CapExhausted` (over the cap) / `AdmissionUnavailable` (store
+        error: fail closed)."""
+        amount, floor = max(0.0, float(amount)), max(0.0, float(floor))
+        for attempt in (1, 2):
+            try:
+                return await self._reserve_once(token_id, request_id, cap, amount, floor)
+            except CapExhausted:
+                raise
+            except IntegrityError:
+                if attempt == 2:   # lost the race to create the lock row twice
+                    raise AdmissionUnavailable("credential lock row contention")
+            except Exception as e:
+                raise AdmissionUnavailable(type(e).__name__) from e
+        raise AdmissionUnavailable("unreachable")  # pragma: no cover
+
+    async def _reserve_once(self, token_id: str, request_id: str, cap: float,
+                            amount: float, floor: float) -> Reservation:
+        async with self._db.session() as s:
+            await self._lock(s, token_id)
+            now = await db_now(s, self._clock)
+            # A lapsed lease: its replica stopped renewing it mid-request.
+            # Settle it at its full worst case and drop it.
+            lapsed = (await s.execute(
+                select(func.coalesce(func.sum(CredentialReservation.reserved_usd), 0.0))
+                .where(CredentialReservation.token_id == token_id,
+                       CredentialReservation.lease_until <= now))).scalar_one()
+            if lapsed:
+                await s.execute(update(CredentialSpend)
+                                .where(CredentialSpend.token_id == token_id)
+                                .values(spent_usd=CredentialSpend.spent_usd + float(lapsed)))
+            await s.execute(delete(CredentialReservation).where(
+                CredentialReservation.token_id == token_id,
+                CredentialReservation.lease_until <= now))
+            spent = float((await s.execute(
+                select(CredentialSpend.spent_usd)
+                .where(CredentialSpend.token_id == token_id))).scalar_one() or 0.0)
+            held = float((await s.execute(
+                select(func.coalesce(func.sum(CredentialReservation.reserved_usd), 0.0))
+                .where(CredentialReservation.token_id == token_id))).scalar_one() or 0.0)
+            refusal = None
+            if spent + _EPS >= cap:
+                refusal = CapExhausted(
+                    f"this API token has reached its spend cap (max_spend_usd "
+                    f"{_money(cap)}; {_money(spent)} spent). Issue a new token.",
+                    permanent=True)
+            elif spent + amount > cap + _EPS:
+                refusal = CapExhausted(
+                    f"this request's worst-case cost ({_money(amount)}: every "
+                    f"failover attempt at the highest reachable price and the "
+                    f"full output cap) exceeds what is left of this API token's "
+                    f"spend cap ({_money(cap - spent)} of max_spend_usd "
+                    f"{_money(cap)}). Send a smaller max_tokens, or issue a new token.",
+                    permanent=True)
+            elif spent + held + amount > cap + _EPS:
+                refusal = CapExhausted(
+                    f"this API token's spend cap is held by requests in flight "
+                    f"(max_spend_usd {_money(cap)}; {_money(spent)} spent, "
+                    f"{_money(held)} reserved, this request's worst case "
+                    f"{_money(amount)}). Retry when they finish.",
+                    permanent=False, retry_after=INFLIGHT_RETRY_AFTER_S)
+            if refusal is not None:
+                await s.commit()   # keep the lapsed-lease settlement
+                raise refusal
+            await s.execute(insert(CredentialReservation).values(
+                request_id=request_id, token_id=token_id, reserved_usd=amount,
+                floor_usd=min(floor, amount), admitted_at=now,
+                lease_until=now + self._ttl, replica_id=self._replica))
+            await s.commit()
+        res = Reservation(self, token_id, request_id, amount, min(floor, amount), now)
+        self._held.add(res)
+        return res
+
+    async def _settle(self, res: Reservation) -> None:
+        self._held.discard(res)
+        try:
+            async with self._db.session() as s:
+                await self._lock(s, res.token_id)
+                usage = (await s.execute(
+                    select(UsageRecord.status, UsageRecord.reason, UsageRecord.cost_usd)
+                    .where(UsageRecord.request_id == res.request_id))).all()
+                gone = await s.execute(delete(CredentialReservation).where(
+                    CredentialReservation.request_id == res.request_id))
+                if gone.rowcount:
+                    # rowcount 0: the lease lapsed and another reservation
+                    # already settled it at its full amount -- add nothing.
+                    charge = settled_cost(res.reserved, res.floor, usage)
+                    await s.execute(update(CredentialSpend)
+                                    .where(CredentialSpend.token_id == res.token_id)
+                                    .values(spent_usd=CredentialSpend.spent_usd + charge))
+                await s.commit()
+        except Exception:
+            # Out of the held set: no longer renewed, so the reservation lapses
+            # within one lease TTL and is then settled at its full amount.
+            log.warning("credential settlement failed for %s (settles at its "
+                        "reservation within %ss)", res.request_id, int(self._ttl),
+                        exc_info=True)
+
+    async def renew(self) -> int:
+        """Push the lease of every reservation this replica holds (for less
+        than `max_hold_s`) one TTL forward. Never raises."""
+        try:
+            async with self._db.session() as s:
+                now = await db_now(s, self._clock)
+                ids = [r.request_id for r in list(self._held)
+                       if not r.released and now - r.admitted_at < self._max_hold]
+                if ids:
+                    await s.execute(update(CredentialReservation)
+                                    .where(CredentialReservation.request_id.in_(ids))
+                                    .values(lease_until=now + self._ttl))
+                    await s.commit()
+                return len(ids)
+        except Exception:
+            log.warning("credential reservation renewal failed", exc_info=True)
+            return 0
+
+    async def release_all(self) -> None:
+        for r in list(self._held):
+            await r.release()
+
+    async def spend(self, token_ids: Iterable[str]) -> dict[str, tuple[float, float]]:
+        """token id -> (settled spend, live reserved) for display. Tokens with
+        no ledger row read (0, 0)."""
+        ids = list(token_ids)
+        out = {t: (0.0, 0.0) for t in ids}
+        if not ids:
+            return out
+        async with self._db.session() as s:
+            now = await db_now(s, self._clock)
+            spent = dict((await s.execute(
+                select(CredentialSpend.token_id, CredentialSpend.spent_usd)
+                .where(CredentialSpend.token_id.in_(ids)))).all())
+            reserved = dict((await s.execute(
+                select(CredentialReservation.token_id,
+                       func.sum(CredentialReservation.reserved_usd))
+                .where(CredentialReservation.token_id.in_(ids),
+                       CredentialReservation.lease_until > now)
+                .group_by(CredentialReservation.token_id))).all())
+        for t in ids:
+            out[t] = (float(spent.get(t) or 0.0), float(reserved.get(t) or 0.0))
+        return out
+
+
+def valid_cap(v: float | None) -> float | None:
+    """The validator `TokenIn.max_spend_usd` uses: None, or a finite positive
+    amount no larger than `MAX_CREDENTIAL_SPEND_USD`."""
+    if v is None:
+        return None
+    v = float(v)
+    if not math.isfinite(v) or v <= 0 or v > MAX_CREDENTIAL_SPEND_USD:
+        raise ValueError(f"max_spend_usd must be a finite amount in (0, "
+                         f"{MAX_CREDENTIAL_SPEND_USD:.0f}] USD")
+    return v
+

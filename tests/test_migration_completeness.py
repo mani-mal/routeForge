@@ -61,6 +61,11 @@ ORIGINAL_COLUMNS: dict[str, frozenset[str]] = {
     "admission_state": frozenset({"application_id", "seq"}),
     # 4f37104 (charged_at was added after: in the script)
     "admission_leases": frozenset({"request_id", "application_id", "admitted_at", "tokens", "lease_until", "released_at", "replica_id"}),
+    # B82 (feat/b82-credential-cap)
+    "credential_spend": frozenset({"token_id", "spent_usd", "seq"}),
+    "credential_reservations": frozenset({"request_id", "token_id", "reserved_usd", "floor_usd", "admitted_at", "lease_until", "replica_id"}),
+    "endpoint_slot_state": frozenset({"slug", "seq"}),
+    "endpoint_slots": frozenset({"slot_id", "slug", "request_id", "acquired_at", "lease_until", "replica_id"}),
     # d329a75
     "external_model_map": frozenset({"model", "ext_model_slug", "mapped_by", "mapped_at"}),
 }
@@ -70,6 +75,7 @@ ORIGINAL_COLUMNS: dict[str, frozenset[str]] = {
 CREATED_WHOLE = frozenset({
     "app_recognizers", "app_sensitivity_rules", "outcome_feedback", "trajectory_envelopes", "request_snapshots", "admin_users", "model_quality", "model_quality_bounds", "external_model_metrics", "external_model_map",
     "admission_state",
+    "credential_spend", "credential_reservations", "endpoint_slot_state", "endpoint_slots",
 })
 
 # Indexes added to an existing table after its first release.
