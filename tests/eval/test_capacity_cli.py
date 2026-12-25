@@ -372,3 +372,44 @@ def test_c15_an_asserted_latency_too_long_to_place_is_refused(tmp_path, capsys, 
     code, out = _own_scenarios(tmp_path, [("slow-box", body)], capacity=LIMITS)
     _refused(capsys, code, out,
              "error: capacity: scenarios[0](slow-box).endpoints.local-cheap.latency_ms: ")
+
+
+# --- B66: limits declared on the snapshot's onboarded rows --------------------------
+
+def _declaring_snapshot(**decl) -> dict:
+    from tests.eval.sim_fixtures import app_entry, make_snapshot, onboarded_row
+    return make_snapshot(onboarded=[onboarded_row("local-cheap", "cheap", **decl)],
+                         apps=[app_entry("app-a"), app_entry("app-b")])
+
+
+def test_b66_a_declared_limit_adds_a_capacity_section_with_no_file(tmp_path):
+    code, out = _own_run(tmp_path, {}, snapshot=_declaring_snapshot(requests_per_minute=10.0))
+    assert code == 0
+    doc = json.loads((out / "simulation.json").read_text())
+    assert doc["capacity"]["limit_sources"] == {"local-cheap": "snapshot_declaration"}
+    stated = doc["capacity"]["endpoints"]["local-cheap"]["current"]["limits"]
+    assert set(stated) == {"requests_per_minute"} and stated["requests_per_minute"]["p95"] is not None
+    assert "snapshot_declaration" in (out / "report.md").read_text()
+
+
+def test_b66_max_concurrent_is_read_as_max_concurrency(tmp_path):
+    code, out = _own_run(tmp_path, {}, snapshot=_declaring_snapshot(max_concurrent=1))
+    assert code == 0
+    doc = json.loads((out / "simulation.json").read_text())
+    stated = doc["capacity"]["endpoints"]["local-cheap"]["current"]["limits"]
+    assert set(stated) == {"max_concurrency"} and stated["max_concurrency"]["limit"] == 1.0
+
+
+def test_b66_an_explicit_capacity_file_wins_per_endpoint(tmp_path):
+    code, out = _own_run(tmp_path, {}, snapshot=_declaring_snapshot(requests_per_minute=10.0),
+                         capacity={"local-cheap": {"tokens_per_minute": 10000}})
+    assert code == 0
+    doc = json.loads((out / "simulation.json").read_text())
+    assert doc["capacity"]["limit_sources"] == {"local-cheap": "capacity_file"}
+    assert set(doc["capacity"]["endpoints"]["local-cheap"]["current"]["limits"]) == {
+        "tokens_per_minute"}
+
+
+def test_b66_a_snapshot_with_no_declaration_gets_no_capacity_section(tmp_path):
+    code, out = _own_run(tmp_path, {})
+    assert code == 0 and "capacity" not in json.loads((out / "simulation.json").read_text())

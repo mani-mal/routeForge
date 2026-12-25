@@ -1321,11 +1321,27 @@ It is a comparison of two things, and only that:
 - **demand the replay predicts** — the rows the simulator already routed, per endpoint, per
   arm, per time bucket.
 
-It is **off unless a capacity is stated**: a `--capacity` file, or a `capacity` key in the
-proposal or in any scenario. With none, every output file is byte-identical to what it was
+It is **off unless a capacity is stated**: a `--capacity` file, a `capacity` key in the
+proposal or in any scenario, or limits declared on the snapshot's onboarded endpoints (§11.2). With none, every output file is byte-identical to what it was
 before this feature (`tests/eval/test_uncertainty_golden.py` still pins that).
 
 ### 11.2 Stating capacity
+
+**Declared on the onboarded endpoint (B66).** An operator may declare an endpoint's limits
+when onboarding it ([onboarding-models §b5](../guides/onboarding-models.md)). They travel in
+`GET /admin/config-snapshot` on each `onboarded` row — `max_concurrent` (B82's *enforced*
+admission limit, read here as `max_concurrency`; there is no second concurrency field) and
+the declaration-only `requests_per_minute`, `tokens_per_minute`, `output_tokens_per_minute`
+(all null/absent = not declared; older snapshots carry none and are unchanged). They are the
+**base limits, for both arms**, whenever the run has a proposed arm. **Precedence, per
+endpoint:** an endpoint named in a `--capacity` file takes the file's limits and **none** of
+its declaration (a report never mixes two sources for one endpoint); an endpoint the file does
+not name keeps its declaration; a proposal's `capacity` still overrides limit by limit in the
+proposed arm. The block's `limit_sources` names, per endpoint, `capacity_file` or
+`snapshot_declaration`, and the report prints it. A snapshot that declares a limit makes the
+capacity section appear (a run with no proposal is unaffected); a declared value that is not
+a finite number > 0 is exit `2` (`onboarded.<slug>.<field>`). RouteForge still enforces none
+of the three rate limits.
 
 **The deployment as it is — `--capacity FILE`**, schema
 `routeforge.capacity-assumptions/v1`:
@@ -1490,7 +1506,7 @@ nothing, even when the capacity model would have refused it with exit `2`.
 
 Per endpoint, per arm, per **stated** limit: `limit`, `not_computed` (null, or the reason a
 `max_concurrency` has no figure — every figure is then null), `peak` (the largest bucket ÷
-the limit), `peak_bucket`, `mean_window`, `mean_active`, `buckets_over` and
+the limit), `p95` (§11.6), `peak_bucket`, `mean_window`, `mean_active`, `buckets_over` and
 `buckets_over_share` (buckets above 100%, as a count and as a share of **all the window's
 buckets**), and `requests_over_share` (that endpoint's requests arriving in those buckets).
 Demand of exactly the limit is 100%, which is not above it. Demand itself (`peak`, `mean_window`, `mean_active`
@@ -1512,6 +1528,7 @@ So no output prints a peak alone. Beside every peak are:
 
 | Figure | Over | Reads as |
 |---|---|---|
+| `p95` | every bucket of the window, **empty ones included** | the 95th percentile of the bucket values: the level the endpoint is at or under in 95% of the window's buckets (B66) |
 | `mean_window` — `avg (window)` | every bucket of the window, **empty ones included** | the time-average: how loaded the endpoint is over the whole period |
 | `mean_active` — `avg (active)` | the endpoint's `active_buckets`: those in which it had an arrival or a request in service | how loaded it is while it is doing anything |
 | `buckets_over`, `buckets_over_share` | every bucket of the window | how much of the period is above the stated limit |
@@ -1520,8 +1537,18 @@ So no output prints a peak alone. Beside every peak are:
 and the report and the comparison table print the first and third together with the peak:
 
 ```
-peak 355.2% / avg 59.3%, over 100% in 17.6% of 10081 buckets (local-llama, max_concurrency, 60 s buckets)
+peak 355.2% / p95 148.0% / avg 59.3%, over 100% in 17.6% of 10081 buckets (local-llama, max_concurrency, 60 s buckets)
 ```
+
+(The p95 figure in that line is illustrative.)
+
+**The p95 rule (B66).** Of the window's `N` bucket values (utilisation; for `demand`, the
+dimension's own unit) in ascending order — empty buckets of the window counted as 0, as in
+`mean_window` — `p95` is the value at **rank `ceil(0.95 × N)`** (1-based, integer
+arithmetic): the *nearest-rank* rule, so it is always a value some bucket had, never an
+interpolation, and `p95 ≤ peak`. It is a statistic of the recorded buckets and nothing
+more: no arrival model, no "expected peak", and it is printed beside the peak, never alone
+(it is `limits.<limit>.p95`, `demand.<dimension>.p95` and `peak.<arm>.p95`).
 
 That is: the busiest bucket; the time-average; the share of the window's buckets above the
 limit and how many buckets the window has; then the endpoint, the limit and the bucket
@@ -1615,12 +1642,13 @@ file — `bucket_seconds`, `min_buckets`), and nothing else changes:
 | `bucket_seconds`, `min_buckets` | the plan |
 | `window` | `first_bucket`, `last_bucket` (ISO-8601 UTC bucket starts), `buckets` (every bucket from the first to the last), `arrival_buckets` (those in which a simulated row arrived) |
 | `rows` | `simulated`, `without_ts`, `unusable_latency`, `excluded_not_counted` (excluded rows other than cache hits and rows before `--since`: they may have loaded an endpoint) |
+| `limit_sources` | `{slug: "capacity_file" \| "snapshot_declaration"}` — where each endpoint's base limits came from (B66) |
 | `volume_scale` | `base` (the file's) and `proposal`, each `{"*": global, "<app>": value}` |
 | `not_modelled` | the nine ids of §11.7 |
 | `window_too_short` | when true, `endpoints` is empty, both `peak` entries are null and both `concurrency_not_computed` lists are empty |
-| `endpoints.<slug>.<arm>` | `requests` (volume-scaled); `active_buckets`; `service_time_sources` (`recorded`, `endpoint_mean`, `replay`, `asserted` — rows); `service_time_ms` (`mean`, `max` over those rows; null with none); `replay_share` (the share of the rows' service time that is `replay`) and `replay_source`; `service_ms_after_window` and `service_after_window_share` (that amount over all the service time the arm placed on the endpoint; null with no row there or with no service time); `estimated_token_rows`; `demand.<dimension>.{peak, mean_window, mean_active}` (all null for `concurrency` when the arm has no service time for the endpoint, §11.5); and `limits.<limit>` — the §11.5 figures, only for limits stated for that arm |
+| `endpoints.<slug>.<arm>` | `requests` (volume-scaled); `active_buckets`; `service_time_sources` (`recorded`, `endpoint_mean`, `replay`, `asserted` — rows); `service_time_ms` (`mean`, `max` over those rows; null with none); `replay_share` (the share of the rows' service time that is `replay`) and `replay_source`; `service_ms_after_window` and `service_after_window_share` (that amount over all the service time the arm placed on the endpoint; null with no row there or with no service time); `estimated_token_rows`; `demand.<dimension>.{peak, p95, mean_window, mean_active}` (all null for `concurrency` when the arm has no service time for the endpoint, §11.5); and `limits.<limit>` — the §11.5 figures, only for limits stated for that arm |
 | `limits.<limit>.not_computed` | null, or `"tier_default_service_time"` on a `max_concurrency` the arm has no service time for; `limit` is still the stated value and every other figure is null |
-| `peak.<arm>` | the arm's most loaded stated limit **among those with a figure**, with its context: `endpoint`, `limit`, `utilisation` (the peak), `bucket`, `mean_window`, `buckets_over_share`, `bucket_seconds`, `buckets` (the window's), `service_after_window_share` (that endpoint's); null when the arm has no stated limit with a figure |
+| `peak.<arm>` | the arm's most loaded stated limit **among those with a figure**, with its context: `endpoint`, `limit`, `utilisation` (the peak), `bucket`, `p95`, `mean_window`, `buckets_over_share`, `bucket_seconds`, `buckets` (the window's), `service_after_window_share` (that endpoint's); null when the arm has no stated limit with a figure |
 | `concurrency_not_computed.<arm>` | the endpoints, sorted, whose stated `max_concurrency` has no figure in that arm: what `peak.<arm>` was chosen without. Usually empty |
 
 **`comparison.json`** gains `capacity.scenarios` — file order, each `name` plus exactly the

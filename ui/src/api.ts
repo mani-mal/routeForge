@@ -1048,6 +1048,11 @@ export type OnboardedModel = {
   quality: number | null; context_window: number | null;
   // B82: concurrency admission across every app (null = no limit).
   max_concurrent?: number | null;
+  // B66: capacity the operator DECLARED for the offline simulator. Declaration
+  // only -- nothing at request time reads these (null = not declared).
+  requests_per_minute?: number | null;
+  tokens_per_minute?: number | null;
+  output_tokens_per_minute?: number | null;
   // B50: where `context_window` came from — "operator" (a human typed it),
   // "probed" (captured from the endpoint's own `max_model_len` on onboard or
   // edit), or null when context_window is null. Server-derived only — never
@@ -1093,6 +1098,9 @@ export type OnboardIn = {
   api_key_env?: string | null; price_input: number; price_output: number;
   quality?: number | null; context_window?: number | null;
   max_concurrent?: number | null;
+  requests_per_minute?: number | null;
+  tokens_per_minute?: number | null;
+  output_tokens_per_minute?: number | null;
   allowed_app_ids?: string[] | null; notes?: string | null;
   enabled?: boolean;
   // B68: the endpoint key itself (stored encrypted; needs ENCRYPTION_KEY on

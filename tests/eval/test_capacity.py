@@ -342,8 +342,9 @@ def test_c14_utilisation_matches_the_closed_form():                             
                              ("requests_per_minute", 12.0, 160 / 30),
                              ("tokens_per_minute", 12000.0, 160000 / 30),
                              ("output_tokens_per_minute", 1200.0, 16000 / 30)):
+        # p95 (nearest rank 29 of 30): the 29th ascending value is a busy minute.
         assert arm["demand"][name] == pytest.approx(
-            {"peak": peak, "mean_window": mean, "mean_active": mean}), name
+            {"peak": peak, "p95": peak, "mean_window": mean, "mean_active": mean}), name
     for limit, peak, mean in (("max_concurrency", 1.2, 0.5333333),
                               ("requests_per_minute", 1.2, 0.5333333),
                               ("tokens_per_minute", 1.2, 0.5333333),
@@ -358,7 +359,7 @@ def test_c14_utilisation_matches_the_closed_form():                             
     assert block["peak"]["current"] == {
         "endpoint": "local-cheap", "limit": "output_tokens_per_minute",
         "utilisation": pytest.approx(2.4), "bucket": "2026-09-20T12:20:00+00:00",
-        "mean_window": pytest.approx(1.0666667), "buckets_over_share": pytest.approx(1 / 3),
+        "p95": pytest.approx(2.4), "mean_window": pytest.approx(1.0666667), "buckets_over_share": pytest.approx(1 / 3),
         "bucket_seconds": 60, "buckets": 30, "service_after_window_share": 0.0}
     assert block["endpoints"]["local-cheap"]["proposed"] == arm          # nothing proposed
 

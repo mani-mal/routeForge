@@ -174,6 +174,30 @@ stream ends however it ends, and on every error path. Only onboarded endpoints c
 field; cloud providers enforce their own rate limits. RouteForge still deploys and scales
 nothing: this only stops it sending more than the operator's endpoint can take.
 
+## (b5) Declared capacity — what the offline simulator reads (B66)
+
+Optional on onboard and edit, for the capacity section of
+[`scripts/policy_simulate.py`](../reference/policy-simulator.md#11-capacity): the limits
+you say this endpoint can take. Console: **Declared capacity** in the onboard/edit form.
+
+| Field | Enforced? | Read by the simulator as |
+|---|---|---|
+| `max_concurrent` (§b4, whole number) | **Yes** — admission control (B82) | `max_concurrency` |
+| `requests_per_minute` | **No — a declaration** | `requests_per_minute` |
+| `tokens_per_minute` | **No — a declaration** | `tokens_per_minute` |
+| `output_tokens_per_minute` | **No — a declaration** | `output_tokens_per_minute` |
+
+The three rate limits are finite numbers > 0 (`0`, negatives, `NaN`/`Infinity`, strings and
+booleans are `422`); `null`/omitted = not declared, and like `max_concurrent` they
+**full-replace** on `PUT`. RouteForge records them and **enforces nothing with them** and
+cannot verify them: a request is never refused or rerouted because of one. Concurrency has a
+single owner — `max_concurrent` — so there is no second concurrency column and the number
+the gateway enforces is the number the simulator measures. They are exported in
+`GET /admin/config-snapshot` (as `max_concurrent`, `requests_per_minute`,
+`tokens_per_minute`, `output_tokens_per_minute` on each onboarded row; snapshots exported
+before B66 lack them and still load). An explicit `--capacity` file still wins, per
+endpoint, over what the snapshot declares.
+
 ## (b3) Endpoint API keys — two ways, exactly one per model
 
 An endpoint started with a key (vLLM `--api-key`, NIM, a gateway in front of

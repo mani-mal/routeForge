@@ -63,7 +63,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from app.eval.proposal import (CAPACITY_LIMITS, MAX_VOLUME_SCALE, ProposalError, _check_keys,
-                               _finite_number, _opt_dict, validate_capacity_limits,
+                               _finite_number, _finite_positive, _opt_dict, validate_capacity_limits,
                                volume_scale_block)
 from app.eval.scenario import ALL_APPS
 from app.eval.simulate import RowResult, _parse_ts, _utc, replay_tokens
@@ -131,6 +131,9 @@ class CapacityPlan:
     limits: dict[str, dict[str, float]] = field(default_factory=dict)
     volume: dict[str, float] = field(default_factory=dict)
     file_sha256: str | None = None
+    #: endpoint -> where its limits came from: `capacity_file` or
+    #: `snapshot_declaration` (B66). Empty when nothing is stated.
+    sources: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for flag, value, top in (("--capacity-bucket", self.bucket_seconds, MAX_BUCKET_SECONDS),
@@ -187,6 +190,39 @@ def _validate_volume(loc: str, fields: dict) -> None:
                                 f"must be a finite number > 0 and <= {MAX_VOLUME_SCALE}")
 
 
+SOURCE_FILE = "capacity_file"
+SOURCE_DECLARATION = "snapshot_declaration"
+#: onboarded-row key -> the `CAPACITY_LIMITS` key it declares. `max_concurrent`
+#: is B82's ENFORCED admission limit, read here as `max_concurrency` (one
+#: owner, no second column); the other three are declaration-only.
+DECLARED_KEYS = {"max_concurrent": "max_concurrency",
+                 "requests_per_minute": "requests_per_minute",
+                 "tokens_per_minute": "tokens_per_minute",
+                 "output_tokens_per_minute": "output_tokens_per_minute"}
+
+
+def declared_limits(snapshot: dict) -> dict[str, dict[str, float]]:
+    """`{slug: {limit: value}}` the snapshot's onboarded rows declare, in
+    `CAPACITY_LIMITS` keys. A missing or null key is "not declared" (a
+    snapshot exported before B66 carries none and declares nothing); a value
+    that is not a finite number > 0 raises `CapacityError`."""
+    out: dict[str, dict[str, float]] = {}
+    for row in snapshot.get("onboarded") or []:
+        stated: dict[str, float] = {}
+        for key, limit in DECLARED_KEYS.items():
+            value = row.get(key)
+            if value is None:
+                continue
+            if not _finite_positive(value):
+                raise CapacityError(f"onboarded.{row['slug']}.{key}",
+                                    "must be a finite number > 0 (or null for \"not declared\")")
+            stated[limit] = float(value)
+        if stated:
+            out[row["slug"]] = {limit: stated[limit] for limit in CAPACITY_LIMITS
+                                if limit in stated}
+    return out
+
+
 def build_plan(doc: dict | None, sha256: str | None, snapshot: dict, *,
                bucket_seconds: int = DEFAULT_BUCKET_SECONDS,
                min_buckets: int = DEFAULT_MIN_BUCKETS) -> CapacityPlan:
@@ -194,18 +230,25 @@ def build_plan(doc: dict | None, sha256: str | None, snapshot: dict, *,
     Every endpoint it names must be in `snapshot` -- an onboarded row
     (enabled or not) or a priced YAML pool model -- and every application
     too: a typo must never read as "no limit stated"."""
+    declared = declared_limits(snapshot)
     if doc is None:
-        return CapacityPlan(bucket_seconds=bucket_seconds, min_buckets=min_buckets)
+        return CapacityPlan(bucket_seconds=bucket_seconds, min_buckets=min_buckets,
+                            limits=declared,
+                            sources={slug: SOURCE_DECLARATION for slug in declared})
     pricing = snapshot["settings"].get("pricing")
     priced = pricing.get("models") if isinstance(pricing, dict) else None
     known = ({row["slug"] for row in snapshot["onboarded"]}
              | (set(priced) if isinstance(priced, dict) else set()))
-    limits: dict[str, dict[str, float]] = {}
+    limits: dict[str, dict[str, float]] = dict(declared)
+    sources = {slug: SOURCE_DECLARATION for slug in declared}
     for slug, stated in sorted((doc.get("endpoints") or {}).items()):
         if slug not in known:
             raise CapacityError(f"endpoints.{slug}",
                                 "not an onboarded endpoint or a priced model in the snapshot")
+        # The file wins per endpoint: what it states for a slug replaces
+        # that slug's declaration whole, so a report never mixes two sources.
         limits[slug] = {key: float(stated[key]) for key in CAPACITY_LIMITS if key in stated}
+        sources[slug] = SOURCE_FILE
     app_ids = {entry["application_id"] for entry in snapshot["apps"]}
     workload = doc.get("workload") or {}
     for app_id in workload.get("apps") or {}:
@@ -215,7 +258,8 @@ def build_plan(doc: dict | None, sha256: str | None, snapshot: dict, *,
         if app_id not in app_ids:
             raise CapacityError(f"workload.apps.{app_id}", "unknown application")
     return CapacityPlan(bucket_seconds=bucket_seconds, min_buckets=min_buckets, limits=limits,
-                        volume=volume_scale_block(workload), file_sha256=sha256)
+                        volume=volume_scale_block(workload), file_sha256=sha256,
+                        sources=sources)
 
 
 def plan_inputs(plan: CapacityPlan) -> dict:
@@ -503,6 +547,27 @@ def _rates(scaled: list[float], bucket_seconds: int) -> dict[str, float]:
             "output_tokens_per_minute": scaled[OUTPUT_TOKENS] * 60 / bucket_seconds}
 
 
+#: The quantile reported beside every peak (B66 item 7), as a percentage.
+P95 = 95
+
+
+def window_p95(values: list[float], window_buckets: int) -> float:
+    """The 95th percentile of the window's bucket averages, by the NEAREST
+    RANK rule: of the window's `window_buckets` values in ascending order,
+    the one at rank `ceil(0.95 * window_buckets)` (1-based, integer
+    arithmetic) -- always a value some bucket had, never an interpolation.
+    `values` holds the buckets that had any demand; the window's other
+    buckets are empty and count as 0, as they do in `mean_window`. Zero when
+    the window has no bucket."""
+    if window_buckets <= 0:
+        return 0.0
+    rank = (P95 * window_buckets + 99) // 100
+    zeros = window_buckets - len(values)
+    if rank <= zeros:
+        return 0.0
+    return sorted(values)[rank - zeros - 1]
+
+
 def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
                volume: Callable[[str], float], *, window_buckets: int,
                bucket_seconds: int) -> dict:
@@ -541,14 +606,18 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
     for name in DEMANDS:
         if name == "concurrency" and no_service_time:
             peak_at[name] = None
-            demand[name] = {"peak": None, "mean_window": None, "mean_active": None}
+            demand[name] = {"peak": None, "p95": None, "mean_window": None,
+                            "mean_active": None}
             continue
         peak, at = 0.0, None
         for index, rate in rates.items():           # ascending: the earliest peak wins
             if rate[name] > peak:
                 peak, at = rate[name], index
         peak_at[name] = at
-        demand[name] = {"peak": peak, "mean_window": whole_rates[name] / window_buckets,
+        demand[name] = {"peak": peak,
+                        "p95": window_p95([rate[name] for rate in rates.values()],
+                                          window_buckets),
+                        "mean_window": whole_rates[name] / window_buckets,
                         "mean_active": whole_rates[name] / active if active else 0.0}
     stated = {}
     for limit in CAPACITY_LIMITS:
@@ -559,7 +628,7 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
             # A state, not a number -- like `window_too_short`.
             stated[limit] = {
                 "limit": cap, "not_computed": TIER_DEFAULT_SERVICE_TIME, "peak": None,
-                "peak_bucket": None, "mean_window": None, "mean_active": None,
+                "p95": None, "peak_bucket": None, "mean_window": None, "mean_active": None,
                 "buckets_over": None, "buckets_over_share": None, "requests_over_share": None}
             continue
         over = [index for index, rate in rates.items() if rate[name] > cap * (1 + _OVER)]
@@ -567,6 +636,7 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
             "limit": cap,
             "not_computed": None,
             "peak": demand[name]["peak"] / cap,
+            "p95": demand[name]["p95"] / cap,
             "peak_bucket": (None if peak_at[name] is None
                             else bucket_start(peak_at[name], bucket_seconds)),
             "mean_window": demand[name]["mean_window"] / cap,
@@ -615,7 +685,8 @@ def _peak(endpoints: dict, arm: str, *, bucket_seconds: int, window_buckets: int
                 continue
             if top is None or entry["peak"] > top["utilisation"]:
                 top = {"endpoint": slug, "limit": limit, "utilisation": entry["peak"],
-                       "bucket": entry["peak_bucket"], "mean_window": entry["mean_window"],
+                       "bucket": entry["peak_bucket"], "p95": entry["p95"],
+                       "mean_window": entry["mean_window"],
                        "buckets_over_share": entry["buckets_over_share"],
                        "bucket_seconds": bucket_seconds, "buckets": window_buckets,
                        "service_after_window_share": (
@@ -677,6 +748,7 @@ def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict 
             "excluded_not_counted": sum(n for reason, n in (excluded or {}).items()
                                         if reason not in _NOT_DEMAND)},
         "volume_scale": {"base": dict(plan.volume), "proposal": proposal_volume},
+        "limit_sources": dict(plan.sources),
         "not_modelled": list(NOT_MODELLED),
         "window_too_short": too_short,
         "endpoints": {},
@@ -774,6 +846,9 @@ VOLUME_NOTE = (
 
 #: Says which bucket set each of the two averages is over (spec §6.2).
 AVERAGES_NOTE = (
+    "`p95` is the 95th percentile of the window's bucket values by the nearest-rank rule "
+    "(the value at rank ceil(0.95 x buckets) of the buckets in ascending order, empty buckets "
+    "counted as 0): it is never printed without the peak, and it is not an expected peak. "
     "`avg (window)` is over every bucket of the window, empty ones included: the "
     "time-average. `avg (active)` is over the buckets in which the endpoint had an arrival "
     "or a request in service; that count is printed with it."
@@ -879,7 +954,8 @@ def peak_text(block: dict, arm: str) -> str:
         return "n/a" + left_out if left_out else "not stated"
     cut_off = "".join(f"; {_pct(share)} of service time on {slug} falls after the window"
                       for slug, share in _after_window(block["endpoints"], arm))
-    return (f"peak {_pct(peak['utilisation'])} / avg {_pct(peak['mean_window'])}, over 100% "
+    return (f"peak {_pct(peak['utilisation'])} / p95 {_pct(peak['p95'])} / "
+            f"avg {_pct(peak['mean_window'])}, over 100% "
             f"in {_pct(peak['buckets_over_share'])} of {peak['buckets']} buckets "
             f"({peak['endpoint']}, {peak['limit']}, {peak['bucket_seconds']} s buckets)"
             + cut_off + left_out)
@@ -902,6 +978,12 @@ def window_lines(block: dict) -> list[str]:
     if block["volume_scale"]["base"]:
         lines += ["Volume scale stated for both arms: "
                   f"{_scale_text(block['volume_scale']['base'])}.", ""]
+    if block.get("limit_sources"):
+        lines += ["Where each endpoint's stated limits came from (an explicit `--capacity` "
+                  "file wins per endpoint over the snapshot's declarations): "
+                  + ", ".join(f"{slug}: {source}"
+                              for slug, source in sorted(block["limit_sources"].items()))
+                  + ".", ""]
     if rows["without_ts"]:
         lines += [f"**Note:** {rows['without_ts']} simulated row(s) have no timestamp and are "
                   "in no bucket: demand is understated by them.", ""]
