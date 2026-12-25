@@ -183,7 +183,7 @@ def test_c14_the_cli_reports_the_hand_computed_utilisation(tmp_path):           
     assert current["max_concurrency"]["requests_over_share"] == 0.75
     assert sim["capacity"]["peak"]["proposed"] == {
         "endpoint": "local-cheap", "limit": "output_tokens_per_minute", "utilisation": 4.8,
-        "bucket": "2026-09-20T12:20:00+00:00", "mean_window": 2.133333,
+        "bucket": "2026-09-20T12:20:00+00:00", "p95": 4.8, "mean_window": 2.133333,
         "buckets_over_share": 0.333333, "bucket_seconds": 60, "buckets": 30,
         "service_after_window_share": 0.0}
     # Volume changed nothing else: no route moved and no cost figure doubled.
@@ -193,9 +193,9 @@ def test_c14_the_cli_reports_the_hand_computed_utilisation(tmp_path):           
     text = (out / "report.md").read_text()
     assert ("| max_concurrency | proposed | 1 | 240.0% | 106.7% | 106.7% | 10 of 30 | 75.0% | "
             "2026-09-20T12:20:00+00:00 |") in text
-    assert ("Peak load: current peak 240.0% / avg 106.7%, over 100% in 33.3% of 30 buckets "
+    assert ("Peak load: current peak 240.0% / avg 106.7% / p95 240.0%, over 100% in 33.3% of 30 buckets "
             "(local-cheap, output_tokens_per_minute, 60 s buckets); proposed peak 480.0% / "
-            "avg 213.3%, over 100% in 33.3% of 30 buckets (local-cheap, "
+            "avg 213.3% / p95 480.0%, over 100% in 33.3% of 30 buckets (local-cheap, "
             "output_tokens_per_minute, 60 s buckets).") in text
     assert text.split("## Capacity\n\n")[1].split("\n")[:24] == caveat_lines()
 
@@ -210,7 +210,7 @@ def test_a_capacity_stated_only_in_the_proposal_is_enough(tmp_path):
     assert entry["proposed"]["limits"]["max_concurrency"]["peak"] == 0.6
     assert sim["capacity"]["peak"] == {"current": None, "proposed": {
         "endpoint": "local-cheap", "limit": "max_concurrency", "utilisation": 0.6,
-        "bucket": "2026-09-20T12:20:00+00:00", "mean_window": 0.266667,
+        "bucket": "2026-09-20T12:20:00+00:00", "p95": 0.6, "mean_window": 0.266667,
         "buckets_over_share": 0.0, "bucket_seconds": 60, "buckets": 30,
         "service_after_window_share": 0.0}}
 
@@ -372,3 +372,44 @@ def test_c15_an_asserted_latency_too_long_to_place_is_refused(tmp_path, capsys, 
     code, out = _own_scenarios(tmp_path, [("slow-box", body)], capacity=LIMITS)
     _refused(capsys, code, out,
              "error: capacity: scenarios[0](slow-box).endpoints.local-cheap.latency_ms: ")
+
+
+# --- B66: limits declared on the snapshot's onboarded rows --------------------------
+
+def _declaring_snapshot(**decl) -> dict:
+    from tests.eval.sim_fixtures import app_entry, make_snapshot, onboarded_row
+    return make_snapshot(onboarded=[onboarded_row("local-cheap", "cheap", **decl)],
+                         apps=[app_entry("app-a"), app_entry("app-b")])
+
+
+def test_b66_a_declared_limit_adds_a_capacity_section_with_no_file(tmp_path):
+    code, out = _own_run(tmp_path, {}, snapshot=_declaring_snapshot(declared_requests_per_minute=10.0))
+    assert code == 0
+    doc = json.loads((out / "simulation.json").read_text())
+    assert doc["capacity"]["limit_sources"] == {"local-cheap": "snapshot_declaration"}
+    stated = doc["capacity"]["endpoints"]["local-cheap"]["current"]["limits"]
+    assert set(stated) == {"requests_per_minute"} and stated["requests_per_minute"]["p95"] is not None
+    assert "snapshot_declaration" in (out / "report.md").read_text()
+
+
+def test_b66_max_concurrent_is_read_as_max_concurrency(tmp_path):
+    code, out = _own_run(tmp_path, {}, snapshot=_declaring_snapshot(max_concurrent=1))
+    assert code == 0
+    doc = json.loads((out / "simulation.json").read_text())
+    stated = doc["capacity"]["endpoints"]["local-cheap"]["current"]["limits"]
+    assert set(stated) == {"max_concurrency"} and stated["max_concurrency"]["limit"] == 1.0
+
+
+def test_b66_an_explicit_capacity_file_wins_per_endpoint(tmp_path):
+    code, out = _own_run(tmp_path, {}, snapshot=_declaring_snapshot(declared_requests_per_minute=10.0),
+                         capacity={"local-cheap": {"tokens_per_minute": 10000}})
+    assert code == 0
+    doc = json.loads((out / "simulation.json").read_text())
+    assert doc["capacity"]["limit_sources"] == {"local-cheap": "capacity_file"}
+    assert set(doc["capacity"]["endpoints"]["local-cheap"]["current"]["limits"]) == {
+        "tokens_per_minute"}
+
+
+def test_b66_a_snapshot_with_no_declaration_gets_no_capacity_section(tmp_path):
+    code, out = _own_run(tmp_path, {})
+    assert code == 0 and "capacity" not in json.loads((out / "simulation.json").read_text())

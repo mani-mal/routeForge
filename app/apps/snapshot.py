@@ -29,7 +29,14 @@ SCHEMA = "routeforge.config-snapshot/v1"
 _ONBOARDED_FIELDS = ("slug", "display_name", "provider", "tier", "quality",
                      "price_input", "price_output", "price_cached_input",
                      "enabled", "allowed_app_ids", "region", "prompt_retention",
-                     "accepts_raw_sensitive", "context_window")
+                     "accepts_raw_sensitive", "context_window",
+                     # B66: capacity the operator stated for the offline
+                     # simulator. `max_concurrent` is B82's enforced limit (the
+                     # simulator reads it as `max_concurrency`); the other three
+                     # are declaration-only. Snapshots exported before B66 lack
+                     # all four and stay loadable.
+                     "max_concurrent", "declared_requests_per_minute", "declared_tokens_per_minute",
+                     "declared_output_tokens_per_minute")
 _PROVIDER_FIELDS = ("enabled", "region", "prompt_retention", "accepts_raw_sensitive")
 #: The deployment posture defaults and ceilings `compile_policy` reads from
 #: `settings.serving` (env-overridable via SP_* in `app/config/loader.py`).

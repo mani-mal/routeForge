@@ -342,8 +342,9 @@ def test_c14_utilisation_matches_the_closed_form():                             
                              ("requests_per_minute", 12.0, 160 / 30),
                              ("tokens_per_minute", 12000.0, 160000 / 30),
                              ("output_tokens_per_minute", 1200.0, 16000 / 30)):
+        # p95 (nearest rank 29 of 30): the 29th ascending value is a busy minute.
         assert arm["demand"][name] == pytest.approx(
-            {"peak": peak, "mean_window": mean, "mean_active": mean}), name
+            {"peak": peak, "p95": peak, "mean_window": mean, "mean_active": mean}), name
     for limit, peak, mean in (("max_concurrency", 1.2, 0.5333333),
                               ("requests_per_minute", 1.2, 0.5333333),
                               ("tokens_per_minute", 1.2, 0.5333333),
@@ -358,7 +359,7 @@ def test_c14_utilisation_matches_the_closed_form():                             
     assert block["peak"]["current"] == {
         "endpoint": "local-cheap", "limit": "output_tokens_per_minute",
         "utilisation": pytest.approx(2.4), "bucket": "2026-09-20T12:20:00+00:00",
-        "mean_window": pytest.approx(1.0666667), "buckets_over_share": pytest.approx(1 / 3),
+        "p95": pytest.approx(2.4), "mean_window": pytest.approx(1.0666667), "buckets_over_share": pytest.approx(1 / 3),
         "bucket_seconds": 60, "buckets": 30, "service_after_window_share": 0.0}
     assert block["endpoints"]["local-cheap"]["proposed"] == arm          # nothing proposed
 
@@ -395,9 +396,9 @@ def test_c14_a_request_that_crosses_buckets_is_spread_over_them():              
     assert arm["active_buckets"] == 13 and arm["service_time_ms"] == {"mean": 90000.0,
                                                                        "max": 90000}
     assert arm["demand"]["concurrency"] == pytest.approx(
-        {"peak": 1.5, "mean_window": 12 * 90 / (13 * 60), "mean_active": 12 * 90 / (13 * 60)})
+        {"peak": 1.5, "p95": 1.5, "mean_window": 12 * 90 / (13 * 60), "mean_active": 12 * 90 / (13 * 60)})
     assert arm["demand"]["requests_per_minute"] == pytest.approx(
-        {"peak": 1.0, "mean_window": 12 / 13, "mean_active": 12 / 13})
+        {"peak": 1.0, "p95": 1.0, "mean_window": 12 / 13, "mean_active": 12 / 13})
     stated = arm["limits"]["max_concurrency"]
     assert stated["peak_bucket"] == "2026-09-20T12:01:00+00:00"
     assert (stated["buckets_over"], stated["buckets_over_share"]) == (11, pytest.approx(11 / 13))
@@ -666,7 +667,7 @@ def test_a_row_served_where_it_was_recorded_keeps_its_own_service_time():
                                            "asserted": 0}
     assert arm["service_time_ms"] == {"mean": 6000.0, "max": 10000}
     assert arm["demand"]["concurrency"] == pytest.approx(
-        {"peak": 0.2, "mean_window": 0.2, "mean_active": 0.2})
+        {"peak": 0.2, "p95": 0.2, "mean_window": 0.2, "mean_active": 0.2})
 
 
 def test_a_moved_row_gets_the_endpoints_mean_recorded_latency_not_the_median():
@@ -780,7 +781,7 @@ def test_an_asserted_latency_replaces_every_other_source_in_the_proposed_arm():
 #: 30 minutes, one request every 10 s, each really 10 s: 1.0 in service.
 _STEADY_TEN_SECONDS = [(10 * i + 1, 10.0) for i in range(180)]
 _NOT_COMPUTED = {"limit": 1.0, "not_computed": "tier_default_service_time", "peak": None,
-                 "peak_bucket": None, "mean_window": None, "mean_active": None,
+                 "p95": None, "peak_bucket": None, "mean_window": None, "mean_active": None,
                  "buckets_over": None, "buckets_over_share": None, "requests_over_share": None}
 
 
@@ -807,7 +808,7 @@ def test_a_tier_default_is_not_a_service_time_so_no_concurrency_is_computed():
     assert new["service_time_sources"] == {"recorded": 0, "endpoint_mean": 0, "replay": 180,
                                            "asserted": 0}
     assert new["limits"]["max_concurrency"] == _NOT_COMPUTED
-    assert new["demand"]["concurrency"] == {"peak": None, "mean_window": None,
+    assert new["demand"]["concurrency"] == {"peak": None, "p95": None, "mean_window": None,
                                             "mean_active": None}
     # A rate limit counts arrivals: no service time is in it.
     assert new["requests"] == 180.0
@@ -1211,11 +1212,11 @@ def test_an_endpoint_with_a_limit_and_no_rows_is_shown_at_zero():
     assert arm["service_time_ms"] == {"mean": None, "max": None}
     assert (arm["replay_share"], arm["replay_source"]) == (None, None)
     assert arm["limits"]["max_concurrency"] == {
-        "limit": 4.0, "not_computed": None, "peak": 0.0, "peak_bucket": None,
+        "limit": 4.0, "not_computed": None, "peak": 0.0, "p95": 0.0, "peak_bucket": None,
         "mean_window": 0.0, "mean_active": 0.0, "buckets_over": 0, "buckets_over_share": 0.0,
         "requests_over_share": None}
     assert block["peak"]["current"] == {
-        "endpoint": "local-big", "limit": "max_concurrency", "utilisation": 0.0, "bucket": None,
+        "endpoint": "local-big", "limit": "max_concurrency", "utilisation": 0.0, "bucket": None, "p95": 0.0,
         "mean_window": 0.0, "buckets_over_share": 0.0, "bucket_seconds": 60, "buckets": 12,
         "service_after_window_share": None}
 
@@ -1433,17 +1434,18 @@ def test_c10_no_key_ranks_recommends_or_prescribes():                           
     assert not [w for w in words if any(b in w.lower() for b in CAPACITY_BANNED)]
     # Exactly these keys: there is no overflow, rejection or remedy field.
     assert set(block) == {"method", "bucket_seconds", "min_buckets", "window", "rows",
-                          "volume_scale", "not_modelled", "window_too_short", "endpoints",
+                          "volume_scale", "limit_sources", "not_modelled", "window_too_short",
+                          "endpoints",
                           "peak", "concurrency_not_computed"}
     assert set(block["endpoints"]["local-cheap"]["current"]) == {
         "requests", "active_buckets", "service_time_sources", "service_time_ms", "replay_share",
         "replay_source", "service_ms_after_window", "service_after_window_share",
         "estimated_token_rows", "demand", "limits"}
     assert set(block["endpoints"]["local-cheap"]["current"]["limits"]["max_concurrency"]) == {
-        "limit", "not_computed", "peak", "peak_bucket", "mean_window", "mean_active",
+        "limit", "not_computed", "peak", "p95", "peak_bucket", "mean_window", "mean_active",
         "buckets_over", "buckets_over_share", "requests_over_share"}
     assert set(block["peak"]["current"]) == {
-        "endpoint", "limit", "utilisation", "bucket", "mean_window", "buckets_over_share",
+        "endpoint", "limit", "utilisation", "bucket", "p95", "mean_window", "buckets_over_share",
         "bucket_seconds", "buckets", "service_after_window_share"}
 
 

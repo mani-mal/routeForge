@@ -81,8 +81,7 @@ from app.config.loader import load_settings  # noqa: E402
 from app.eval.advisor_report import advisor_report, render_advisor_report  # noqa: E402
 from app.eval.capacity import (  # noqa: E402
     DEFAULT_BUCKET_SECONDS, DEFAULT_MIN_BUCKETS, MAX_BUCKET_SECONDS, CapacityError, CapacityPlan,
-    build_plan,
-    capacity_block, load_capacity, render_capacity_section, sets_volume, states_capacity,
+    build_plan, capacity_block, declared_limits, load_capacity, render_capacity_section, sets_volume, states_capacity,
 )
 from app.eval.capacity import plan_inputs as capacity_inputs  # noqa: E402
 from app.eval.narrowing import (  # noqa: E402
@@ -232,7 +231,11 @@ def _capacity_plan(args: argparse.Namespace, snapshot: dict,
     tuning = [flag for flag, value in (("--capacity-bucket", args.capacity_bucket),
                                        ("--capacity-min-buckets", args.capacity_min_buckets))
               if value is not None]
-    if args.capacity is None and not any(states_capacity(p) for p in proposals):
+    # B66: limits the snapshot's onboarded rows declare count as stated, but
+    # only when there is a proposed arm to measure them against -- a run with
+    # no proposal never fails because a snapshot happens to declare one.
+    declared = bool(proposals) and bool(declared_limits(snapshot))
+    if args.capacity is None and not declared and not any(states_capacity(p) for p in proposals):
         if tuning:
             raise ValueError(f"{', '.join(tuning)} given with no capacity stated "
                              "(--capacity, or a proposal's capacity key)")
