@@ -1,0 +1,186 @@
+"""B149: a keepalive stream's pipeline task is tied to the RESPONSE, not to its
+body generator.
+
+`_serve_admitted` starts the pipeline as a task and, when it outlasts one
+keepalive interval, answers with an SSE stream whose generator watches that
+task. An async generator that never starts never runs its `finally`, and one
+abandoned at a `yield` runs it only when garbage-collected -- so a failed
+`http.response.start`, a response whose body is never iterated, or a send that
+fails mid-body used to leave the task running with no caller: the backend call
+billed, no `cancelled` usage/outcome row, and the concurrency slot released
+while the orphan still used the backend.
+
+Contract asserted here, driving the real ASGI app with a hostile `send`:
+the task is cancelled, it is metered `cancelled` exactly once (usage row and
+routing outcome), and the concurrency slot is released only AFTER that.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from app.api import routes
+from app.apps.models import RoutingOutcome, UsageRecord
+from app.gateway.backends import litellm_backend
+from tests._litellm_fake import make_response
+from tests.onboarding.harness import conformance_client, onboard
+
+_TURN = {"model": "auto", "stream": True,
+         "messages": [{"role": "user", "content": "summarise the open incidents"}]}
+
+
+def _rows(c, model, **where):
+    async def go():
+        from sqlalchemy import select
+        async with c.app.state.db.session() as s:
+            stmt = select(model)
+            for k, v in where.items():
+                stmt = stmt.where(getattr(model, k) == v)
+            return list((await s.execute(stmt)).scalars().all())
+    return c.portal.call(go)
+
+
+def _setup(monkeypatch, c, app_id: str, *, backend_delay: float):
+    """A max_concurrent=1 streaming app, a fast keepalive, a slow backend, and
+    an ordered event log: backend cancelled / metered cancelled / released."""
+    app = onboard(c, app_id, max_concurrent=1, stream_mode="verified_then_stream")
+    s = c.app.state.settings
+    c.app.state.settings = s.model_copy(update={
+        "serving": s.serving.model_copy(update={"stream_keepalive_s": 0.05})})
+    events: list[str] = []
+
+    async def slow(**kw):
+        try:
+            await asyncio.sleep(backend_delay)
+        except asyncio.CancelledError:
+            events.append("backend_cancelled")
+            raise
+        return make_response(content="late answer")
+    monkeypatch.setattr(litellm_backend, "acompletion", slow)
+
+    real_record = routes._record_cancelled
+
+    async def record(*a, **k):
+        events.append("metered_cancelled")
+        await real_record(*a, **k)
+    monkeypatch.setattr(routes, "_record_cancelled", record)
+
+    real_release = routes.release_shielded
+
+    async def release(ticket, pending=None):
+        events.append("released")
+        await real_release(ticket, pending)
+    monkeypatch.setattr(routes, "release_shielded", release)
+    return app, events
+
+
+def _scope(app) -> dict:
+    headers = [(b"content-type", b"application/json"), (b"host", b"testserver")]
+    headers += [(k.lower().encode(), v.encode()) for k, v in app.headers.items()]
+    return {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1", "method": "POST", "scheme": "http",
+            "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions",
+            "root_path": "", "query_string": b"", "headers": headers,
+            "client": ("127.0.0.1", 50000), "server": ("testserver", 80)}
+
+
+def _receive_once():
+    body = json.dumps(_TURN).encode()
+    sent = {"done": False}
+
+    async def receive():
+        if not sent["done"]:
+            sent["done"] = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.sleep(30)  # the client never reports a disconnect
+        return {"type": "http.disconnect"}
+    return receive
+
+
+def _assert_orphan_settled(c, app, events):
+    in_flight = c.portal.call(c.app.state.admission.in_flight, app.app_id)
+    assert in_flight == 0
+    assert "backend_cancelled" in events, events
+    cancelled = _rows(c, UsageRecord, application_id=app.app_id, status="cancelled")
+    assert len(cancelled) == 1
+    assert not _rows(c, UsageRecord, application_id=app.app_id, status="ok")
+    outcomes = _rows(c, RoutingOutcome, application_id=app.app_id)
+    assert [o.status for o in outcomes] == ["cancelled"]
+    assert outcomes[0].request_id == cancelled[0].request_id
+    # The slot is released only after the task is cancelled and metered.
+    assert events.index("backend_cancelled") < events.index("metered_cancelled")
+    assert events.index("metered_cancelled") < events.index("released")
+    assert events.count("metered_cancelled") == 1
+
+
+@pytest.mark.parametrize("fail_on", ["http.response.start", "http.response.body"])
+def test_send_failure_cancels_and_meters_the_pipeline_task(monkeypatch, fail_on):
+    """`http.response.start` failing: the body generator never starts.
+    `http.response.body` failing: it is left suspended at its first `yield`."""
+    with conformance_client() as c:
+        app, events = _setup(monkeypatch, c, f"b149-{fail_on[-5:]}", backend_delay=5.0)
+
+        async def go():
+            async def send(msg):
+                if msg["type"] == fail_on:
+                    raise OSError("client gone")
+            with pytest.raises(Exception):
+                await c.app(_scope(app), _receive_once(), send)
+        c.portal.call(go)
+        _assert_orphan_settled(c, app, events)
+
+
+def test_response_whose_body_is_never_iterated_still_settles_the_task(monkeypatch):
+    """The response is called, but its body is never iterated (an ASGI layer
+    that drops the body): the pipeline task must not outlive the response."""
+    from starlette.responses import StreamingResponse
+
+    async def never_iterates(self, scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+    monkeypatch.setattr(StreamingResponse, "__call__", never_iterates)
+    with conformance_client() as c:
+        app, events = _setup(monkeypatch, c, "b149-dropped", backend_delay=5.0)
+
+        async def go():
+            async def send(msg):
+                pass
+            await c.app(_scope(app), _receive_once(), send)
+        c.portal.call(go)
+        _assert_orphan_settled(c, app, events)
+
+
+def test_asgi_call_cancelled_before_the_first_frame_settles_the_task(monkeypatch):
+    """The server cancels the ASGI call while `http.response.start` is still
+    being sent (a shutdown): the cleanup is shielded and still runs."""
+    with conformance_client() as c:
+        app, events = _setup(monkeypatch, c, "b149-asgi-cancel", backend_delay=5.0)
+
+        async def go():
+            started = asyncio.Event()
+
+            async def send(msg):
+                if msg["type"] == "http.response.start":
+                    started.set()
+                    await asyncio.sleep(30)
+            call = asyncio.ensure_future(c.app(_scope(app), _receive_once(), send))
+            await started.wait()
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            await asyncio.sleep(0.1)  # let the shielded release task finish
+        c.portal.call(go)
+        _assert_orphan_settled(c, app, events)
+
+
+def test_completed_keepalive_stream_is_metered_exactly_once(monkeypatch):
+    with conformance_client() as c:
+        app, events = _setup(monkeypatch, c, "b149-complete", backend_delay=0.3)
+        r = app.client.post("/v1/chat/completions", headers=app.headers, json=_TURN)
+        assert r.status_code == 200
+        assert ": keepalive" in r.text and r.text.rstrip().endswith("data: [DONE]")
+        ok = _rows(c, UsageRecord, application_id=app.app_id)
+        assert [u.status for u in ok] == ["ok"]
+        assert [o.status for o in _rows(c, RoutingOutcome, application_id=app.app_id)] == ["ok"]
+        assert "metered_cancelled" not in events and "backend_cancelled" not in events
+        assert c.portal.call(c.app.state.admission.in_flight, app.app_id) == 0

@@ -12,7 +12,7 @@ import secrets
 import time
 from dataclasses import dataclass
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 import anyio
 from fastapi.encoders import jsonable_encoder
@@ -1948,6 +1948,86 @@ class _ReleasingResponse(Response):
             await release_shielded(self._ticket, self._pending)
 
 
+class _KeepaliveSettlement:
+    """B149: settles a keepalive stream's pipeline task exactly once, from
+    whichever runs first -- the body generator's `finally` or the response's
+    `__call__` `finally` (`_TaskBoundResponse`). A task still running is
+    cancelled and metered `cancelled` (usage row + routing outcome); a task
+    that already finished is only retrieved (its own path metered it)."""
+
+    def __init__(self, task: "asyncio.Task[dict]",
+                 record: Callable[[], Awaitable[None]]) -> None:
+        self.task = task
+        self._record = record
+        self.cancelled_recorded = False
+        self.settled = False
+
+    async def record_cancelled(self) -> None:
+        """The generator's disconnect poll: meter `cancelled` now (once)."""
+        if self.cancelled_recorded:
+            return
+        self.cancelled_recorded = True
+        await self._record()
+
+    async def settle(self) -> None:
+        if self.settled:
+            return
+        self.settled = True
+        # Snapshot before cancel: task.cancel() doesn't flip done() right
+        # away, so this is the one true read of "did the backend finish
+        # before the client left". Not done -> cancel it and meter
+        # `cancelled`. Done (success, error frame already sent, or a
+        # disconnect mid-answer-send after `_finalize` already recorded `ok`)
+        # -> nothing to cancel and nothing to re-meter.
+        was_done = self.task.done()
+        if not was_done:
+            self.task.cancel()
+        # Shielded: on a real ASGI disconnect (uvicorn ASGI spec 2.3 +
+        # Starlette 1.3.1), `StreamingResponse` runs `listen_for_disconnect`
+        # in an anyio task group whose cancel scope cancels the generator AND
+        # KEEPS RE-CANCELLING it, and a server shutdown cancels the ASGI call
+        # itself -- so an unshielded await here would raise CancelledError
+        # and the row would never be written. `task.cancel()` above stays
+        # unshielded (no await); only retrieving the already-cancelled task
+        # and writing the row are shielded -- never a long backend wait.
+        with anyio.CancelScope(shield=True):
+            # Retrieve the outcome on every exit path, or asyncio logs "Task
+            # exception was never retrieved".
+            await asyncio.gather(self.task, return_exceptions=True)
+            if not was_done:
+                await self.record_cancelled()
+
+
+class _TaskBoundResponse(StreamingResponse):
+    """B149: a keepalive SSE response that owns its pipeline task. When the
+    ASGI call returns -- stream end, a send error on `http.response.start` or
+    mid-body, a body never iterated, or the call itself cancelled -- the
+    `finally` closes the body generator (running its own `finally` if it
+    started; a no-op if it never did) and then settles the task. Exactly once:
+    a task the generator already settled is not touched again. Runs inside
+    the B59 `_ReleasingResponse` wrapper, so the admission slot is released
+    only after the task has been cancelled and metered."""
+
+    def __init__(self, inner: StreamingResponse, body: AsyncIterator[str],
+                 settlement: _KeepaliveSettlement) -> None:
+        self.__dict__.update(inner.__dict__)
+        self._inner = inner
+        self._body = body
+        self._settlement = settlement
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await self._inner(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self._body.aclose()
+                except Exception:
+                    logging.getLogger("serving.api").warning(
+                        "keepalive body close failed (swallowed)", exc_info=True)
+                await self._settlement.settle()
+
+
 def _release_when_sent(resp: StreamingResponse, ticket: AdmissionTicket,
                        pending: set) -> Response:
     return _ReleasingResponse(resp, ticket, pending)
@@ -2260,13 +2340,22 @@ async def _serve_admitted(body: ChatRequest, request: Request, *, s, request_id:
             keepalive = s.serving.stream_keepalive_s
             done, _ = await _wait_or_cancel_on_shutdown(task, keepalive)
             if not done:
-                return sse_response(_keepalive_stream(
+                # B149: the task is settled by the RESPONSE, not only by the
+                # generator -- one that never starts never runs its `finally`.
+                settlement = _KeepaliveSettlement(
+                    task, lambda: _record_cancelled(
+                        request, tenant=tenant, request_id=request_id,
+                        started=started, s=s, internals=internals,
+                        app_langfuse=app_langfuse, session_id=session_id,
+                        started_ns=started_ns, **outcome_kw))
+                agen = _keepalive_stream(
                     request, task=task, keepalive_s=keepalive, request_id=request_id,
                     body=body, tenant=tenant, app_policy=app_policy,
                     app_langfuse=app_langfuse, profile=profile,
                     session_id=session_id, s=s, started=started,
                     internals=internals,
-                    started_ns=started_ns, **outcome_kw))
+                    started_ns=started_ns, settlement=settlement, **outcome_kw)
+                return _TaskBoundResponse(sse_response(agen), agen, settlement)
             resp = task.result()   # raises -> the except clauses below map it
         else:
             task = asyncio.create_task(request.app.state.pipeline.run(
@@ -2808,7 +2897,9 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
                             workload: str | None = None,
                             workload_source: str = "none",
                             outcome_session: str | None = None,
-                            requested_alias: str | None = None) -> AsyncIterator[str]:
+                            requested_alias: str | None = None,
+                            settlement: _KeepaliveSettlement | None = None,
+                            ) -> AsyncIterator[str]:
     """SSE for a streamed request whose complete, verified answer is not ready
     within one keepalive interval. Sends a keepalive comment each interval until
     the pipeline task finishes, then the same frames `verified_then_stream`
@@ -2836,9 +2927,20 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
     -- so a still-running task is always cancelled and awaited (never leaving
     a dangling "Task exception was never retrieved" task), and a disconnect
     that happened before the answer was delivered is metered as `cancelled`,
-    never `ok`. `cancelled_recorded` keeps the two paths from double-recording
-    the same disconnect."""
-    cancelled_recorded = False
+    never `ok`. The `_KeepaliveSettlement` keeps the two paths from
+    double-recording the same disconnect, and (B149) is shared with the
+    `_TaskBoundResponse` that settles the task when this generator never ran
+    or never reached its `finally`. Called with no `settlement` (direct
+    callers), it builds its own."""
+    if settlement is None:
+        settlement = _KeepaliveSettlement(task, lambda: _record_cancelled(
+            request, tenant=tenant, request_id=request_id,
+            started=started, s=s, internals=internals,
+            workload=workload, workload_source=workload_source,
+            outcome_session=outcome_session,
+            requested_alias=requested_alias,
+            app_langfuse=app_langfuse, session_id=session_id,
+            started_ns=started_ns))
     try:
         yield SSE_KEEPALIVE  # one immediately: the route already waited one
                              # full interval before opening this stream, so
@@ -2859,15 +2961,7 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
                 # wait happens here.
                 with anyio.CancelScope(shield=True):
                     await asyncio.gather(task, return_exceptions=True)
-                    await _record_cancelled(
-                        request, tenant=tenant, request_id=request_id,
-                        started=started, s=s, internals=internals,
-                        workload=workload, workload_source=workload_source,
-                        outcome_session=outcome_session,
-                        requested_alias=requested_alias,
-                        app_langfuse=app_langfuse, session_id=session_id,
-                        started_ns=started_ns)
-                cancelled_recorded = True
+                    await settlement.record_cancelled()
                 return  # client is gone -- no keepalive/answer/error frame follows
             yield SSE_KEEPALIVE
         try:
@@ -2923,39 +3017,10 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
                                       finish_reason=resp["choices"][0].get("finish_reason")):
             yield frame
     finally:
-        # Snapshot before cancel: task.cancel() doesn't flip done() right
-        # away, so this is the one true read of "did the backend finish
-        # before the client left". Not done -> the client left while the
-        # pipeline was still working: cancel it and meter `cancelled`. Done
-        # (success, error frame already sent, or a disconnect mid-answer-send
-        # after `_finalize` already recorded `ok`) -> nothing to cancel and
-        # nothing to re-meter.
-        was_done = task.done()
-        if not was_done:
-            task.cancel()
-        # Shielded: on a real ASGI disconnect (uvicorn ASGI spec 2.3 +
-        # Starlette 1.3.1), `StreamingResponse` runs `listen_for_disconnect`
-        # in an anyio task group whose cancel scope cancels this generator
-        # AND KEEPS RE-CANCELLING it -- so the first unshielded await below
-        # would raise CancelledError again immediately, and `_record_cancelled`
-        # would never run. `task.cancel()` above stays unshielded (no await);
-        # only retrieving the already-cancelled/already-done task and writing
-        # the cancelled row are shielded -- never a long wait on the backend.
-        with anyio.CancelScope(shield=True):
-            # Retrieve the outcome on every exit path -- a task that finished
-            # (successfully or with an exception) between the last check and
-            # generator close must still have its result/exception consumed, or
-            # asyncio logs "Task exception was never retrieved".
-            await asyncio.gather(task, return_exceptions=True)
-            if not was_done and not cancelled_recorded:
-                await _record_cancelled(
-                    request, tenant=tenant, request_id=request_id,
-                    started=started, s=s, internals=internals,
-                    workload=workload, workload_source=workload_source,
-                    outcome_session=outcome_session,
-                    requested_alias=requested_alias,
-                    app_langfuse=app_langfuse, session_id=session_id,
-                    started_ns=started_ns)
+        # Cancels a still-running task and meters it `cancelled`; retrieves a
+        # finished one. Exactly once across this `finally` and the response
+        # wrapper's (B149) -- see `_KeepaliveSettlement.settle`.
+        await settlement.settle()
 
 
 class _WatchedDeltas:
