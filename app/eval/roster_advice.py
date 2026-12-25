@@ -29,15 +29,14 @@ How each decision is made (the rulings are in `docs/reference/roster-advisor.md`
   with overlapping intervals is not flagged.
 - **Drift** compares the first and last third of the window.
 
-Deterministic: bootstrap draws are seeded from the endpoint, workload and
-statistic; nothing reads a clock or the global random state.
+Deterministic: intervals are order statistics of the sorted sample; nothing reads
+a clock or a random source.
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
 import math
-import random
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -46,7 +45,6 @@ SCHEMA = "routeforge.roster-advice/v1"
 CANDIDATES_SCHEMA = "routeforge.roster-candidates/v1"
 
 UNTAGGED = "(untagged)"
-BOOTSTRAP_REPLICATES = 1000
 P95_MIN_SAMPLES = 200         # below this p95 is not used in a dominance claim
 ERROR_POINT_MARGIN = 0.02     # A's error rate may exceed B's by at most this
 Z95 = 1.959964
@@ -82,7 +80,6 @@ class AdviceConfig:
     price_drift_ratio: float = 0.10     # |last/first - 1|
     error_rise: float = 0.05            # absolute rise in error rate
     seed: int = 0
-    replicates: int = BOOTSTRAP_REPLICATES
 
 
 # --------------------------------------------------------------------------- loading
@@ -336,38 +333,39 @@ def wilson(k: int, n: int) -> tuple[float, float]:
     return (max(0.0, c - h), min(1.0, c + h))
 
 
+EXACT_RANK_MAX_N = 1000
+
+
+def _ranks(n: int, q: float) -> tuple[int, int]:
+    """1-based order-statistic ranks (lo, hi) bracketing the q-quantile with
+    95% distribution-free coverage. Exact binomial (log space, no overflow)
+    up to `EXACT_RANK_MAX_N`; the normal approximation above it. Where a rank
+    falls off the sample it is clamped to the extreme."""
+    if n > EXACT_RANK_MAX_N:
+        half = Z95 * math.sqrt(n * q * (1 - q))
+        return (max(1, math.floor(n * q - half)), min(n, math.ceil(n * q + half) + 1))
+    lq, l1q, lg = math.log(q), math.log1p(-q), math.lgamma(n + 1)
+    acc, lo, hi = 0.0, 1, n
+    hi_set = False
+    for k in range(n + 1):             # acc = P(Bin(n, q) <= k)
+        acc += math.exp(lg - math.lgamma(k + 1) - math.lgamma(n - k + 1) + k * lq + (n - k) * l1q)
+        r = k + 1                      # rank r needs P(X <= r-1) = acc
+        if r <= n and acc <= 0.025:
+            lo = r
+        if not hi_set and r <= n and acc >= 0.975:
+            hi, hi_set = r, True
+    return lo, hi
+
+
 def quantile_ci(values: list[float], p: float) -> dict[str, float]:
-    """Point estimate and 95% distribution-free (order-statistic, binomial)
-    interval for the p-th percentile. Where n is too small for the rank to
-    exist (p95 below n=59) the missing end is the sample extreme, so the
-    interval is conservative rather than falsely tight."""
+    """Point estimate and 95% distribution-free (order-statistic) interval for
+    the p-th percentile, used for every latency percentile. Deterministic, one
+    sort. Where n is too small for a rank to exist (p95 below n=59) the missing
+    end is the sample extreme, so the interval is conservative, not falsely tight."""
     vals = sorted(values)
-    n, q = len(vals), p / 100
     point = _pct(vals, p)
-    # cdf[k] = P(Bin(n, q) <= k)
-    cdf, acc = [], 0.0
-    for k in range(n + 1):
-        acc += math.comb(n, k) * q ** k * (1 - q) ** (n - k)
-        cdf.append(min(acc, 1.0))
-    lo_rank = max([r for r in range(1, n + 1) if cdf[r - 1] <= 0.025], default=1)
-    hi_rank = min([r for r in range(1, n + 1) if cdf[r - 1] >= 0.975], default=n)
+    lo_rank, hi_rank = _ranks(len(vals), p / 100)
     return {"point": point, "lo": min(vals[lo_rank - 1], point), "hi": max(vals[hi_rank - 1], point)}
-
-
-def bootstrap_percentile(values: list[float], p: float, *, seed: str, replicates: int
-                         ) -> dict[str, float]:
-    """Point estimate and 95% percentile-bootstrap interval of the p-th
-    percentile. Deterministic for a given seed string."""
-    vals = sorted(values)
-    point = _pct(vals, p)
-    if len(vals) < 2:
-        return {"point": point, "lo": point, "hi": point}
-    rng = random.Random(seed)
-    n = len(vals)
-    stats = sorted(_pct(sorted(rng.choices(vals, k=n)), p) for _ in range(replicates))
-    lo = stats[max(0, math.ceil(0.025 * replicates) - 1)]
-    hi = stats[min(replicates - 1, math.ceil(0.975 * replicates) - 1)]
-    return {"point": point, "lo": min(lo, point), "hi": max(hi, point)}
 
 
 # --------------------------------------------------------------------------- snapshot view
@@ -515,9 +513,7 @@ class _Stats:
         key = (ep, wl, p)
         if key not in self._cache:
             vals = [r["lat"] for r in self.served[(ep, wl)]]
-            self._cache[key] = (
-                quantile_ci(vals, p) if p >= 90 else bootstrap_percentile(
-                    vals, p, seed=f"{self.cfg.seed}:{ep}:{wl}:p{p}", replicates=self.cfg.replicates))
+            self._cache[key] = quantile_ci(vals, p)
         return self._cache[key]
 
     def error(self, ep, wl) -> dict:
@@ -702,8 +698,8 @@ def drift(history: dict, observations: list[dict] | None, table, snap, cfg: Advi
                 fl = [r[2] for r in f if r[1] and r[2] is not None]
                 ll = [r[2] for r in l_ if r[1] and r[2] is not None]
                 if len(fl) >= min_seg and len(ll) >= min_seg:
-                    b0 = bootstrap_percentile(fl, 50, seed=f"{cfg.seed}:{ep}:first", replicates=cfg.replicates)
-                    b1 = bootstrap_percentile(ll, 50, seed=f"{cfg.seed}:{ep}:last", replicates=cfg.replicates)
+                    b0 = quantile_ci(fl, 50)
+                    b1 = quantile_ci(ll, 50)
                     ratio = b1["point"] / b0["point"] if b0["point"] > 0 else None
                     if ratio and ratio >= cfg.latency_drift_ratio and b1["lo"] > b0["hi"]:
                         out["latency"].append({
@@ -851,8 +847,8 @@ def advise(records: list[dict], snapshot: dict, *, observations: list[dict] | No
         "config": {"min_samples": cfg.min_samples, "min_saving": cfg.min_saving,
                    "latency_drift_ratio": cfg.latency_drift_ratio,
                    "price_drift_ratio": cfg.price_drift_ratio, "error_rise": cfg.error_rise,
-                   "interval": "95% (bootstrap for latency percentiles, Wilson for rates)",
-                   "bootstrap_replicates": cfg.replicates, "seed": cfg.seed,
+                   "interval": "95% (order-statistic for latency percentiles, Wilson for rates)",
+                   "seed": cfg.seed,
                    "eligible_coverage": ELIGIBLE_COVERAGE},
         "inputs": {"outcome_rows": len(records), "served_rows": sum(len(v) for v in served.values()),
                    "observations": len(observations or []), "candidates": len(candidates or []),

@@ -39,9 +39,10 @@ RouteForge never fetches anything about a candidate.
   (so policy, residency and per-app restrictions would have let A serve B's traffic);
 - has at least `--min-samples` served rows, as does B;
 - costs no more per 1M tokens (list price at the workload's pooled prompt/completion mix);
-- has p50 latency whose 95% bootstrap interval upper bound is below B's lower bound (a
-  point-estimate win with overlapping intervals is not flagged), and, when both have at
-  least 200 rows, the same for p95 using a distribution-free order-statistic interval.
+- has p50 latency whose 95% order-statistic (distribution-free) interval upper bound is
+  below B's lower bound (a point-estimate win with overlapping intervals is not flagged),
+  and, when both have at least 200 rows, the same for p95. The ranks are exact binomial up
+  to 1,000 rows and a normal approximation above, so cost is one sort.
   Below 200 rows p95 is not used and the evidence says `p95 not compared (n<200)`;
 - has an error rate that is not clearly worse (Wilson 95%: A's lower bound is not above B's
   upper bound) **and** at most 2 points above B's at the point estimate; and
@@ -86,7 +87,7 @@ construction; a trial establishes it.
 | Ruling | Why | Cost if wrong |
 |---|---|---|
 | Minimum 50 served rows per (endpoint, workload), `--min-samples` to change | Enough for a p50 interval; thinner than that the interval says little | Too low: noisy flags. Too high: real dominance goes unreported on thin workloads. Both are visible under `insufficient_samples`. |
-| p95 joins a dominance claim only with 200+ rows each, using an order-statistic interval | At n=50 the p95 is the 3rd-largest value and a bootstrap of it is anti-conservative; the order-statistic interval widens to the sample maximum instead | Dominance on thin workloads rests on p50 alone (stated as `p95 not compared (n<200)`), so a tail-latency regression can be missed |
+| p95 joins a dominance claim only with 200+ rows each, using an order-statistic interval | At n=50 the p95 is the 3rd-largest value and a bootstrap of it would be anti-conservative; the order-statistic interval widens to the sample maximum instead | Dominance on thin workloads rests on p50 alone (stated as `p95 not compared (n<200)`), so a tail-latency regression can be missed |
 | Dominance holds at the interval for latency (A's upper < B's lower) | The brief: not at the point | Misses real but small latency gaps |
 | Error rate: not clearly worse (Wilson) AND at most 2 points above B at the point estimate | A 0-error endpoint can never be robustly better than another at n=50, so separation would make every healthy roster undominatable; the point margin stops a visibly worse endpoint passing on wide intervals | May miss a dominance where A is slightly less reliable but far cheaper and faster |
 | Malformed input fails (exit 2); `--skip-malformed` opts in to counting | A silently skipped record biases every figure | With the flag, skipped records are only counted, not re-examined |

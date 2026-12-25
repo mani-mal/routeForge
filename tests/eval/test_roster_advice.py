@@ -459,3 +459,26 @@ def test_non_ok_status_counts_as_error_for_the_chosen_hop():
     rep = _advise(rows + bad + _served("b", "ep-b", 60, lat=300), _snap())
     # ep-a: 10 errors in 70 attempts (14%) -> clearly worse than ep-b's 0: no dominance
     assert _dominated(rep) == {}
+
+
+@pytest.mark.parametrize("n", [5000, 100000])
+def test_quantile_ci_is_finite_correct_and_fast_at_large_n(n):
+    import time
+    vals = [i / n for i in range(1, n + 1)]            # the p-th percentile is p/100
+    t0 = time.perf_counter()
+    for p in (50, 95):
+        ci = ra.quantile_ci(vals, p)
+        assert all(map(__import__("math").isfinite, ci.values()))
+        assert ci["lo"] <= ci["point"] <= ci["hi"]
+        assert abs(ci["point"] - p / 100) < 2 / n + 1e-9
+        assert ci["lo"] < p / 100 < ci["hi"] or n > 5000
+        assert ci["hi"] - ci["lo"] < 0.1               # tight at large n
+    assert time.perf_counter() - t0 < 5
+    assert ra.quantile_ci(vals, 95) == ra.quantile_ci(list(reversed(vals)), 95)
+
+
+def test_p50_uses_order_statistics_not_an_uncapped_bootstrap():
+    import inspect
+    assert "bootstrap" not in inspect.getsource(ra._Stats.latency)
+    rows = _served("a", "ep-a", 4000, lat=100) + _served("b", "ep-b", 4000, lat=300)
+    assert ("ep-b", "chat") in _dominated(_advise(rows, _snap()))
