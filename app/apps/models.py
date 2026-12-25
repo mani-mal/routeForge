@@ -846,9 +846,9 @@ class OnboardedModel(Base):
     # max_concurrent above, which is enforced admission and is also what the
     # simulator reads for `max_concurrency`). NULL = not declared. Added after
     # the table's first release: scripts/migrate_app_policies.py.
-    requests_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
-    tokens_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
-    output_tokens_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
+    declared_requests_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
+    declared_tokens_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
+    declared_output_tokens_per_minute: Mapped[float | None] = mapped_column(Float, nullable=True)
     probe_status: Mapped[str] = mapped_column(String(16), default="unknown")
     probe_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)

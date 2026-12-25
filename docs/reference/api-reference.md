@@ -729,7 +729,7 @@ like the other optional fields): see [onboarding-models §(b4)](../guides/onboar
 
 ## `POST`/`PUT`/`GET /admin/infra/models` — declared capacity (B66)
 
-Optional `requests_per_minute`, `tokens_per_minute`, `output_tokens_per_minute`: finite
+Optional `declared_requests_per_minute`, `declared_tokens_per_minute`, `declared_output_tokens_per_minute`: finite
 numbers > 0 (`null` = not declared; full-replace on PUT). **Declarations only** — nothing at
 request time reads them; `max_concurrent` above is the one enforced limit and is the
 simulator's `max_concurrency`. Listed back by `GET`, and exported in

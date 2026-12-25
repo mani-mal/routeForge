@@ -196,9 +196,9 @@ def _onboarded_dict(m) -> dict:
             # B82: concurrency admission across every app (null = no limit).
             "max_concurrent": getattr(m, "max_concurrent", None),
             # B66: declared capacity (declaration only; null = not declared).
-            "requests_per_minute": getattr(m, "requests_per_minute", None),
-            "tokens_per_minute": getattr(m, "tokens_per_minute", None),
-            "output_tokens_per_minute": getattr(m, "output_tokens_per_minute", None)}
+            "declared_requests_per_minute": getattr(m, "declared_requests_per_minute", None),
+            "declared_tokens_per_minute": getattr(m, "declared_tokens_per_minute", None),
+            "declared_output_tokens_per_minute": getattr(m, "declared_output_tokens_per_minute", None)}
 
 
 def _circuit_dict(st, now: float) -> dict:
@@ -574,9 +574,9 @@ class OnboardIn(BaseModel):
     # B66: capacity the operator DECLARES for the offline simulator. Nothing
     # at request time reads these (max_concurrent above is the enforced one,
     # and the simulator's `max_concurrency`). Full-replace; null = not declared.
-    requests_per_minute: StrictFloat | None = Field(default=None, gt=0, allow_inf_nan=False)
-    tokens_per_minute: StrictFloat | None = Field(default=None, gt=0, allow_inf_nan=False)
-    output_tokens_per_minute: StrictFloat | None = Field(default=None, gt=0,
+    declared_requests_per_minute: StrictFloat | None = Field(default=None, gt=0, allow_inf_nan=False)
+    declared_tokens_per_minute: StrictFloat | None = Field(default=None, gt=0, allow_inf_nan=False)
+    declared_output_tokens_per_minute: StrictFloat | None = Field(default=None, gt=0,
                                                          allow_inf_nan=False)
     # USD/1M for prompt tokens this endpoint served from its own prompt
     # cache. None = undeclared -> price_for bills cached tokens at the full
@@ -2196,9 +2196,9 @@ async def onboard_model(body: OnboardIn, request: Request,
             region=_normalized_region(body.region),
             prompt_retention=body.prompt_retention,
             role=role, guard_protocol=proto, max_concurrent=body.max_concurrent,
-            requests_per_minute=body.requests_per_minute,
-            tokens_per_minute=body.tokens_per_minute,
-            output_tokens_per_minute=body.output_tokens_per_minute,
+            declared_requests_per_minute=body.declared_requests_per_minute,
+            declared_tokens_per_minute=body.declared_tokens_per_minute,
+            declared_output_tokens_per_minute=body.declared_output_tokens_per_minute,
             accepts_raw_sensitive=_resolved_accepts_raw_sensitive(body, existing))
         await session.commit()
     await reg.refresh(request.app.state.db)
@@ -2257,9 +2257,9 @@ async def edit_onboarded_model(slug: str, body: OnboardIn, request: Request,
             region=_normalized_region(body.region),
             prompt_retention=body.prompt_retention,
             role=role, guard_protocol=proto, max_concurrent=body.max_concurrent,
-            requests_per_minute=body.requests_per_minute,
-            tokens_per_minute=body.tokens_per_minute,
-            output_tokens_per_minute=body.output_tokens_per_minute,
+            declared_requests_per_minute=body.declared_requests_per_minute,
+            declared_tokens_per_minute=body.declared_tokens_per_minute,
+            declared_output_tokens_per_minute=body.declared_output_tokens_per_minute,
             accepts_raw_sensitive=_resolved_accepts_raw_sensitive(body, existing))
         await session.commit()
     await reg.refresh(request.app.state.db)

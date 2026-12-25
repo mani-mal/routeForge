@@ -17,7 +17,7 @@ def _snap(**decl) -> dict:
 
 
 def test_declarations_become_limits_and_max_concurrent_is_max_concurrency():
-    snap = _snap(max_concurrent=4, requests_per_minute=600.0, tokens_per_minute=None)
+    snap = _snap(max_concurrent=4, declared_requests_per_minute=600.0, declared_tokens_per_minute=None)
     assert declared_limits(snap) == {
         "local-cheap": {"max_concurrency": 4.0, "requests_per_minute": 600.0}}
     plan = build_plan(None, None, snap)
@@ -32,7 +32,7 @@ def test_an_old_snapshot_without_the_keys_loads_and_declares_nothing():
 
 
 def test_a_capacity_file_wins_per_slug_not_per_limit():
-    snap = _snap(max_concurrent=4, requests_per_minute=600.0)
+    snap = _snap(max_concurrent=4, declared_requests_per_minute=600.0)
     doc = {"schema": SCHEMA, "endpoints": {"local-cheap": {"tokens_per_minute": 90000}}}
     plan = build_plan(doc, "0" * 64, snap)
     assert plan.limits == {"local-cheap": {"tokens_per_minute": 90000.0}}
@@ -41,8 +41,8 @@ def test_a_capacity_file_wins_per_slug_not_per_limit():
 
 def test_a_slug_the_file_does_not_name_keeps_its_declaration():
     snap = make_snapshot(
-        onboarded=[onboarded_row("local-cheap", "cheap", requests_per_minute=60.0),
-                   onboarded_row("local-mid", "mid", requests_per_minute=30.0)])
+        onboarded=[onboarded_row("local-cheap", "cheap", declared_requests_per_minute=60.0),
+                   onboarded_row("local-mid", "mid", declared_requests_per_minute=30.0)])
     doc = {"schema": SCHEMA, "endpoints": {"local-mid": {"requests_per_minute": 99}}}
     plan = build_plan(doc, None, snap)
     assert plan.limits == {"local-cheap": {"requests_per_minute": 60.0},
@@ -51,14 +51,14 @@ def test_a_slug_the_file_does_not_name_keeps_its_declaration():
 
 
 def test_a_bad_declaration_in_a_snapshot_is_refused_naming_it():
-    snap = _snap(requests_per_minute=0)
+    snap = _snap(declared_requests_per_minute=0)
     with pytest.raises(CapacityError) as err:
         build_plan(None, None, snap)
-    assert err.value.where == "onboarded.local-cheap.requests_per_minute"
+    assert err.value.where == "onboarded.local-cheap.declared_requests_per_minute"
 
 
 def test_the_block_and_report_say_where_each_limit_came_from():
-    snap = _snap(requests_per_minute=10.0)
+    snap = _snap(declared_requests_per_minute=10.0)
     block = block_for(traffic([2] * 12), snap, limits={"local-cheap": {"requests_per_minute": 10.0}},
                       sources={"local-cheap": "snapshot_declaration"})
     assert block["limit_sources"] == {"local-cheap": "snapshot_declaration"}

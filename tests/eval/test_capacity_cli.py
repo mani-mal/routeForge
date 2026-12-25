@@ -383,7 +383,7 @@ def _declaring_snapshot(**decl) -> dict:
 
 
 def test_b66_a_declared_limit_adds_a_capacity_section_with_no_file(tmp_path):
-    code, out = _own_run(tmp_path, {}, snapshot=_declaring_snapshot(requests_per_minute=10.0))
+    code, out = _own_run(tmp_path, {}, snapshot=_declaring_snapshot(declared_requests_per_minute=10.0))
     assert code == 0
     doc = json.loads((out / "simulation.json").read_text())
     assert doc["capacity"]["limit_sources"] == {"local-cheap": "snapshot_declaration"}
@@ -401,7 +401,7 @@ def test_b66_max_concurrent_is_read_as_max_concurrency(tmp_path):
 
 
 def test_b66_an_explicit_capacity_file_wins_per_endpoint(tmp_path):
-    code, out = _own_run(tmp_path, {}, snapshot=_declaring_snapshot(requests_per_minute=10.0),
+    code, out = _own_run(tmp_path, {}, snapshot=_declaring_snapshot(declared_requests_per_minute=10.0),
                          capacity={"local-cheap": {"tokens_per_minute": 10000}})
     assert code == 0
     doc = json.loads((out / "simulation.json").read_text())

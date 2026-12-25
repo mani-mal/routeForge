@@ -2780,7 +2780,7 @@ manual and less coarse).
 (the p3c4-capacity design spec §13, as amended in §15).
 
 **Status (Unreleased - B66 part): items 1 and 7 are built; items 2-6, 8 and 9 remain OPEN.**
-Item 1: `requests_per_minute`, `tokens_per_minute`, `output_tokens_per_minute` on
+Item 1: `declared_requests_per_minute`, `declared_tokens_per_minute`, `declared_output_tokens_per_minute` on
 `onboarded_models` (declaration only), exported with `max_concurrent` (B82, enforced, read by
 the simulator as `max_concurrency`) in the config snapshot; a `--capacity` file wins per
 endpoint. Item 7: `p95` (nearest rank, empty buckets as 0) beside every peak.

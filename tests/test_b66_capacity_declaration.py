@@ -11,7 +11,7 @@ import pytest
 from app.apps.probe import ProbeResult
 from tests.onboarding.harness import conformance_client, onboard
 
-DECLARED = ("requests_per_minute", "tokens_per_minute", "output_tokens_per_minute")
+DECLARED = ("declared_requests_per_minute", "declared_tokens_per_minute", "declared_output_tokens_per_minute")
 BODY = {"slug": "ep-decl", "display_name": "ep-decl", "tier": "cheap",
         "endpoint": "http://test-local/v1", "price_input": 0.1, "price_output": 0.1}
 
@@ -34,12 +34,12 @@ def test_declared_limits_round_trip_and_default_to_null(admin):
     assert admin.post("/admin/infra/models", json=BODY).status_code == 200
     row = _listed(admin)
     assert all(row[k] is None for k in DECLARED)
-    body = {**BODY, "requests_per_minute": 600, "tokens_per_minute": 90000.5,
-            "output_tokens_per_minute": 12000, "max_concurrent": 8}
+    body = {**BODY, "declared_requests_per_minute": 600, "declared_tokens_per_minute": 90000.5,
+            "declared_output_tokens_per_minute": 12000, "max_concurrent": 8}
     assert admin.put("/admin/infra/models/ep-decl", json=body).status_code == 200
     row = _listed(admin)
-    assert (row["requests_per_minute"], row["tokens_per_minute"],
-            row["output_tokens_per_minute"], row["max_concurrent"]) == (
+    assert (row["declared_requests_per_minute"], row["declared_tokens_per_minute"],
+            row["declared_output_tokens_per_minute"], row["max_concurrent"]) == (
         600, 90000.5, 12000, 8)
     # full-replace, like max_concurrent: an omitted declaration clears
     assert admin.put("/admin/infra/models/ep-decl", json=BODY).status_code == 200
@@ -56,10 +56,10 @@ def test_declared_limits_must_be_finite_positive_numbers(admin, field, value):
 
 
 def test_snapshot_exports_declarations_and_max_concurrent(admin):
-    body = {**BODY, "requests_per_minute": 600, "max_concurrent": 4}
+    body = {**BODY, "declared_requests_per_minute": 600, "max_concurrent": 4}
     assert admin.post("/admin/infra/models", json=body).status_code == 200
     doc = admin.get("/admin/config-snapshot").json()
     assert doc["schema"] == "routeforge.config-snapshot/v1"      # additive keys, same major
     row = next(o for o in doc["onboarded"] if o["slug"] == "ep-decl")
-    assert row["max_concurrent"] == 4 and row["requests_per_minute"] == 600
-    assert row["tokens_per_minute"] is None and row["output_tokens_per_minute"] is None
+    assert row["max_concurrent"] == 4 and row["declared_requests_per_minute"] == 600
+    assert row["declared_tokens_per_minute"] is None and row["declared_output_tokens_per_minute"] is None

@@ -1331,8 +1331,8 @@ before this feature (`tests/eval/test_uncertainty_golden.py` still pins that).
 when onboarding it ([onboarding-models §b5](../guides/onboarding-models.md)). They travel in
 `GET /admin/config-snapshot` on each `onboarded` row — `max_concurrent` (B82's *enforced*
 admission limit, read here as `max_concurrency`; there is no second concurrency field) and
-the declaration-only `requests_per_minute`, `tokens_per_minute`, `output_tokens_per_minute`
-(all null/absent = not declared; older snapshots carry none and are unchanged). They are the
+the declaration-only `declared_requests_per_minute`, `declared_tokens_per_minute`,
+`declared_output_tokens_per_minute` (read as the limit of the same name without the prefix; all null/absent = not declared; older snapshots carry none and are unchanged). They are the
 **base limits, for both arms**, whenever the run has a proposed arm. **Precedence, per
 endpoint:** an endpoint named in a `--capacity` file takes the file's limits and **none** of
 its declaration (a report never mixes two sources for one endpoint); an endpoint the file does

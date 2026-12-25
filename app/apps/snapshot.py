@@ -35,8 +35,8 @@ _ONBOARDED_FIELDS = ("slug", "display_name", "provider", "tier", "quality",
                      # simulator reads it as `max_concurrency`); the other three
                      # are declaration-only. Snapshots exported before B66 lack
                      # all four and stay loadable.
-                     "max_concurrent", "requests_per_minute", "tokens_per_minute",
-                     "output_tokens_per_minute")
+                     "max_concurrent", "declared_requests_per_minute", "declared_tokens_per_minute",
+                     "declared_output_tokens_per_minute")
 _PROVIDER_FIELDS = ("enabled", "region", "prompt_retention", "accepts_raw_sensitive")
 #: The deployment posture defaults and ceilings `compile_policy` reads from
 #: `settings.serving` (env-overridable via SP_* in `app/config/loader.py`).

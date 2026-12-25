@@ -169,10 +169,10 @@ export function fieldsOf(m: OnboardedModel): ModelFormFields {
     quality: m.quality === null ? "" : String(m.quality),
     contextWindow: m.context_window === null ? "" : String(m.context_window),
     maxConcurrent: m.max_concurrent == null ? "" : String(m.max_concurrent),
-    requestsPerMinute: m.requests_per_minute == null ? "" : String(m.requests_per_minute),
-    tokensPerMinute: m.tokens_per_minute == null ? "" : String(m.tokens_per_minute),
+    requestsPerMinute: m.declared_requests_per_minute == null ? "" : String(m.declared_requests_per_minute),
+    tokensPerMinute: m.declared_tokens_per_minute == null ? "" : String(m.declared_tokens_per_minute),
     outputTokensPerMinute:
-      m.output_tokens_per_minute == null ? "" : String(m.output_tokens_per_minute),
+      m.declared_output_tokens_per_minute == null ? "" : String(m.declared_output_tokens_per_minute),
     appIds: m.allowed_app_ids ?? [],
     notes: m.notes ?? "",
     // `undefined` (the server doesn't send these back yet -- see the
@@ -214,9 +214,9 @@ export function toBody(f: ModelFormFields, enabled: boolean): OnboardIn {
     quality: f.quality.trim() ? Number(f.quality) : null,
     context_window: f.contextWindow.trim() ? Number(f.contextWindow) : null,
     max_concurrent: f.maxConcurrent.trim() ? Number(f.maxConcurrent) : null,
-    requests_per_minute: f.requestsPerMinute.trim() ? Number(f.requestsPerMinute) : null,
-    tokens_per_minute: f.tokensPerMinute.trim() ? Number(f.tokensPerMinute) : null,
-    output_tokens_per_minute: f.outputTokensPerMinute.trim()
+    declared_requests_per_minute: f.requestsPerMinute.trim() ? Number(f.requestsPerMinute) : null,
+    declared_tokens_per_minute: f.tokensPerMinute.trim() ? Number(f.tokensPerMinute) : null,
+    declared_output_tokens_per_minute: f.outputTokensPerMinute.trim()
       ? Number(f.outputTokensPerMinute) : null,
     allowed_app_ids: f.appIds.length > 0 ? f.appIds : null,
     notes: f.notes.trim() ? f.notes.trim() : null,

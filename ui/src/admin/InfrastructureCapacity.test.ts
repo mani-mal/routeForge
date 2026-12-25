@@ -11,22 +11,22 @@ const row = {
 describe("B66 declared capacity in the model form", () => {
   it("round-trips declared limits through the form into the body", () => {
     const f = fieldsOf({
-      ...row, requests_per_minute: 600, tokens_per_minute: 90000.5,
-      output_tokens_per_minute: 12000,
+      ...row, declared_requests_per_minute: 600, declared_tokens_per_minute: 90000.5,
+      declared_output_tokens_per_minute: 12000,
     });
     expect(f.requestsPerMinute).toBe("600");
     const body = toBody(f, true);
-    expect(body.requests_per_minute).toBe(600);
-    expect(body.tokens_per_minute).toBe(90000.5);
-    expect(body.output_tokens_per_minute).toBe(12000);
+    expect(body.declared_requests_per_minute).toBe(600);
+    expect(body.declared_tokens_per_minute).toBe(90000.5);
+    expect(body.declared_output_tokens_per_minute).toBe(12000);
   });
 
   it("an undeclared limit stays null, and an older server's row reads as undeclared", () => {
     const f = fieldsOf(row);
     expect([f.requestsPerMinute, f.tokensPerMinute, f.outputTokensPerMinute]).toEqual(["", "", ""]);
     const body = toBody(f, true);
-    expect(body.requests_per_minute).toBeNull();
-    expect(body.tokens_per_minute).toBeNull();
-    expect(body.output_tokens_per_minute).toBeNull();
+    expect(body.declared_requests_per_minute).toBeNull();
+    expect(body.declared_tokens_per_minute).toBeNull();
+    expect(body.declared_output_tokens_per_minute).toBeNull();
   });
 });

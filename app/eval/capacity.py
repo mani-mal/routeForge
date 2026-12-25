@@ -196,9 +196,9 @@ SOURCE_DECLARATION = "snapshot_declaration"
 #: is B82's ENFORCED admission limit, read here as `max_concurrency` (one
 #: owner, no second column); the other three are declaration-only.
 DECLARED_KEYS = {"max_concurrent": "max_concurrency",
-                 "requests_per_minute": "requests_per_minute",
-                 "tokens_per_minute": "tokens_per_minute",
-                 "output_tokens_per_minute": "output_tokens_per_minute"}
+                 "declared_requests_per_minute": "requests_per_minute",
+                 "declared_tokens_per_minute": "tokens_per_minute",
+                 "declared_output_tokens_per_minute": "output_tokens_per_minute"}
 
 
 def declared_limits(snapshot: dict) -> dict[str, dict[str, float]]:

@@ -8,8 +8,8 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 ### Added
 
 - **Capacity declared on the onboarded endpoint (B66 item 1).** `POST`/`PUT
-  /admin/infra/models` take optional `requests_per_minute`, `tokens_per_minute` and
-  `output_tokens_per_minute` (finite numbers > 0; full-replace; three new nullable
+  /admin/infra/models` take optional `declared_requests_per_minute`, `declared_tokens_per_minute` and
+  `declared_output_tokens_per_minute` (finite numbers > 0; full-replace; three new nullable
   `onboarded_models` columns, added to `scripts/migrate_app_policies.py`), shown in the
   console's onboard/edit form and exported -- with `max_concurrent` -- on each `onboarded`
   row of `GET /admin/config-snapshot` (same schema version; older snapshots still load).
