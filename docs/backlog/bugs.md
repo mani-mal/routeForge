@@ -443,6 +443,35 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
+## B151 — Keepalive settlement edge cases left after B149: a second cancel can lose the row; a near-finished task is labelled `cancelled`  🔴 OPEN
+
+**Severity:** low. Both are rare timing windows. Neither has a privacy effect, and
+neither leaves an orphaned backend call.
+**Found:** 2026-12-25, B149 review (minors 1 and 3).
+
+1. **A second native cancel during `settle()` can lose the row.** `_KeepaliveSettlement.settle`
+   writes the usage and outcome row inside an `anyio.CancelScope(shield=True)`. A second
+   native asyncio cancel of the ASGI task in that window (for example a server shutdown
+   landing during a client-abort cleanup) can still interrupt the write. **What it costs:**
+   that one request has no usage or routing-outcome row, so the dashboard, the daily budget
+   and the B82 credential settlement under-count it by that request's cost. The
+   concurrency slot is still released, and the backend call was already cancelled, so
+   nothing keeps running.
+2. **A task that finishes between the `asyncio.wait` timeout and `task.cancel()` is
+   recorded `cancelled`.** This predates B149. The window is in `_keepalive_stream`'s
+   `is_disconnected()` branch, which cancels, gathers and then calls
+   `record_cancelled()` without checking how the task ended. (`settle()` itself already
+   decides from `task.cancelled()`.) **What it costs:** the row's status says `cancelled`
+   where `ok` would be accurate. It still carries the served model cost (B139
+   `served_usage`), so spend and the cap are right; only the status counts in the
+   dashboard and the outcome export are off by one request.
+
+**Wanted:**
+1. Run the row write as its own task, shielded the way `release_shielded` runs the
+   admission release, so a cancel of the caller can't interrupt it.
+2. In the disconnect branch, record `cancelled` only if `task.cancelled()`. Otherwise
+   leave it to `settle()`, which records a task that completed as served.
+
 ## B150 — FEATURE: record `floor_risk_class` and `risk_ignored_entities` on `routing_outcomes`  🔴 OPEN
 
 **Found 2026-12-25 (B122 review).** B122's per-app `risk_min_score` lowers the tier floor
@@ -455,7 +484,9 @@ floor used) and `risk_ignored_entities` (`{TYPE: span count}`), written from the
 have the simulator and shadow replay prefer `floor_risk_class` when present. Needs the
 migration script entry and the ALTERs in `docs/reference/routing-outcomes.md`.
 
-## B149 — A keepalive stream that is never iterated leaves its pipeline task running, unrecorded  🔴 OPEN
+## B149 — A keepalive stream that is never iterated leaves its pipeline task running, unrecorded  ✅ FIXED (unreleased, fix/b149-orphaned-keepalive-task)
+
+**Fixed:** the keepalive response (`_TaskBoundResponse`) closes its body and settles the task in its ASGI `finally` -- an explicit `metered` flag meters it exactly once (cancelled, served with its real cost, or its exception outcome), before the B59 slot release (`tests/test_keepalive_orphan_b149.py`).
 
 **Severity:** low-medium (an orphaned backend call; no privacy effect).
 **Found:** 2026-12-24, B59 review (minor 7). Pre-existing; not changed by B59.
