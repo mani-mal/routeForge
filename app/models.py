@@ -23,7 +23,16 @@ MAX_OUTPUT_TOKENS = 1_000_000
 FORWARDED_PARAMS = (
     "max_tokens", "max_completion_tokens", "temperature", "top_p", "stop", "seed",
     "presence_penalty", "frequency_penalty", "response_format", "parallel_tool_calls",
+    # B81: the client's reasoning effort -- a requirement, forwarded verbatim.
+    "reasoning_effort",
 )
+
+#: B81: the OpenAI `reasoning_effort` values, exactly the pinned openai SDK's
+#: `openai.types.shared.ReasoningEffort` (tests/test_reasoning_effort.py pins
+#: the two together). Anything else is a 422. "none" is a real client value
+#: (reason not at all), distinct from sending no `reasoning_effort`.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 
 # B123: content-part types, a CLOSED set. A part's `type` is a client-supplied
@@ -159,6 +168,10 @@ class ChatRequest(BaseModel):
     # allocation or an absurd reservation; no model generates 1M tokens.
     max_tokens: int | None = Field(None, ge=1, le=MAX_OUTPUT_TOKENS)
     max_completion_tokens: int | None = Field(None, ge=1, le=MAX_OUTPUT_TOKENS)
+    # B81: declared (not left to extra="allow") so an unknown value is a clean
+    # 422 and the gate can carry it onto the context for the feasible set.
+    # Never changed by RouteForge; None = the client did not send it.
+    reasoning_effort: ReasoningEffort | None = None
     # B123: per content-part-type counts of the messages AS RECEIVED, taken
     # before `Message` flattens them (flattening is where non-text parts are
     # lost). `(content_parts, dropped_parts)`; closed-set keys, counts only.

@@ -30,6 +30,20 @@ DEFAULT_CONFIDENCE = 0.9
 _LITELLM_PREFIX = re.compile(r"^(?:litellm\.\w+: )*(?:\w+Exception - )?")
 
 
+def _keep_reasoning_effort(call: dict) -> None:
+    """B81: exempt the client's `reasoning_effort` from `drop_params`.
+
+    litellm treats `reasoning_effort` as supported only for the OpenAI models
+    it knows to be reasoning models, so with `drop_params=True` it silently
+    removed the client's value for every onboarded on-prem model (any
+    `openai/<slug>`). The client's value is a requirement RouteForge forwards
+    verbatim; whether the endpoint honours it is the endpoint's business (an
+    operator records that with the model's `reasoning_efforts` declaration).
+    A call without the field is left exactly as it was."""
+    if "reasoning_effort" in call:
+        call["allowed_openai_params"] = ["reasoning_effort"]
+
+
 async def _acompletion(model: str, call: dict):
     """`acompletion`, with a context-window refusal translated into the
     backend-neutral `ContextWindowExceeded` so the gateway and API can tell
@@ -341,6 +355,7 @@ class LiteLLMBackend:
             call["tool_choice"] = tool_choice
         for k, v in (params or {}).items():
             call.setdefault(k, v)   # never overrides model/messages/stream/tools
+        _keep_reasoning_effort(call)
         start = time.monotonic()
         resp = await _acompletion(model, call)
         latency_ms = (time.monotonic() - start) * 1000
@@ -402,6 +417,7 @@ class LiteLLMBackend:
             call["tool_choice"] = tool_choice
         for k, v in (params or {}).items():
             call.setdefault(k, v)   # never overrides model/messages/stream/tools
+        _keep_reasoning_effort(call)
         start = time.monotonic()
         parts: list[str] = []
         usage: dict = {}
