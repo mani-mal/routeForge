@@ -472,6 +472,30 @@ def advisor_complexity(thresholds: dict, tier: str) -> float:
     return value
 
 
+_RISK_RANK = {"low": 0, "medium": 1, "high": 2}
+
+
+def recorded_floor_class(row: dict, rebuilt_class: str) -> str | None:
+    """B150: the risk class the router's tier floor USED on this row, when the
+    row records one and it can still be honoured -- else None (replay reads
+    `rebuilt_class`, exactly as before the column existed).
+
+    The recorded value is the app's `risk_min_score` result (weak spans of a
+    noisy type ignored for the floor only). Replay never has the detector
+    scores, so it cannot re-derive that; it takes the recording as given. It
+    is lower-only, like the gate: a recorded class above the class rebuilt
+    from the row's types under THIS scenario's rules (a proposal can lower
+    it), or anything unrecognised, is ignored. A proposal that changes
+    `risk_min_score` itself is not re-evaluated -- a proposal cannot edit
+    that axis today (`app/eval/proposal.py` has no such key), and the
+    recorded floor stands in both arms."""
+    recorded = row.get("floor_risk_class")
+    if (recorded not in _RISK_RANK or rebuilt_class not in _RISK_RANK
+            or _RISK_RANK[recorded] >= _RISK_RANK[rebuilt_class]):
+        return None
+    return recorded
+
+
 def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
                  advisor_tier: str | None = None,
                  extra_hint: GovernanceHint | None = None) -> ArmResult:
@@ -507,6 +531,10 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
     # replays unpinned. feasible_set and the router then admit only the
     # pinned model, so a proposal that drops it rejects the row.
     ctx = ctx.model_copy(update={"requested_model": row.get("requested_model")})
+    # B150: the floor the live router read, when the row recorded it.
+    floor_class = recorded_floor_class(row, ctx.risk_class)
+    if floor_class is not None:
+        ctx = ctx.model_copy(update={"floor_risk_class": floor_class})
     eligible = tuple(sorted(
         c.name for c in feasible_set(scn.settings, scn.registry, ctx,
                                      tenant_id=row["application_id"]).eligible))

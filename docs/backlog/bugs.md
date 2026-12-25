@@ -443,7 +443,7 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
-## B150 — FEATURE: record `floor_risk_class` and `risk_ignored_entities` on `routing_outcomes`  🔴 OPEN
+## B150 — FEATURE: record `floor_risk_class` and `risk_ignored_entities` on `routing_outcomes`  ✅ FIXED
 
 **Found 2026-12-25 (B122 review).** B122's per-app `risk_min_score` lowers the tier floor
 from detector scores, but `routing_outcomes` stores only entity types and the full
@@ -454,6 +454,11 @@ over-predict mid-tier traffic.
 floor used) and `risk_ignored_entities` (`{TYPE: span count}`), written from the context;
 have the simulator and shadow replay prefer `floor_risk_class` when present. Needs the
 migration script entry and the ALTERs in `docs/reference/routing-outcomes.md`.
+**Fixed 2026-12-25.** Both columns are written from the gate's context
+(`outcome_context`, `ctx.risk_class_for_floor` / `risk_ignored_entities`); a routed row
+always carries them (`floor == risk_class`, `{}` when the axis lowered nothing; NULL only
+before the columns). `simulate_row` and `shadow._replay_risk_class` use the recorded
+floor when lower than the derived class; NULL rows replay as before.
 
 ## B149 — A keepalive stream that is never iterated leaves its pipeline task running, unrecorded  🔴 OPEN
 

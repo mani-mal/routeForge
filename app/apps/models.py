@@ -686,6 +686,14 @@ class RoutingOutcome(Base):
     # after the table shipped: scripts/migrate_app_policies.py adds them.
     answer_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
     answer_confidence_source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # B150: the risk class the router's tier floor actually used
+    # (`ctx.risk_class_for_floor`; equals `risk_class` unless the app's
+    # `risk_min_score` lowered it) and what that axis set aside: {entity TYPE:
+    # span count}. Types and counts only, never a value or a score. Null =
+    # not recorded (a row written before the columns existed). Added after the
+    # table shipped: scripts/migrate_app_policies.py adds them.
+    floor_risk_class: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    risk_ignored_entities: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class OutcomeFeedback(Base):

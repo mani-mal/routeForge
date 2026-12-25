@@ -233,6 +233,10 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     # (logprob | default | none). NULL = not recorded (every existing row).
     ("answer_confidence", "DOUBLE PRECISION", "FLOAT"),
     ("answer_confidence_source", "VARCHAR(16)", "VARCHAR(16)"),
+    # 2026-12-25 B150 -- the risk class the router's floor used and what
+    # `risk_min_score` set aside ({TYPE: count}). NULL = not recorded.
+    ("floor_risk_class", "VARCHAR(8)", "VARCHAR(8)"),
+    ("risk_ignored_entities", "JSON", "JSON"),
 ]
 
 APPLICATIONS_TABLE = "applications"
