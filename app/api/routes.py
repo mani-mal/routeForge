@@ -1715,18 +1715,14 @@ def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
         return (n_tokens * price_in + GUARD_CALL_OUTPUT_TOKENS * price_out) / 1e6
 
     def output_pieces() -> list[tuple[int, int]]:
-        """(chunk size in chars, how many) of the output check's text --
-        `output_tokens` x 4 ASCII characters -- computed arithmetically, never
-        materialised (the bound is client-sized)."""
-        total = 4 * int(output_tokens)
-        if total <= 0:
+        """(answer chunk size in bytes, how many) of the output check. No
+        characters-per-token assumption: any output bound > 0 reserves the
+        configured maximum of chunk calls, each with `max_chars` x 4 bytes of
+        answer text (the most a chunk of `max_chars` characters can be in
+        UTF-8). Never materialised from the client-sized bound."""
+        if int(output_tokens) <= 0:
             return []
-        step = max(1, max_chars - min(CHUNK_OVERLAP, max_chars // 2))
-        n = 1 if total <= max_chars else 1 + math.ceil((total - max_chars) / step)
-        if n > max_chunks:
-            return [(max_chars, max_chunks)]
-        last = min(max_chars, total - (n - 1) * step)
-        return [(max_chars, n - 1), (last, 1)] if n > 1 else [(last, 1)]
+        return [(max_chars * 4, max_chunks)]
 
     total = 0.0
     if cfg.classifier is not None:
@@ -1745,8 +1741,9 @@ def _credential_guard_worst_case(request: Request, app_policy: AppPolicyView,
                          for c in in_chunks)
             if cfg.check_output and protocol in OUTPUT_CAPABLE_PROTOCOLS:
                 for size, count in output_pieces():
-                    msgs = _chat_messages_response(protocol, tail, "x" * size)
-                    total += count * priced(sent_bytes(msgs), p_in, p_out)
+                    # template + context tail as sent, plus the answer bytes
+                    frame = sent_bytes(_chat_messages_response(protocol, tail, ""))
+                    total += count * priced(frame + size, p_in, p_out)
     if cfg.judge is not None:
         try:
             price = registry.price_for(cfg.judge.model)
@@ -1795,14 +1792,26 @@ def _credential_json_bytes(value) -> int:
 
 def _credential_prompt_bytes(body: ChatRequest) -> int:
     """B82: every client text the backend is sent, in UTF-8 bytes: message
-    content, `name`, `tool_call_id`, replayed tool calls, tool schemas,
-    `tool_choice`, `response_format`, `stop`."""
+    role and content, `name`, `tool_call_id`, replayed tool calls, tool
+    schemas, `tool_choice`, `response_format`, `stop` -- plus
+    `CREDENTIAL_FRAMING_TOKENS` per message, per tool call and per tool
+    definition."""
     params = body.generation_params()
-    return (sum(_credential_text_tokens(m.content) + _credential_text_tokens(m.name)
+    return (sum(_credential_text_tokens(m.role) + CREDENTIAL_FRAMING_TOKENS
+                + _credential_text_tokens(m.content) + _credential_text_tokens(m.name)
                 + _credential_text_tokens(m.tool_call_id)
-                + _credential_json_bytes(m.tool_calls) for m in body.messages)
-            + _credential_json_bytes(body.tools) + _credential_json_bytes(body.tool_choice)
+                + _credential_json_bytes(m.tool_calls)
+                + CREDENTIAL_FRAMING_TOKENS * len(m.tool_calls or ())
+                for m in body.messages)
+            + _credential_json_bytes(body.tools)
+            + CREDENTIAL_FRAMING_TOKENS * len(body.tools or ())
+            + _credential_json_bytes(body.tool_choice)
             + sum(_credential_json_bytes(params.get(k)) for k in _COUNTED_PARAMS))
+
+
+#: B82: chat-template framing per message, per tool call and per tool
+#: definition (role markers, separators), in tokens.
+CREDENTIAL_FRAMING_TOKENS = 8
 
 
 def _guard_fallback_price(request: Request) -> float:

@@ -1824,8 +1824,9 @@ budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
   `check_output`), the guard's own chunks of the text it will scan (the scanned messages
   plus the tools / `response_format` definitions, separators included, cut into
   `content_guard_max_scan_chars` slices with 512 characters of overlap, at most
-  `content_guard_max_chunks`; the output check's text, not known yet, is the output bound
-  × 4 ASCII characters), each priced at (chunk tokens + the layer's fixed prompt template
+  `content_guard_max_chunks`; the output check's answer is not known yet, so any output bound > 0
+  reserves `content_guard_max_chunks` output calls of `content_guard_max_scan_chars` × 4
+  bytes each), each priced at (chunk tokens + the layer's fixed prompt template
   -- the judge's policy included -- + the output check's context tail) at that model's
   input price, plus 64 output tokens per chunk at its output price; 0 for an unguarded
   app. A request no model can serve still reserves the guard (it runs before routing
@@ -1836,7 +1837,8 @@ budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
   the backend or the guard is sent -- message content, `name`, `tool_call_id`, replayed
   tool calls, tool schemas, `tool_choice`, `response_format`, `stop`, and each guard chunk
   as the exact messages sent for it (judge prompt, classifier template, neutralisation
-  included) -- is counted at its **UTF-8 byte length**: a BPE token is at least one byte,
+  included) plus each message's role and 8 tokens of framing per message, tool call and
+  tool definition -- is counted at its **UTF-8 byte length**: a BPE token is at least one byte,
   so this cannot undercount (CJK, emoji, any script). The prompt part is the larger of
   that and the shared estimate. Cost of this choice: for English text a capped token
   reserves up to ~4× more than the shared `len // 4` estimate, so near its cap it admits

@@ -752,3 +752,36 @@ def test_an_absurd_output_cap_is_refused_with_422():
         ok = app.chat({**_HI, "max_tokens": 1_000_000})
     assert r1.status_code == 422 and r2.status_code == 422
     assert ok.status_code != 422
+
+
+# --- security review 5: framing and roles -------------------------------------------
+
+def test_the_credential_prompt_counts_role_and_framing_overhead():
+    """Each message costs its role's bytes plus 8 tokens of framing; each tool
+    call and each tool definition 8 more -- on top of their text."""
+    from app.models import ChatRequest
+    base = ChatRequest(model="auto", messages=[{"role": "user", "content": "x"}])
+    many = ChatRequest(model="auto", messages=[
+        {"role": "user", "content": "x"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+            {"id": "b", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "content": "", "tool_call_id": "a"}],
+        tools=[{"type": "function", "function": {"name": "f"}},
+               {"type": "function", "function": {"name": "g"}}])
+    b0 = routes._credential_prompt_bytes(base)
+    assert b0 >= len("user") + 8 + 1
+    extra_framing = (len("assistant") + 8) + (len("tool") + 8) + 2 * 8 + 2 * 8
+    assert routes._credential_prompt_bytes(many) - b0 >= extra_framing
+
+
+def test_a_role_longer_than_32_characters_is_refused_and_stock_roles_pass():
+    with conformance_client() as c:
+        app = onboard(c, "cap-roles")
+        _priced(c)
+        long_role = app.chat({"model": "auto", "messages": [
+            {"role": "r" * 33, "content": "hi"}, {"role": "user", "content": "hi"}]})
+        developer = app.chat({"model": "auto", "messages": [
+            {"role": "developer", "content": "be brief"}, {"role": "user", "content": "hi"}]})
+    assert long_role.status_code == 422, long_role.text
+    assert developer.status_code == 200, developer.text

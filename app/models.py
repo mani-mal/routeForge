@@ -15,6 +15,8 @@ RESIDENCIES = ("any", "private_cloud_ok", "onprem_only")
 # OpenAI sampling/length knobs a client sets and expects the model to honour.
 # Structural keys (model, messages, stream, tools, n) are deliberately absent:
 # RouteForge owns those.
+#: B82: the longest message role accepted (422 above it).
+MAX_ROLE_CHARS = 32
 #: B82: the largest output cap a request may send (422 above it).
 MAX_OUTPUT_TOKENS = 1_000_000
 
@@ -74,7 +76,9 @@ class Message(BaseModel):
     route logs one WARNING with the counts (B123). Extra keys on a part, like
     `cache_control`, are ignored."""
 
-    role: str
+    # B82 security review: any role string is accepted (B123 buckets unknown
+    # ones to "other"), but bounded -- the backend is sent it and bills it.
+    role: str = Field(max_length=MAX_ROLE_CHARS)
     # Optional so an OpenAI tool-calling round-trip parses: an assistant turn
     # that ONLY requested tools carries `content: null` + `tool_calls`, and a
     # `role:"tool"` result carries `content` + `tool_call_id`. Kept a plain

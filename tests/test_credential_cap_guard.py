@@ -375,3 +375,19 @@ def test_settlement_with_no_rows_keeps_the_guard_part_when_the_guard_ran():
                         guard_reserved=0.2) == pytest.approx(0.2)
     assert settled_cost(1.0, 0.001, [], dispatched=False,
                         guard_reserved=0.2) == 0.0
+
+
+def test_the_output_check_reserves_max_chunks_whatever_the_output_bound():
+    """No characters-per-token assumption: any output bound > 0 reserves
+    `content_guard_max_chunks` output calls, each at max_chars x 4 bytes of
+    answer text (plus template and context tail)."""
+    with conformance_client() as c:
+        onboard(c, "g-out", allowed_models=["capm"])
+        _priced(c)
+        _guard_rows(c)                              # lg: 4.0 in
+        inp = _bound(c, "g-out", {"classifier": {"model": "lg"}}, 10, 1)
+        both = _bound(c, "g-out", {"classifier": {"model": "lg"}, "check_output": True},
+                      10, 1)
+        sv = c.app.state.settings.serving
+        n, chars = int(sv.content_guard_max_chunks), int(sv.content_guard_max_scan_chars)
+    assert both - inp >= n * (chars * 4) * 4.0 / 1e6
