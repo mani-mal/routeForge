@@ -229,6 +229,10 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     # NULL = no hint sent (every existing row).
     ("governance_state", "VARCHAR(64)", "VARCHAR(64)"),
     ("governance_narrowing", "JSON", "JSON"),
+    # 2026-12-25 B67 item 1 -- the first answer's confidence and its source
+    # (logprob | default | none). NULL = not recorded (every existing row).
+    ("answer_confidence", "DOUBLE PRECISION", "FLOAT"),
+    ("answer_confidence_source", "VARCHAR(16)", "VARCHAR(16)"),
 ]
 
 APPLICATIONS_TABLE = "applications"

@@ -363,12 +363,15 @@ class LiteLLMBackend:
         if logprobs:
             mean_logprob = sum(t["logprob"] for t in logprobs) / len(logprobs)
             confidence = min(1.0, math.exp(mean_logprob / self._t))
+            confidence_source = "logprob"
         else:
             confidence = DEFAULT_CONFIDENCE
+            confidence_source = "default"
 
         return GenerationResult(
             model=model, text=text, tokens_in=tokens_in, tokens_out=tokens_out,
             latency_ms=latency_ms, cost_usd=cost_usd, confidence=confidence,
+            confidence_source=confidence_source,
             tool_calls=tool_calls, cached_prompt_tokens=cached_in,
             finish_reason=_finish_reason(choice.get("finish_reason")),
             reasoning_tokens=_reasoning_tokens(usage))

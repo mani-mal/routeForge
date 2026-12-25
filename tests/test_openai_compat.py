@@ -615,3 +615,53 @@ def test_output_guard_monitor_serves_answer_and_flags_it(client, monkeypatch):
     assert body["choices"][0]["message"]["content"] == answer
     assert body["choices"][0]["finish_reason"] == "stop"
     assert body["policy"]["content_guard_output_would_block"] is True
+
+
+# --- B67 item 1: the answer confidence on the record ----------------------------
+#
+# A content-free number and its source (`logprob` / `default`) reach the
+# `routing_outcomes` row and the outcomes export through the real
+# /v1/chat/completions stack, while the wire shape stays OpenAI's and the
+# escalation rule is unchanged (a single backend call at a confidence above the
+# threshold, as before).
+
+def _outcome_lines(c) -> list[dict]:
+    from tests.test_admin_api import _login
+    _login(c)
+    r = c.get("/admin/outcomes/export")
+    assert r.status_code == 200, r.text
+    return [json.loads(line)["outcome"] for line in r.text.strip().splitlines() if line]
+
+
+@pytest.mark.parametrize("logprobs, source", [
+    ([-0.05, -0.1, -0.02], "logprob"),   # provider sent logprobs: a measurement
+    (None, "default"),                   # none sent: DEFAULT_CONFIDENCE, labelled so
+])
+def test_answer_confidence_is_recorded_with_its_source(monkeypatch, logprobs, source):
+    import math
+
+    from fastapi.testclient import TestClient
+
+    from app.gateway.backends.litellm_backend import DEFAULT_CONFIDENCE
+    from app.main import create_app
+
+    CALLS.clear()
+    monkeypatch.setattr(litellm_backend, "acompletion", make_recording_acompletion(
+        make_response(content="Paris is the capital of France.", logprobs=logprobs)))
+    with TestClient(create_app()) as c:
+        r = c.post("/v1/chat/completions", headers=_AUTH, json={
+            "messages": [{"role": "user", "content": "What is the capital of France?"}]})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        _validate_openai(body)
+        # Recording only: one call, no escalation at either figure.
+        assert len(CALLS) == 1
+        # Content-free: never on the OpenAI wire response itself.
+        assert "answer_confidence" not in json.dumps(
+            {k: v for k, v in body.items() if k not in ("trace", "policy")})
+        (row,) = _outcome_lines(c)          # a fresh app: this request's row only
+        temperature = c.app.state.settings.routing.confidence_logprob_temperature
+    expected = (min(1.0, math.exp(sum(logprobs) / len(logprobs) / temperature))
+                if logprobs else DEFAULT_CONFIDENCE)
+    assert row["answer_confidence_source"] == source
+    assert row["answer_confidence"] == pytest.approx(expected)

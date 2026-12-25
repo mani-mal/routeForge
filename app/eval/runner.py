@@ -66,6 +66,8 @@ from app.eval.groups import (
     DEFAULT_MIN_GROUP_SIZE,
     case_keys,
     group_report as build_group_report,
+    label_mismatches,
+    protection_label,
     render_group_report,
 )
 from app.eval.oracle import (
@@ -81,7 +83,13 @@ from app.eval.oracle import (
     worst_groups,
 )
 from app.eval.simulated import SimulatedBackend
-from app.eval.version_check import CheckPlan, render_check, run_check
+from app.eval.version_check import (
+    CheckPlan,
+    render_check,
+    render_seed_spread,
+    run_check,
+    seed_spread,
+)
 from app.eval.strategies import (
     DEFAULT_SECONDS_PER_CASE,
     AttemptStrategy,
@@ -686,6 +694,9 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         (out / stale).unlink(missing_ok=True)
 
     case_infos: list[CaseInfo] = []
+    # B67 item 2: the compiled residency and protection each case ran under
+    # (post-gate), for the group report's compiled dimensions.
+    compiled: dict[str, dict[str, str]] = {}
     case_summaries: list[dict] = []
     rows: list[MatrixRow] = []
     choices: list[Choice] = []
@@ -705,6 +716,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             # the post-gate context here is the one each pinned call gets.
             try:
                 det, rules, eff = pipeline._gate_inputs(app_policy, PROFILE)
+                written = eff   # the policy as written, before the gate's signals
                 ctx, reps, eff = gate.evaluate(
                     f"{case.id}:gate", TENANT_ID,
                     ChatRequest(model="auto", messages=messages),
@@ -713,6 +725,22 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                 print(f"feasible_bench: gate failed for case {case.id!r}: "
                       f"{type(exc).__name__}: {exc}", file=sys.stderr)
                 return RunResult(exit_code=1, out_dir=out_dir, metrics={})
+            compiled[case.id] = {
+                "compiled_placement": str(eff.placement.residency),
+                "compiled_protection": protection_label(eff.protection.model_input,
+                                                        eff.protection.client_output),
+                "placement_raised": any(src.startswith(("rule:", "governance:"))
+                                        for src in eff.placement.sources),
+                # B67 review minor 1: the pre-gate values the tag is compared
+                # with, and whether the deployment ceiling forced protection.
+                "written_placement": str(written.placement.residency),
+                "written_protection": protection_label(written.protection.model_input,
+                                                       written.protection.client_output),
+                "protection_ceiling_forced": any(
+                    written.protection.sources.get(axis) == "ceiling"
+                    and value == "redact"
+                    for axis, value in (("model_input", written.protection.model_input),
+                                        ("client_output", written.protection.client_output)))}
             post = feasible_set(settings, registry, ctx, tenant_id=TENANT_ID)
             pre_names = sorted(c.name for c in pre.eligible)
             post_names = sorted(c.name for c in post.eligible)
@@ -891,7 +919,9 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         run_stamp["notes"][floor_fit.ARM] = FLOOR_ARM_NOTE
     groups_doc: dict | None = None
     check_doc: dict | None = None
-    keys = {case.id: case_keys(case.tags, case.app_policy) for case in cases}
+    keys = {case.id: case_keys(case.tags, case.app_policy, compiled=compiled.get(case.id))
+            for case in cases}
+    mismatches = label_mismatches({case.id: case.tags for case in cases}, compiled)
     if candidate is not None:
         arms = (HEADLINE_ROUTER, f"{HEADLINE_ROUTER}:{CANDIDATE_ARM}")
         chains = tuple({c.case_id: c.attempts for c in choices if c.strategy == arm}
@@ -902,7 +932,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             keys, chains, check_plan, arms=arms,
             candidate_doc={"id": candidate.id, "name": candidate.name,
                            "routing": candidate.routing},
-            run_exit_code=exit_code, mode=run_stamp["mode"])))
+            run_exit_code=exit_code, mode=run_stamp["mode"], mismatches=mismatches)))
         (out / "check.json").write_text(_dump(check_doc), encoding="utf-8")
         (out / "check.md").write_text(render_check(check_doc), encoding="utf-8")
         # The process exit code. `metrics.json`'s `exit_code` stays the bench
@@ -914,7 +944,8 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     if group_report:
         scores = {n: case_scores(case_infos, rows, choices, n) for n in strategy_names}
         groups_doc = json.loads(_dump(build_group_report(
-            scores, keys, min_size=min_group_size, mode=run_stamp["mode"])))
+            scores, keys, min_size=min_group_size, mode=run_stamp["mode"],
+            mismatches=mismatches)))
         (out / "groups.json").write_text(_dump(groups_doc), encoding="utf-8")
         (out / "groups.md").write_text(
             render_group_report(groups_doc, detail=HEADLINE_ROUTER), encoding="utf-8")
@@ -922,6 +953,37 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     (out / "report.md").write_text(_report(metrics, run_stamp), encoding="utf-8")
     return RunResult(exit_code=exit_code, out_dir=str(out), metrics=metrics,
                      groups=groups_doc, check=check_doc)
+
+
+async def run_check_seeds(suite_path: str, endpoints_path: str, *, out_dir: str,
+                          seeds: list[int], **kwargs) -> RunResult:
+    """B67 item 3: the router-version check at every seed in `seeds`.
+
+    Seed `s` is `run_bench(..., out_dir=<out_dir>/seed-<s>, seed=s, **kwargs)`
+    -- exactly the single run at that seed, so each seed's files are the
+    single run's. `kwargs` must name a `candidate_path`. Then `seeds.json` /
+    `seeds.md` in `out_dir` hold the spread of the verdicts
+    (`version_check.seed_spread`): disagreeing seeds are `inconclusive`
+    (exit 4), never a pass; a hard failure at any seed is exit 2. A load
+    error at any seed stops the run with exit 1.
+
+    The returned `check` is the `seeds.json` document."""
+    if kwargs.get("candidate_path") is None:
+        print("feasible_bench: load error: check seeds need a candidate", file=sys.stderr)
+        return RunResult(exit_code=1, out_dir=out_dir, metrics={})
+    results: list[tuple[int, dict]] = []
+    for seed in seeds:
+        result = await run_bench(suite_path, endpoints_path,
+                                 out_dir=str(Path(out_dir) / f"seed-{seed}"),
+                                 seed=seed, **kwargs)
+        if result.exit_code == 1 or result.check is None:
+            return RunResult(exit_code=1, out_dir=out_dir, metrics={})
+        results.append((seed, result.check))
+    doc = json.loads(_dump(seed_spread(results)))
+    out = Path(out_dir)
+    (out / "seeds.json").write_text(_dump(doc), encoding="utf-8")
+    (out / "seeds.md").write_text(render_seed_spread(doc), encoding="utf-8")
+    return RunResult(exit_code=doc["exit_code"], out_dir=str(out), metrics={}, check=doc)
 
 
 # The baselines the `router_floor` section compares against, and the

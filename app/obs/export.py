@@ -888,6 +888,15 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                             sp.set_attribute("sp.backend_error", json.dumps(
                                 {k: rec["backend_error"].get(k)
                                  for k in ("type", "http_status", "kind")}))
+                        if rec.get("answer_confidence_source") is not None:
+                            # B67 item 1: this hop's answer confidence and its
+                            # source -- a number and a closed enum, recorded
+                            # regardless of capture_io (no content).
+                            sp.set_attribute("sp.answer_confidence_source",
+                                             redact_value(str(rec["answer_confidence_source"])))
+                            if rec.get("answer_confidence") is not None:
+                                sp.set_attribute("sp.answer_confidence",
+                                                 float(rec["answer_confidence"]))
                         if step in ("content_guard", "content_guard_output"):
                             _set_guard_step(sp, rec)
                         for k in ("hop_index", "actual_cost_usd", "est_cost_usd", "latency_ms"):

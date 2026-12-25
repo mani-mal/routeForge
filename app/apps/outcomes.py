@@ -592,6 +592,15 @@ def trace_features(trace: list[dict], complexity_tier: str | None = None,
         "verify_passed": verify_entry.get("passed") if verify_entry else None,
         "verify_mode": _verify_mode(verify_entry),
         "backend_errors": backend_errors(trace),
+        # B67 item 1: the FIRST answer's confidence and its source (the first
+        # router hop with a `chosen`) -- the figure compared against the
+        # escalation threshold, which is what calibrating it needs. With no
+        # escalation it is the served answer's. Later hops' figures are on
+        # their own hops in the trace. Null with no served hop or on a trace
+        # written before the fields existed.
+        "answer_confidence": chosen_hops[0].get("answer_confidence") if chosen_hops else None,
+        "answer_confidence_source": (chosen_hops[0].get("answer_confidence_source")
+                                     if chosen_hops else None),
     }
 
 
@@ -691,6 +700,8 @@ def build_failure_outcome(*, status: str, request_id: str, application_id: str,
         "verify_mode": None,
         "conflicting_core": conflicting_core,
         "backend_errors": None,
+        "answer_confidence": None,
+        "answer_confidence_source": None,
     }
     if trace is None and routing_trace:
         f = trace_features(routing_trace, outcome_ctx.get("complexity_tier"),

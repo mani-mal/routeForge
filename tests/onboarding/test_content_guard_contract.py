@@ -148,6 +148,10 @@ BASELINE_PLAIN = {'choices': [{'finish_reason': 'stop',
             'trajectory_mode': 'off'},
  'quality': {'chosen': 0.5, 'source': 'tier_default', 'sum': 0.5},
  'trace': [{'actual_cost_usd': 0.0,
+            # B67 added the answer confidence to every app's router hop (the
+            # fake sends no logprobs, so DEFAULT_CONFIDENCE, labelled default).
+            'answer_confidence': 0.9,
+            'answer_confidence_source': 'default',
             'attempted': None,
             'chosen': 'conf-model',
             'chosen_display_name': 'conf-model',
@@ -275,6 +279,10 @@ BASELINE_TOOL = {'choices': [{'finish_reason': 'stop',
             'trajectory_mode': 'off'},
  'quality': {'chosen': 0.5, 'source': 'tier_default', 'sum': 0.5},
  'trace': [{'actual_cost_usd': 0.0,
+            # B67 added the answer confidence to every app's router hop (the
+            # fake sends no logprobs, so DEFAULT_CONFIDENCE, labelled default).
+            'answer_confidence': 0.9,
+            'answer_confidence_source': 'default',
             'attempted': None,
             'chosen': 'conf-model',
             'chosen_display_name': 'conf-model',

@@ -582,6 +582,14 @@ class DecisionRecord(BaseModel):
     # as headers / `user` (on-prem only). A flag, never the id. Dropped from
     # the dump when False so records serialize as before.
     session_forwarded: bool = False
+    # B67 item 1: on a step="router" hop, the confidence of THIS hop's answer
+    # (`GenerationResult.confidence`, the figure the escalation rule read) and
+    # where it came from: "logprob" | "default" | "none" (no figure: the
+    # streaming path). A number and an enum -- content-free. Recorded only;
+    # nothing reads it back into routing. Both None (and dropped from the
+    # dump) on every other record, so those serialize as before.
+    answer_confidence: float | None = None
+    answer_confidence_source: str | None = None
 
     @model_serializer(mode="wrap")
     def _drop_absent_advisor(self, handler):
@@ -593,6 +601,9 @@ class DecisionRecord(BaseModel):
                 data.pop("backend_error", None)
             if not data.get("session_forwarded"):
                 data.pop("session_forwarded", None)
+            if data.get("answer_confidence_source", ...) is None:
+                data.pop("answer_confidence", None)
+                data.pop("answer_confidence_source", None)
         return data
 
 
@@ -706,6 +717,13 @@ class GenerationResult(BaseModel):
     # single-shot direct-path call that never escalates -- so a None here is
     # never compared against the escalation threshold.
     confidence: float | None = None
+    # B67 item 1: where `confidence` came from -- "logprob" (derived from the
+    # provider's token logprobs) or "default" (the backend's fixed stand-in,
+    # e.g. `DEFAULT_CONFIDENCE` when the provider returned none). None when
+    # the backend did not say (the gateway then records "default" for a
+    # float: an unlabelled figure is never credited as a measurement) or when
+    # there is no figure at all (streaming; recorded as "none").
+    confidence_source: Literal["logprob", "default"] | None = None
     # Tool calls the model requested this turn (client tool-calling path).
     # None on the direct path (which never passes tools). Each item is an
     # OpenAI-shape tool_call dict: {id, type, function:{name, arguments}}.

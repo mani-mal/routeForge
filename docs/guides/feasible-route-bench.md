@@ -191,6 +191,9 @@ the gateway is built to protect, so decide where `results/` lives before you kee
 | `--candidate FILE` | the offline router-version check: scores a candidate routing overlay beside the current routing config and writes `check.json` and `check.md` (§6.3). **It applies nothing** |
 | `--tolerance METRIC=VALUE` | with `--candidate`, repeatable: the most a metric may worsen, in its own units (§6.3) |
 | `--check-replicates N`, `--check-interval X`, `--check-seed N` | with `--candidate`: the resamples behind each range (default 1000), its level (default 0.90) and the resampling seed (default 0) |
+| `--judge-compiled-groups` | with `--candidate`: also JUDGE the compiled-policy groups (§6.3); by default they are shown, not judged |
+| `--check-holm` | with `--candidate`: correct the regression calls for the number of figures judged (Holm's step-down, family-wise; §6.3) |
+| `--check-seeds A-B` | with `--candidate`: run the check at every **simulation** seed from A to B and report the spread of verdicts (§6.4). Not with `--seed` or `--live`. Not the same as `--check-seed`, the resampling seed |
 
 A flag that needs another flag is a usage error (exit 1) when given alone: it would
 otherwise silently do nothing.
@@ -353,6 +356,24 @@ tenant dimension, because the bench runs every case under one tenant id. A case 
 value for a dimension is in that dimension's `(untagged)` group, so every case is in
 exactly one group per dimension.
 
+**Compiled dimensions** (B67 item 2). Beside the tags, two dimensions are read from the
+policy each case actually ran under, after the gate: `compiled_placement` (the residency:
+`any`, `private_cloud_ok`, `onprem_only` — a sensitivity rule may have raised it) and
+`compiled_protection` (the compiled `model_input` and `client_output` modes, named
+`enforced` or `passthrough` when they are that preset's pair, else spelled out, e.g.
+`model_input=raw,client_output=redact`). A tag and its compiled value can differ: a case
+tagged `placement: any` whose policy is `onprem_only` is in `placement=any` and in
+`compiled_placement=onprem_only`. `groups.json`'s `label_mismatches` (and a section of
+`groups.md`) lists every such case with a `cause`, judged against the policy **as
+written** (compiled before the gate), so an authoring mismatch is never hidden behind a
+gate raise: `tag_differs` when the policy as written is not what the tag says;
+`ceiling_forced` when the deployment ceiling overrode the protection the app asked for
+(e.g. `passthrough` without `allow_app_passthrough`); `gate_raised` when the tag matches
+the policy as written and the gate tightened placement on the request (a sensitivity rule
+fired on what it detected). A tag outside the compiled vocabulary
+(`us_only`, `escalated`) is not compared. On the starter suite the two SSN-bearing `any`
+cases show up as `gate_raised`.
+
 **Every figure has its own `n`.** `0.75 (n = 8)` is a rate over eight cases. The
 denominators differ by metric:
 
@@ -460,10 +481,31 @@ alone.** For worsening `w`, range `[lo, hi]` and tolerance `tol`:
 
 A range that includes 0 (`change: not_detectable`) does not by itself decide `regressed`
 or `within_tolerance` — a `not_detectable` change is common in `within_tolerance` rows
-too; only the whole-range comparison above decides. No correction is made for the number
-of figures judged: every named metric is judged overall and in every group with enough
-cases, each at the same level, so the more figures are judged the more likely one is
-`inconclusive` by chance alone, even for a candidate identical in truth.
+too; only the whole-range comparison above decides.
+
+**Multiplicity** (B67 item 4). Every named metric is judged overall and in every group
+with enough cases, each at the same level, so the more figures are judged the more likely
+one reads `regressed` or `inconclusive` by chance alone, even for a candidate identical in
+truth. Every verdict states the count: `check.md`'s `Figures judged: N` and, on stdout,
+`feasible_bench: figures judged: N, each at the 0.9 level; no multiplicity correction`.
+By default nothing is corrected. `--check-holm` corrects the **regression** calls with
+Holm's step-down (family-wise, at the one-sided level of each figure's upper end,
+`(1 - interval) / 2`): a figure whose whole range is beyond its tolerance but whose
+evidence does not survive the correction reads `inconclusive (holm-demoted)` — which still
+exits non-zero. Holm never adds a regression. `within_tolerance` is not corrected: a
+`pass` already needs every figure within its tolerance. With the flag, `check.json`'s
+`plan` gains `correction: "holm"` and `judged` gains `holm_demoted`; without the flag the
+document is unchanged by `--check-holm` (the compiled groups of §6.2 are still shown in
+it, unjudged).
+
+**Compiled groups in the check.** The check also shows the two compiled dimensions
+(§6.2): each group's figures with no tolerance applied (`not_checked`, `"judged": false` in
+`check.json`). **By default they are not judged**, so adding them changes no existing
+check's verdict, exit code or figure count. `--judge-compiled-groups` judges them like the
+tag groups (`plan.judge_compiled_groups: true`); then a compiled group holding exactly the
+cases of a group judged before it (the usual case when the tags match the policy) is listed
+as `same cases as <scope>` and not judged again, so a well-tagged suite does not double its
+figures.
 
 The same figures are judged in every group with at least `--min-group-size` cases. A
 candidate that is unchanged overall and worse for one workload is `regressed`.
@@ -490,6 +532,23 @@ covers which cases are in the suite, not whether the suite resembles your traffi
 
 `metrics.json`'s `exit_code` stays the bench run's own (0 or 2). The process exit code is
 in `check.json` and `run.json`.
+
+### 6.4 The check over several seeds (`--check-seeds A-B`)
+
+One simulation seed is one draw of the simulated outcomes. `--check-seeds 0-9` runs the
+whole check at each of seeds 0 to 9 (at most 100), each into `<out>/seed-<seed>/` — exactly
+the single run at that `--seed`, byte for byte in `check.json` — then writes `seeds.json`
+and `seeds.md` in `<out>`: every seed's verdict, exit code, figures judged and the spread.
+
+| Seeds | Verdict | Exit |
+|---|---|---|
+| any seed `hard_fail` | `hard_fail` | `2` |
+| every seed agrees | that verdict | its code |
+| they disagree (e.g. `pass` at eight, `inconclusive` at two) | `inconclusive` | `4` |
+
+A check whose verdict changes with the draw has not shown a pass, so disagreement is never
+`0`. It is refused with `--seed` (the range names the seeds) and with `--live` (the seed
+only varies simulated draws). It runs one full sweep per seed.
 
 ## 7. Exit codes
 

@@ -155,6 +155,8 @@ class SimulatedBackend:
             # confidence from, and the gateway's confidence-based escalation
             # loop (step 7) must never fire on a simulated call.
             confidence=1.0,
+            # A fixed stand-in, not a measurement (B67 item 1).
+            confidence_source="default",
             # The simulator reports a definite zero (keeps the golden matrices
             # byte-identical); it is not an unreported provider.
             cached_prompt_tokens=0,
