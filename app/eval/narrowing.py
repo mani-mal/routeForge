@@ -49,6 +49,7 @@ SCHEMA_OUT = "routeforge.narrowing-forecast/v1"
 LABEL = "fixed-feature replay"
 #: The state label a forecast hint carries on rows that recorded none.
 FORECAST_STATE = "forecast"
+TOP_ENDPOINT_MOVES = 20
 _SHARE_SALT = "routeforge.b97.share:"
 _TOP_KEYS = {"schema", "title", "match", "narrowing"}
 _MATCH_KEYS = {"app", "state", "workload", "share"}
@@ -249,7 +250,8 @@ def forecast_doc(results: list[RowResult], excluded: dict[str, int], matched: se
                     "by_app": {a: len(rs) for a, rs in sorted(_group_by_app(sub).items())},
                     "totals": _bucket_stats(sub)},
         "routes_moved": {"count": sum(1 for r in results if _moved(r)),
-                         "by_endpoint": by_endpoint[:20],
+                         "by_endpoint": by_endpoint[:TOP_ENDPOINT_MOVES],
+                         "by_endpoint_truncated": len(by_endpoint) > TOP_ENDPOINT_MOVES,
                          "by_tier": _pairs(results, "tier")},
         "onprem_load": _onprem_load(results),
     }
@@ -300,7 +302,9 @@ def render_forecast(doc: dict) -> str:
 
     lines += ["## Routes moved", "",
               f"{doc['routes_moved']['count']} of {doc['rows']['simulated']} rows changed "
-              "endpoint (including to or from a rejection).", "", "**By endpoint**", ""]
+              "endpoint (including to or from a rejection).", "", "**By endpoint**"
+              + (f" (top {TOP_ENDPOINT_MOVES} of the moved pairs; the table sums to less than "
+                 "the count)" if doc["routes_moved"].get("by_endpoint_truncated") else ""), ""]
     lines += _move_lines(doc["routes_moved"]["by_endpoint"])
     lines += ["", "**By tier**", ""] + _move_lines(doc["routes_moved"]["by_tier"])
     lines += ["", "## New rejections", ""] + _new_rejection_lines(doc["new_rejections"])

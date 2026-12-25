@@ -254,6 +254,8 @@ def hint_from_record(state: str, narrowing) -> GovernanceHint:
     placeholder (`<CUSTOMER_NUMBER_1>`)."""
     if not isinstance(narrowing, (list, tuple)) or not all(isinstance(t, str) for t in narrowing):
         raise GovernanceHintError("governance narrowing must be a list of strings")
+    if any("," in t or ";" in t for t in narrowing):
+        raise GovernanceHintError("governance narrowing items must be one token each")
     hint = parse_governance([", ".join(("state=x", *narrowing))])
     return replace(hint, state=state)
 

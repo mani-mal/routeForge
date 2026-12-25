@@ -81,3 +81,13 @@ def test_merge_is_raise_only():
     assert merge_hints(None, b) == b
     # a looser cap never loosens
     assert merge_hints(b, hint_from_record("x", ["max_tier=frontier"])).max_tier == "cheap"
+
+
+def test_item_with_comma_or_semicolon_is_refused_and_counted():
+    for bad in ("max_tier=cheap, no_cache", "no_cache;max_tier=cheap"):
+        with pytest.raises(GovernanceHintError):
+            hint_from_record("M", [bad])
+    rows, excluded = select_rows(
+        [row("r1", governance_state="s", governance_narrowing=["max_tier=cheap,no_cache"])],
+        {"app-a"})
+    assert rows == [] and excluded["missing_features"] == 1

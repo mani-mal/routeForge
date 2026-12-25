@@ -182,3 +182,14 @@ def test_output_is_content_free():
     d = doc_of(recs, scn(app="app-a"))
     blob = json.dumps(d) + render_forecast(d)
     assert "secret-req-id" not in blob and "very.private.state" not in blob
+
+
+def test_by_endpoint_truncation_is_flagged_and_labelled():
+    from app.eval import narrowing as n
+    recs = [row("r1")]
+    d = doc_of(recs, scn(app="app-a"))
+    assert d["routes_moved"]["by_endpoint_truncated"] is False
+    assert "top 20" not in render_forecast(d)
+    d["routes_moved"]["by_endpoint_truncated"] = True
+    assert "top 20" in render_forecast(d)
+    assert n.TOP_ENDPOINT_MOVES == 20
