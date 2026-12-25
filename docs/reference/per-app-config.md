@@ -261,6 +261,10 @@ sp.checks: {chosen_in_eligible_set, fallback_in_eligible_set}
 sp.tool_args_min_score, sp.tool_args_bar_types,          # the tool-argument bar, its types
 sp.tool_arg_redactions, sp.tool_arg_skipped,             # and what it did (counts,
 sp.tool_arg_skipped_types                                #   types -- never values)
+sp.verification_verdict, sp.failover_attempts,           # B96: the step-9 verdict, failed
+sp.backend_error_kinds                                   #   backend calls, their closed kinds
+sp.governance_state, sp.governance_narrowing,            # B95: only when a governance hint
+sp.request_policy_version                                #   was accepted
 ```
 
 `sp.detection_mode` reports the detector that **actually ran on this request**, not the
@@ -1084,6 +1088,62 @@ sensitivity, risk class, verification — is inherited.
 
 Only type names and a hash are stored (table `trajectory_envelopes`, in the deployment's
 own database). No request text is kept.
+
+## `governance_narrowings` — letting a client narrow one call (B95)
+
+A calling application's own governance controller (an agent harness, typically) sometimes
+needs one call to run under tighter rules than the app's policy, for example "this step must
+stay on-prem" or "no cached answer". `governance_narrowings` lets the app's clients ask for
+that per call with the `x-routeforge-governance` header. The header can only **narrow**: a
+client that lies can only restrict itself.
+
+| value | behaviour |
+|---|---|
+| `null` (default) | Not opted in. A request that carries the header is refused `422 governance_hint_not_permitted`. A request without it is unchanged. |
+| `[]` | The header is accepted and its `state` label is recorded. Any narrowing is refused `422`. |
+| a subset of `placement`, `max_tier`, `require_verification`, `no_cache` | Those narrowings may be requested. Any other is refused `422`, never dropped. |
+
+The admin API refuses an unknown name or a duplicate. Clear the field with `reset` to opt
+the app out. A set value is folded into `app_policy_version`.
+
+**The header** (full grammar in [`api-reference.md`](./api-reference.md#governance-hint)):
+
+```
+x-routeforge-governance: state=M, placement=onprem_only, max_tier=mid, require_verification, no_cache
+```
+
+| narrowing | effect | how it is enforced |
+|---|---|---|
+| `placement=onprem_only` | the call runs on-prem or is rejected | It raises residency in the context at step 3 with the same raise-only operator the sensitivity rules use. Cloud is filtered out of the candidate pool before scoring, so it is unreachable on failover, the breaker path, streaming and the semantic-cache re-check alike. Named `governance:placement` in `placement_sources` (when it moved placement) and in `cross_axis_rules_fired`. |
+| `max_tier=cheap\|mid\|frontier` | no candidate above that tier | A feasible-set stage (`governance_max_tier`). It **never lowers the risk floor.** If the request's floor (risk class or escalation, clamped by residency as usual) is above the cap, the call is rejected `422 no_eligible_model` with a conflicting core naming `governance_max_tier` and `risk_floor`. It is never served below the floor and never lifted past the cap. A confidence escalation above the cap is skipped and the served answer kept. |
+| `require_verification` | step 9 verifies the complete answer | It sets `require_verification`, so a streaming app is floored to `verified_then_stream`. |
+| `no_cache` | the semantic cache is skipped, both lookup and store | bypass reason `governance_no_cache` |
+
+- **A declared cross-axis input.** The hint is a **second declared, raise-only cross-axis
+  input**, beside `sensitivity_rules`: it may only tighten placement, never a protection
+  axis, and when it requests placement it is named in `cross_axis_rules_fired` as
+  `governance:placement` (and in `placement_sources` when it moved placement).
+- **No protection axis moves.** `model_input`, `client_output`, `capture_io`,
+  `pii_detection`, `content_integrity`, `stream_mode` and `tool_args_min_score` are compiled
+  exactly as without the header. A property test checks this over every combination of the
+  vocabulary.
+- **The semantic cache.** A cached answer is served to a narrowed call only if the endpoint
+  that produced it is in the call's own eligible set. A cloud-produced answer is never served
+  to an `onprem_only` call, and a frontier answer is never served under `max_tier=mid`. An
+  answer produced on-prem may be served. Send `no_cache` to avoid sharing altogether.
+- **Never silent.** The response's `policy` block, the trace and `routing_outcomes` carry
+  `governance_state` and `governance_narrowing` (what was requested). The response and the
+  trace also carry `request_policy_version`, which is the app's version with the hint folded
+  in. `app_policy_version` is unchanged, because it is per-app. A request without the header
+  carries none of these keys.
+- **RouteForge records the state, it does not verify it.** It is a label for the
+  controller's own state, such as `M` or `regulated`: 1–64 characters, starting with a
+  letter, using `A–Z a–z 0–9 . _ : -`, with at most 4 digits in total (so no SSN, phone
+  or card number fits). It is redacted once, in the gate, with the request's own detector (the app's custom recognizers included) and cut to 64 characters; the response, the outcome row, the trace and `request_policy_version` carry that one value. When no detector runs for the app (detection off and nothing needs one) it is recorded as the grammar admits it -- client metadata, not scanned. **Do not put personal data in it.**
+- There is no "hold" narrowing. A task the harness has stopped simply does not call.
+
+See [`docs/architecture/governance-interface.md`](../architecture/governance-interface.md)
+for the full contract offered to an external controller.
 
 ## Scoped tokens and service credentials
 
@@ -1945,6 +2005,11 @@ ALTER TABLE usage_records    ADD COLUMN semantic_cache_saved_usd DOUBLE PRECISIO
 ALTER TABLE app_policies     ADD COLUMN trajectory_mode VARCHAR(16);
 ALTER TABLE routing_outcomes ADD COLUMN trajectory_key VARCHAR(32);
 ALTER TABLE routing_outcomes ADD COLUMN inherited_entity_types JSON;
+-- 2026-12-24 (B95, governance narrowing): the opt-in, and the hint on the outcome row.
+-- NULL everywhere = not opted in / no hint sent.
+ALTER TABLE app_policies     ADD COLUMN governance_narrowings JSON;
+ALTER TABLE routing_outcomes ADD COLUMN governance_state VARCHAR(64);
+ALTER TABLE routing_outcomes ADD COLUMN governance_narrowing JSON;
 ```
 
 - `onboarded_models.context_window_source` — `"probed"` when the stored value

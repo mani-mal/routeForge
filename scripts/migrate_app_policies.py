@@ -105,6 +105,9 @@ COLUMNS: list[tuple[str, str, str]] = [
     ("max_tpm", "INTEGER", "INTEGER"),
     ("max_concurrent", "INTEGER", "INTEGER"),
     ("cost_estimate_stance", "VARCHAR(16)", "VARCHAR(16)"),
+    # 2026-12-24 B95 -- governance-hint opt-in. NULL = not opted in (a request
+    # carrying x-routeforge-governance is refused); every existing app is NULL.
+    ("governance_narrowings", "JSON", "JSON"),
 ]
 
 # The endpoint-side half of the same feature: what an operator DECLARED about
@@ -215,6 +218,10 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     # 2026-12-24 B82 -- why a prompt-cache miss happened; NULL = not a miss /
     # not classified (every existing row).
     ("cache_miss_cause", "VARCHAR(32)", "VARCHAR(32)"),
+    # 2026-12-24 B95 -- the client's governance state label + narrowings.
+    # NULL = no hint sent (every existing row).
+    ("governance_state", "VARCHAR(64)", "VARCHAR(64)"),
+    ("governance_narrowing", "JSON", "JSON"),
 ]
 
 APPLICATIONS_TABLE = "applications"

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.config.schema import Settings
 from app.models import ChatRequest, Entity, ExecutionPolicyContext, Message
-from app.policy.compile import EffectivePolicy, apply_signals, compile_policy
+from app.policy.compile import EffectivePolicy, apply_governance, apply_signals, compile_policy
 from app.policy.context import build_context, match_sensitivity_rule
 from app.policy.detectors import Detector, detection_ran
 from app.policy.enums import TOOL_ARGS_BAR_TYPES_DEFAULT
@@ -569,6 +569,8 @@ class Gate:
                  eff: EffectivePolicy | None = None,
                  workload: str | None = None,
                  inherited_entity_types: frozenset[str] = frozenset(),
+                 governance=None,
+                 governance_recognizers: list | None = None,
                  ) -> tuple[ExecutionPolicyContext, Representations, EffectivePolicy]:
         """Step 2. Returns `(ctx, reps, eff)`:
 
@@ -590,6 +592,13 @@ class Gate:
         `workload` is the client's already-validated, content-free workload
         slug (P2b-3), threaded onto the context for the router's quality term;
         nothing in the gate reads it.
+
+        `governance` (B95) is the client's already-parsed, already-permitted
+        `GovernanceHint`, or None. It is folded at step 3 -- after detection
+        and redaction above, before anything external -- by `build_context`
+        (raise-only placement / verification / cap) and `apply_governance`
+        (the compiled placement and its named sources). Nothing in step 2
+        reads it: detection and redaction are identical with or without it.
         """
         det = detector or self._detector
         if eff is None:
@@ -624,6 +633,11 @@ class Gate:
         # match (placement, sensitivity, verification). They never join
         # redaction: there is no text of theirs in this request to redact.
         etypes = {e.type for e in entities} | set(inherited_entity_types)
+        # B95 / M1: the client's state label, redacted ONCE with this request's
+        # own detector (custom recognizers included), here on the gate's
+        # thread; every sink then reads `governance.recorded_state`.
+        if governance is not None:
+            governance = governance.recorded_with(det, governance_recognizers)
         ctx = build_context(self._settings, request_id, tenant_id, entities, map_id,
                             app_policy=app_policy, app_rules=rules,
                             registry=self._registry,
@@ -635,7 +649,11 @@ class Gate:
                             # (design §4) and must not re-derive it.
                             model_input=eff.protection.model_input,
                             workload=workload,
-                            inherited_entity_types=inherited_entity_types)
+                            inherited_entity_types=inherited_entity_types,
+                            # B95: only when a hint was accepted, so a no-hint
+                            # request makes exactly the call it made before.
+                            **({"governance": governance}
+                               if governance is not None else {}))
         ctx = ctx.model_copy(update={
             "requested_model": None if request.model == "auto" else request.model,
         })
@@ -644,6 +662,7 @@ class Gate:
         # the context actually got.
         rule = match_sensitivity_rule(self._settings, rules, etypes)
         eff = apply_signals(eff, tuple(sorted(etypes)), rule)
+        eff = apply_governance(eff, governance)
         reps = Representations(
             raw=tuple(request.messages),
             text_raw=text,

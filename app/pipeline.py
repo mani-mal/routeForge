@@ -5,7 +5,8 @@ import logging
 import time
 from typing import AsyncIterator, Callable, TYPE_CHECKING
 
-from app.apps.outcomes import decision_trace, outcome_context, outcome_trace, reply_shape
+from app.apps.outcomes import (decision_trace, outcome_context, outcome_trace, reply_shape,
+                               response_evidence)
 from app.cache.store import CacheEntry, DeterministicSemanticCache
 from app.config.schema import ContextOptimizationCfg, PoolCandidate, Settings
 from app.errors import ContentBlocked, ContentGuardUnavailable, PolicyGateError, StreamIncomplete
@@ -655,6 +656,10 @@ class Pipeline:
                                              if output_guard is not None else "skipped"),
             "content_guard_output_would_block": (bool(output_guard.would_block)
                                                  if output_guard is not None else False),
+            # B95: the client's governance hint -- present ONLY when one was
+            # accepted, so a request without the header is byte-for-byte
+            # what it was before the feature existed.
+            **Pipeline._governance_stamp(ctx),
         }
         # B131: where the guard mode came from (rung of the precedence), the
         # preset it resolved through, and the deployment ceiling. Only when a
@@ -667,6 +672,18 @@ class Pipeline:
             cert["content_guard_preset"] = p.content_guard_preset
             cert["content_guard_required"] = p.content_guard_required
         return cert
+
+    @staticmethod
+    def _governance_stamp(ctx: ExecutionPolicyContext) -> dict:
+        """B95 audit keys: the validated state label, the canonical
+        narrowings requested, and the per-request policy version (the app's
+        version with the hint folded in -- `app_policy_version` itself stays
+        per-app). Empty when no hint was sent."""
+        if ctx.governance_state is None:
+            return {}
+        return {"governance_state": ctx.governance_state,
+                "governance_narrowing": list(ctx.governance_narrowing),
+                "request_policy_version": ctx.request_policy_version}
 
     async def _run_content_guard(self, eff: EffectivePolicy,
                                  ctx: ExecutionPolicyContext,
@@ -1113,6 +1130,10 @@ class Pipeline:
         per-message compression treatment; a cache check/store is a
         whole-request decision, not a per-message one (mirrors
         SemanticCacheCfg's docstring)."""
+        if ctx.governance_no_cache:
+            # B95: the client's `no_cache` narrowing. Checked first; this one
+            # value gates the lookup AND the store (see `run()`).
+            return "governance_no_cache"
         if cfg.bypass_on.high_risk and ctx.risk_class == "high":
             return "high_risk"
         if cfg.bypass_on.restricted_sensitivity and ctx.sensitivity == "restricted":
@@ -1260,6 +1281,9 @@ class Pipeline:
                        # decided this answer.
                        "quality_floor": None,
                        **self._adaptive_stamp(ctx),
+                       # B96: the step-9 verdict, failover count and backend
+                       # error kinds, read off this response's own trace.
+                       **response_evidence(trace),
                        "checks": checks},
             "sanitized_prompt": sanitized,
             # No raw/pre-verify text exists for a cache hit (no model call ran
@@ -1275,7 +1299,8 @@ class Pipeline:
                   session_id: str | None = None,
                   internals: dict | None = None,
                   workload: str | None = None,
-                  trajectory=None) -> dict:
+                  trajectory=None,
+                  governance=None) -> dict:
         # `internals` is an out-parameter: a dict the CALLER owns, which this
         # method fills with the values the telemetry exporter needs and nobody
         # may serialize (`_publish_telemetry_views`). Optional, so a script or
@@ -1322,8 +1347,16 @@ class Pipeline:
                 det, self._gate.evaluate,
                 request_id, tenant_id, request, app_policy=app_policy,
                 detector=det, rules=rules, eff=eff, workload=workload,
-                inherited_entity_types=inherited, hop_label="gate",
-                admit=True)
+                inherited_entity_types=inherited,
+                # B95: passed only when a hint was accepted, so a no-hint call
+                # is the exact call it was before the feature existed.
+                # The app's recognizers go with it, for the label's
+                # redaction (the same set the exporter redacts telemetry with).
+                **({"governance": governance,
+                    "governance_recognizers": (list(profile.recognizers)
+                                               if profile is not None else None)}
+                   if governance is not None else {}),
+                hop_label="gate", admit=True)
             if trajectory is not None:
                 await trajectory.observe(eff.trajectory_mode, ctx.request_entities)
         except PolicyGateError:
@@ -1865,6 +1898,9 @@ class Pipeline:
                        # B80: the served router hop's quality-floor record.
                        "quality_floor": self._served_quality_floor(records),
                        **self._adaptive_stamp(ctx),
+                       # B96: the step-9 verdict, failover count and backend
+                       # error kinds, read off this response's own trace.
+                       **response_evidence(trace),
                        "checks": self._eligibility_checks(ctx, records)},
             "sanitized_prompt": sanitized,
             "raw_completion": result.text,
@@ -1933,7 +1969,8 @@ class Pipeline:
                          session_id: str | None = None,
                          internals: dict | None = None,
                          workload: str | None = None,
-                         trajectory=None
+                         trajectory=None,
+                         governance=None,
                          ) -> tuple[AsyncIterator[str | list], Callable[[], dict]]:
         """Real backend token-streaming substrate for the direct (single-shot)
         path (Tasks 6-7 wire the route to this). Skips step-9 verification --
@@ -1995,8 +2032,16 @@ class Pipeline:
                 det, self._gate.evaluate,
                 request_id, tenant_id, request, app_policy=app_policy,
                 detector=det, rules=rules, eff=eff, workload=workload,
-                inherited_entity_types=inherited, hop_label="gate",
-                admit=True)
+                inherited_entity_types=inherited,
+                # B95: passed only when a hint was accepted, so a no-hint call
+                # is the exact call it was before the feature existed.
+                # The app's recognizers go with it, for the label's
+                # redaction (the same set the exporter redacts telemetry with).
+                **({"governance": governance,
+                    "governance_recognizers": (list(profile.recognizers)
+                                               if profile is not None else None)}
+                   if governance is not None else {}),
+                hop_label="gate", admit=True)
             if trajectory is not None:
                 await trajectory.observe(eff.trajectory_mode, ctx.request_entities)
         except PolicyGateError:
@@ -2336,6 +2381,9 @@ class Pipeline:
                        # B80: the served router hop's quality-floor record.
                        "quality_floor": self._served_quality_floor(records),
                        **self._adaptive_stamp(ctx),
+                       # B96: the step-9 verdict, failover count and backend
+                       # error kinds, read off this response's own trace.
+                       **response_evidence(trace),
                        "checks": self._eligibility_checks(ctx, records)},
             "sanitized_prompt": sanitized,
             "raw_completion": result.text,

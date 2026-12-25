@@ -53,6 +53,38 @@ no default: every existing token is uncapped, every endpoint unlimited, every ro
 unclassified). The four ledger tables are new and built by `create_all` at boot. `/health`
 lists the columns under `schema_missing` until the script has run.
 
+## Unreleased - governance narrowing (B95, B96)
+
+> **Migration -- run `scripts/migrate_app_policies.py` BEFORE rolling the image.** It
+> adds three nullable columns: `app_policies.governance_narrowings` (JSON),
+> `routing_outcomes.governance_state` (`VARCHAR(64)`) and
+> `routing_outcomes.governance_narrowing` (JSON). Every existing row stays NULL, so no
+> application changes behaviour until an operator opts it in. On an unmigrated database
+> `/health` reports the columns in `schema_missing`.
+
+### Added
+
+- **Per-call governance narrowing (B95).** An app opted in via `governance_narrowings`
+  (admin API, console Step 5) lets its clients send
+  `x-routeforge-governance: state=<label>[, placement=onprem_only][, max_tier=<tier>][, require_verification][, no_cache]`.
+  - **Raise-only.** It can narrow placement, cap the tier, force step-9 verification or
+    skip the semantic cache. It can never widen placement or change a protection axis.
+  - **`onprem_only` holds everywhere.** It is filtered before scoring, so it holds across
+    failover, the circuit breaker, streaming and the semantic-cache re-check.
+  - **`max_tier` never lowers the floor.** A cap below the risk floor is rejected with a
+    conflicting core naming `governance_max_tier` and `risk_floor`.
+  - **Refused, never ignored.** An off-grammar hint is `422 invalid_governance_hint`. A
+    hint from an app that has not opted in, or a narrowing outside its opt-in, is
+    `422 governance_hint_not_permitted`.
+  - **Recorded.** `governance_state`, `governance_narrowing` and `request_policy_version`
+    are on the response `policy` block and the trace. `governance_state` and
+    `governance_narrowing` are also on `routing_outcomes`.
+  - **No change without the header.** A request without it is unchanged.
+- **Gateway-only evidence on every response (B96).** The `policy` block and the trace carry
+  `verification_verdict`, `failover_attempts` and `backend_error_kinds`. These are closed
+  enums and a count, with no text.
+- **Governance interface spec, DRAFT (B94).** `docs/architecture/governance-interface.md`
+  is pending owner and harness sign-off.
 ## Unreleased - admission limits (B59, B64)
 
 ### Added

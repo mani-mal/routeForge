@@ -163,6 +163,12 @@ def outcome_context(ctx, *, max_tokens: int | None = None,
         # the residency it tightened to. Both None when placement did not move.
         "placement_raised_by": sorted(placement_raised_by) if placement_raised_by else None,
         "placement_raised_to": placement_raised_to if placement_raised_by else None,
+        # B95: the client's governance hint -- a validated label and the
+        # canonical narrowings (fixed vocabulary). Added only when a hint was
+        # accepted, so a no-hint context is exactly what it was before.
+        **({"governance_state": ctx.governance_state,
+            "governance_narrowing": list(ctx.governance_narrowing)}
+           if getattr(ctx, "governance_state", None) is not None else {}),
     }
 
 
@@ -352,6 +358,24 @@ def _verify_mode(entry: dict | None) -> str | None:
     return "verified"
 
 
+def response_evidence(trace: list[dict]) -> dict:
+    """B96: the gateway-only evidence a controller reads off the response
+    `policy` block -- the step-9 verdict (`VERIFY_MODES`, via the same
+    `_verify_mode` the outcome row's `verify_mode` uses), how many backend
+    calls failed on this request, and each failure's closed `kind` in attempt
+    order (via the same `backend_errors` the row's column uses). Enums and an
+    int only: never a reason string, class name, status or model text, so the
+    block stays content-free and the row and response cannot disagree."""
+    verify = next((e for e in trace if isinstance(e, dict)
+                   and e.get("step") == "verify"), None)
+    errors = backend_errors([e for e in trace if isinstance(e, dict)]) or []
+    return {
+        "verification_verdict": _verify_mode(verify),
+        "failover_attempts": len(errors),
+        "backend_error_kinds": [e.get("kind") or "other" for e in errors],
+    }
+
+
 def build_ok_outcome(resp: dict, *, request_id: str, application_id: str,
                       outcome_ctx: dict, routing_policy_version: str,
                       workload: str | None, workload_source: str,
@@ -459,6 +483,9 @@ def _policy_features(outcome_ctx: dict) -> dict:
         # B71 item 7: None when placement was not tightened by detection.
         "placement_raised_by": outcome_ctx.get("placement_raised_by") or None,
         "placement_raised_to": outcome_ctx.get("placement_raised_to"),
+        # B95: None when no governance hint was sent.
+        "governance_state": outcome_ctx.get("governance_state"),
+        "governance_narrowing": outcome_ctx.get("governance_narrowing"),
         # B71 item 6: absent (None) on a row whose request never got a reply.
         "finish_reason": outcome_ctx.get("finish_reason"),
         "reply_has_text": outcome_ctx.get("reply_has_text"),

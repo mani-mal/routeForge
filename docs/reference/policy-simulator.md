@@ -536,6 +536,15 @@ against the raw export (`docs/research/feasible-route-bench.md` §15.2).
 
 From spec §2, plus what the build settled during P3a:
 
+- **Recorded governance hints are not yet applied (B95 → B97).** A row's
+  `governance_state` / `governance_narrowing` are exported, but replay re-decides the row
+  as if no `x-routeforge-governance` hint had been sent: a row that was narrowed on-prem
+  or tier-capped live may replay to a cloud or higher-tier candidate, which reads as a
+  route change that no proposal caused. Until B97 adds the narrowing scenario, compare
+  such rows with care, or filter them out of the export. Shadow prices (§8) never offer
+  the hint's `governance_max_tier` as a relaxation: it is the client's own narrowing, not
+  operator policy.
+
 - **No live dry-run of an admin write.** The simulator adds one read-only endpoint
   (`GET /admin/config-snapshot`) and no other serving behaviour.
 - **No explanation of why a proposal rejects a request** and **no shadow prices** were P3a's

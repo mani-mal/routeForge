@@ -137,7 +137,8 @@ def _policy_dict(p) -> dict | None:
             "quality_floor_mode": p.quality_floor_mode,
             "adaptive_routing": p.adaptive_routing,
             "adaptive_routing_sample_rate": p.adaptive_routing_sample_rate,
-            "content_guard": p.content_guard}
+            "content_guard": p.content_guard,
+            "governance_narrowings": p.governance_narrowings}
 
 
 _INVALID_ENV_MASK = "(invalid: not an env var name \u2014 edit to fix)"
@@ -400,6 +401,13 @@ class PolicyIn(BaseModel):
     # the reason (`CONTENT_GUARD_INVALID: ...`), validated by the one compiler
     # path (`validate_effective`) plus `_validate_guard_refs` for model slugs.
     content_guard: dict | None = None
+    # B95: the governance narrowings this app's clients may request through
+    # `x-routeforge-governance` -- a subset of placement / max_tier /
+    # require_verification / no_cache. `[]` = state recording only; `reset`
+    # it to NULL = not opted in (a request carrying the header is refused).
+    # Typed loosely so a bad shape is our 422, validated in
+    # `_validate_governance_narrowings`.
+    governance_narrowings: Any = None
     # --- the one escape from the merge -------------------------------------
     # This PUT is a MERGE: `null` means "leave the stored value alone", which
     # plenty of callers depend on. That left no way to put a field BACK to NULL
@@ -1090,6 +1098,9 @@ async def set_policy(app_id: str, body: PolicyIn, request: Request,
                 422, "max_cost_usd_per_request must be > 0. Omit it, or name it in "
                 "`reset`, to inherit the deployment's budgets.default_max_spend_usd.")
         _validate_quality_floors(body.quality_floors, body.quality_floor_mode)
+        if body.governance_narrowings is not None:
+            body.governance_narrowings = _validate_governance_narrowings(
+                body.governance_narrowings)
         _validate_adaptive_routing(body.adaptive_routing,
                                    body.adaptive_routing_sample_rate)
         if body.pii_exempt_patterns is not None:
@@ -1621,6 +1632,19 @@ def _validate_adaptive_routing(mode, rate) -> None:
         raise HTTPException(
             422, f"adaptive_routing_sample_rate must be a number >= 0 and <= 1, "
             f"got {rate!r}. Name it in `reset` to inherit (1.0).")
+
+
+def _validate_governance_narrowings(value) -> list[str]:
+    """B95: 422 unless `value` is a list of distinct narrowing names from the
+    fixed vocabulary; returns it in canonical (vocabulary) order."""
+    from app.policy.governance import NARROWINGS, resolve_opt_in
+    allowed, parsed = resolve_opt_in(value) if isinstance(value, list) else (None, False)
+    if not parsed or allowed is None:
+        raise HTTPException(
+            422, "governance_narrowings must be a list of distinct names from "
+            f"{list(NARROWINGS)} ([] records the state only). Name it in `reset` "
+            "to opt the application out.")
+    return [n for n in NARROWINGS if n in allowed]
 
 
 def _validate_quality_floors(floors, mode) -> None:

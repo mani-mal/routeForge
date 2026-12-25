@@ -59,6 +59,11 @@ CODE_ADMISSION_UNAVAILABLE = "admission_unavailable"
 # B82: every endpoint that could serve the request is at its max_concurrent
 # (503 with Retry-After: shared deployment capacity, not the client's rate).
 CODE_ENDPOINT_CAPACITY_EXHAUSTED = "endpoint_capacity_exhausted"
+# B95: the `x-routeforge-governance` hint. Off-grammar -> invalid; a hint (or
+# one of its narrowings) the application has not opted into -> not permitted.
+# Both 422, both fail closed: a hint is never dropped or ignored.
+CODE_INVALID_GOVERNANCE_HINT = "invalid_governance_hint"
+CODE_GOVERNANCE_HINT_NOT_PERMITTED = "governance_hint_not_permitted"
 
 
 def error_type_for_status(status: int) -> str:

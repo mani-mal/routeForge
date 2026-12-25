@@ -59,7 +59,7 @@ fixes both the alphabet and the tie-break order for the minimum-hitting-set sear
 
 | id | fires on a candidate when | security | source |
 |---|---|---|---|
-| `residency` | resolved residency is `onprem_only` and the provider is not on-prem | yes | `app_residency`, or `sensitivity_rule` (the rule's entity **types** only) |
+| `residency` | resolved residency is `onprem_only` and the provider is not on-prem | yes | `app_residency`, or `sensitivity_rule` (the rule's entity **types** only), or `governance_hint` when the client's `x-routeforge-governance` `placement=onprem_only` raised it and no sensitivity rule did (B95; when both did, the rule stays the source and the detail gains `governance_hint: true`). The hint never changes this id's onboard-only hint text. |
 | `allowed_providers` | the provider is outside the resolved placement set (app `allowed_providers`, enabled providers, on-prem availability) for a non-`onprem_only` residency | yes | `app_policy`, or `deployment` when the resolved set is empty AND the deployment's own placement capacity — ignoring the app's own `allowed_providers` entirely — is already empty (the `providers.*.enabled` kill switch or no healthy on-prem endpoint) |
 | `allowed_regions` | stage-2 region rule: the app set `allowed_regions` and the endpoint's declared region is not in it (`unknown` excludes) | yes | `app_policy` |
 | `require_no_retention` | stage-2 retention rule: the app requires no retention and the endpoint declares other than `none` (`unknown` excludes) | yes | `app_policy` |
@@ -68,6 +68,7 @@ fixes both the alphabet and the tie-break order for the minimum-hitting-set sear
 | `allowed_models` | the app's `allowed_models` excludes the candidate | no | `app_policy` |
 | `endpoint_app_allowlist` | the onboarded endpoint's `allowed_app_ids` excludes this app | no | `endpoint` |
 | `requested_model` | the request pins a different model | no | `request` |
+| `governance_max_tier` | the candidate's tier is above the client's `x-routeforge-governance` `max_tier` (B95, feasible-set stage 4b). Also raised beside `risk_floor` when the request's floor is above the cap: the hint never lowers the floor, so the call is rejected rather than served below it | no (the client's own narrowing; its hint may say "send a higher cap") | `governance_hint` |
 | `max_cost_usd_per_request` | the router's pre-call estimate for this candidate exceeds the cap (§6) | no | `app_policy` |
 | `risk_floor` | the candidate's tier is below the effective risk floor (§6) | yes | `risk_class`, or `escalation` when a confidence-escalation `min_tier` — not the request's own risk class — is what set the effective floor (§6); the detail then also carries `min_tier` alongside `floor` |
 
