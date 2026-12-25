@@ -22,7 +22,8 @@ from app.models import DecisionRecord, ExecutionPolicyContext, GenerationResult,
 from app.obs import metrics
 from app.obs.redact import redact_value
 from app.routing.pricing import price_call
-from app.routing.router import Router, expected_output_tokens
+from app.routing.effort import attempt_params
+from app.routing.router import Router, client_output_cap, expected_output_tokens
 from app.routing.signals import SignalStore
 
 if TYPE_CHECKING:
@@ -365,6 +366,18 @@ def _capacity_exhausted(at_capacity: set[str],
         routing_trace=decision_trace(records))
 
 
+def _effort_fields(ctx: ExecutionPolicyContext, decision) -> dict:
+    """B81 step 2a: the hop's `EffortChoice` as DecisionRecord fields. Empty
+    when the deployment ceiling is `off` -- the feature does not exist there,
+    so a record serializes byte-for-byte as before it was built (a client's
+    own value is still recorded in `reasoning_effort`, as since step 1) --
+    and when the router made no choice (a stubbed router in a test)."""
+    effort = getattr(decision, "effort", None)
+    if effort is None or ctx.effort_policy.ceiling == "off":
+        return {}
+    return effort.record()
+
+
 def _label_capacity(decision, at_capacity: set[str]) -> None:
     """A capacity skip reaches the router through `exclude`, which labels it
     a prior failure; say what it was."""
@@ -496,6 +509,10 @@ class Gateway:
         failover_attempts = 0
         result: GenerationResult | None = None
         out_tokens = expected_output_tokens(self._s, params)
+        # B81 step 2a: the reasoning-effort upper bound depends on whether
+        # the CLIENT capped its output (D-10); read once, the router's one
+        # reading of the cap.
+        output_capped = client_output_cap(params) is not None
         # B82: endpoints found full on this request. Passed to the router
         # with the failed set through `exclude`, which only ever removes
         # candidates (the floor is computed from the policy-eligible set), so
@@ -510,7 +527,8 @@ class Gateway:
                         exclude=frozenset(failed_models | at_capacity),
                         output_tokens=out_tokens,
                         open_circuits=self._open_circuits(),
-                        advisor_tier=advisor_tier)
+                        advisor_tier=advisor_tier,
+                        output_capped=output_capped)
             except NoEligibleCandidate as exc:
                 # A confidence escalation found nothing eligible at the higher
                 # tier (e.g. it is over the per-request budget the served answer
@@ -545,7 +563,9 @@ class Gateway:
             try:
                 result = await self._backend.generate(
                     cand.name, messages, price, cand.tier, hint,
-                    tools=tools, tool_choice=tool_choice, params=params)
+                    tools=tools, tool_choice=tool_choice,
+                    # B81 step 2a: per attempt, from THIS decision's choice.
+                    params=attempt_params(params, decision.effort))
             except BaseException as exc:
                 # B82: classify the call BEFORE the first await below: a
                 # cancel landing in the slot release must not lose it. A call
@@ -602,7 +622,8 @@ class Gateway:
                     # B117: the content-free error class (type/status/kind).
                     backend_error=backend_error,
                     session_forwarded=self._session_forwarded(cand, hint),
-                    reasoning_effort=ctx.reasoning_effort))
+                    reasoning_effort=ctx.reasoning_effort,
+                    **_effort_fields(ctx, decision)))
                 failed_models.add(cand.name)
                 failover_attempts += 1
                 if failover_attempts > max_failover:
@@ -642,6 +663,7 @@ class Gateway:
                 circuit_bypass=decision.circuit_bypass,
                 tier_downgrade=decision.tier_downgrade,
                 reasoning_effort=ctx.reasoning_effort,
+                **_effort_fields(ctx, decision),
                 # B67 item 1: recorded only -- the escalation rule below
                 # reads `result.confidence` exactly as before.
                 answer_confidence=result.confidence,
@@ -739,7 +761,8 @@ class Gateway:
                         exclude=frozenset(at_capacity),
                         output_tokens=expected_output_tokens(self._s, params),
                         open_circuits=self._open_circuits(),
-                        advisor_tier=advisor_tier)
+                        advisor_tier=advisor_tier,
+                        output_capped=client_output_cap(params) is not None)
             except NoEligibleCandidate as exc:
                 if at_capacity:
                     raise _capacity_exhausted(at_capacity, records_so_far) from exc
@@ -771,6 +794,7 @@ class Gateway:
             circuit_bypass=decision.circuit_bypass,
             tier_downgrade=decision.tier_downgrade,
             reasoning_effort=ctx.reasoning_effort,
+            **_effort_fields(ctx, decision),
             # B67 item 1: a streamed answer carries no logprobs, so it has
             # no confidence figure at all.
             answer_confidence=None, answer_confidence_source="none")
@@ -798,7 +822,8 @@ class Gateway:
             try:
                 async for chunk in self._backend.generate_stream(
                         cand.name, messages, price, cand.tier, hint,
-                        tools=tools, tool_choice=tool_choice, params=params):
+                        tools=tools, tool_choice=tool_choice,
+                        params=attempt_params(params, decision.effort)):
                     if ttft_ms is None and (chunk.delta is not None
                                             or chunk.tool_calls_delta is not None):
                         ttft_ms = (time.perf_counter() - t0) * 1000.0

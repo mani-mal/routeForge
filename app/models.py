@@ -630,6 +630,17 @@ class DecisionRecord(BaseModel):
     # client sent none) is dropped from the dump, so a record serializes
     # exactly as it did before; the trace stamps "unset" for it.
     reasoning_effort: str | None = None
+    # B81 step 2a: the router-chosen effort for THIS hop's candidate
+    # (`EffortChoice.record()`, app/routing/effort.py): the level on the wire,
+    # who set it (client | router | none), why, the level it would send
+    # (shadow / both enforce arms) and the enforce arm. Closed enums only --
+    # content-free. Each is dropped from the dump when None, so a record with
+    # the feature off at the ceiling serializes exactly as before.
+    reasoning_effort_sent: str | None = None
+    reasoning_effort_source: str | None = None
+    reasoning_effort_reason: str | None = None
+    reasoning_effort_shadow: str | None = None
+    reasoning_effort_arm: str | None = None
     # B67 item 1: on a step="router" hop, the confidence of THIS hop's answer
     # (`GenerationResult.confidence`, the figure the escalation rule read) and
     # where it came from: "logprob" | "default" | "none" (no figure: the
@@ -649,8 +660,11 @@ class DecisionRecord(BaseModel):
                 data.pop("backend_error", None)
             if not data.get("session_forwarded"):
                 data.pop("session_forwarded", None)
-            if data.get("reasoning_effort", ...) is None:
-                data.pop("reasoning_effort", None)
+            for key in ("reasoning_effort", "reasoning_effort_sent",
+                        "reasoning_effort_source", "reasoning_effort_reason",
+                        "reasoning_effort_shadow", "reasoning_effort_arm"):
+                if data.get(key, ...) is None:
+                    data.pop(key, None)
             if data.get("answer_confidence_source", ...) is None:
                 data.pop("answer_confidence", None)
                 data.pop("answer_confidence_source", None)

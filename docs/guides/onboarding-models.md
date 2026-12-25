@@ -233,6 +233,16 @@ onboard/edit form (none checked = not declared).
   `sp.endpoint_registry_version` when declared and exported in
   `GET /admin/config-snapshot` (`reasoning_efforts` on each onboarded row; older
   snapshots lack it and load as undeclared), so the policy simulator replays the exclusion.
+- **Declaring is also consent for the router (B81 step 2a).** For an application the
+  operator opted into router-chosen effort (`reasoning_effort_routing: enforce`), when the
+  client sends no `reasoning_effort` the router may send this endpoint one of the levels
+  you declared, taken from the operator's `reasoning_effort_routing` table. It only ever
+  sends a **declared** level, only to an `onprem` endpoint reached as `openai/<slug>`, and
+  never to a cloud candidate (a failover to cloud drops it). An undeclared endpoint is
+  never sent a router-chosen level. **An endpoint that needs a chat-template flag such as
+  `enable_thinking` instead of the `reasoning_effort` field must not declare levels**:
+  the router would send a field the server ignores and record a choice that never took
+  effect.
 
 Deployed database: `scripts/migrate_app_policies.py` adds the nullable
 `onboarded_models.reasoning_efforts` (JSON) column.

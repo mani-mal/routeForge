@@ -1046,6 +1046,20 @@ class Pipeline:
         return {}
 
     @staticmethod
+    def _effort_stamp(records: list[DecisionRecord]) -> dict:
+        """B81 step 2a (owner decision 4): name the reasoning effort on the
+        response `policy` block ONLY when the router sent it on the SERVED
+        hop -- the last `step="router"` record with a `chosen`. A client's own
+        value, shadow, the control arm, every abstain and a cache hit add
+        nothing, so those bodies are byte-identical to a deployment without
+        the feature. Closed enums only."""
+        served = [r for r in records if r.step == "router" and r.chosen is not None]
+        if not served or served[-1].reasoning_effort_source != "router":
+            return {}
+        return {"reasoning_effort": served[-1].reasoning_effort_sent,
+                "reasoning_effort_source": "router"}
+
+    @staticmethod
     def _served_quality_floor(records: list[DecisionRecord]) -> dict | None:
         """B80: the SERVED hop's (same rule as `_served_scoring`) quality-floor
         record -- the router's own content-free dict, never re-derived. `None`
@@ -1921,6 +1935,8 @@ class Pipeline:
                        # B80: the served router hop's quality-floor record.
                        "quality_floor": self._served_quality_floor(records),
                        **self._adaptive_stamp(ctx),
+                       # B81 step 2a: only when the router sent a level.
+                       **self._effort_stamp(records),
                        # B96: the step-9 verdict, failover count and backend
                        # error kinds, read off this response's own trace.
                        **response_evidence(trace),
@@ -2404,6 +2420,8 @@ class Pipeline:
                        # B80: the served router hop's quality-floor record.
                        "quality_floor": self._served_quality_floor(records),
                        **self._adaptive_stamp(ctx),
+                       # B81 step 2a: only when the router sent a level.
+                       **self._effort_stamp(records),
                        # B96: the step-9 verdict, failover count and backend
                        # error kinds, read off this response's own trace.
                        **response_evidence(trace),

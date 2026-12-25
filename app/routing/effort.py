@@ -312,8 +312,20 @@ def choose_effort(policy: EffortPolicy, ctx: "ExecutionPolicyContext",
     return EffortChoice(source="none", reason="sample_out", shadow=level, arm="control")
 
 
+def attempt_params(params: dict | None, choice: EffortChoice | None) -> dict | None:
+    """The backend params for ONE attempt. Only a router-sent level is added;
+    a client value is already in `params` and is never touched. Built per
+    attempt from that attempt's own `choice`, so a failover from an on-prem
+    candidate to a cloud one drops the router's level. With nothing to add,
+    `params` itself is returned (the same object), so the off path is
+    identical to a deployment without the feature."""
+    if choice is None or choice.source != "router":
+        return params
+    return {**(params or {}), "reasoning_effort": choice.sent}
+
+
 __all__ = [
-    "EFFORT_ARMS", "EFFORT_REASONS", "EFFORT_SOURCES", "UNCAPPED_MAX",
+    "EFFORT_ARMS", "attempt_params", "EFFORT_REASONS", "EFFORT_SOURCES", "UNCAPPED_MAX",
     "EffortChoice", "choose_effort", "onprem_openai_path",
     "effort_app_field_errors", "effort_config_errors", "level_rank",
     "parse_effort_workloads", "resolve_effort_policy", "sampled", "workload_map",

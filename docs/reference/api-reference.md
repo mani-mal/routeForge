@@ -164,6 +164,13 @@ Notes:
   `other`). They are on every response shape, the console record of a stream included, and
   on the trace as `sp.verification_verdict` / `sp.failover_attempts` /
   `sp.backend_error_kinds`. A live SSE stream does not carry the `policy` block.
+- **Router-chosen reasoning effort (B81 step 2a).** `policy.reasoning_effort` (the level
+  sent) and `policy.reasoning_effort_source` (always `"router"`) are present **only when
+  the router sent a level** on the served hop — an opted-in app under `enforce`, in the
+  treatment arm, on an on-prem endpoint that declared that level. Both keys are absent for
+  a client's own `reasoning_effort` (never changed, and not echoed here), for shadow mode,
+  the control arm, every abstain (high risk, verification, an escalation floor, a cloud
+  candidate, an undeclared endpoint, …) and a cache hit, so those bodies are unchanged.
 - `session_id` echoes the sanitized `X-RouteForge-Session` request header (`null` if you
   didn't send one or it failed validation) — an opaque workflow-run correlation label, never
   a policy input. See [`agentic-app-guide.md`](../guides/agentic-app-guide.md).
@@ -197,6 +204,7 @@ trace, per hop:
 | `tokens_priced` / `tokens_out` | Post-compression prompt tokens the cost was computed on / completion tokens for this call |
 | `quality_score` / `quality_source` | Expected quality and where it came from (`customer` \| `calibrated` \| `published` \| `tier_default`) |
 | `reasoning_effort` | The client's requested `reasoning_effort` (B81). **Absent** when the request sent none. |
+| `reasoning_effort_sent` / `reasoning_effort_source` / `reasoning_effort_reason` / `reasoning_effort_shadow` / `reasoning_effort_arm` | B81 step 2a, on `router` and failed `gateway` hops: the level on the wire for THIS hop's candidate, who set it (`client` \| `router` \| `none`), why the router chose or abstained (a closed reason code), the level it would send (shadow / both enforce arms), and the enforce arm (`treatment` \| `control`). Closed enums only; each is **absent** when null, and all five are absent when the deployment ceiling is `off`. Chosen per attempt, so a failover to a cloud candidate drops the router's level. |
 
 **`VerificationRecord`** (`step:"verify"`) — `required, performed, passed,
 entities_found, escalated, escalations_used, reason, latency_ms`.

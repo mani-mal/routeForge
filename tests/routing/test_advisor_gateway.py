@@ -22,11 +22,13 @@ class _SpyRouter(Router):
         self.calls: list[dict] = []
 
     def select(self, ctx, tokens_after, complexity, min_tier=None, exclude=frozenset(),
-               output_tokens=None, open_circuits=frozenset(), advisor_tier=None):
+               output_tokens=None, open_circuits=frozenset(), advisor_tier=None,
+               output_capped=False):
         self.calls.append({"advisor_tier": advisor_tier, "exclude": exclude,
                            "min_tier": min_tier})
         return super().select(ctx, tokens_after, complexity, min_tier, exclude,
-                              output_tokens, open_circuits, advisor_tier=advisor_tier)
+                              output_tokens, open_circuits, advisor_tier=advisor_tier,
+                              output_capped=output_capped)
 
 
 def _pool():
