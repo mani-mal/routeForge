@@ -239,7 +239,7 @@ def test_worst_case_is_every_attempt_at_the_highest_reachable_price(params, outp
         add_model(c, "capm-mid", tier="mid", price_input=3.0, price_output=0.5)
         body = ChatRequest(**{**_HI, **params})
         view = c.portal.call(lambda: _policy_view(c, "cap-wc"))
-        amount, floor, attempt = c.portal.call(
+        amount, floor, attempt, _guard = c.portal.call(
             routes._credential_worst_case, _Req(c.app), body, view, "cap-wc")
         s = c.app.state.settings.routing
     n = 1 + s.max_failover_attempts + s.max_escalations
@@ -257,7 +257,7 @@ def test_worst_case_only_prices_what_the_app_can_reach():
         add_model(c, "capm-pricey", tier="mid", price_input=50.0, price_output=90.0)
         body = ChatRequest(**{**_HI, "max_tokens": 10})
         view = c.portal.call(lambda: _policy_view(c, "cap-scope"))
-        amount, _floor, _attempt = c.portal.call(
+        amount, _floor, _attempt, _guard = c.portal.call(
             routes._credential_worst_case, _Req(c.app), body, view, "cap-scope")
         s = c.app.state.settings.routing
     n = 1 + s.max_failover_attempts + s.max_escalations
@@ -615,9 +615,9 @@ def test_a_stream_that_may_fall_back_reserves_one_more_attempt():
         view = c.portal.call(lambda: _policy_view(c, "cap-wc-stream"))
         streamed = ChatRequest(**{**_HI, "stream": True, "max_tokens": 50})
         plain = ChatRequest(**{**_HI, "max_tokens": 50})
-        a_stream, _f, attempt = c.portal.call(
+        a_stream, _f, attempt, _g = c.portal.call(
             routes._credential_worst_case, _Req(c.app), streamed, view, "cap-wc-stream")
-        a_plain, _f2, _a2 = c.portal.call(
+        a_plain, _f2, _a2, _g2 = c.portal.call(
             routes._credential_worst_case, _Req(c.app), plain, view, "cap-wc-stream")
         s = c.app.state.settings.routing
     n = 1 + s.max_failover_attempts + s.max_escalations
@@ -664,18 +664,14 @@ def _guard_rows(c):
     add_model(c, "judge-m", tier="cheap", price_input=3.0, price_output=5.0)
 
 
-@pytest.mark.parametrize("guard,layers,top", [
-    ({"judge": {"model": "judge-m", "policy": "No weapons."}}, 1, 5.0),
-    ({"classifier": {"model": "lg"}}, 1, 6.0),
-    ({"classifier": {"model": "lg"}, "check_output": True}, 2, 6.0),
-    ({"classifier": {"model": "lg"}, "check_output": True,
-      "judge": {"model": "judge-m", "policy": "No weapons."}}, 3, 6.0),
+@pytest.mark.parametrize("guard", [
+    {"judge": {"model": "judge-m", "policy": "No weapons."}},
+    {"classifier": {"model": "lg"}},
+    {"classifier": {"model": "lg"}, "check_output": True},
 ])
-def test_the_guard_worst_case_is_reserved(guard, layers, top):
-    """A guarded app's reservation adds (prompt + output bound) x the highest
-    guard price x the guard calls that apply: the classifier and the judge on
-    the input, and the classifier again on the output when `check_output`.
-    An unguarded app adds nothing (every other worst-case test)."""
+def test_the_guard_worst_case_is_reserved(guard):
+    """A guarded app's reservation is the model calls' worst case plus the
+    guard's (its shape: tests/test_credential_cap_guard.py)."""
     from app.models import ChatRequest
     with conformance_client() as c:
         onboard(c, "cap-guard", allowed_models=["capm"])
@@ -686,10 +682,11 @@ def test_the_guard_worst_case_is_reserved(guard, layers, top):
         assert r.status_code == 200, r.text
         view = c.portal.call(lambda: _policy_view(c, "cap-guard"))
         body = ChatRequest(**{**_HI, "max_tokens": 100})
-        amount, _f, attempt = c.portal.call(
+        amount, _f, attempt, guard_usd = c.portal.call(
             routes._credential_worst_case, _Req(c.app), body, view, "cap-guard")
         s = c.app.state.settings.routing
     n = 1 + s.max_failover_attempts + s.max_escalations
     p = routes._admission_prompt_tokens(body)
     assert attempt == pytest.approx((p * 1.0 + 100 * 2.0) / 1e6)
-    assert amount == pytest.approx(n * attempt + layers * (p + 100) * top / 1e6)
+    assert guard_usd > 0
+    assert amount == pytest.approx(n * attempt + guard_usd)

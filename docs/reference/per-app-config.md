@@ -1819,9 +1819,15 @@ budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
   60 s lease lapses.
 - **Also reserved.** A stream in `stream_unverified` / `incremental_verify` reserves
   `N + 1` attempts (it may fall back to the buffered pipeline). A guarded app adds the
-  content guard's worst case: `(P + O) ×` the highest price of its guard models `×` the
-  guard calls that apply (classifier and judge on the input, the classifier again on the
-  output under `check_output`); 0 for an unguarded app.
+  content guard's worst case, from the real call shape: per model layer that applies (the
+  classifier and the judge on the input, the classifier again on the output under
+  `check_output`), the chunks the text bound implies (`content_guard_max_scan_chars`
+  slices with 512 characters of overlap, at most `content_guard_max_chunks`) `×` (chunk
+  tokens + the layer's fixed prompt template -- the judge's policy included -- + the output
+  check's context tail) at that model's input price, plus 64 output tokens per chunk at its
+  output price; 0 for an unguarded app. If any guard call was dispatched and then timed
+  out, was cancelled, or failed after it may have been billed, settlement keeps the
+  **whole** guard part of the reservation in place of the metered guard spend.
 - **Known limits.** The 32 768-token output bound is RouteForge's reservation bound only;
   it is not forwarded upstream as `max_tokens`, so a client that sends no cap can, once,
   overshoot by what the backend generates past it. Hidden reasoning tokens of an abandoned

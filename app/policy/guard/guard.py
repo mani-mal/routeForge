@@ -26,6 +26,7 @@ matched spans, rule values or raw model output.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -37,7 +38,9 @@ from app.config.schema import BreakerCfg, Settings
 from app.errors import ContentBlocked, ContentGuardUnavailable
 from app.gateway.backends.base import GuardCallBackend
 from app.gateway.breaker import CircuitBreaker, CircuitState
-from app.gateway.gateway import classify_backend_error, counts_as_endpoint_unhealth
+from app.gateway.gateway import (
+    classify_backend_error, counts_as_endpoint_unhealth, prompt_may_have_been_billed,
+)
 from app.models import ExecutionPolicyContext, GuardLayerResult, GuardRecord, Message
 from app.obs import metrics
 from app.policy.detector_pool import run_detector_for
@@ -266,6 +269,21 @@ class _Run:
         # Spend of a model layer cut short by cancellation (never in `layers`).
         self.cut_short_cost = [0.0]
         self.add: Callable[[GuardLayerResult], None] = lambda res: None
+
+
+#: B82: the caller's per-request box (the pipeline's `internals`). A guard
+#: call dispatched and then timed out, cancelled, or failed after it may have
+#: been billed (`prompt_may_have_been_billed`) has an unknown, unmetered cost:
+#: the box gets `guard_unknown = True`, and a capped credential's settlement
+#: keeps the whole guard part of its reservation. None = nobody is counting.
+GUARD_CALL_UNKNOWN: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "guard_call_unknown", default=None)
+
+
+def _mark_guard_unknown() -> None:
+    box = GUARD_CALL_UNKNOWN.get()
+    if box is not None:
+        box["guard_unknown"] = True
 
 
 class ContentGuard:
@@ -656,6 +674,8 @@ class ContentGuard:
         try:
             done_set, pending = await asyncio.wait(tasks, timeout=self._timeout_s * 2)
         except asyncio.CancelledError:
+            if any(not t.done() for t in tasks):
+                _mark_guard_unknown()     # cut short mid-call: cost unknown
             # Cancelled mid-layer: settle the chunks, then hand the spend of
             # those that finished to evaluate() before re-raising.
             await _reap(tasks)
@@ -675,13 +695,17 @@ class ContentGuard:
         scores: list[float] = []
         errors: list[str] = ["timeout"] if pending else []
         unhealthy = bool(pending)   # the layer backstop timed out
+        if pending:
+            _mark_guard_unknown()
         for t in tasks:
             if t not in done_set:
                 continue
             exc = t.exception()
             if exc is not None:
                 if isinstance(exc, GuardProtocolError):
-                    cost += exc.cost_usd
+                    cost += exc.cost_usd      # answered and metered
+                elif prompt_may_have_been_billed(exc):
+                    _mark_guard_unknown()
                 errors.append(_error_code(exc))
                 unhealthy = unhealthy or _counts_as_guard_unhealth(exc)
                 continue

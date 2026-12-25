@@ -769,8 +769,13 @@ class Pipeline:
                 if internals is not None:
                     def on_cancel(rec: GuardRecord) -> None:
                         internals["guard_record"] = rec
-                record = await self._content_guard.evaluate(
-                    cfg, ctx, guard_messages, detector=det, on_cancel=on_cancel)
+                from app.policy.guard.guard import GUARD_CALL_UNKNOWN
+                unknown_tok = GUARD_CALL_UNKNOWN.set(internals)   # B82
+                try:
+                    record = await self._content_guard.evaluate(
+                        cfg, ctx, guard_messages, detector=det, on_cancel=on_cancel)
+                finally:
+                    GUARD_CALL_UNKNOWN.reset(unknown_tok)
             except (ContentBlocked, ContentGuardUnavailable):
                 raise
             except Exception as exc:  # noqa: BLE001 -- fail closed, class name only
@@ -850,10 +855,15 @@ class Pipeline:
                 raise ContentGuardUnavailable(record)
             return record
         try:
-            record = await self._content_guard.evaluate_output(
-                cfg, ctx, context=self._last_user_text(model_messages),
-                answer=answer, detector=det,
-                on_cancel=stash if internals is not None else None)
+            from app.policy.guard.guard import GUARD_CALL_UNKNOWN
+            unknown_tok = GUARD_CALL_UNKNOWN.set(internals)   # B82
+            try:
+                record = await self._content_guard.evaluate_output(
+                    cfg, ctx, context=self._last_user_text(model_messages),
+                    answer=answer, detector=det,
+                    on_cancel=stash if internals is not None else None)
+            finally:
+                GUARD_CALL_UNKNOWN.reset(unknown_tok)
         except ContentGuardUnavailable as e:
             stash(e.record)
             raise
