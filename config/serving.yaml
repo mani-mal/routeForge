@@ -127,6 +127,11 @@ policy:
   # Presidio scores real PII low too (PHONE_NUMBER 0.4 without a context word).
   # Deployment-level only. Never US_SSN (TOOL_ARGS_BAR_TYPE_PROTECTED).
   tool_args_bar_types: [US_DRIVER_LICENSE, PERSON, LOCATION, NRP, DATE_TIME, URL]
+  # B122 ceiling on the per-app `risk_min_score` axis: an app may ignore spans
+  # of the types above scoring below its own risk_min_score when the request's
+  # RISK FLOOR (minimum tier) is derived -- nothing else (placement, detection
+  # and redaction still see every span). 0.0 = axis disabled for every app.
+  max_risk_min_score: 0.0        # 0.0-1.0; an app value above it is refused
   # sensitivity enum, default_sensitivity, budgets and residency: see policy.yaml
 
 observability:

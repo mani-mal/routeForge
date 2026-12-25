@@ -43,7 +43,7 @@ from app.apps.tokens import new_service_credential, new_token
 from app.api.routes import _sanitize_session_id
 from app.config.schema import QUALITY_FLOOR_MODES
 from app.policy.compile import (TELEMETRY_IOS, PolicyViolation, check_invariants, compile_policy,
-                                validate_effective)
+                                resolve_risk_min_score_ceiling, validate_effective)
 from app.routing.pricing import savings_price_warnings
 from app.routing.calibration import COST_ESTIMATE_STANCES
 from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, parse_mode as parse_adaptive_mode,
@@ -133,6 +133,7 @@ def _policy_dict(p) -> dict | None:
             "pii_score_threshold": p.pii_score_threshold,
             "pii_exempt_patterns": p.pii_exempt_patterns,
             "tool_args_min_score": p.tool_args_min_score,
+            "risk_min_score": p.risk_min_score,
             "model_aliases": p.model_aliases,
             "quality_floors": p.quality_floors,
             "quality_floor_mode": p.quality_floor_mode,
@@ -255,6 +256,11 @@ def _effective_dict(app, settings) -> dict:
         # B69: the EFFECTIVE tool-argument bar (inherit + pii_score_threshold
         # folded in), so the console never re-derives it.
         "tool_args_min_score": eff.protection.tool_args_min_score,
+        # B122: the EFFECTIVE risk-floor bar (0.0 unset; the ceiling when a
+        # stored value is above it) and the deployment ceiling itself, so the
+        # console can show the legal range without re-deriving it.
+        "risk_min_score": eff.protection.risk_min_score,
+        "max_risk_min_score": resolve_risk_min_score_ceiling(settings),
         # P1b app-side data-handling requirements (design doc §3). Server-
         # resolved so the console never re-derives normalisation itself.
         "allowed_regions":
@@ -378,6 +384,10 @@ class PolicyIn(BaseModel):
     # B69: minimum detector score [0,1] for rewriting a span inside tool-call
     # arguments. None = inherit serving.yaml policy.tool_args_min_score.
     tool_args_min_score: float | None = None
+    # B122: below this detector score a span of a serving.yaml
+    # `tool_args_bar_types` type is ignored for the RISK FLOOR (tier) only.
+    # None = 0.0. Must be <= serving.yaml policy.max_risk_min_score (422).
+    risk_min_score: float | None = None
     # P1b app-side data-handling requirements (design doc §3; types only here
     # -- shape/normalisation validation is app/policy/compile.py::
     # validate_effective, like every other axis). None = no constraint. No
@@ -1105,6 +1115,9 @@ async def set_policy(app_id: str, body: PolicyIn, request: Request,
                 0.0 <= body.tool_args_min_score <= 1.0):
             raise HTTPException(
                 422, f"tool_args_min_score {body.tool_args_min_score!r} out of range [0.0, 1.0]")
+        if body.risk_min_score is not None and not (0.0 <= body.risk_min_score <= 1.0):
+            raise HTTPException(
+                422, f"risk_min_score {body.risk_min_score!r} out of range [0.0, 1.0]")
         if body.max_cost_usd_per_request is not None and not body.max_cost_usd_per_request > 0:
             raise HTTPException(
                 422, "max_cost_usd_per_request must be > 0. Omit it, or name it in "
@@ -1197,6 +1210,7 @@ async def set_policy(app_id: str, body: PolicyIn, request: Request,
             trajectory_mode=_merged("trajectory_mode"),
             pii_score_threshold=_merged("pii_score_threshold"),
             tool_args_min_score=_merged("tool_args_min_score"),
+            risk_min_score=_merged("risk_min_score"),
             model_aliases=alias_pairs(_merged("model_aliases")),
             quality_floors=floor_pairs(_merged("quality_floors")),
             quality_floor_mode=_merged("quality_floor_mode"),

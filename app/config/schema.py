@@ -514,6 +514,15 @@ class ServingCfg(BaseModel):
     # (TOOL_ARGS_MIN_SCORE_OUT_OF_RANGE). Defaulted for the upgrade-safety
     # reason given above.
     tool_args_min_score: float = 0.5
+    # B122: deployment CEILING on the per-app `risk_min_score` axis -- the
+    # highest bar any app may set below which a span of a
+    # `tool_args_bar_types` type is ignored when deriving the request's risk
+    # floor (tier). 0.0 = the axis is disabled (no app may raise it), like
+    # `allow_app_pii_downgrade: false`. Range [0, 1] is checked by the config
+    # lint (MAX_RISK_MIN_SCORE_OUT_OF_RANGE); typed Any so a junk value
+    # reaches the lint, and anything unparseable denies to 0.0 in
+    # `compile_policy`. Defaulted for upgrade safety.
+    max_risk_min_score: Any = 0.0
     # Content guard deployment limits (docs/reference/content-guard.md): the
     # per-layer call timeout, the max characters scanned per request, and the
     # max chunks that scan is split into. Ranges are checked by the config

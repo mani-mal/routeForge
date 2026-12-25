@@ -443,6 +443,18 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
+## B150 — FEATURE: record `floor_risk_class` and `risk_ignored_entities` on `routing_outcomes`  🔴 OPEN
+
+**Found 2026-12-25 (B122 review).** B122's per-app `risk_min_score` lowers the tier floor
+from detector scores, but `routing_outcomes` stores only entity types and the full
+`risk_class`. `scripts/policy_simulate.py` and `app/eval/shadow.py::_replay_risk_class`
+replay the floor from every recorded type, so for an app that opts in their forecasts
+over-predict mid-tier traffic.
+**Fix:** add two nullable, content-free columns, `floor_risk_class` (the class the router's
+floor used) and `risk_ignored_entities` (`{TYPE: span count}`), written from the context;
+have the simulator and shadow replay prefer `floor_risk_class` when present. Needs the
+migration script entry and the ALTERs in `docs/reference/routing-outcomes.md`.
+
 ## B149 — A keepalive stream that is never iterated leaves its pipeline task running, unrecorded  🔴 OPEN
 
 **Severity:** low-medium (an orphaned backend call; no privacy effect).
@@ -1384,7 +1396,7 @@ nothing, cheap-only should be the production default.
 - glm needs `--enable-prompt-tokens-details`, so cached tokens are reported.
 - Next: the protocol draft, `docs/research/switchyard-vs-cheap-protocol.md`.
 
-## B122 — Presidio false positives on code put `dev-foundary` at the medium floor  🔴 OPEN
+## B122 — Presidio false positives on code put `dev-foundary` at the medium floor  ✅ RESOLVED (2026-12-25, feat/b122-noisy-entity-risk; unreleased)
 
 **Found 2026-11-15 (B109 analysis).** Presidio flags identifiers, dates, paths and URLs in
 source code as PERSON, LOCATION, DATE_TIME, US_DRIVER_LICENSE, NRP or URL. On a code
@@ -1396,6 +1408,26 @@ types. The floor raises cost without a real sensitivity reason.
 per-app sensitivity rules that don't raise risk for these types; or a code-aware recognizer
 context. Any change must keep detection for genuinely sensitive types (SSN, credit card)
 and stay explicit, per CLAUDE.md rule 2a.
+
+**Resolution (owner decision 2026-12-25: a per-app option, off by default).** New per-app
+protection axis `risk_min_score` (0–1, default `0.0`), compiled in `compile_policy` under a
+new deployment ceiling `serving.yaml` `policy.max_risk_min_score` (default `0.0` = the axis
+is off for every app). When an app sets it, a detected span of a `policy.tool_args_bar_types`
+type scoring below it is ignored when the gate derives the request's **risk floor** — only
+when every span of that type is below the bar, and never for `US_SSN`, unscored (regex) or
+custom-recognizer matches, or trajectory-inherited types. Placement (residency,
+`onprem_only`, the `sensitivity_rules` escalation, `allowed_providers`), detection,
+redaction, `sensitivity`, `require_verification` and `risk_class` still see every span; only
+the router's floor reads the new `floor_risk_class`. An app value above the ceiling is a 422
+naming it (`RISK_MIN_SCORE_ABOVE_CEILING`); unparseable denies to `0.0`
+(`RISK_MIN_SCORE_INVALID`); a bad ceiling fails the boot (`MAX_RISK_MIN_SCORE_OUT_OF_RANGE`).
+Never silent: the value is folded into `app_policy_version`, and the response `policy` block
+and trace carry `risk_min_score`, `risk_class`, `floor_risk_class` and
+`risk_ignored_entities` (types and counts) whenever the axis is on. Admin API + console Policy
+editor field; `app_policies.risk_min_score` added by `scripts/migrate_app_policies.py`. **Not
+applied to any lab app** — DevFoundry decides for `dev-foundary`. See
+`docs/reference/per-app-config.md` § `risk_min_score`. Tests: `tests/test_risk_min_score.py`,
+`tests/test_risk_min_score_pipeline.py`.
 
 ## B123 — The request's shape isn't recorded, and non-text content parts are dropped silently  ✅ RESOLVED (2026-11-18, feat/b123-request-shape; not yet deployed)
 

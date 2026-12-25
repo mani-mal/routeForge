@@ -92,6 +92,8 @@ COLUMNS: list[tuple[str, str, str]] = [
     # 2026-11-11 B69 — the tool-argument bar. NULL = inherit serving.yaml
     # policy.tool_args_min_score.
     ("tool_args_min_score", "DOUBLE PRECISION", "FLOAT"),
+    # 2026-12-25 B122 -- the risk-floor bar. NULL = 0.0 (ignore nothing).
+    ("risk_min_score", "DOUBLE PRECISION", "FLOAT"),
     # 2026-11-13 B108 — the per-app Switchyard advisor mode and sample rate.
     # NULL = inherit (the deployment ceiling capped at shadow; rate 1.0).
     ("adaptive_routing", "VARCHAR(16)", "VARCHAR(16)"),

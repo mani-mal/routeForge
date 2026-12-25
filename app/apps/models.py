@@ -217,6 +217,13 @@ class AppPolicy(Base):
     # and custom-recognizer matches are never exempted. Added after the table
     # shipped: a deployed DB needs the ALTER in docs/guides/admin-setup.md.
     tool_args_min_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # B122: below this detector score [0,1] a span of a serving.yaml
+    # `policy.tool_args_bar_types` type is ignored when the request's RISK
+    # FLOOR (minimum tier) is derived -- nothing else: placement, detection
+    # and redaction still see it. null = 0.0 (ignore nothing). Capped by
+    # serving.yaml policy.max_risk_min_score (default 0.0 = axis off). Added
+    # after the table shipped: scripts/migrate_app_policies.py adds it.
+    risk_min_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     # --- P1a data-handling axes. null = inherit (resolved by
     # app/policy/compile.py). `policy_mode` remains a PRESET over
     # model_input/client_output; an explicit value here beats the preset, and
