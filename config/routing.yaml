@@ -129,6 +129,24 @@ quality_floors:
   mode: "off"   # quoted: bare off is a YAML boolean
   workloads: {}
 
+# Optional router-chosen reasoning effort (B81 step 2a). An absent block == mode
+# off. `mode` is the deployment CEILING: an app's effective mode is min(this,
+# its own `reasoning_effort_routing`); an app with no setting is capped at
+# shadow, so `enforce` applies only to apps explicitly set to it. Only ever sent
+# to an on-prem endpoint that DECLARED `reasoning_efforts`; never to cloud, and
+# never on high-risk, verified or escalation-floored requests. Left disabled:
+# uncomment to use. See docs/reference/per-app-config.md.
+# reasoning_effort_routing:
+#   mode: "off"                  # off | shadow | enforce (quote it: bare off is a YAML boolean)
+#   levels: {min: low, max: high}  # the range the router may pick; widen with care
+#   default: null                # level for a request with no workload entry; null = abstain
+#   workloads:                   # lower-case workload slug -> level (inside `levels`)
+#     extraction: low
+#     classification: low
+#     summaries: low
+#     claims: medium
+#   escalate_effort_first: false # try the next declared level before a tier escalation
+
 # Optional NVIDIA Switchyard routing advisor (B100). An absent block == mode off.
 # Requires the `switchyard` extra (`uv sync --extra switchyard`). `mode` is the
 # deployment CEILING: an app's effective mode is min(this, its own

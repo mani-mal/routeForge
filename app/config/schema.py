@@ -168,6 +168,43 @@ class QualityFloorsCfg(BaseModel):
         return v
 
 
+class EffortLevelsCfg(BaseModel):
+    """B81 step 2a: the level range the router may pick from, bounds inclusive,
+    ordered by `app.models.REASONING_EFFORTS`. The default never picks `none`
+    or `minimal` (reasoning off) nor `xhigh`/`max` (unbounded spend)."""
+    min: str = "low"
+    max: str = "high"
+
+
+class ReasoningEffortRoutingCfg(BaseModel):
+    """B81 step 2a: router-chosen reasoning effort. An absent block means `off`.
+
+    `mode` is the deployment CEILING (the B108 matrix): an app's effective mode
+    is min(ceiling, the app's `reasoning_effort_routing`), ordered off < shadow
+    < enforce, and an app with no setting is capped at `shadow`
+    (app/routing/effort.py). `default` is the level for an opted-in request
+    whose workload has no table entry; `None` = abstain. A routing preference
+    only (CLAUDE.md rule 2a): no placement or protection axis reads it.
+    Validated by the config lint (REASONING_EFFORT_*), not here, so a bad
+    value is a named boot failure.
+    """
+    mode: str = "off"
+    levels: EffortLevelsCfg = EffortLevelsCfg()
+    default: str | None = None
+    workloads: dict[str, str] = {}
+    escalate_effort_first: bool = False
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _yaml_bool_mode(cls, v):
+        # Same as QualityFloorsCfg: bare `off` is a YAML boolean.
+        if v is False:
+            return "off"
+        if v is True:
+            return "on"
+        return v
+
+
 class SwitchyardCfg(BaseModel):
     """Optional NVIDIA Switchyard advisor (B100). An absent block means `off`.
 
@@ -246,6 +283,9 @@ class RoutingCfg(BaseModel):
     quality_floors: QualityFloorsCfg = QualityFloorsCfg()
     # Optional Switchyard advisor (B100). Step-6 policy, so routing owns it.
     switchyard: SwitchyardCfg = SwitchyardCfg()
+    # B81 step 2a: router-chosen reasoning effort. Routing content, so it is
+    # owned here and folds into routing_policy_version when present.
+    reasoning_effort_routing: ReasoningEffortRoutingCfg = ReasoningEffortRoutingCfg()
 
     @model_validator(mode="before")
     @classmethod

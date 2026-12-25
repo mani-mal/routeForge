@@ -67,6 +67,9 @@ NOT_EVALUABLE = {
         "the Switchyard advisor reads each request's message and tool history, "
         "which a bench case does not carry; it is evaluated by B109's agentic "
         "harness, not by a candidate file",
+    "reasoning_effort_routing":
+        "the bench sweep sends each case at the endpoint's default effort; "
+        "router-chosen effort is measured by its own randomised control arm",
 }
 
 

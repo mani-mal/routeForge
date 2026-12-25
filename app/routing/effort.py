@@ -1,0 +1,170 @@
+"""B81 step 2a: router-chosen reasoning effort -- the per-request policy.
+
+Pure: no I/O, no settings mutation, no randomness. `build_context` calls
+`resolve_effort_policy` once and puts the answer on the policy context as an
+`EffortPolicy`; nothing downstream re-derives it. Same shape as
+`app/routing/adaptive.py` (B108), whose mode/rate parsers and ceiling matrix
+are reused here, not copied.
+
+**Not a policy axis (CLAUDE.md rule 2a).** Reasoning effort is a cost/quality
+preference inside the bounds placement and policy have already set. Nothing
+here reads or writes residency, providers, or any protection value.
+
+Effective mode = min(deployment ceiling, app setting), ordered
+`off < shadow < enforce`; an app with no setting inherits the ceiling capped at
+`shadow` (design §4.1). The level for a request is the app's workload entry,
+else the deployment's workload entry, else the deployment `default`; `None`
+means the router abstains with `no_entry`. Any unparseable stored per-app value
+(mode, sample rate or workload map, including a level outside the CURRENT
+`levels` range) denies the app to `off` -- the protective end (rule 5). The
+admin API refuses all of them on write, so a deny can only come from a
+hand-edited row or a range the operator narrowed later.
+"""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from app.models import REASONING_EFFORTS, EffortPolicy
+from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, INHERITED_CAP,  # noqa: F401
+                                  _min_mode, parse_mode, parse_sample_rate, sampled)
+
+if TYPE_CHECKING:
+    from app.apps.policy import AppPolicyView
+    from app.config.schema import ReasoningEffortRoutingCfg, Settings
+
+#: Who set the request's `reasoning_effort`.
+EFFORT_SOURCES: tuple[str, ...] = ("client", "router", "none")
+#: Why the router chose (or abstained). The abstain codes follow design §4.2's
+#: precondition order; the rest name where a chosen level came from.
+EFFORT_REASONS: tuple[str, ...] = (
+    "mode_off", "risk_floor", "cloud_candidate", "undeclared", "no_entry",
+    "level_not_declared", "quality_floor", "sample_out",
+    "workload_table", "default", "uncapped_clamp", "escalated",
+)
+#: The randomised comparison arms under `enforce` (design §9.1).
+EFFORT_ARMS: tuple[str, ...] = ("treatment", "control")
+#: The upper bound when the client set no output cap (D-10).
+UNCAPPED_MAX = "medium"
+
+EFFORT_ROUTING_MODES = ADAPTIVE_ROUTING_MODES
+_LEVEL_RANK = {lvl: i for i, lvl in enumerate(REASONING_EFFORTS)}
+
+
+def level_rank(level: str) -> int:
+    """The index of `level` in `REASONING_EFFORTS` (KeyError if unknown)."""
+    return _LEVEL_RANK[level]
+
+
+def _in_range(level: object, levels: tuple[str, str]) -> bool:
+    return (isinstance(level, str) and level in _LEVEL_RANK
+            and _LEVEL_RANK[levels[0]] <= _LEVEL_RANK[level] <= _LEVEL_RANK[levels[1]])
+
+
+def effort_config_errors(cfg: "ReasoningEffortRoutingCfg") -> list[str]:
+    """Lint lines for the `routing.yaml` `reasoning_effort_routing` block.
+    Checked whatever the mode, as B80 does. When a level is unknown the range
+    checks are skipped (they would only restate it)."""
+    from app.apps.outcomes import _WORKLOAD_RE  # lazy: avoid import cycle
+    errs: list[str] = []
+    if cfg.mode not in EFFORT_ROUTING_MODES:
+        errs.append(f"REASONING_EFFORT_ROUTING_MODE_UNKNOWN {cfg.mode} "
+                    f"(allowed: {', '.join(EFFORT_ROUTING_MODES)})")
+    for wl in cfg.workloads:
+        if not _WORKLOAD_RE.fullmatch(wl):
+            errs.append(f"REASONING_EFFORT_WORKLOAD_INVALID {wl}")
+
+    named = [("levels.min", cfg.levels.min), ("levels.max", cfg.levels.max)]
+    if cfg.default is not None:
+        named.append(("default", cfg.default))
+    named += [(f"workloads.{wl}", lvl) for wl, lvl in cfg.workloads.items()]
+    unknown = [(where, lvl) for where, lvl in named if lvl not in _LEVEL_RANK]
+    for where, lvl in unknown:
+        errs.append(f"REASONING_EFFORT_LEVEL_UNKNOWN {where} {lvl} "
+                    f"(allowed: {', '.join(REASONING_EFFORTS)})")
+    if unknown:
+        return errs
+
+    lo, hi = cfg.levels.min, cfg.levels.max
+    if _LEVEL_RANK[lo] > _LEVEL_RANK[hi]:
+        errs.append(f"REASONING_EFFORT_RANGE_INVERTED levels.min {lo} > levels.max {hi}")
+        return errs
+    if cfg.default is not None and not _in_range(cfg.default, (lo, hi)):
+        errs.append(f"REASONING_EFFORT_OUT_OF_RANGE default {cfg.default} "
+                    f"(levels: {lo}..{hi})")
+    for wl, lvl in cfg.workloads.items():
+        if not _in_range(lvl, (lo, hi)):
+            errs.append(f"REASONING_EFFORT_OUT_OF_RANGE {wl} {lvl} (levels: {lo}..{hi})")
+    return errs
+
+
+def parse_effort_workloads(value, levels: tuple[str, str]
+                           ) -> tuple[dict[str, str] | None, bool]:
+    """`(workloads, parsed)` for a stored per-app map. None = no override
+    (`(None, True)`). A dict whose keys match the workload grammar and whose
+    values are levels inside `levels` is itself; anything else is
+    `(None, False)` and denies the app."""
+    from app.apps.outcomes import _WORKLOAD_RE  # lazy: avoid import cycle
+    if value is None:
+        return None, True
+    if not isinstance(value, dict):
+        return None, False
+    out: dict[str, str] = {}
+    for wl, lvl in value.items():
+        if not (isinstance(wl, str) and _WORKLOAD_RE.fullmatch(wl)):
+            return None, False
+        if not _in_range(lvl, levels):
+            return None, False
+        out[wl] = lvl
+    return out, True
+
+
+def resolve_effort_policy(settings: "Settings", app_policy: "AppPolicyView | None",
+                          workload: str | None) -> EffortPolicy:
+    """The request's `EffortPolicy` (see module doc)."""
+    cfg = settings.routing.reasoning_effort_routing
+    levels = (cfg.levels.min, cfg.levels.max)
+    levels_ok = (all(lvl in _LEVEL_RANK for lvl in levels)
+                 and _LEVEL_RANK[levels[0]] <= _LEVEL_RANK[levels[1]])
+    levels_max = cfg.levels.max if levels_ok else EffortPolicy().levels_max
+
+    # 1. The ceiling. Lint names an unknown value at boot; deny anyway.
+    ceiling = cfg.mode if cfg.mode in EFFORT_ROUTING_MODES else "off"
+    off = EffortPolicy(ceiling=ceiling, mode="off", levels_max=levels_max)
+    if not levels_ok:
+        return off
+
+    def _app(name: str):
+        return getattr(app_policy, name, None) if app_policy is not None else None
+
+    # 2-4. The app's mode, rate and workload map; any unparseable value denies.
+    app_mode, ok_mode = parse_mode(_app("reasoning_effort_routing"))
+    rate, ok_rate = parse_sample_rate(_app("reasoning_effort_sample_rate"))
+    app_workloads, ok_wl = parse_effort_workloads(_app("reasoning_effort_workloads"), levels)
+    if not (ok_mode and ok_rate and ok_wl):
+        return off
+    if app_mode is None:
+        app_mode = INHERITED_CAP
+    mode = _min_mode(ceiling, app_mode)
+
+    level: str | None = None
+    source: str | None = None
+    if workload is not None and app_workloads and workload in app_workloads:
+        level, source = app_workloads[workload], "workload_table"
+    elif workload is not None and workload in cfg.workloads:
+        level, source = cfg.workloads[workload], "workload_table"
+    elif cfg.default is not None:
+        level, source = cfg.default, "default"
+    # A deployment value outside the range is a lint failure at boot; never
+    # carry it into a request.
+    if level is not None and not _in_range(level, levels):
+        return off
+
+    return EffortPolicy(ceiling=ceiling, mode=mode, level=level, level_source=source,
+                        sample_rate=rate, levels_max=levels_max)
+
+
+__all__ = [
+    "EFFORT_ARMS", "EFFORT_REASONS", "EFFORT_SOURCES", "UNCAPPED_MAX",
+    "effort_config_errors", "level_rank", "parse_effort_workloads",
+    "resolve_effort_policy", "sampled",
+]

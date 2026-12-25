@@ -361,6 +361,29 @@ class Entity(BaseModel):
     contains_protected: bool = False
 
 
+class EffortPolicy(BaseModel, frozen=True):
+    """B81 step 2a: the request's reasoning-effort policy, resolved once by
+    `app/routing/effort.py::resolve_effort_policy` in `build_context` and
+    carried on the context. Content-free: closed enums and one number.
+
+    `ceiling` is the deployment `routing.yaml` mode; `mode` the EFFECTIVE mode
+    for this app (min(ceiling, app), an app with no setting capped at
+    `shadow`; any unparseable stored value denies to `off`). `level` is the
+    policy level for this request's workload (`level_source` says whether it
+    came from a workload table or the deployment `default`); `None` = no
+    level, so the router abstains. A routing preference only: placement,
+    eligibility and every protection value are decided without it
+    (CLAUDE.md rule 2a). The defaults are `off`, so a hand-built context
+    behaves exactly as before.
+    """
+    ceiling: str = "off"
+    mode: str = "off"
+    level: str | None = None
+    level_source: str | None = None   # "workload_table" | "default"
+    sample_rate: float = 1.0
+    levels_max: str = "high"
+
+
 class ExecutionPolicyContext(BaseModel):
     model_config = ConfigDict(frozen=True)
     request_id: str
@@ -422,6 +445,9 @@ class ExecutionPolicyContext(BaseModel):
     # Defaults (off, 1.0) keep a hand-built context exactly as before.
     adaptive_routing: str = "off"
     adaptive_routing_sample_rate: float = 1.0
+    # B81 step 2a: the reasoning-effort policy for this request (see
+    # `EffortPolicy`). The default is `off`: nothing is chosen.
+    effort_policy: EffortPolicy = EffortPolicy()
     # B64: how the router's per-request budget check sizes the prompt --
     # `conservative` (RouteForge's own count, as before) or `calibrated` (the
     # endpoint's measured backend/RouteForge ratio, app/routing/calibration.py).
