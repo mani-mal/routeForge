@@ -655,8 +655,9 @@ Content-free: counts, endpoint names, money. At most 5 000 rows per key.
 `{window_hours, baseline: {model, input, output, cached_input}, warnings: [{model, kind,
 fields, message}]}`. `kind` is `price_above_baseline` (the model's input and/or output price
 exceeds the baseline's) or `no_cached_price` (the baseline has a cached-input rate, the model
-has none and served cached tokens in the window; those bill at the full input rate). Pool
-models only (YAML cloud rows plus enabled onboarded rows). Content-free, read-only.
+has none and served cached tokens in the window; those bill at the full input rate). Only
+models that served `ok` traffic in the window are named, including ones disabled since;
+a served model with no price is skipped. Content-free, read-only.
 
 ## `GET /admin/rejections` (admin)
 

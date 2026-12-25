@@ -696,8 +696,8 @@ baseline on every cache hit, even though vLLM prefix-caches just as Bedrock does
 
 **Resolution (owner decision 2026-12-25):** no lab price changes and no billing-math change
 (full-rate cached billing for a model with no cached price stays: it is the truthful default).
-Instead the Saved figure is explained: `GET /admin/pricing-warnings` flags a pool model priced
-above the baseline's input/output, or lacking a cached-input price while serving cached tokens
+Instead the Saved figure is explained: `GET /admin/pricing-warnings` flags each model that served
+traffic in the window and is priced above the baseline's input/output, or lacking a cached-input price while serving cached tokens
 when the baseline has one; the fleet console shows a "Why negative?" note linking to the
 warning, and Infrastructure → edit model shows the same hint. Content-free, no new table.
 See `docs/guides/reading-the-dashboard-and-trace.md`.
