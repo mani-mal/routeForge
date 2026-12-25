@@ -442,10 +442,10 @@ class Router:
         # never reads below the cap beside "violates cost" (a below-floor
         # candidate that fits is refused by the floor, not the budget).
         details: dict[str, dict] = {
-            REQ_RISK_FLOOR: {"floor": effective_floor, "risk_class": ctx.risk_class},
+            REQ_RISK_FLOOR: {"floor": effective_floor, "risk_class": ctx.risk_class_for_floor},
         }
         sources: dict[str, str] = {}
-        risk_class_floor = self._s.routing.risk_floors[ctx.risk_class]
+        risk_class_floor = self._s.routing.risk_floors[ctx.risk_class_for_floor]
         if min_tier is not None and _ORDER[min_tier] > _ORDER[risk_class_floor]:
             sources[REQ_RISK_FLOOR] = "escalation"
             details[REQ_RISK_FLOOR]["min_tier"] = min_tier
@@ -570,7 +570,7 @@ class Router:
                     v.add(REQ_RISK_FLOOR)
                 violations[c.name] = frozenset(v)
             details = {
-                REQ_RISK_FLOOR: {"floor": floor, "risk_class": ctx.risk_class},
+                REQ_RISK_FLOOR: {"floor": floor, "risk_class": ctx.risk_class_for_floor},
                 REQ_GOVERNANCE_MAX_TIER: {"value": cap},
             }
             sources: dict[str, str] = {}
@@ -592,7 +592,7 @@ class Router:
     def _floor_kind(self, ctx: ExecutionPolicyContext, min_tier: str | None) -> str:
         """Which requirement set the hard floor: the escalation's `min_tier`
         when it is above the risk class's floor, else the risk floor."""
-        risk_floor = self._s.routing.risk_floors[ctx.risk_class]
+        risk_floor = self._s.routing.risk_floors[ctx.risk_class_for_floor]
         if min_tier is not None and _ORDER[min_tier] > _ORDER[risk_floor]:
             return "escalation floor"
         return "risk floor"
@@ -601,7 +601,7 @@ class Router:
                     policy_allowed: list[PoolCandidate]) -> str:
         """The HARD floor: `max(risk floor, min_tier)` clamped down to the best
         tier in the POLICY-eligible set (rule 8). Only policy lowers it."""
-        tiers = [self._s.routing.risk_floors[ctx.risk_class]]
+        tiers = [self._s.routing.risk_floors[ctx.risk_class_for_floor]]
         if min_tier:
             tiers.append(min_tier)
         return _clamp_to_best_allowed(max(tiers, key=lambda t: _ORDER[t]), policy_allowed)
@@ -641,7 +641,7 @@ class Router:
         #    complexity tier -- the first element only (see `select`).
         targets = [advisor_tier if advisor_tier is not None
                    else self._complexity_tier(complexity),
-                   self._s.routing.risk_floors[ctx.risk_class]]
+                   self._s.routing.risk_floors[ctx.risk_class_for_floor]]
         if min_tier:
             targets.append(min_tier)
         target = _clamp_to_best_allowed(max(targets, key=lambda t: _ORDER[t]),

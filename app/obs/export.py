@@ -746,6 +746,19 @@ def export_trace(*, request_id: str, tenant_id: str, model: str,
                                    int(policy.get("tool_arg_skipped") or 0))
                 root.set_attribute("sp.tool_arg_skipped_types",
                                    ",".join(policy.get("tool_arg_skipped_types") or []))
+            if policy.get("risk_min_score") is not None:
+                # B122: the risk-floor bar, the detected and floor risk
+                # classes, and the entity TYPES with span counts the floor
+                # ignored ("PERSON:2,URL:1") -- a bounded vocabulary and
+                # integers, never a value. Present only when the app runs
+                # the axis, so the ignore is never silent.
+                root.set_attribute("sp.risk_min_score", float(policy["risk_min_score"]))
+                root.set_attribute("sp.risk_class", str(policy.get("risk_class", "")))
+                root.set_attribute("sp.floor_risk_class",
+                                   str(policy.get("floor_risk_class", "")))
+                ignored = policy.get("risk_ignored_entities") or {}
+                root.set_attribute("sp.risk_ignored_entities", ",".join(
+                    f"{t}:{int(n)}" for t, n in sorted(ignored.items())))
             _set_evidence(root, policy)
             _set_governance(root, policy)
             checks = policy.get("checks")

@@ -29,6 +29,7 @@ import type { AdminApp, AdminPolicy, DeploymentEnvelope, LangfuseSummary } from 
 import { BUILTIN_ENTITIES, PrivacyRulesEditor } from "./PrivacyRulesEditor";
 import { TokenReveal } from "./clipboard";
 import { wholeOrNull } from "./limits";
+import { riskMinScoreError, riskMinScoreHint } from "./riskFloor";
 import { ContentGuardEditor, guardLayerCount, isGuardError, normalizeGuard } from "./ContentGuardEditor";
 
 const TIERS = ["cheap", "mid", "frontier"];
@@ -129,7 +130,7 @@ function resetList(stored: AdminPolicy | null, next: AdminPolicy): string[] {
 // wrong one.
 const STEP_FIELDS: Record<number, (keyof AdminPolicy)[]> = {
   2: ["residency", "allowed_providers", "allowed_tiers", "allowed_models"],
-  3: ["policy_mode", "pii_detection", "pii_score_threshold", "pii_entity_denylist", "pii_exempt_patterns", "content_guard"],
+  3: ["policy_mode", "pii_detection", "pii_score_threshold", "risk_min_score", "pii_entity_denylist", "pii_exempt_patterns", "content_guard"],
   4: ["capture_io"],
   5: ["stream_mode", "compression_enabled", "max_rpm", "max_tpm", "max_concurrent",
     "cost_estimate_stance", "max_spend_usd_per_day", "monthly_budget_usd", "max_cost_usd_per_request",
@@ -1172,6 +1173,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
       compression_enabled: null, capture_io: null,
       pii_detection: null, stream_mode: null, policy_mode: null,
       pii_entity_denylist: null, pii_score_threshold: null, pii_exempt_patterns: null,
+      risk_min_score: null,
       quality_floors: null, quality_floor_mode: null,
       adaptive_routing: null, adaptive_routing_sample_rate: null,
       content_guard: null, governance_narrowings: null,
@@ -1190,6 +1192,9 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
   const [guardOpen, setGuardOpen] = useState(!!app.policy?.content_guard);
   // Set by the guard editor while its form cannot be saved (duplicate rows).
   const [guardInvalid, setGuardInvalid] = useState<string | null>(null);
+  // B122: the risk-floor bar against the deployment ceiling the server reports.
+  const riskCeiling = app.effective?.max_risk_min_score;
+  const riskInvalid = riskMinScoreError(p.risk_min_score, riskCeiling);
 
   // The exact policy body this form would send. Used by `save`, and by the
   // render to tell the operator which stored values a save would clear.
@@ -1208,6 +1213,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
 
   async function save() {
     if (guardInvalid) { setErr(guardInvalid); return; }
+    if (riskInvalid) { setErr(riskInvalid); return; }
     setBusy(true);
     setErr(null);
     try {
@@ -1443,7 +1449,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
       onSave={save}
       pendingReset={pendingReset}
       alsoSaving={dirtySteps.filter((n) => n !== step)}
-      blocked={guardInvalid}
+      blocked={guardInvalid ?? riskInvalid}
     />
   );
 
@@ -1453,6 +1459,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
     denylist.length ? plural(denylist.length, "exempt type") : null,
     exemptPatterns.filter(Boolean).length ? plural(exemptPatterns.filter(Boolean).length, "exempt value") : null,
     p.pii_score_threshold !== null && p.pii_score_threshold !== undefined ? `min conf ${p.pii_score_threshold}` : null,
+    p.risk_min_score ? `risk-floor bar ${p.risk_min_score}` : null,
   ].filter(Boolean).join(" · ");
   // "inert while passthrough" is only true for an app that names NO detector —
   // that is the row `passthrough` resolves `pii_detection` to `off` for
@@ -1783,6 +1790,30 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
                 pii_score_threshold: e.target.value === "" ? null : Number(e.target.value),
               })}
               className={`${inputCls} w-20`} />
+          </Row>
+
+          <Row label="risk-floor bar" htmlFor={`${uid}-riskbar`} hint={riskMinScoreHint(riskCeiling)}
+            help={
+              <>
+                Below this detector score, a span of one of the deployment's noisy types
+                (<code className="font-mono">tool_args_bar_types</code> — e.g. PERSON, DATE_TIME,
+                URL that Presidio tags on code) is ignored when the request's <em>risk floor</em>
+                (minimum tier) is set — so code traffic can reach the cheap tier. Nothing else
+                changes: residency, on-prem-only and detection still see the span, and it is still
+                redacted. US_SSN, regex and custom-recognizer hits are never ignored. Capped by the
+                deployment ceiling <code className="font-mono">max_risk_min_score</code> (0 = off).
+              </>
+            }>
+            <input id={`${uid}-riskbar`} type="number" min={0} max={riskCeiling ?? 1} step="0.05"
+              value={p.risk_min_score ?? ""} placeholder="0"
+              disabled={riskCeiling === 0 && !p.risk_min_score}
+              aria-invalid={riskInvalid ? true : undefined}
+              onChange={(e) => setP({
+                ...p,
+                risk_min_score: e.target.value === "" ? null : Number(e.target.value),
+              })}
+              className={`${inputCls} w-20`} />
+            {riskInvalid && <span className="text-xs text-frontier">{riskInvalid}</span>}
           </Row>
 
           <Row label="exempt types" align="start" hint={`${denylist.length} selected`}

@@ -51,6 +51,12 @@ class AppPolicyView:
     # None = inherit serving.yaml policy.tool_args_min_score. Resolved by
     # app/policy/compile.py (effective = max(pii_score_threshold, this)).
     tool_args_min_score: float | None = None
+    # B122: below this detector score a span of a `tool_args_bar_types` type
+    # is ignored when the request's RISK FLOOR is derived (placement,
+    # detection and redaction unaffected). None = 0.0 (ignore nothing).
+    # Capped by serving.yaml policy.max_risk_min_score; resolved by
+    # app/policy/compile.py.
+    risk_min_score: float | None = None
     # --- P1a data-handling axes. null = inherit; resolved by
     # app/policy/compile.py::compile_policy, not here.
     model_input: str | None = None            # None = inherit (policy_mode preset)
@@ -166,6 +172,10 @@ class AppPolicyView:
         # B69: same "fold in only when set" rule.
         if self.tool_args_min_score is not None:
             fields["tool_args_min_score"] = self.tool_args_min_score
+        # B122: the risk-floor bar changes which tier serves a request: same
+        # "fold in only when set" rule.
+        if self.risk_min_score is not None:
+            fields["risk_min_score"] = self.risk_min_score
         # P1b data-handling requirements: same "fold in only when set" rule.
         if self.allowed_regions is not None:
             fields["allowed_regions"] = sorted(self.allowed_regions)
@@ -256,6 +266,7 @@ def policy_view_from(app: Application) -> AppPolicyView:
         require_no_retention=p.require_no_retention,
         trajectory_mode=p.trajectory_mode,
         tool_args_min_score=p.tool_args_min_score,
+        risk_min_score=p.risk_min_score,
         model_aliases=alias_pairs(p.model_aliases),
         quality_floors=floor_pairs(p.quality_floors),
         quality_floor_mode=p.quality_floor_mode,
