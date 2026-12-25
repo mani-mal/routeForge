@@ -288,3 +288,14 @@ that used to leak them has already been closed.** Details, because it's a fair w
 
 So: for this demo, Langfuse is **already** free of raw prompts; the redacted trace is
 what you're seeing, and it's the intended state.
+
+## A negative "Saved" figure (B125)
+
+Saved is the all-frontier baseline (`baseline_model` in `config/pricing.yaml`) minus what was
+spent. It goes negative when traffic is served by a model priced above that baseline, e.g. an
+on-prem row onboarded at $10/M input against a $3/M baseline. A model with no cached-input
+price also bills cached tokens at the full input rate while the baseline bills its cache hits
+at its cached rate. The fleet console shows a "Why negative?" note and a Pricing warnings panel
+naming the models and reasons (`GET /admin/pricing-warnings`); Infrastructure → edit model
+shows the same hint next to the price fields. RouteForge changes no price: fix the price (and
+set the cached-input price) on the model, or accept that the figure is honest.

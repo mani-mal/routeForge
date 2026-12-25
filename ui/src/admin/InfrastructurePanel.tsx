@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { onboardApi, adminApi, GUARD_PROTOCOLS } from "../api";
-import type { OnboardedModel, OnboardIn, AdminApp, ModelRole } from "../api";
+import type { OnboardedModel, OnboardIn, AdminApp, ModelRole, PricingWarningsResponse } from "../api";
+import { priceHint } from "../console/priceWarnings";
 import { Panel, TierDot } from "../components/common";
 
 const TIERS = ["cheap", "mid", "frontier"] as const;
@@ -239,6 +240,8 @@ function ModelFields({
   lockSlug = false,
   contextWindowSource = null,
   storedKey = null,
+  baseline = null,
+  cachedInputPrice = null,
 }: {
   fields: ModelFormFields;
   onChange: (f: ModelFormFields) => void;
@@ -251,7 +254,16 @@ function ModelFields({
   // the number came from the endpoint rather than an operator. Undefined/null
   // on the onboard form (nothing stored yet) — no hint there.
   contextWindowSource?: string | null;
+  // B125: the savings baseline and this model's stored cached-input price, so
+  // the edit form can say why these prices make Saved read negative.
+  baseline?: PricingWarningsResponse["baseline"] | null;
+  cachedInputPrice?: number | null;
 }) {
+  const hint = priceHint(baseline, {
+    input: fields.priceInput.trim() === "" ? NaN : Number(fields.priceInput),
+    output: fields.priceOutput.trim() === "" ? NaN : Number(fields.priceOutput),
+    cachedInput: cachedInputPrice,
+  });
   const set = (patch: Partial<ModelFormFields>) => onChange({ ...fields, ...patch });
   return (
     <>
@@ -383,6 +395,7 @@ function ModelFields({
             <input required type="number" step="any" min={0} value={fields.priceOutput} onChange={(e) => set({ priceOutput: e.target.value })} className={inputCls} />
           </label>
         </div>
+        {hint && <p role="note" className="text-[11px] text-frontier">{hint}</p>}
         <label className="flex flex-col gap-1 text-xs text-gray-500">
           quality (optional)
           <input type="number" step="any" min={0} value={fields.quality} onChange={(e) => set({ quality: e.target.value })} placeholder="(none)" className={inputCls} />
@@ -564,10 +577,12 @@ function ModelRow({
   model,
   apps,
   onChanged,
+  baseline,
 }: {
   model: OnboardedModel;
   apps: AdminApp[];
   onChanged: () => void;
+  baseline: PricingWarningsResponse["baseline"] | null;
 }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -724,6 +739,8 @@ function ModelRow({
                 onChange={setFields}
                 apps={apps}
                 lockSlug
+                baseline={model.role === "guard" ? null : baseline}
+                cachedInputPrice={model.price_cached_input ?? null}
                 contextWindowSource={model.context_window_source}
                 storedKey={model.api_key_source === "stored" ? { hint: model.api_key_hint ?? null } : null}
               />
@@ -756,7 +773,7 @@ function ModelRow({
   );
 }
 
-function FleetTable({ models, apps, onChanged }: { models: OnboardedModel[]; apps: AdminApp[]; onChanged: () => void }) {
+function FleetTable({ models, apps, onChanged, baseline }: { models: OnboardedModel[]; apps: AdminApp[]; onChanged: () => void; baseline: PricingWarningsResponse["baseline"] | null }) {
   return (
     <Panel title="On-prem fleet">
       {models.length === 0 ? (
@@ -777,7 +794,7 @@ function FleetTable({ models, apps, onChanged }: { models: OnboardedModel[]; app
             </thead>
             <tbody>
               {models.map((m) => (
-                <ModelRow key={m.slug} model={m} apps={apps} onChanged={onChanged} />
+                <ModelRow key={m.slug} model={m} apps={apps} onChanged={onChanged} baseline={baseline} />
               ))}
             </tbody>
           </table>
@@ -791,8 +808,11 @@ export function InfrastructurePanel() {
   const [models, setModels] = useState<OnboardedModel[] | null>(null);
   const [apps, setApps] = useState<AdminApp[]>([]);
   const [err, setErr] = useState(false);
+  const [baseline, setBaseline] = useState<PricingWarningsResponse["baseline"] | null>(null);
 
   async function load() {
+    // B125: the savings baseline for the price hint; best-effort.
+    adminApi.pricingWarnings().then((r) => setBaseline(r.baseline)).catch(() => {});
     try {
       const [rows, appRows] = await Promise.all([onboardApi.list(), adminApi.apps()]);
       setModels(rows);
@@ -820,7 +840,7 @@ export function InfrastructurePanel() {
           <p className="text-sm text-gray-500">Loading…</p>
         </Panel>
       )}
-      {!err && models !== null && <FleetTable models={models} apps={apps} onChanged={load} />}
+      {!err && models !== null && <FleetTable models={models} apps={apps} onChanged={load} baseline={baseline} />}
     </div>
   );
 }
