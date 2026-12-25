@@ -22,10 +22,14 @@ from app.policy.feasible import (
     REQ_ALLOWED_REGIONS,
     REQ_ALLOWED_TIERS,
     REQ_GOVERNANCE_MAX_TIER,
+    REQ_REASONING_EFFORT,
     REQ_REQUESTED_MODEL,
     REQ_RESIDENCY,
+    REASON_REASONING_EFFORT_PREFIX,
+    REASONING_EFFORT_HINT,
     ViolationMatrix,
     _placement_providers,
+    effort_unsupported,
     feasible_set,
     violation_matrix,
 )
@@ -89,7 +93,9 @@ _FIX_HINTS = {
 # `_explain` falls back to repeating the whole reason string as its own hint.
 # The texts come from `DATA_HANDLING_HINTS`, shared with the pinned-model
 # explainer in app/policy/context.py so the two cannot drift apart.
-_FIX_HINT_PREFIXES = tuple(DATA_HANDLING_HINTS.values())
+_FIX_HINT_PREFIXES = (tuple(DATA_HANDLING_HINTS.values())
+                      # B81: "excluded · reasoning effort 'x' not declared (…)"
+                      + ((REASON_REASONING_EFFORT_PREFIX, REASONING_EFFORT_HINT),))
 
 
 def _fix_hint(reason: str) -> str:
@@ -159,6 +165,7 @@ def _policy_core_inputs(ctx: ExecutionPolicyContext, m: ViolationMatrix, *,
         REQ_ALLOWED_MODELS: {"models": sorted(ctx.app_allowed_models or ())},
         REQ_REQUESTED_MODEL: {"value": ctx.requested_model},
         REQ_GOVERNANCE_MAX_TIER: {"value": ctx.governance_max_tier},
+        REQ_REASONING_EFFORT: {"value": ctx.reasoning_effort},
     }
     return details, sources
 
@@ -496,7 +503,8 @@ class Router:
                         display_name=r.display_name, reason=r.reason, code=r.code)
         allowed = list(feasible.eligible)
         policy_allowed = list(policy.eligible)
-        if ctx.governance_max_tier is not None and policy_allowed:
+        if ((ctx.governance_max_tier is not None or ctx.reasoning_effort is not None)
+                and policy_allowed):
             self._check_governance_cap(ctx, min_tier, policy_allowed)
         rejected: list[RejectedCandidate] = [
             RejectedCandidate(name=r.name, provider=r.provider, tier=r.tier,
@@ -540,18 +548,23 @@ class Router:
                               policy_allowed: list[PoolCandidate]) -> None:
         """B95: a client's `max_tier` hint may never lower the request's hard
         floor (rule 8: only policy lowers it; a client hint is not policy).
+        B81: nor may the client's `reasoning_effort` -- feasible-set stage 6b
+        drops models whose declaration leaves the level out, and if that left
+        only sub-floor models, serving one would lower the floor the same way.
 
-        The floor is computed over the policy set WITHOUT the cap -- the risk
-        floor / escalation `min_tier`, clamped by residency exactly as today --
-        and the capped set (`policy_allowed`) must hold a candidate at or above
-        it. Otherwise this rejects, with a core over the uncapped candidates:
-        each is above the cap or below the floor. When it passes, `_hard_floor`
-        over the capped set equals this floor (the capped set reaches it), so
+        The floor is computed over the policy set WITHOUT either client
+        narrowing -- the risk floor / escalation `min_tier`, clamped by
+        residency exactly as today -- and the narrowed set (`policy_allowed`)
+        must hold a candidate at or above it. Otherwise this rejects, with a
+        core over the un-narrowed candidates: each is above the cap, lacks the
+        effort, or is below the floor. When it passes, `_hard_floor` over the
+        narrowed set equals this floor (the narrowed set reaches it), so
         nothing downstream can serve below it. An escalation whose `min_tier`
         is above the cap lands here too, and the gateway keeps the answer it
         already served ("escalation skipped")."""
         uncapped = list(feasible_set(
-            self._s, self._reg, ctx.model_copy(update={"governance_max_tier": None}),
+            self._s, self._reg,
+            ctx.model_copy(update={"governance_max_tier": None, "reasoning_effort": None}),
             tenant_id=ctx.tenant_id).eligible)
         if not uncapped:
             return
@@ -559,19 +572,26 @@ class Router:
         if any(_ORDER[c.tier] >= _ORDER[floor] for c in policy_allowed):
             return
         cap = ctx.governance_max_tier
+        effort = ctx.reasoning_effort
+
+        def above_cap(c: PoolCandidate) -> bool:
+            return cap is not None and _ORDER[c.tier] > _ORDER[cap]
 
         def compute() -> ConflictingCore:
             violations: dict[str, frozenset[str]] = {}
             for c in uncapped:
                 v = set()
-                if _ORDER[c.tier] > _ORDER[cap]:
+                if above_cap(c):
                     v.add(REQ_GOVERNANCE_MAX_TIER)
+                if effort_unsupported(c, effort):
+                    v.add(REQ_REASONING_EFFORT)
                 if _ORDER[c.tier] < _ORDER[floor]:
                     v.add(REQ_RISK_FLOOR)
                 violations[c.name] = frozenset(v)
             details = {
                 REQ_RISK_FLOOR: {"floor": floor, "risk_class": ctx.risk_class_for_floor},
                 REQ_GOVERNANCE_MAX_TIER: {"value": cap},
+                REQ_REASONING_EFFORT: {"value": effort},
             }
             sources: dict[str, str] = {}
             if self._floor_kind(ctx, min_tier) == "escalation floor":
@@ -581,13 +601,19 @@ class Router:
 
         core = self._safe_core(compute)
         kind = self._floor_kind(ctx, min_tier)
-        raise NoEligibleCandidate(
-            _with_core(
-                f"no candidates within the governance hint: the request's {kind} is "
-                f"{floor} but the hint caps the tier at max_tier={cap}; a client hint "
-                f"never lowers the {kind}",
-                core),
-            core=core)
+        at_floor = [c for c in uncapped if _ORDER[c.tier] >= _ORDER[floor]]
+        lacks_effort = any(effort_unsupported(c, effort) for c in at_floor)
+        if not lacks_effort:
+            message = (f"no candidates within the governance hint: the request's {kind} is "
+                       f"{floor} but the hint caps the tier at max_tier={cap}; a client hint "
+                       f"never lowers the {kind}")
+        else:
+            why = (f"no model at or above it declares reasoning effort {effort!r}"
+                   + (f" within the hint's max_tier={cap}" if cap is not None else ""))
+            message = (f"no candidates for the requested reasoning effort: the request's "
+                       f"{kind} is {floor} but {why}; a client's reasoning_effort never "
+                       f"lowers the {kind}")
+        raise NoEligibleCandidate(_with_core(message, core), core=core)
 
     def _floor_kind(self, ctx: ExecutionPolicyContext, min_tier: str | None) -> str:
         """Which requirement set the hard floor: the escalation's `min_tier`

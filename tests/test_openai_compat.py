@@ -617,6 +617,114 @@ def test_output_guard_monitor_serves_answer_and_flags_it(client, monkeypatch):
     assert body["policy"]["content_guard_output_would_block"] is True
 
 
+# --- B81 step 1: `reasoning_effort` is the client's requirement, verbatim -----
+#
+# The contract: a client's OpenAI `reasoning_effort` reaches the backend
+# exactly as sent (RouteForge never changes it), an unknown value is a 422 in
+# the OpenAI error envelope, and a request without it is byte-identical on the
+# wire to what it was before the field existed. `drop_params=True` used to
+# drop it silently for every onboarded on-prem model (litellm only "knows"
+# reasoning_effort for named OpenAI reasoning models) -- the real-litellm test
+# below is the guard for that.
+
+_EFFORT_TICKET = (
+    "Ticket 48213 (priority: high). Customer reports that order ORD-2026-0917 "
+    "shipped to the wrong depot on 2026-09-30. Work out the most likely cause "
+    "from the carrier scan history and propose the next action.")
+
+
+@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_reasoning_effort_reaches_the_backend_verbatim(client, monkeypatch, effort):
+    CALLS.clear()
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_recording_acompletion(make_response(content="ok")))
+    r = client.post("/v1/chat/completions", headers=_AUTH, json={
+        "messages": [{"role": "user", "content": _EFFORT_TICKET}],
+        "reasoning_effort": effort})
+    assert r.status_code == 200, r.text
+    _validate_openai(r.json())
+    assert CALLS[-1]["reasoning_effort"] == effort
+    # Exempt from litellm's drop_params, or it never reaches an on-prem model.
+    assert "reasoning_effort" in CALLS[-1]["allowed_openai_params"]
+
+
+def test_no_reasoning_effort_leaves_the_wire_unchanged(client, monkeypatch):
+    CALLS.clear()
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_recording_acompletion(make_response(content="ok")))
+    r = client.post("/v1/chat/completions", headers=_AUTH, json={
+        "messages": [{"role": "user", "content": _EFFORT_TICKET}]})
+    assert r.status_code == 200, r.text
+    assert "reasoning_effort" not in CALLS[-1]
+    assert "allowed_openai_params" not in CALLS[-1]
+
+
+@pytest.mark.parametrize("bad", ["extreme", "HIGH", "", 3, ["low"]])
+def test_unknown_reasoning_effort_is_a_422_in_the_openai_envelope(client, monkeypatch, bad):
+    CALLS.clear()
+    monkeypatch.setattr(litellm_backend, "acompletion",
+                        make_recording_acompletion(make_response(content="ok")))
+    r = client.post("/v1/chat/completions", headers=_AUTH, json={
+        "messages": [{"role": "user", "content": _EFFORT_TICKET}],
+        "reasoning_effort": bad})
+    assert r.status_code == 422, r.text
+    err = v1_error(r)
+    assert err["code"] == "invalid_request"
+    assert err["type"] == "invalid_request_error"
+    assert "reasoning_effort" in err["message"]
+    assert not CALLS
+
+
+def test_reasoning_effort_survives_real_litellm_to_an_onprem_wire(client, monkeypatch):
+    """The real `litellm.acompletion`, against a local OpenAI-compatible
+    server, for an onboarded on-prem model: what arrives in the HTTP body is
+    the client's value. With `drop_params=True` and no exemption litellm
+    removes it before the request leaves the process."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import litellm
+
+    bodies: list[dict] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 -- http.server's API
+            n = int(self.headers["content-length"])
+            bodies.append(json.loads(self.rfile.read(n)))
+            out = json.dumps({
+                "id": "x", "object": "chat.completion", "created": 1, "model": "m",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            }).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}/v1"
+
+    async def real_to_local(**kwargs):
+        return await litellm.acompletion(**{**kwargs, "api_base": base})
+
+    monkeypatch.setattr(litellm_backend, "acompletion", real_to_local)
+    try:
+        r = client.post("/v1/chat/completions", headers=_AUTH, json={
+            "messages": [{"role": "user", "content": _EFFORT_TICKET}],
+            "reasoning_effort": "high"})
+    finally:
+        server.shutdown()
+    assert r.status_code == 200, r.text
+    assert r.json()["model"].startswith("local-")   # an on-prem model served it
+    assert bodies and bodies[-1].get("reasoning_effort") == "high"
+
+
 # --- B67 item 1: the answer confidence on the record ----------------------------
 #
 # A content-free number and its source (`logprob` / `default`) reach the

@@ -201,6 +201,42 @@ the gateway enforces is the number the simulator measures. They are exported in
 before B66 lack them and still load). An explicit `--capacity` file still wins, per
 slug, over what the snapshot declares.
 
+## (b6) `reasoning_efforts` — declared reasoning-effort levels (B81)
+
+Optional on onboard and edit: the OpenAI `reasoning_effort` levels this endpoint supports,
+as **you declare them**. Console: **reasoning efforts supported** checkboxes in the
+onboard/edit form (none checked = not declared).
+
+```json
+{"slug": "qwen3-32b", "...": "...", "reasoning_efforts": ["low", "medium", "high"]}
+```
+
+- Values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (the pinned `openai`
+  SDK's enum). A non-empty list; an empty list, an unknown level or a non-list is `422`
+  (omit the field to declare nothing). Stored de-duplicated in that canonical order, and
+  like `region` it **full-replaces** on `PUT` (an omitted field clears it).
+- **Not declared (`null`) = unknown = eligible.** A request with any `reasoning_effort` may
+  route to the model, and the value is forwarded as-is. This is what every endpoint
+  onboarded before B81 reads as, so nothing changes until you declare.
+- **Declared = enforced.** A request whose `reasoning_effort` is not in the list cannot be
+  routed to this model (feasible-set stage `reasoning_effort_unsupported`). If nothing else
+  is eligible, the client gets `422 no_eligible_model` with `reasoning_effort` in the
+  conflicting core. A request that sends no `reasoning_effort` is never excluded by it.
+- RouteForge **never changes a client's level** and does not translate it per backend: the
+  value reaches an on-prem endpoint as the OpenAI `reasoning_effort` field (litellm's
+  `drop_params` is told to keep it, on this path only; cloud providers get litellm's own
+  mapping). Whether a vLLM/NIM server honours that field — or needs
+  a chat-template flag instead — is the endpoint's business; declare only what it honours.
+- A client's level never lowers the request's risk floor (CLAUDE.md rule 8): if only
+  sub-floor models support it, the request is rejected, not served below the floor.
+- Like the data-handling declarations it is **recorded, not verified**. It is folded into
+  `sp.endpoint_registry_version` when declared and exported in
+  `GET /admin/config-snapshot` (`reasoning_efforts` on each onboarded row; older
+  snapshots lack it and load as undeclared), so the policy simulator replays the exclusion.
+
+Deployed database: `scripts/migrate_app_policies.py` adds the nullable
+`onboarded_models.reasoning_efforts` (JSON) column.
+
 ## (b3) Endpoint API keys — two ways, exactly one per model
 
 An endpoint started with a key (vLLM `--api-key`, NIM, a gateway in front of

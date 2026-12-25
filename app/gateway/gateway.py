@@ -601,7 +601,8 @@ class Gateway:
                     attempted=cand.name,
                     # B117: the content-free error class (type/status/kind).
                     backend_error=backend_error,
-                    session_forwarded=self._session_forwarded(cand, hint)))
+                    session_forwarded=self._session_forwarded(cand, hint),
+                    reasoning_effort=ctx.reasoning_effort))
                 failed_models.add(cand.name)
                 failover_attempts += 1
                 if failover_attempts > max_failover:
@@ -640,6 +641,7 @@ class Gateway:
                 scoring=decision.scoring_record(),
                 circuit_bypass=decision.circuit_bypass,
                 tier_downgrade=decision.tier_downgrade,
+                reasoning_effort=ctx.reasoning_effort,
                 # B67 item 1: recorded only -- the escalation rule below
                 # reads `result.confidence` exactly as before.
                 answer_confidence=result.confidence,
@@ -768,6 +770,7 @@ class Gateway:
             scoring=decision.scoring_record(),
             circuit_bypass=decision.circuit_bypass,
             tier_downgrade=decision.tier_downgrade,
+            reasoning_effort=ctx.reasoning_effort,
             # B67 item 1: a streamed answer carries no logprobs, so it has
             # no confidence figure at all.
             answer_confidence=None, answer_confidence_source="none")

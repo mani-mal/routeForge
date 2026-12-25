@@ -1543,7 +1543,9 @@ class Pipeline:
                 try:
                     entry = self._cache.lookup(
                         tenant_id=tenant_id, onprem_only=ctx.onprem_only,
-                        allowed_providers=ctx.allowed_providers, query=model_text)
+                        allowed_providers=ctx.allowed_providers, query=model_text,
+                        # B81: an answer made at another level is never served.
+                        reasoning_effort=ctx.reasoning_effort)
                 except Exception:
                     # Fail-safe (CLAUDE.md rule 5 spirit): a cache error must
                     # never crash a served request -- skip the cache and serve
@@ -1799,7 +1801,8 @@ class Pipeline:
                 self._cache.store(
                     tenant_id=tenant_id, onprem_only=ctx.onprem_only,
                     allowed_providers=ctx.allowed_providers, query=model_text,
-                    response_text=text, model=result.model, provider=provider)
+                    response_text=text, model=result.model, provider=provider,
+                    reasoning_effort=ctx.reasoning_effort)
             except Exception:
                 # Fail-safe: a cache write must never crash a served request.
                 log.exception("semantic cache store failed (swallowed)")

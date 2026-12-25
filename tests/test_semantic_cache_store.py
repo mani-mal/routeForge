@@ -95,11 +95,12 @@ def test_lookup_itself_refuses_rogue_cloud_entry_in_onprem_partition():
     still refuse to return it. This proves C3 is enforced INSIDE lookup, not
     merely a consequence of store() always behaving."""
     c = DeterministicSemanticCache(ttl_seconds=3600, clock=lambda: 0.0)
-    part = ("acme", True, frozenset({"onprem"}))
-    # Built with the store's OWN key function: bucket keys are HMAC'd
-    # (app/cache/store.py::_key), so a plaintext key would simply never be
-    # looked up and this test would pass for the wrong reason.
-    from app.cache.store import CacheEntry, _key
+    # Built with the store's OWN partition and key functions: bucket keys are
+    # HMAC'd (app/cache/store.py::_key) and the partition carries the B81
+    # effort, so a hand-built key would simply never be looked up and this
+    # test would pass for the wrong reason.
+    from app.cache.store import CacheEntry, _key, _partition
+    part = _partition("acme", True, frozenset({"onprem"}))
     c._data[part] = {
         _key("rogue query"): CacheEntry(response_text="leaked cloud answer",
                                         model="gpt-4o", provider="azure",
@@ -183,3 +184,29 @@ def test_different_query_misses():
                       allowed_providers=frozenset({"onprem", "azure"}),
                       query="Goodbye World")
     assert entry is None
+
+
+# --- B81: the requested reasoning effort is part of the partition --------------
+
+def _lookup(c, effort=None, **kw):
+    return c.lookup(tenant_id="acme", onprem_only=False,
+                    allowed_providers=frozenset({"onprem", "azure"}),
+                    query="What is the capital of France?",
+                    reasoning_effort=effort, **kw)
+
+
+def test_a_different_effort_never_hits():
+    c = DeterministicSemanticCache(ttl_seconds=3600, clock=lambda: 1000.0)
+    _store(c, reasoning_effort="low")
+    assert _lookup(c, "high") is None
+    assert _lookup(c, "low") is not None
+
+
+def test_absent_and_none_are_distinct_keys():
+    c = DeterministicSemanticCache(ttl_seconds=3600, clock=lambda: 1000.0)
+    _store(c)                                   # absent
+    assert _lookup(c, "none") is None
+    assert _lookup(c) is not None
+    _store(c, reasoning_effort="none", response_text="Paris (none).")
+    assert _lookup(c, "none").response_text == "Paris (none)."
+    assert _lookup(c).response_text == "Paris."

@@ -41,6 +41,7 @@ Body:
 | `frequency_penalty` | float | no | — | Forwarded to the backend. |
 | `response_format` | object | no | — | Forwarded to the backend (e.g. `{"type": "json_object"}`). |
 | `parallel_tool_calls` | boolean | no | — | Forwarded to the backend. |
+| `reasoning_effort` | string | no | — | One of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (the pinned `openai` SDK's `ReasoningEffort`). routeForge never changes it (B81). **To an on-prem (OpenAI-compatible) model it is forwarded verbatim**, exempt from the provider library's parameter dropping. **To a cloud provider (Azure, Bedrock) it is passed to the provider library, which applies its own mapping** — e.g. Bedrock/Anthropic thinking, or dropping it for a deployment the library does not treat as a reasoning model — exactly as for any other OpenAI parameter. Any other value (including `""`, a different case, or a non-string) is rejected `422 invalid_request`. A model whose operator declared its supported `reasoning_efforts` without your level is ineligible for the request; a model with no declaration is eligible and receives the value as-is (see [onboarding-models §(b6)](../guides/onboarding-models.md#b6-reasoning_efforts--declared-reasoning-effort-levels-b81)). If no eligible model is left the request is a `422 no_eligible_model` whose conflicting core names `reasoning_effort`. Recorded on the `router` trace record, the trace (`sp.reasoning_effort`) and `routing_outcomes.reasoning_effort`. The semantic cache keys on it: a hit is never an answer made at a different level, and absent is its own key, distinct from `none`. |
 
 Unknown fields are **accepted, not rejected** (the model allows extras). The
 OpenAI `metadata` object is accepted too; only its `workload` key is read (see
@@ -195,6 +196,7 @@ trace, per hop:
 | `hop_index` | Index of this record within the request's trace (0 for the first) |
 | `tokens_priced` / `tokens_out` | Post-compression prompt tokens the cost was computed on / completion tokens for this call |
 | `quality_score` / `quality_source` | Expected quality and where it came from (`customer` \| `calibrated` \| `published` \| `tier_default`) |
+| `reasoning_effort` | The client's requested `reasoning_effort` (B81). **Absent** when the request sent none. |
 
 **`VerificationRecord`** (`step:"verify"`) — `required, performed, passed,
 entities_found, escalated, escalations_used, reason, latency_ms`.
@@ -457,8 +459,9 @@ Every error the inference endpoint can return:
 |---|---|---|---|
 | `400` | `streaming is not supported for this application: set the application's stream_mode (verified_then_stream, stream_unverified or incremental_verify)` | `streaming_not_supported` | You sent `stream: true` and your app has no `stream_mode`; set one, or send `stream: false`. |
 | `401` | `invalid or missing API token` | `invalid_api_key` | Missing/unknown/revoked token, or the application is disabled. **Fail closed.** A revocation reaches every replica within `server.auth_cache_ttl_s` seconds (default 5), including one made by a script or direct SQL outside the serving process (see [admin-setup §3](../guides/admin-setup.md#3-issue-and-revoke-tokens)). |
-| `422` | *(FastAPI validation error, e.g. `messages: field required`)* | `invalid_request` | Malformed body — e.g. missing `messages`, or `max_tokens` / `max_completion_tokens` outside 1–1 000 000, or a message `role` longer than 32 characters (B82; any role name is accepted otherwise). Extra unknown fields do **not** cause this. |
-| `422` | `no model is available for this request's policy: no candidates after residency filter: <counts and fixes>` | `no_eligible_model` | Nothing survived placement or app scope; the detail lists each reason and the field to change. |
+| `422` | *(FastAPI validation error, e.g. `messages: field required`)* | `invalid_request` | Malformed body — e.g. missing `messages`, or `max_tokens` / `max_completion_tokens` outside 1–1 000 000, or a message `role` longer than 32 characters (B82; any role name is accepted otherwise), or a `reasoning_effort` outside `none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` (B81). Extra unknown fields do **not** cause this. |
+| `422` | `no model is available for this request's policy: no candidates after residency filter: <counts and fixes>` | `no_eligible_model` | Nothing survived placement or app scope; the detail lists each reason and the field to change. Includes `excluded · reasoning effort '<level>' not declared (declares: …)` when a remaining model declared its `reasoning_efforts` without your level (B81; only ever for models your application may use). |
+| `422` | `no model is available for this request's policy: no candidates for the requested reasoning effort: the request's risk floor is <tier> but no model at or above it declares reasoning effort '<level>' …` | `no_eligible_model` | Only models below the request's risk/escalation floor support your `reasoning_effort` (B81). A client's level never lowers the floor; send a level a floor-tier model declares, or ask the operator to onboard/declare one. Core: `reasoning_effort` + `risk_floor`. |
 | `400` | `request exceeds the model's context window: <model>: This model's maximum context length is … -- shorten the conversation …` | `context_length_exceeded` | Prompt + `max_tokens` is larger than every tried model's context window. Compact or summarise the history, or lower `max_tokens`. Returned only when **every** candidate refused for this reason; retrying the same request will fail the same way. |
 | `422` | `no model is available for this request's policy: no candidates after budget filter: cheapest candidate … estimated at $X … over the per-request cap $Y …` | `no_eligible_model` | Raise the app's `max_cost_usd_per_request`, lower `max_tokens`, or lower the model's price. The router has already tried cheaper allowed tiers. |
 | `422` | `model request rejected: requested model '<model>' is not permitted or unavailable: <gate>` | `model_not_found` | The pinned `model` failed the named gate; `GET /v1/models` lists what this app can pin. |
@@ -735,6 +738,17 @@ request time reads them; `max_concurrent` above is the one enforced limit and is
 simulator's `max_concurrency`. Listed back by `GET`, and exported in
 `GET /admin/config-snapshot`. See
 [onboarding-models §(b5)](../guides/onboarding-models.md#b5-declared-capacity--what-the-offline-simulator-reads-b66).
+
+## `POST`/`PUT`/`GET /admin/infra/models` — `reasoning_efforts` (B81)
+
+Optional `reasoning_efforts`: a non-empty list of `none`, `minimal`, `low`, `medium`,
+`high`, `xhigh`, `max` — the levels the operator **declares** the endpoint supports (never
+probed or verified). `null`/omitted = not declared (full-replace on PUT). Stored
+de-duplicated in that canonical order; an empty list, an unknown level or a non-list is
+`422`. **Enforced:** a request whose `reasoning_effort` the declaration leaves out cannot be
+routed to this model. Listed back by `GET`, folded into `sp.endpoint_registry_version` when
+declared, and exported in `GET /admin/config-snapshot`. See
+[onboarding-models §(b6)](../guides/onboarding-models.md#b6-reasoning_efforts--declared-reasoning-effort-levels-b81).
 
 ## `POST`/`PUT`/`GET /admin/infra/models` — endpoint API key fields (admin-only)
 

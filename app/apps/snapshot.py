@@ -36,7 +36,10 @@ _ONBOARDED_FIELDS = ("slug", "display_name", "provider", "tier", "quality",
                      # are declaration-only. Snapshots exported before B66 lack
                      # all four and stay loadable.
                      "max_concurrent", "declared_requests_per_minute", "declared_tokens_per_minute",
-                     "declared_output_tokens_per_minute")
+                     "declared_output_tokens_per_minute",
+                     # B81: declared reasoning-effort levels (null = not
+                     # declared). Snapshots from before B81 lack it.
+                     "reasoning_efforts")
 _PROVIDER_FIELDS = ("enabled", "region", "prompt_retention", "accepts_raw_sensitive")
 #: The deployment posture defaults and ceilings `compile_policy` reads from
 #: `settings.serving` (env-overridable via SP_* in `app/config/loader.py`).

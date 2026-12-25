@@ -9,6 +9,7 @@ from app.policy.feasible import (  # noqa: F401  (re-exported: app/pipeline.py i
     APP_SCOPE,
     DATA_HANDLING_HINTS,
     GOVERNANCE_MAX_TIER,
+    REASONING_EFFORT_UNSUPPORTED,
     MODEL_SCOPE,
     ONPREM_ONLY_PROVIDERS,
     REASON_DISABLED,
@@ -17,6 +18,7 @@ from app.policy.feasible import (  # noqa: F401  (re-exported: app/pipeline.py i
     _ctx_scope,
     _placement_providers,
     candidate_rejection,
+    endpoint_allows_app,
     feasible_set,
     registry_permits,
 )
@@ -73,6 +75,11 @@ def pinned_model_reason(pool, ctx: ExecutionPolicyContext, registry: "ModelRegis
     not_found = "it is not onboarded, or is disabled (see GET /v1/models)"
     if c is None:
         return not_found
+    # A model scoped to other applications reads exactly like an unknown slug,
+    # BEFORE any stage whose reason describes the endpoint (B81 security
+    # review: the reasoning-effort reason names its declared levels).
+    if not endpoint_allows_app(c, registry, tenant_id):
+        return not_found
     # Narrow exactly as `feasible_set` does (B52): under onprem_only only the
     # on-prem provider is placeable, whatever `allowed_providers` says, so a
     # pinned cloud model reads residency, never "disabled".
@@ -83,7 +90,8 @@ def pinned_model_reason(pool, ctx: ExecutionPolicyContext, registry: "ModelRegis
         in_scope=_ctx_scope(ctx), requested_model=None,
         exclude=frozenset(), registry=registry, tenant_id=tenant_id,
         data_handling=DataHandling.from_context(ctx),
-        max_tier=ctx.governance_max_tier)
+        max_tier=ctx.governance_max_tier,
+        reasoning_effort=ctx.reasoning_effort)
     if rejection is None:
         return "it is disabled"
     if rejection.code == RESIDENCY:
@@ -101,6 +109,9 @@ def pinned_model_reason(pool, ctx: ExecutionPolicyContext, registry: "ModelRegis
     if rejection.code == GOVERNANCE_MAX_TIER:
         return (f"its tier {c.tier!r} is above this request's governance hint "
                 f"max_tier={ctx.governance_max_tier}")
+    if rejection.code == REASONING_EFFORT_UNSUPPORTED:
+        # B81: the reason names the level asked for and the levels declared.
+        return rejection.reason
     if rejection.code == APP_SCOPE:
         return "it is outside the application's allowed_tiers / allowed_models"
     if rejection.code == MODEL_SCOPE and rejection.reason == REASON_DISABLED:

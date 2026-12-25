@@ -23,6 +23,7 @@ from app.apps.registry import ModelRegistry
 from app.apps.snapshot import SERVING_POLICY_FIELDS, SERVING_POLICY_REQUIRED
 from app.apps.store import upsert_onboarded
 from app.config.lint import lint_settings
+from app.models import REASONING_EFFORTS
 from app.config.schema import (PolicyCfg, PricingCfg, RoutingCfg, ServingCfg, Settings,
                                SignalsCfg)
 from app.policy.compile import EffectivePolicy, compile_policy
@@ -208,6 +209,15 @@ def _validate_structure(doc: dict) -> None:
             raise SnapshotError(f"{where}.tier", "must be a string")
         if row["allowed_app_ids"] is not None and not _is_str_list(row["allowed_app_ids"]):
             raise SnapshotError(f"{where}.allowed_app_ids", "must be null or a list of strings")
+        # B81: optional (absent in a pre-B81 snapshot). Enforced at replay, so
+        # a typo'd level must fail here, not silently exclude the model.
+        efforts = row.get("reasoning_efforts")
+        if efforts is not None and not (
+                isinstance(efforts, list) and efforts
+                and all(isinstance(e, str) and e in REASONING_EFFORTS for e in efforts)):
+            raise SnapshotError(
+                f"{where}.reasoning_efforts",
+                f"must be null or a non-empty list of {list(REASONING_EFFORTS)}")
 
     for i, entry in enumerate(_need_list(doc["apps"], "apps")):
         entry = _need_dict(entry, f"apps[{i}]")
@@ -521,6 +531,9 @@ async def build_scenario(doc: dict, *, base: Settings) -> Scenario:
                     prompt_retention=row["prompt_retention"],
                     accepts_raw_sensitive=row["accepts_raw_sensitive"],
                     context_window=row["context_window"],
+                    # B81: optional -- a snapshot from before B81 lacks it
+                    # (= not declared, as live).
+                    reasoning_efforts=row.get("reasoning_efforts"),
                 )
             await session.commit()
 
