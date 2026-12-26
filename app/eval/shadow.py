@@ -34,6 +34,10 @@ from datetime import datetime
 from collections import Counter
 
 from app.config.schema import PolicyCfg, Settings
+from app.eval.capacity import (MATERIAL_REPLAY_SHARE, NO_RANGE_NOTE, NO_REMEDY_NOTE, VOLUME_NOTE,
+                               CapacityPlan, LoadCache, _pct, after_window_shares, capacity_block,
+                               caveat_lines, demand_differs, headline_text, too_short_text,
+                               window_lines)
 from app.eval.outcomes import _fmt, _round6
 from app.eval.scenario import app_rules, build_scenario, close_scenario
 from app.eval.simulate import (
@@ -76,7 +80,8 @@ from app.policy.core import (
 )
 from app.policy.context import match_sensitivity_rule
 
-__all__ = ["NEWLY_REJECTED_NOTE", "Relaxation", "SHADOW_CAVEAT", "ShadowInvariantError", "enumerate_relaxations",
+__all__ = ["LOAD_TABLE_NOTE", "NEWLY_REJECTED_NOTE", "PROTECTION_LOAD_NOTE", "SHADOW_CAVEAT",
+           "Relaxation", "ShadowInvariantError", "enumerate_relaxations",
            "render_shadow_section", "shadow_prices"]
 
 
@@ -483,6 +488,67 @@ def _entry_ranges(entry: dict, results: list[RowResult], plan: UncertaintyPlan,
     }
 
 
+# --- load (B66 item 4) --------------------------------------------------------------
+
+#: The four figures of one stated limit an entry's `capacity.endpoints` keeps.
+_LOAD_FIGURES = ("peak", "p95", "mean_window", "buckets_over_share")
+
+
+def _capacity_head(block: dict) -> dict:
+    """`shadow_prices.capacity`: what the baseline and every relaxation share
+    -- the method, the window (the recorded rows', C17), where the limits
+    came from, the volume both arms are at -- and the baseline arm's
+    headline. From a `capacity_block` whose `current` arm is the baseline."""
+    head = {key: block[key] for key in ("method", "bucket_seconds", "min_buckets", "window",
+                                        "window_too_short", "rows", "limit_sources",
+                                        "not_modelled")}
+    # Limits and volume are the same in both arms (`shadow_plan`), so one
+    # volume: the block's `base`.
+    head["volume_scale"] = block["volume_scale"]["base"]
+    head["baseline"] = block["peak"]["current"]
+    head["concurrency_not_computed"] = {"baseline": block["concurrency_not_computed"]["current"]}
+    head["service_after_window_share"] = {
+        "baseline": after_window_shares(block["endpoints"], "current")}
+    if "service_fits" in block:
+        head["service_fits"] = block["service_fits"]
+    return head
+
+
+def _capacity_entry(block: dict, cache: LoadCache, plan: CapacityPlan) -> dict:
+    """One binding non-security relaxation's `capacity`: the relaxed arm's
+    headline (`variant`), and, for every endpoint with a stated limit whose
+    demand differs between the two arms (exact integer cells,
+    `demand_differs`), each stated limit's four figures in both. The
+    baseline's own headline is the section's (`_capacity_head`)."""
+    endpoints = {}
+    for slug in sorted(plan.limits):
+        if not plan.limits[slug] or not demand_differs(cache.current.get(slug),
+                                                       cache.proposed.get(slug)):
+            continue
+        figures = block["endpoints"][slug]
+        endpoints[slug] = {
+            limit: {"baseline": {key: figures["current"]["limits"][limit][key]
+                                 for key in _LOAD_FIGURES},
+                    "variant": {key: figures["proposed"]["limits"][limit][key]
+                                for key in _LOAD_FIGURES}}
+            for limit in figures["current"]["limits"]}
+    # A relaxation often moves rows onto an endpoint that served none of them
+    # alone, so their service time there is replay's latency for it, not a
+    # recorded one. Said beside the figure it builds: a listed endpoint's
+    # stated `max_concurrency`, when it has one.
+    replay = {}
+    for slug in endpoints:
+        figures = block["endpoints"][slug]["proposed"]
+        stated = figures["limits"].get("max_concurrency")
+        if stated is not None and not stated["not_computed"] and figures["replay_share"]:
+            replay[slug] = {"share": figures["replay_share"], "source": figures["replay_source"]}
+    return {"variant": block["peak"]["proposed"], "endpoints": endpoints,
+            "concurrency_not_computed": {"variant": block["concurrency_not_computed"]["proposed"]},
+            "service_after_window_share": {
+                "variant": after_window_shares(block["endpoints"], "proposed")},
+            "replay_service_time": {"variant": replay}}
+
+
 def _rank_key(entry: dict) -> tuple:
     saved = entry["cost_saved_per_day"]
     if saved is None:
@@ -496,7 +562,8 @@ async def shadow_prices(records: list[dict], baseline_doc: dict, *, base: Settin
                         cap: int = 50, baseline_label: str = "snapshot",
                         since: datetime | None = None,
                         uncertainty: UncertaintyPlan | None = None,
-                        notify: Callable[[str], None] | None = None) -> dict:
+                        notify: Callable[[str], None] | None = None,
+                        capacity: CapacityPlan | None = None) -> dict:
     """The spec §5 `shadow_prices` block for `baseline_doc` (the snapshot,
     or the snapshot with a proposal already applied -- the caller decides and
     says which in `baseline_label`).
@@ -517,7 +584,19 @@ async def shadow_prices(records: list[dict], baseline_doc: dict, *, base: Settin
     third how many of its leaves have a point outside their own range.
     Without a plan the block is exactly what it was. `notify` is told, once,
     before any relaxation is evaluated, what the bootstraps can cost at most
-    (`uncertainty.cost_line`: only a binding relaxation is resampled)."""
+    (`uncertainty.cost_line`: only a binding relaxation is resampled).
+
+    `capacity` (B66 item 4): the limits and volume of the BASELINE world,
+    held the same in both arms (`capacity.shadow_plan` builds it over a
+    proposal). It adds ONE key to the block, `capacity` (`_capacity_head`),
+    and one to every binding NON-security entry, `capacity`
+    (`_capacity_entry`), unless the window is too short. The load is over
+    EVERY selected row: a row in the relaxation's scope carries its relaxed
+    arm, every other row its baseline arm in both, because an endpoint's
+    load is every application's. A security entry never carries a load
+    (owner decision D4, spec §9.4). Nothing here changes a price, a count
+    or the order of `constraints`. Without a plan the block is exactly what
+    it was."""
     window = [r for r in records if not _before_since(r, since)]
     observed = observed_latencies(window)
     # B81 step 2a: a replayed effort that differs from the record is priced
@@ -532,7 +611,7 @@ async def shadow_prices(records: list[dict], baseline_doc: dict, *, base: Settin
 
     baseline = await build_scenario(baseline_doc, base=base)
     try:
-        rows, _excluded = select_rows(records, set(baseline.apps), since=since)
+        rows, excluded = select_rows(records, set(baseline.apps), since=since)
         base_arm = {row["request_id"]: simulate_row(baseline, row, observed,
                                                     effort_tokens=effort_tokens)
                     for row in rows}
@@ -540,8 +619,16 @@ async def shadow_prices(records: list[dict], baseline_doc: dict, *, base: Settin
             _count_effort(arm)
         # The export window spans every selected row, whichever app sent it
         # (spec §4); one value serves every relaxation's per-day figure.
-        days = _window_days([RowResult(row, base_arm[row["request_id"]],
-                                       base_arm[row["request_id"]]) for row in rows])
+        base_results = [RowResult(row, base_arm[row["request_id"]], base_arm[row["request_id"]])
+                        for row in rows]
+        days = _window_days(base_results)
+        # B66 item 4: the baseline's load is computed once (`cache.current`);
+        # each relaxation recomputes only its relaxed arm.
+        cache = LoadCache()
+        capacity_head = None
+        if capacity is not None:
+            capacity_head = _capacity_head(capacity_block(base_results, capacity,
+                                                          excluded=excluded, reuse=cache))
         rels, skipped = enumerate_relaxations(baseline_doc, rows, cap=cap)
         if uncertainty is not None and notify is not None:
             sizes = Counter(row["application_id"] for row in rows)
@@ -570,7 +657,20 @@ async def shadow_prices(records: list[dict], baseline_doc: dict, *, base: Settin
 
             stats = _bucket_stats(results)
             if stats["route_changed"] + stats["newly_served"] + stats["newly_rejected"] > 0:
-                entry = _round6(_entry(rel, results, stats, days))
+                entry = _entry(rel, results, stats, days)
+                if (capacity_head is not None and not capacity_head["window_too_short"]
+                        and not rel.security):
+                    # Every selected row, as recorded (never the relaxation's
+                    # row transform): the rows the cache was filled from.
+                    relaxed_arm = {r.row["request_id"]: r.proposed for r in results}
+                    full = [RowResult(row, base_arm[row["request_id"]],
+                                      relaxed_arm.get(row["request_id"],
+                                                      base_arm[row["request_id"]]))
+                            for row in rows]
+                    entry["capacity"] = _capacity_entry(
+                        capacity_block(full, capacity, excluded=excluded, reuse=cache),
+                        cache, capacity)
+                entry = _round6(entry)
                 constraints.append(entry)
                 if uncertainty is not None:
                     ranges[id(entry)] = _entry_ranges(entry, results, uncertainty, days)
@@ -583,6 +683,8 @@ async def shadow_prices(records: list[dict], baseline_doc: dict, *, base: Settin
                  "constraints": constraints}
         if any(effort_counts.values()):   # only then: an unchanged block keeps its keys
             block["effort"] = dict(effort_counts)
+        if capacity_head is not None:
+            block["capacity"] = capacity_head
         if uncertainty is not None:
             # Looked up by identity AFTER the sort, so the two lists stay
             # parallel whatever the order is.
@@ -710,12 +812,100 @@ def _range_lines(ranges: dict) -> list[str]:
     return lines
 
 
-def render_shadow_section(block: dict) -> str:
+#: Under the load table, verbatim (B66 item 4, design §3.3).
+LOAD_TABLE_NOTE = (
+    "This table shows the load each relaxation would put on endpoints with a stated capacity. "
+    "It does not change any price and does not change the order of the table above. "
+    "RouteForge does not know what an endpoint does above a stated limit, so a saving that "
+    "needs more room than an endpoint was stated to have is shown here as load, not as a "
+    "lost saving."
+)
+
+#: Printed once under the load table when it has a security row (owner
+#: decision D4): such a row's cell is `PROTECTION_LOAD_CELL`, never a figure.
+PROTECTION_LOAD_NOTE = (
+    "Load is not shown for a protection: a protection is never presented as a way to change "
+    "how loaded an endpoint is (spec §9.4)."
+)
+PROTECTION_LOAD_CELL = "not shown (price of a protection)"
+
+#: In a report whose `## Capacity` section already printed the caveat.
+LOAD_CAVEAT_ABOVE = (
+    "The capacity caveat in the Capacity section above applies to this table. Here the limits "
+    "and volume are that section's proposed arm's, held the same in both columns."
+)
+
+
+def _load_cell(entry: dict, head: dict) -> str:
+    """One relaxation's load: its own headline, the endpoints with a stated
+    limit whose demand differs from the baseline, then the baseline's
+    headline -- each peak with its average and the share of buckets over."""
+    if entry["security"]:
+        return PROTECTION_LOAD_CELL
+    load = entry["capacity"]
+    variant = headline_text(load["variant"],
+                            not_computed=load["concurrency_not_computed"]["variant"],
+                            after_window=load["service_after_window_share"]["variant"])
+    baseline = headline_text(head["baseline"],
+                             not_computed=head["concurrency_not_computed"]["baseline"],
+                             after_window=head["service_after_window_share"]["baseline"])
+    changed = (f"demand differs from baseline on {', '.join(load['endpoints'])}"
+               if load["endpoints"]
+               else "demand unchanged on every endpoint with a stated limit")
+    replayed = "".join(
+        f"; {_pct(item['share'])} of the service time on {slug} is replay's latency for it "
+        f"({item['source']}), not a recorded request's"
+        for slug, item in load["replay_service_time"]["variant"].items()
+        if item["share"] >= MATERIAL_REPLAY_SHARE)
+    return f"{variant}; {changed}{replayed} (baseline: {baseline})"
+
+
+def _load_lines(block: dict, *, capacity_caveat: bool) -> list[str]:
+    """B66 item 4: the "Load under each relaxation" subsection. Its rows
+    are the two price tables' rows, in their order (operational, then
+    protection)."""
+    head = block["capacity"]
+    lines = ["### Load under each relaxation", ""]
+    if capacity_caveat:
+        lines += [*caveat_lines(), "", NO_REMEDY_NOTE, ""]
+    else:
+        lines += [LOAD_CAVEAT_ABOVE, ""]
+    # `window_lines` reads a capacity block's shape: one volume, both arms.
+    lines += window_lines({**head, "volume_scale": {"base": head["volume_scale"],
+                                                    "proposal": {}}})
+    if any(value != 1 for value in head["volume_scale"].values()):
+        lines += [VOLUME_NOTE, ""]
+    if head["window_too_short"]:
+        return lines + [f"No load figure: {too_short_text(head)}. A bucket counts when a "
+                        "request arrived in it; `--capacity-min-buckets` sets the number "
+                        "needed.", ""]
+    constraints = block["constraints"]
+    ordered = ([c for c in constraints if not c["security"]]
+               + [c for c in constraints if c["security"]])
+    if not ordered:
+        lines += ["None.", ""]
+    else:
+        lines += ["| requirement | scope | load (baseline in brackets) |", "|---|---|---|"]
+        lines += [f"| {c['requirement']} | {_scope_str(c['scope'])} | {_load_cell(c, head)} |"
+                  for c in ordered]
+        lines.append("")
+    lines += [LOAD_TABLE_NOTE, ""]
+    if any(c["security"] for c in ordered):
+        lines += [PROTECTION_LOAD_NOTE, ""]
+    if block.get("uncertainty") is not None:
+        lines += [NO_RANGE_NOTE, ""]
+    return lines
+
+
+def render_shadow_section(block: dict, *, capacity_caveat: bool = True) -> str:
     """The `report.md` "Shadow prices" section (spec §5): the caveat, then
     the operational-constraints table, then the cost-of-protection table
     (every row labelled, never a recommendation), then the newly-rejected
     note, then (P3c-3, only when the block carries ranges) the ranges, then
-    a non-binding/skipped footer."""
+    (B66 item 4, only when it carries `capacity`) the load under each
+    relaxation, then a non-binding/skipped footer. `capacity_caveat`: open
+    the load subsection with the capacity caveat (False when the report's
+    own Capacity section already has)."""
     lines: list[str] = ["## Shadow prices", ""]
     lines += ["> " + line for line in SHADOW_CAVEAT.split("\n")]
     lines.append("")
@@ -739,6 +929,9 @@ def render_shadow_section(block: dict) -> str:
 
     if block.get("uncertainty") is not None:
         lines += _range_lines(block["uncertainty"])
+
+    if block.get("capacity") is not None:
+        lines += _load_lines(block, capacity_caveat=capacity_caveat)
 
     effort = block.get("effort")
     if effort:

@@ -285,6 +285,38 @@ def sets_volume(proposal: dict | None) -> bool:
     return bool(volume_scale_block((proposal or {}).get("workload")))
 
 
+#: B66 item 4: an endpoint whose limits a proposal's `capacity` key overrides,
+#: in a plan built for shadow prices over that proposal (`shadow_plan`).
+SOURCE_PROPOSAL = "proposal"
+
+
+def shadow_plan(plan: CapacityPlan, proposal: dict | None) -> CapacityPlan:
+    """B66 item 4: the plan shadow prices measure BOTH arms against when the
+    baseline is the snapshot with `proposal` applied -- the proposal's
+    proposed-arm limits and volume, exactly as `capacity_block` builds them
+    (base limits overridden limit by limit; base volume times the
+    proposal's), as the plan's base. A relaxation changes policy, not
+    capacity, so the baseline and every relaxation share them. With no
+    proposal, `plan` itself."""
+    if proposal is None:
+        return plan
+    stated = proposal.get("capacity") or {}
+    limits = {slug: {**plan.limits.get(slug, {}),
+                     **{key: float(value) for key, value in stated.get(slug, {}).items()}}
+              for slug in sorted({*plan.limits, *stated})}
+    proposal_volume = volume_scale_block(proposal.get("workload"))
+    volume: dict[str, float] = {}
+    if ALL_APPS in plan.volume or ALL_APPS in proposal_volume:
+        volume[ALL_APPS] = volume_for(plan.volume, ALL_APPS) * volume_for(proposal_volume, ALL_APPS)
+    for app_id in sorted({*plan.volume, *proposal_volume} - {ALL_APPS}):
+        # The product `capacity_block` takes for the proposed arm, in the same order.
+        volume[app_id] = volume_for(plan.volume, app_id) * volume_for(proposal_volume, app_id)
+    sources = {**plan.sources, **{slug: SOURCE_PROPOSAL for slug in stated if stated[slug]}}
+    return CapacityPlan(bucket_seconds=plan.bucket_seconds, min_buckets=plan.min_buckets,
+                        limits=limits, volume=volume, file_sha256=plan.file_sha256,
+                        sources=dict(sorted(sources.items())))
+
+
 # --- placement (spec §5.2) ----------------------------------------------------------
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -1070,12 +1102,39 @@ def _recorded_counts(results: list[RowResult], stamped: list[int | None]) -> dic
     return {key: n for key, n in counts.items() if n}
 
 
+@dataclass
+class LoadCache:
+    """B66 item 4: what `capacity_block` may compute once and reuse across
+    calls whose `results` hold the SAME rows with the SAME `current` arms
+    -- shadow prices, where the baseline is every call's `current` arm and
+    only the `proposed` (relaxed) arm changes. Means and fits come from the
+    recorded rows alone, so they are shared too. `proposed` is the last
+    call's proposed-arm load, for the caller to compare (`demand_differs`).
+    The caller owns the precondition; the block is the one an uncached call
+    would give."""
+
+    means: dict[str, int] | None = None
+    fits: dict[str, ServiceFit] | None = None
+    current: dict[str, EndpointLoad] | None = None
+    proposed: dict[str, EndpointLoad] | None = None
+
+
+def demand_differs(a: EndpointLoad | None, b: EndpointLoad | None) -> bool:
+    """True when two loads of one endpoint differ in any exact integer cell
+    (requests, tokens, output tokens, service milliseconds, per bucket and
+    application) or in the service time past the window. No float is
+    compared."""
+    a, b = a or EndpointLoad(), b or EndpointLoad()
+    return (a.cells, a.after_window) != (b.cells, b.after_window)
+
+
 #: Excluded rows that load no endpoint inside the window, so are not "missing demand".
 _NOT_DEMAND = ("cache_hit", "before_since")
 
 
 def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict | None = None,
-                   *, excluded: dict[str, int] | None = None) -> dict:
+                   *, excluded: dict[str, int] | None = None,
+                   reuse: LoadCache | None = None) -> dict:
     """The `capacity` block for one proposal (spec §7).
 
     The `current` arm is measured against the plan's base limits at the
@@ -1089,7 +1148,10 @@ def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict 
     endpoint and every scenario.
 
     With fewer than `plan.min_buckets` buckets holding an ARRIVAL the block
-    says `window_too_short` and carries no endpoint figure at all."""
+    says `window_too_short` and carries no endpoint figure at all.
+
+    `reuse` (B66 item 4): a `LoadCache` to read and fill -- see its
+    precondition. Without one, everything is computed here."""
     proposal = proposal or {}
     bucket_seconds = plan.bucket_seconds
     proposal_volume = volume_scale_block(proposal.get("workload"))
@@ -1144,14 +1206,22 @@ def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict 
     volumes = {"current": lambda app_id: volume_for(plan.volume, app_id),
                "proposed": lambda app_id: (volume_for(plan.volume, app_id)
                                            * volume_for(proposal_volume, app_id))}
-    means = endpoint_means(results)
+    cache = reuse if reuse is not None else LoadCache()
+    if cache.means is None:
+        cache.means = endpoint_means(results)
+    means = cache.means
     # B66 item 3: from the recorded rows alone, so the same for both arms and
     # every scenario. Empty -- and the block exactly what it was -- on an
     # export without `backend_ms`.
-    fits = endpoint_fits(results)
-    loads = {arm: arm_load(results, arm, bucket_seconds=bucket_seconds, last_bucket=last,
-                           means=means, fits=fits)
-             for arm in ARMS}
+    if cache.fits is None:
+        cache.fits = endpoint_fits(results)
+    fits = cache.fits
+    if cache.current is None:
+        cache.current = arm_load(results, "current", bucket_seconds=bucket_seconds,
+                                 last_bucket=last, means=means, fits=fits)
+    cache.proposed = arm_load(results, "proposed", bucket_seconds=bucket_seconds,
+                              last_bucket=last, means=means, fits=fits)
+    loads = {"current": cache.current, "proposed": cache.proposed}
     slugs = sorted({slug for arm in ARMS for slug in (*loads[arm], *limits[arm])})
     block["endpoints"] = {
         slug: {arm: _arm_block(loads[arm].get(slug), limits[arm].get(slug, {}), volumes[arm],
@@ -1304,19 +1374,27 @@ def _seconds(milliseconds: float) -> str:
     return f"{milliseconds / 1000:,.1f}".removesuffix(".0") + " s"
 
 
-def _after_window(endpoints: dict, arm: str) -> list[tuple[str, float]]:
-    """`(endpoint, share)` for every endpoint whose stated `max_concurrency`
-    is understated in `arm` by a material share of service time falling
-    after the window, sorted by endpoint."""
-    late = []
+def after_window_shares(endpoints: dict, arm: str) -> dict[str, float]:
+    """`{endpoint: share of its service time after the window}` in `arm`, for
+    every endpoint whose stated `max_concurrency` has a figure there and
+    whose share is known, sorted by endpoint. What a headline names when the
+    share is material (`headline_text`)."""
+    shares = {}
     for slug in sorted(endpoints):
         figures = endpoints[slug][arm]
         stated = figures["limits"].get("max_concurrency")
         share = figures["service_after_window_share"]
-        if (stated is not None and not stated["not_computed"] and share is not None
-                and share >= MATERIAL_AFTER_WINDOW_SHARE):
-            late.append((slug, share))
-    return late
+        if stated is not None and not stated["not_computed"] and share is not None:
+            shares[slug] = share
+    return shares
+
+
+def _after_window(endpoints: dict, arm: str) -> list[tuple[str, float]]:
+    """`(endpoint, share)` for every endpoint whose stated `max_concurrency`
+    is understated in `arm` by a material share of service time falling
+    after the window, sorted by endpoint."""
+    return [(slug, share) for slug, share in after_window_shares(endpoints, arm).items()
+            if share >= MATERIAL_AFTER_WINDOW_SHARE]
 
 
 def _service_text(arm: dict) -> str:
@@ -1359,13 +1437,22 @@ def peak_text(block: dict, arm: str) -> str:
       cell is `n/a; ...`."""
     if block["window_too_short"]:
         return too_short_text(block)
-    peak = block["peak"][arm]
-    left_out = "".join(f"; concurrency not computed for {slug}"
-                       for slug in block["concurrency_not_computed"][arm])
+    return headline_text(block["peak"][arm], not_computed=block["concurrency_not_computed"][arm],
+                         after_window=after_window_shares(block["endpoints"], arm))
+
+
+def headline_text(peak: dict | None, *, not_computed: list[str],
+                  after_window: dict[str, float]) -> str:
+    """`peak_text` from its parts (B66 item 4, which keeps them per
+    relaxation): an arm's `peak` object, the endpoints whose concurrency it
+    was chosen without, and `after_window_shares` (only a material share is
+    named)."""
+    left_out = "".join(f"; concurrency not computed for {slug}" for slug in not_computed)
     if peak is None:
         return "n/a" + left_out if left_out else "not stated"
     cut_off = "".join(f"; {_pct(share)} of service time on {slug} falls after the window"
-                      for slug, share in _after_window(block["endpoints"], arm))
+                      for slug, share in sorted(after_window.items())
+                      if share >= MATERIAL_AFTER_WINDOW_SHARE)
     return (f"peak {_pct(peak['utilisation'])} / avg {_pct(peak['mean_window'])} / "
             f"p95 {_pct(peak['p95'])}, over 100% "
             f"in {_pct(peak['buckets_over_share'])} of {peak['buckets']} buckets "
