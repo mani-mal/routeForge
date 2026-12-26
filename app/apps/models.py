@@ -720,6 +720,18 @@ class RoutingOutcome(Base):
     # table shipped: scripts/migrate_app_policies.py adds them.
     floor_risk_class: Mapped[str | None] = mapped_column(String(8), nullable=True)
     risk_ignored_entities: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # B66 item 9: the SERVED backend call's own duration in whole
+    # milliseconds -- the attempt that produced the answer, as the backend
+    # adapter timed it, never RouteForge's own steps, a failed attempt or an
+    # earlier escalated call. NULL on a semantic-cache hit, on a row with no
+    # served call, and on rows written before the column. And when the request
+    # entered RouteForge (the handler's start, UTC), so arrival is recorded,
+    # not estimated as `ts - latency_ms`. A number and a timestamp,
+    # content-free. Added after the table shipped:
+    # scripts/migrate_app_policies.py adds them.
+    backend_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    request_started_at: Mapped[dt.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class OutcomeFeedback(Base):

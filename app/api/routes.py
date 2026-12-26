@@ -80,6 +80,9 @@ from app.policy.enums import STREAM_MODES
 
 router = APIRouter()
 
+#: The Unix epoch, UTC: `request_started_at` is built from it in integers.
+_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
 _STREAM_REJECT = ("streaming is not supported for this application: set the "
                   "application's stream_mode (verified_then_stream, stream_unverified "
                   "or incremental_verify)")
@@ -1174,6 +1177,7 @@ async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
             outcome_session=outcome_session,
             requested_alias=requested_alias,
             request_shape=internals.get("request_shape"),
+            request_started_at=internals.get("request_started_at"),
             attempts=tuple(attempts), rejected=tuple(rejected),
             latency_ms=(time.monotonic() - started) * 1000,
             conflicting_core=_core_record(core),
@@ -2378,6 +2382,11 @@ async def _serve_admitted(body: ChatRequest, request: Request, *, s, request_id:
     # `internals`; a discarded content part is also logged.
     internals["request_shape"] = body.shape(tool_mode=_is_tool_conversation(body))
     _log_dropped_parts(request_id, internals["request_shape"])
+    # B66 item 9: when the request entered RouteForge -- the handler's own
+    # start (`started_ns`, the clock a failure row's `latency_ms` runs from),
+    # in exact integer microseconds. A timestamp, content-free; every outcome
+    # row of the request reads it off `internals`.
+    internals["request_started_at"] = _EPOCH + dt.timedelta(microseconds=started_ns // 1000)
     try:
         # Per-app privacy profile (custom recognizers + sensitivity rules,
         # Task 7), now cache-aware (Task 9): app.state.profile_cache is
@@ -2957,7 +2966,8 @@ async def _finalize(request: Request, resp: dict, *, body: ChatRequest,
                 workload=workload, workload_source=workload_source,
                 outcome_session=outcome_session,
                 requested_alias=requested_alias,
-                request_shape=internals.get("request_shape"))
+                request_shape=internals.get("request_shape"),
+                request_started_at=internals.get("request_started_at"))
         except Exception:
             logging.getLogger("serving.obs").warning(
                 "outcome record failed request=%s", request_id, exc_info=True)

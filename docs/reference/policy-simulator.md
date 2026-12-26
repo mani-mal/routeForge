@@ -1535,6 +1535,10 @@ nothing, even when the capacity model would have refused it with exit `2`.
   whole milliseconds (the timestamp is floored to the millisecond; no float decides which
   bucket a row is in). A latency that is missing, negative, not finite or **above 24 hours**
   is unusable: it subtracts nothing, and the row is counted in `rows.unusable_latency`.
+  **A row that records `request_started_at`** (B66 item 9; `docs/reference/routing-outcomes.md`
+  §3.2) **arrives then**, recorded rather than estimated; a start that does not parse or is
+  after `ts` is not used, and the estimate applies. Such a row is never counted in
+  `rows.unusable_latency`, and `rows.request_started_at` counts them.
   Buckets are aligned to the Unix epoch (with the default, a bucket is a UTC minute). A row
   with no `ts` is counted in `rows.without_ts` and is in no bucket.
 - **Where its load goes.** A request is in service from its estimated arrival for its
@@ -1542,12 +1546,34 @@ nothing, even when the capacity model would have refused it with exit `2`.
   limit counts admissions). Its **service time is spread over every bucket it runs
   through**, by the milliseconds that fall in each. So one request is never more than one
   request of concurrency in any bucket, however long it runs and however short the bucket.
+  The spreading is a difference array (B66 item 8): the two partial buckets at either end
+  are placed exactly and the full buckets between them as one run, summed once per endpoint
+  and application, so a row costs the same however many buckets it runs through. Exact
+  integer milliseconds; the result is what stepping through every bucket gave.
 - **Service time, per row, per arm**, the first that applies:
   1. `asserted` — the proposal asserts a `latency_ms` for the arm's endpoint (§2.1). It is
      the operator's claim about the endpoint under that scenario, so it replaces the others.
      Proposed arm only.
   2. `recorded` — the arm serves the row on the endpoint that **served it alone** (recorded
      `status: ok`, one attempt, `chosen` = that endpoint): the row's own recorded latency.
+     A row that records `backend_ms` (B66 item 9) — the served backend call's own duration —
+     uses that instead, and is served by `chosen` even after a failover or an escalation,
+     because `backend_ms` is the served attempt's alone. `rows.backend_ms` counts them, and
+     the report says so in a note. A `backend_ms` that is not a number from 0 to 24 hours is
+     not used. On a streamed request `backend_ms` is the time the backend stream was open,
+     which includes RouteForge's per-chunk redaction and slow-client backpressure: endpoint
+     occupancy, not pure generation time.
+
+     Such a row's service is placed at `[request_started_at, request_started_at +
+     backend_ms)`. The backend call really began later -- after the gate, compression, and
+     any failed attempt -- so after a slow gate or a failover the interval sits **earlier**
+     than the real call: an offset in time, not extra duration.
+
+     **A mixed export** (rows from before and after the upgrade) pools both kinds in
+     `endpoint_mean`: an endpoint's mean is taken over the `backend_ms` of new rows and the
+     whole-request `latency_ms` of old ones, as they are. Old rows' figures include
+     RouteForge's own time, so the mean of such an export sits between the two; the
+     counts `rows.backend_ms` and `rows.simulated` say how mixed it is.
   3. `endpoint_mean` — otherwise the endpoint's **mean** recorded latency over the simulated
      rows it served alone. The mean, not the median §4.1 reports as the replayed latency:
      offered load is the arrival rate times the mean service time, and with skewed service
@@ -1564,7 +1590,8 @@ nothing, even when the capacity model would have refused it with exit `2`.
   snapshot, no latency asserted — **no concurrency figure is computed for that endpoint in
   that arm**: `demand.concurrency` is null, a stated `max_concurrency` carries
   `"not_computed": "tier_default_service_time"` and null figures, and its row reads
-  `n/a (no service time: state endpoints.<slug>.latency_ms)` in the proposed arm, or
+  `n/a (no service time: state endpoints.update.<slug>.latency_ms, or latency_ms on its
+  endpoints.add entry)` in the proposed arm, or
   `n/a (no service time: no recorded request or latency signal for <slug>)` in the current
   arm (a proposal's `latency_ms` applies to the proposed arm only). The arm's headline is
   chosen without it and says `…; concurrency not computed for <slug>`. Requests and tokens
@@ -1618,7 +1645,7 @@ So no output prints a peak alone. Beside every peak are:
 |---|---|---|
 | `p95` | every bucket of the window, **empty ones included** | the 95th percentile of the bucket values: the level the endpoint is at or under in 95% of the window's buckets (B66) |
 | `mean_window` — `avg (window)` | every bucket of the window, **empty ones included** | the time-average: how loaded the endpoint is over the whole period |
-| `mean_active` — `avg (active)` | the endpoint's `active_buckets`: those in which it had an arrival or a request in service | how loaded it is while it is doing anything |
+| `mean_active` — `avg (active)` | the endpoint's `active_buckets`: those in which it had an arrival or a request in service. Where the arm's concurrency is withheld (a tier default, §11.5), a bucket that only tier-default service time reaches is not active (B66 item 10) | how loaded it is while it is doing anything |
 | `buckets_over`, `buckets_over_share` | every bucket of the window | how much of the period is above the stated limit |
 | `requests_over_share` | the endpoint's requests | how much of its traffic arrives in those buckets |
 
@@ -1729,7 +1756,7 @@ file — `bucket_seconds`, `min_buckets`), and nothing else changes:
 | `method` | `"spread_offered_load"` (the first model, withdrawn before any figure was quoted, was `"bucketed_offered_load"`; the id changed so the two cannot be confused) |
 | `bucket_seconds`, `min_buckets` | the plan |
 | `window` | `first_bucket`, `last_bucket` (ISO-8601 UTC bucket starts), `buckets` (every bucket from the first to the last), `arrival_buckets` (those in which a simulated row arrived) |
-| `rows` | `simulated`, `without_ts`, `unusable_latency`, `excluded_not_counted` (excluded rows other than cache hits and rows before `--since`: they may have loaded an endpoint) |
+| `rows` | `simulated`, `without_ts`, `unusable_latency`, `excluded_not_counted` (excluded rows other than cache hits and rows before `--since`: they may have loaded an endpoint); and, only when above zero, `backend_ms` and `request_started_at` — the rows with a `ts` that record each (B66 item 9). An export written before those columns carries neither key |
 | `limit_sources` | `{slug: "capacity_file" \| "snapshot_declaration"}` — where each endpoint's base limits came from (B66) |
 | `volume_scale` | `base` (the file's) and `proposal`, each `{"*": global, "<app>": value}` |
 | `not_modelled` | the nine ids of §11.7 |
@@ -1771,7 +1798,9 @@ arrival pattern, run through `capacity_block` — and the method for each is in 
   load it includes any time the request waited in the serving engine's own queue — so
   demand computed from an overloaded period overstates the service time an unloaded endpoint
   would need. Concurrency from recorded requests is the number in flight as recorded,
-  waiting included.
+  waiting included. A row that records `backend_ms` (B66 item 9) is free of RouteForge's own
+  time, not of the endpoint's queue: `backend_ms` is the call as the backend adapter timed
+  it, waiting inside the endpoint included.
 - **On an `ok` row, `latency_ms` is the sum of the trace records' latencies, not
   wall-clock time** (`docs/reference/routing-outcomes.md` §3.2). The arrival estimate and
   the service time both rest on it; how far the sum is from wall-clock is unmeasured
@@ -1816,8 +1845,9 @@ arrival pattern, run through `capacity_block` — and the method for each is in 
   feeds the extra load back into it (no queue is modelled).
 - **Tokens are not spread.** A long generation's tokens are all counted in the bucket it
   arrived in, although the endpoint produces them over the whole service time.
-- **Arrival is an estimate** (`ts` minus the recorded latency), and a failure row's latency
-  includes gate time (`docs/reference/routing-outcomes.md` §3.2).
+- **Arrival is an estimate** (`ts` minus the recorded latency) on a row written before
+  `request_started_at` (B66 item 9), and a failure row's latency includes gate time
+  (`docs/reference/routing-outcomes.md` §3.2).
 - **The window's left edge.** A request in service when the export begins, which arrived
   before it, is not in the export's demand.
 - **First-decision replay.** A request that failed over live loaded two endpoints; here it

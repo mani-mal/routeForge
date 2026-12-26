@@ -3,6 +3,50 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.53.0).
 
+## Unreleased - B66 part 2
+
+**Migration: apply before rolling this image.** `routing_outcomes` gains two nullable
+columns; run `scripts/migrate_app_policies.py`, or the ALTERs, first:
+
+```sql
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS backend_ms INTEGER;
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS request_started_at TIMESTAMP WITH TIME ZONE;
+```
+
+### Added
+
+- **The outcome row records the served backend call's own duration and the request's
+  start (B66 item 9).** `backend_ms` is the served attempt's backend-call time in whole
+  milliseconds (rounded down, so never above `latency_ms`): after a failover, the attempt
+  that served; after an escalation, the last call. NULL on a semantic-cache hit and on
+  rows with no served call. `request_started_at` is when the `/v1/chat/completions` handler
+  started (UTC), on every row of the request; the export writes it in ISO-8601 with an
+  offset. Both are content-free. Reference: `docs/reference/routing-outcomes.md` §3.2.
+- **The capacity model uses them when present (B66 item 9).** A row with
+  `request_started_at` arrives then instead of at `ts − latency_ms`; a row with
+  `backend_ms` takes it as its service time where it is replayed on the endpoint that
+  answered it, also after a failover. `rows.backend_ms` / `rows.request_started_at`
+  count such rows, and the report says so in a note. Rows written before the columns
+  are placed exactly as before, and the block carries no new key for them.
+  Reference: `docs/reference/policy-simulator.md` §11.5.
+
+### Changed
+
+- **Capacity accumulation is a difference array (B66 item 8).** A row's service time is
+  placed as its two partial buckets plus one run of full buckets, summed once per endpoint
+  and application: O(1) per row instead of a step per bucket. The figures are unchanged
+  (exact integer milliseconds; property-tested against the stepping).
+
+### Fixed
+
+- **Capacity report edge cases (B66 item 10).** A non-zero number below 5e-13 is no longer
+  printed as `0.`; a time under 50 ms reads `less than 0.1 s`, not `0 s`; where an arm's
+  concurrency is withheld (a tier default), `active_buckets` no longer counts buckets that
+  only tier-default service time reaches (`mean_active` follows); the missing-service-time
+  hint names the literal proposal paths (`endpoints.update.<slug>.latency_ms`, or
+  `latency_ms` on its `endpoints.add` entry). The research mutation table
+  (§21.5.3) is re-run on this engine.
+
 ## Unreleased - B151
 
 ### Fixed
