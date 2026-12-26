@@ -408,13 +408,22 @@ scope, not a RouteForge parsing bug.
 (2) once a GPU slice is free, deploy Prompt Guard 2 on the lab (DevFoundry's call) and run
 the same sample set through both classifiers.
 
-## B137 — Content guard: no load test against the lab's NemoGuard pods  🔴 OPEN (needs a DevFoundry window)
+## B137 — Content guard: no load test against the lab's NemoGuard pods  🔴 OPEN (blocked: shares a GPU with opencode's model; owner decision)
 
 The 0.46.1 lab test sent requests one at a time (about 150–350 ms added per request). The
 two NemoGuard pods share one H200 (content safety 0.8, jailbreak 0.2), and nothing has
 measured the guard's p95/p99 latency, timeout rate or fail-closed rate under a burst.
 **To do:** with DevFoundry's OK, run a burst through a guarded test app (input and, once
 B130 lands, output checks) and record p50/p95/p99 guard latency, 503 rate and GPU use.
+
+**On hold (2026-12-26):** the GPU split has changed. On `acl-dgxh200-1` the NemoGuard pods now
+share one H200 with `inkling-mini`, the model every opencode run uses: inkling-mini 0.5,
+nemoguard-jb 0.3, nemoguard-cs 0.2. That GPU already reads 100% utilisation with no test
+traffic, so a guard burst would compete with opencode. No load was sent. The burst plan is
+about 200 requests through `cg-lab-test`, at concurrency 4 then 8, stopping at the first
+error or timeout. It needs the owner to pick one of two setups: a slot with DevFoundry's
+opencode runs paused (DevFoundry sends "paused, go"), or the guard pods moved to their own
+GPU first.
 
 **Operational notes from the same test:**
 - The two guard models stay onboarded in the lab registry. If the NemoGuard pods are
@@ -423,13 +432,32 @@ B130 lands, output checks) and record p50/p95/p99 guard latency, 503 rate and GP
 - The `cg-lab-test` app's 16 outcome rows are test traffic and should be excluded from
   training-data exports (already in the DevFoundry handoff).
 
-## B138 — Console content-guard editor not yet exercised against the lab  🔴 OPEN
+## B138 — Console content-guard editor not yet exercised against the lab  ✅ DONE (2026-12-26, 0.54.0)
 
 The 0.46.x lab test drove the admin API and `/v1/chat/completions` directly; the console's
 `ContentGuardEditor` and the request drill-down's guard view were never clicked through
 against the real lab registry (B129: the UI has no test runner). **To do:** after the
 B130 deploy, configure a guard through the console on a new test app, send a blocked and
 an allowed request, and check the editor, the warnings and the drill-down.
+
+**Result (2026-12-26, lab 0.54.0):** done with DevFoundry's OK, about 3 guard calls.
+- **App:** a new test app, `b138-guard-test` (`onprem_only`), created in the console. It is
+  now archived, and its token gets 401.
+- **Editor:**
+  - Mode `enforce` showed the "needs at least one layer" hint.
+  - A keyword rule (`no-falcon` / `confidential_topic`) and the NemoGuard ContentSafety
+    classifier were added.
+  - The save read back as "enforce · 2 layers" from `app_policy`. The stored policy matched.
+- **Warnings:** a catastrophic-backtracking regex was refused on save with the inline alert
+  `CONTENT_GUARD_INVALID: regex_too_slow` and a plain explanation. The stored rules were
+  unchanged.
+- **Blocked request:** HTTP 400 `content_blocked`, naming layer `deterministic`, category
+  `confidential_topic` and rule `no-falcon`. Rejections shows it under "Blocked by content
+  guard".
+- **Allowed request:** HTTP 200. The drill-down's guard table shows both layers as `allow`
+  (deterministic 0 ms, classifier 108 ms).
+- **Gap found, filed as B152:** after the fact, the console can't show *why* a request was
+  blocked.
 
 ## B148 — FEATURE: `/health` reports the running release version  ✅ RESOLVED (0.50.0)
 
@@ -442,6 +470,30 @@ unset or empty (a missing field means "not given"). The FastAPI app version uses
 value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs:
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
+
+## B152 — Console can't show which guard layer, rule or category blocked a request  🔴 OPEN
+
+**Found 2026-12-26** in the B138 lab check (0.54.0). `docs/reference/content-guard.md`
+§"Categories policy" says block categories appear "in the block response, the trace and
+the console". In the console, that holds only on the live decision stream. Once the
+moment has passed:
+- the Rejections list shows the block as "Blocked by content guard", with no layer, rule
+  id or category;
+- the row isn't clickable;
+- `GET /api/requests/<id>` returns 404 for a blocked request;
+- the `content_blocked` outcome row stores only `guard_cost_usd`.
+
+So an operator investigating "why was this request refused?" has to go to Langfuse's
+failure trace or ask the client for the 400 body.
+
+**To do:** store the blocking verdict on the outcome row, as content-free fields:
+- the layer;
+- the operator's own category slugs and rule ids (never values or matched text, per the
+  same doc's **Never content** rule);
+- a short code for `content_guard_unavailable`.
+
+Then return those fields from `GET /admin/rejections` and show them in the Rejections
+panel. Needs a nullable column plus the migration script, like B150. A plan comes first.
 
 ## B151 — Keepalive settlement edge cases left after B149: a second cancel can lose the row; a near-finished task is labelled `cancelled`  ✅ FIXED
 
