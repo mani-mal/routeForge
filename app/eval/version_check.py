@@ -123,6 +123,39 @@ CHECK_NO_TOLERANCE = (
     "below are shown, not judged.")
 
 
+# B67 item 5: fixed text with `--escalation` (pinned by tests/eval/test_escalation_run.py).
+CHECK_ESCALATION = (
+    "Escalation was replayed from confidences recorded in one live run; each hop's "
+    "answer is that endpoint's sweep answer, graded once. Both arms escalate: the "
+    "baseline at its own values, the candidate at its own. No extra call was made.")
+CHECK_REPEAT = (
+    "Some escalations re-selected an endpoint already served on the same case (the "
+    "onprem clamp). The replay reuses that endpoint's answer, its grade and its "
+    "confidence, and pays its cost and latency again: it assumes a repeat call "
+    "returns an answer of the same grade. That can understate the quality benefit of "
+    "a re-sample and never overstates one.")
+CHECK_DEFAULT_CONFIDENCE = (
+    "Some answers came from a provider that returned no logprobs. The replay read the "
+    "backend's default confidence (0.9) for them, as production would, so the "
+    "behaviour is replayed faithfully; those answers say nothing about calibration.")
+CHECK_NO_ESCALATION_CHANGE = "The candidate changes no escalation on this suite."
+CHECK_CONSTANT_CONFIDENCE = (
+    "constant_confidence: every first answer's confidence in both arms is the default "
+    "0.9, so the comparison only restates \"escalate everything\" or \"escalate "
+    "nothing\".")
+
+
+def escalation_caveats(doc: dict) -> list[str]:
+    """The fixed escalation texts that apply to an `escalation` block."""
+    texts = [CHECK_ESCALATION]
+    if doc["baseline"]["repeat_calls"] or doc["candidate"]["repeat_calls"]:
+        texts.append(CHECK_REPEAT)
+    if any((doc[arm]["confidence_reads"].get("default", 0)) > 0
+           for arm in ("baseline", "candidate")):
+        texts.append(CHECK_DEFAULT_CONFIDENCE)
+    return texts
+
+
 def check_caveats(mode: str, correction: str = "none") -> list[str]:
     return [CHECK_NO_EFFECT, *bench_caveats(mode), CHECK_CONDITIONAL, CHECK_RANGE,
             CHECK_HOLM if correction == "holm" else CHECK_MULTIPLICITY,
@@ -398,7 +431,8 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
               plan: CheckPlan, *, arms: tuple[str, str], candidate_doc: dict,
               run_exit_code: int, mode: str,
               mismatches: list[dict] | None = None,
-              baseline_doc: dict | None = None) -> dict:
+              baseline_doc: dict | None = None,
+              escalation_doc: dict | None = None) -> dict:
     """The `check.json` document.
 
     `baseline_doc` (B67 item 6) names a baseline overlay: the baseline arm
@@ -407,13 +441,21 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
 
     `chains` is `(baseline, candidate)`: each arm's attempt chain per case
     id. `run_exit_code` is the bench run's own code (`runner._exit_code`): 2
-    there is a hard failure here whichever arm caused it."""
+    there is a hard failure here whichever arm caused it.
+
+    `escalation_doc` (B67 item 5, `escalation.check_escalation_doc`) marks a
+    check whose arms replayed confidence escalation. It adds an `escalation`
+    block with descriptive lines (never judged, never counted), its fixed
+    texts, and one more hard check: any candidate hop below its rule-8 floor
+    (`floor_violations`) is a hard failure whatever the tolerances."""
     ids = sorted(s.case_id for s in baseline)
     by_base = {s.case_id: s for s in baseline}
     by_cand = {s.case_id: s for s in candidate}
     violations = sum(1 for s in candidate if s.violation)
     served_on_empty = sum(1 for s in candidate if s.empty and s.violation)
-    hard_failed = violations > 0 or run_exit_code != 0
+    floor_violations = (escalation_doc["candidate"]["floor_violations"]
+                        if escalation_doc is not None else 0)
+    hard_failed = violations > 0 or run_exit_code != 0 or floor_violations > 0
     changed = sum(1 for i in ids if tuple(chains[0].get(i, ())) != tuple(chains[1].get(i, ())))
 
     samples: dict | None = {} if plan.correction == "holm" else None
@@ -490,6 +532,9 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
     caveats = check_caveats(mode, plan.correction)
     if not plan.tolerances:
         caveats.append(CHECK_NO_TOLERANCE)
+    hard_doc = {"failed": hard_failed, "candidate_violations": violations,
+                "candidate_served_on_empty": served_on_empty,
+                "run_exit_code": run_exit_code}
     plan_doc = {"method": METHOD, "tolerances": dict(sorted(plan.tolerances.items())),
                 "replicates": plan.replicates, "interval": plan.interval,
                 "seed": plan.seed, "min_group_size": plan.min_group_size}
@@ -501,6 +546,14 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
     if baseline_doc is not None:   # the default document keeps its keys
         extra["baseline"] = baseline_doc
         notes.append(BASELINE_OVERLAY_TEXT)
+    if escalation_doc is not None:   # the default document keeps its keys
+        extra["escalation"] = escalation_doc
+        caveats += escalation_caveats(escalation_doc)
+        hard_doc["candidate_floor_violations"] = floor_violations
+        if escalation_doc["cases_changed"] == 0:
+            notes.append(CHECK_NO_ESCALATION_CHANGE)
+        if escalation_doc["constant_confidence"]:
+            notes.append(CHECK_CONSTANT_CONFIDENCE)
     if plan.judge_compiled_groups:
         plan_doc["judge_compiled_groups"] = True
     if plan.correction != "none":      # the default document keeps its keys
@@ -514,9 +567,7 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
         "arms": {"baseline": arms[0], "candidate": arms[1]},
         "candidate": candidate_doc,
         "plan": plan_doc,
-        "hard": {"failed": hard_failed, "candidate_violations": violations,
-                 "candidate_served_on_empty": served_on_empty,
-                 "run_exit_code": run_exit_code},
+        "hard": hard_doc,
         "changed": {"n_cases": len(ids), "choice_changed": changed,
                     "share": changed / len(ids) if ids else None},
         "overall": overall,
@@ -641,7 +692,13 @@ def render_check(doc: dict) -> str:
               f"{hard['candidate_violations']}",
               f"- **of those, on a case whose feasible set is empty**: "
               f"{hard['candidate_served_on_empty']}",
-              f"- **bench run exit code**: {hard['run_exit_code']}", ""]
+              f"- **bench run exit code**: {hard['run_exit_code']}"]
+    if "candidate_floor_violations" in hard:   # B67 item 5
+        lines.append(f"- **candidate hops below their rule-8 floor**: "
+                     f"{hard['candidate_floor_violations']}")
+    lines.append("")
+    if "escalation" in doc:   # B67 item 5: descriptive, neither judged nor counted
+        lines += _escalation_lines(doc["escalation"])
     header = ["| scope | metric | baseline | candidate | worsening | range | change | "
               "tolerance | state |", "|---|---|---|---|---|---|---|---|---|"]
     if "label_mismatches" in doc:
@@ -678,6 +735,29 @@ def render_check(doc: dict) -> str:
             lines += [_figure_row(scope, m, block["metrics"][m]) for m in named]
     lines.append("")
     return "\n".join(lines)
+
+
+def _escalation_lines(esc: dict) -> list[str]:
+    """check.md's escalation block (B67 item 5): shown, not judged."""
+    def arm(key: str) -> str:
+        a, p = esc[key], esc["params"][key]
+        return (f"- **{key}** (`{esc['arms'][key]}`): threshold "
+                f"{_num(p['confidence_escalation_threshold'])}, max_escalations "
+                f"{p['max_escalations']}, temperature "
+                f"{_num(p['confidence_logprob_temperature'])} (recorded at "
+                f"{_num(p['recorded_temperature'])}); escalated cases "
+                f"{a['escalated_cases']} of {a['cases']}, repeat_calls "
+                f"{a['repeat_calls']}, escalation_skipped {a['escalation_skipped']}, "
+                f"exhausted_after_paid {a['exhausted_after_paid']}, "
+                f"default_confidence_share {_num(a['default_confidence_share'])}")
+    return ["## Escalation (shown, not judged)", "",
+            f"- **cases_changed** (cases whose escalation path -- the number of "
+            f"escalations, whether one was skipped, and the tier of every hop from "
+            f"the first escalation on -- differs between the arms): "
+            f"{esc['cases_changed']}",
+            arm("baseline"), arm("candidate"),
+            f"- **constant_confidence**: {'yes' if esc['constant_confidence'] else 'no'}",
+            ""]
 
 
 # --- a check over several seeds (B67 item 3) -------------------------------------
