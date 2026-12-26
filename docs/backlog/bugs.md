@@ -2974,6 +2974,19 @@ by tag and compiled policy, has at least five (three postures: `enforced`, `pass
 `model_input=raw,client_output=redact`), held there by `tests/eval/test_starter_suite.py`.
 See `docs/guides/feasible-route-bench.md` §1 and §6.5.
 
+**Progress (2026-12-26, branch `feat/b67-item5-escalation-sweep`):** item 5 **branch 1
+built** (design `docs/features/b67-escalation-sweep/design.md`, approach (c), approved).
+Every `--live` run writes a content-free `confidences.jsonl` (+ a `run.json` `confidence`
+block). `--escalation` (needs `--live`) makes every router arm -- baseline and candidate --
+replay the gateway's confidence escalation over the sweep matrix with 0 extra calls,
+pinned hop for hop to the real `Gateway.run` by a property test; a repeat call under the
+onprem clamp reuses its row and is counted. The three escalation keys become stateable
+(range-checked; temperature re-mapped exactly). An independent rule-8 check exits 2 on any
+hop below its floor. Refused with `--check-seeds`, without `--live` and with effort-first
+escalation. Still OPEN: branch 2 (`--from-run` offline replay, `--escalation-sweep` table)
+and the one coordinated live run (owner decision 1). See
+`docs/guides/feasible-route-bench.md` §6.6.
+
 **Severity:** low (the group report and the router-version check work as designed; these
 are what they do not yet cover).
 **Found:** 2026-10-07, the P2 evaluation-metrics design
