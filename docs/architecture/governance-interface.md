@@ -1,9 +1,11 @@
 # Governance interface: what RouteForge offers an external controller
 
-> **Status: DRAFT, pending owner and harness sign-off (B94).** The narrowing hint (B95)
-> and the evidence fields (B96) described here are implemented and tested. The forecast
-> (B97) is built (§3). Until the owner and the first consuming harness sign off, field
-> names and semantics may still change.
+> **Status: owner-approved 2026-12-26; first-harness sign-off pending (B94).** The narrowing
+> hint (B95) and the evidence fields (B96) described here are implemented and tested. The
+> forecast (B97) is built (§3). The names and meanings in §1 and §2 are **frozen**: a rename
+> or a change of meaning is a breaking change. Announce it to known readers before it ships
+> (see §2, "Known readers"). The first consuming harness may still ask for additions before
+> it signs.
 
 ## 0. Scope
 
@@ -160,6 +162,14 @@ RouteForge sees one call at a time. A live SSE stream carries no `policy` block.
 streaming controller reads the evidence from the request record (`/api/requests/{id}`)
 or the trace.
 
+### Known readers (2026-12-26)
+
+DevFoundry stores three §2 fields verbatim from `GET /admin/outcomes/export`:
+`routing_policy_version`, `app_policy_version` and `endpoint_registry_version`. HarnessLab
+also carries `routing_policy_version` through its records. Neither parses or compares
+these values. A rename would silently blank their columns, so tell DevFoundry before
+changing any of them. Neither DevFoundry nor HarnessLab sends the §1 header.
+
 ## 3. The forecast (B97)
 
 `scripts/policy_simulate.py` takes a scenario of the form "calls matching X carry
@@ -196,5 +206,5 @@ change state, what counts as recovery, and how long a hold lasts.
 
 | role | name | date |
 |---|---|---|
-| RouteForge owner | _pending_ | |
+| RouteForge owner | Mani Malarvannan | 2026-12-26 |
 | First consuming harness | _pending_ | |
