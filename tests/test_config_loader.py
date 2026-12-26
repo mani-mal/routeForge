@@ -127,3 +127,26 @@ def test_content_guard_defaults_when_absent(tmp_path, monkeypatch):
 def test_content_guard_env_override(monkeypatch):
     monkeypatch.setenv("SP_CONTENT_GUARD_TIMEOUT_MS", "500")
     assert load_settings().serving.content_guard_timeout_ms == 500
+
+
+def test_read_config_file_is_the_boot_read_with_the_overlay(tmp_path, monkeypatch):
+    """B67 item 6: the public reader returns what `_read` returns -- the
+    shipped file, with `SP_CONFIG_OVERLAY_DIR`'s same-named file merged over
+    it -- so code outside the loader sees exactly what a boot loads."""
+    import yaml
+
+    from app.config.loader import _read, read_config_file
+
+    monkeypatch.delenv("SP_CONFIG_OVERLAY_DIR", raising=False)
+    shipped = read_config_file("config", "routing.yaml")
+    assert shipped == _read("config", "routing.yaml")
+    assert shipped == yaml.safe_load(open("config/routing.yaml").read())
+
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    (overlay / "routing.yaml").write_text(yaml.safe_dump({"weights": {"cost": 0.31}}))
+    monkeypatch.setenv("SP_CONFIG_OVERLAY_DIR", str(overlay))
+    merged = read_config_file("config", "routing.yaml")
+    assert merged == _read("config", "routing.yaml")
+    assert merged["weights"]["cost"] == 0.31
+    assert merged["weights"]["latency"] == shipped["weights"]["latency"]

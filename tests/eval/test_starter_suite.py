@@ -289,10 +289,10 @@ def test_starter_suite_has_five_cases_in_every_placement_and_protection_group(tm
     assert "onprem_only" in sizes["compiled_placement"]
     assert set(sizes["protection"]) == POSTURES
     assert set(sizes["compiled_protection"]) == POSTURES
-    # Tags are honest: the only tag/compiled disagreement is a gate raise
-    # (a detected SSN escalating placement), never an authoring mismatch.
-    causes = {m["cause"] for m in result.groups["label_mismatches"]}
-    assert causes <= {"gate_raised"}, result.groups["label_mismatches"]
+    # Tags are honest: no starter case disagrees with its compiled policy.
+    # The SSN cases the gate raises are tagged `escalated`, a tag outside the
+    # compiled vocabulary and so not compared (guide §6.2 says so).
+    assert result.groups["label_mismatches"] == []
 
 
 def test_starter_suite_outcomes_follow_the_project_rules(tmp_path):

@@ -379,6 +379,22 @@ def test_starter_a_latency_only_candidate_regresses_on_cost(tmp_path):
     assert check["overall"]["mean_chosen_cost"]["change"] == "worse"
     assert {"scope": "overall", "metric": "mean_chosen_cost",
             "state": "regressed"} in check["regressed"]
+    # Exactly these scopes regressed. The escalated group (five cases since
+    # B67 item 7) is now judged, and is within tolerance: it is on-prem only,
+    # so a weight change has no choice to make there.
+    assert {(r["scope"], r["metric"]) for r in check["regressed"]} == {
+        ("overall", "mean_chosen_cost"),
+        ("placement=any", "mean_chosen_cost"),
+        ("placement=us_only", "mean_chosen_cost"),
+        ("protection=enforced", "mean_chosen_cost"),
+        ("application=policy-57810d29", "mean_chosen_cost"),
+        ("application=policy-7b90407f", "mean_chosen_cost"),
+        ("workload=claim_summary", "mean_chosen_cost"),
+        ("workload=faq", "mean_chosen_cost"),
+    }
+    escalated = check["groups"]["placement"]["escalated"]
+    assert escalated["n_cases"] == 5
+    assert escalated["metrics"]["mean_chosen_cost"]["state"] == "within_tolerance"
     # Every placement and protection group is large enough to be judged
     # (B67 item 7); a group below the minimum is listed, never judged.
     for dim in ("placement", "protection"):

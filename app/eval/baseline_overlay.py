@@ -22,7 +22,7 @@ from pathlib import Path
 import yaml
 
 from app.config.lint import ConfigLintError, enforce, lint_settings
-from app.config.loader import _read, load_settings
+from app.config.loader import load_settings, read_config_file
 from app.config.schema import Settings
 from app.eval.candidate import Candidate, CandidateError, lay_over
 from app.eval.strategies import _REQUIRED_WEIGHT_KEYS
@@ -66,7 +66,7 @@ def baseline_overlay_settings(candidate: Candidate, config_dir: str = "config") 
     Raises `CandidateError` naming the violation."""
     with tempfile.TemporaryDirectory(prefix=SCRATCH_PREFIX) as scratch:
         for name in CONFIG_FILES:
-            raw = _read(config_dir, name)
+            raw = read_config_file(config_dir, name)
             if name == "routing.yaml":
                 raw = lay_over(raw, candidate.routing)
             Path(scratch, name).write_text(
@@ -74,7 +74,10 @@ def baseline_overlay_settings(candidate: Candidate, config_dir: str = "config") 
         with _without_config_overlay_env():
             try:
                 settings = load_settings(scratch)
-            except (ValueError, KeyError, TypeError) as exc:
+            # AttributeError: a block that is not a mapping (`.get` on a str);
+            # YAMLError: a value safe_dump wrote that does not read back.
+            except (ValueError, KeyError, TypeError, AttributeError,
+                    yaml.YAMLError) as exc:
                 raise CandidateError("routing", f"the scratch config does not load: "
                                                 f"{exc}") from exc
     errors = lint_settings(settings)

@@ -91,6 +91,32 @@ def test_a_boot_lint_violation_is_refused_by_name_and_cleaned_up(tmp_path, scrat
     assert _config_digest() == before
 
 
+def test_a_non_mapping_candidate_block_is_refused_by_name(tmp_path, scratch_root):
+    """Every key a candidate may state is a mapping in routing.yaml, so a
+    non-mapping value is refused by the merge, by name, before any load."""
+    cand = load_candidate(_candidate(tmp_path, {"breaker": "off"}))
+    with pytest.raises(CandidateError, match=r"routing\.breaker: must be a mapping"):
+        baseline_overlay_settings(cand)
+    assert list(scratch_root.iterdir()) == []
+
+
+def test_a_non_mapping_block_in_the_loaded_config_is_refused_by_name(
+        tmp_path, scratch_root, monkeypatch):
+    """A block the loader reads with `.get` that is not a mapping (here a
+    deployment overlay setting serving.yaml `policy: off`) raises
+    AttributeError inside `load_settings`; it is refused with the named
+    CandidateError, never a raw traceback, and the scratch directory goes."""
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    (overlay / "serving.yaml").write_text(yaml.safe_dump({"policy": "off"}))
+    monkeypatch.setenv("SP_CONFIG_OVERLAY_DIR", str(overlay))
+    cand = load_candidate(_candidate(tmp_path, SAME))
+    with pytest.raises(CandidateError, match="the scratch config does not load"):
+        baseline_overlay_settings(cand)
+    assert list(scratch_root.iterdir()) == []
+    assert os.environ["SP_CONFIG_OVERLAY_DIR"] == str(overlay)
+
+
 def test_a_deployment_overlay_dir_is_kept_and_the_candidate_wins(tmp_path, scratch_root,
                                                                   monkeypatch):
     """`SP_CONFIG_OVERLAY_DIR` is part of the config as loaded: it is in the
