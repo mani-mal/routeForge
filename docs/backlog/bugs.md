@@ -408,7 +408,7 @@ scope, not a RouteForge parsing bug.
 (2) once a GPU slice is free, deploy Prompt Guard 2 on the lab (DevFoundry's call) and run
 the same sample set through both classifiers.
 
-## B137 — Content guard: no load test against the lab's NemoGuard pods  🔴 OPEN (blocked: shares a GPU with opencode's model; owner decision)
+## B137 — Content guard: no load test against the lab's NemoGuard pods  ✅ DONE (2026-12-26, 0.54.0)
 
 The 0.46.1 lab test sent requests one at a time (about 150–350 ms added per request). The
 two NemoGuard pods share one H200 (content safety 0.8, jailbreak 0.2), and nothing has
@@ -424,6 +424,25 @@ about 200 requests through `cg-lab-test`, at concurrency 4 then 8, stopping at t
 error or timeout. It needs the owner to pick one of two setups: a slot with DevFoundry's
 opencode runs paused (DevFoundry sends "paused, go"), or the guard pods moved to their own
 GPU first.
+
+**Result (2026-12-26, lab 0.54.0):** the owner chose the paused slot. DevFoundry paused
+opencode, and the GPU read 0% before the start. 200 requests went through `cg-lab-test`
+with guard `enforce` and the NemoGuard ContentSafety classifier (input check), using
+`max_tokens: 1`. All 200 returned 200, with no 503s, timeouts or fail-closed refusals.
+
+| concurrency | requests | guard p50 / p95 / p99 | end to end p50 / p95 / p99 |
+|---|---|---|---|
+| 4 | 100 | 103 / 113 / 133 ms | 362 / 447 / 682 ms |
+| 8 | 100 | 121 / 143 / 147 ms | 477 / 749 / 798 ms |
+
+- **GPU:** sampled during the bursts, it peaked at 79–98%.
+- **Headroom:** the guard's added latency grows only slowly from c=4 to c=8. At these
+  rates its share of the GPU isn't the bottleneck.
+- **Why it rose:** most of the end-to-end rise comes from the model, not the guard.
+- **Not measured:** output checks (`check_output`) and concurrency above 8.
+- **Clean-up:** `cg-lab-test` is back to guard `off`, and the test token is revoked.
+- **Training data:** the 200 `cg-lab-test` outcome rows are test traffic; keep them out of
+  training-data exports, as with the earlier 16.
 
 **Operational notes from the same test:**
 - The two guard models stay onboarded in the lab registry. If the NemoGuard pods are
