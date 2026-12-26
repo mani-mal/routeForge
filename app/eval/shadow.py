@@ -80,7 +80,8 @@ from app.policy.core import (
 )
 from app.policy.context import match_sensitivity_rule
 
-__all__ = ["LOAD_TABLE_NOTE", "NEWLY_REJECTED_NOTE", "PROTECTION_LOAD_NOTE", "SHADOW_CAVEAT",
+__all__ = ["LOAD_TABLE_NOTE", "NEWLY_REJECTED_NOTE", "PROTECTION_LOAD_NOTE", "REPLAY_CAUTION",
+           "SHADOW_CAVEAT",
            "Relaxation", "ShadowInvariantError", "enumerate_relaxations",
            "render_shadow_section", "shadow_prices"]
 
@@ -832,8 +833,14 @@ PROTECTION_LOAD_CELL = "not shown (price of a protection)"
 #: In a report whose `## Capacity` section already printed the caveat.
 LOAD_CAVEAT_ABOVE = (
     "The capacity caveat in the Capacity section above applies to this table. Here the limits "
-    "and volume are that section's proposed arm's, held the same in both columns."
+    "and volume are that section's proposed arm's, held the same for every row of the table "
+    "and for its baseline."
 )
+
+#: Ends the replay clause of a load cell (review M1): a latency signal is an
+#: endpoint-wide figure, possibly from other applications' traffic.
+REPLAY_CAUTION = ("a signal may come from other traffic, so this concurrency may be far from "
+                  "these requests'")
 
 
 def _load_cell(entry: dict, head: dict) -> str:
@@ -855,6 +862,7 @@ def _load_cell(entry: dict, head: dict) -> str:
     replayed = "".join(
         f"; {_pct(item['share'])} of the service time on {slug} is replay's latency for it "
         f"({item['source']}), not a recorded request's"
+        + (f"; {REPLAY_CAUTION}" if item["source"] == "signal" else "")
         for slug, item in load["replay_service_time"]["variant"].items()
         if item["share"] >= MATERIAL_REPLAY_SHARE)
     return f"{variant}; {changed}{replayed} (baseline: {baseline})"

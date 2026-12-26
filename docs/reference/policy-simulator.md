@@ -964,7 +964,9 @@ base limits overridden limit by limit by the proposal's `capacity`, base volume 
 proposal's `workload.volume_scale`). A relaxation changes policy, not capacity. The window
 is the recorded rows' (§11.5), so the baseline and every relaxation share it, and
 `window_too_short` applies once to the whole table. The baseline's load is computed once and
-reused; each relaxation recomputes only its relaxed arm (`capacity.LoadCache`). Everything
+reused; each relaxation recomputes only its relaxed arm (`capacity.LoadCache`, which
+records the rows and baseline arms it was filled from and raises `LoadCacheMismatch` if it is
+ever reused over different ones). Everything
 inside is §11's method unchanged — tier-default not-computed, the after-window share, `p95`,
 item 3's service-time fit (a relaxation's moved rows are exactly the rows the fit is for).
 
@@ -979,7 +981,11 @@ protection would present the protection as a capacity lever. No security entry h
 
 - `shadow_prices.capacity`: `method`, `bucket_seconds`, `min_buckets`, `window`,
   `window_too_short`, `rows` (as §11.8), `limit_sources` (§11.2; `proposal` for an endpoint
-  whose limits a `--proposal`'s `capacity` key overrides), `volume_scale` (the one volume
+  whose limits a `--proposal`'s `capacity` key overrides — per endpoint, while the merge is
+  per limit, so the window note then adds one sentence: "`proposal` means the proposal's
+  `capacity` key, laid over that endpoint's base limits limit by limit: a limit the
+  proposal does not state keeps its value from the `--capacity` file or the snapshot's
+  declaration."), `volume_scale` (the one volume
   both arms are at, `{"*": global, "<app>": value}`), `not_modelled`, `baseline` (the
   baseline arm's peak object, §11.8 `peak.<arm>`), `concurrency_not_computed.baseline`,
   `service_after_window_share.baseline` (`{slug: share}` for each endpoint with a computed
@@ -1009,7 +1015,9 @@ P%, over 100% in Z% of N buckets (endpoint, limit, T s buckets)`, with the after
 not-computed clauses), then `demand differs from baseline on <endpoints>` (or `demand
 unchanged on every endpoint with a stated limit`), then — when a tenth or more of a listed
 endpoint's service time is replay's latency for it — `<p>% of the service time on <slug> is
-replay's latency for it (<source>), not a recorded request's`, then `(baseline: <the
+replay's latency for it (<source>), not a recorded request's`, and, when the source is the
+snapshot's signal, `; a signal may come from other traffic, so this concurrency may be far
+from these requests'`, then `(baseline: <the
 baseline's headline in the same form>)`. Under the table, verbatim:
 
 > This table shows the load each relaxation would put on endpoints with a stated capacity.
@@ -1038,7 +1046,9 @@ signal, which may come from other traffic — and the cell says so. On the 2026-
 6,548 rows from `inkling-2-mini` to `qwen3.8-27b`, whose only latency was a 95 ms signal,
 against a fitted 2.5 ms per completion token on `inkling-2-mini`: its concurrency there is
 understated many times over, and the cell reads "100.0% of the service time on qwen3.8-27b
-is replay's latency for it (signal)".
+is replay's latency for it (signal), not a recorded request's; a signal may come from other
+traffic, so this concurrency may be far from these requests'" (that signal came from test
+traffic).
 
 ## 9. Scenario comparison (P3c-2)
 
@@ -1521,7 +1531,7 @@ the declaration-only `declared_requests_per_minute`, `declared_tokens_per_minute
 **base limits, for both arms**, whenever the run has a second arm — a proposal's, or (B66
 item 4) each shadow-price relaxation's. **Precedence, per
 slug:** an endpoint named in a `--capacity` file takes the file's limits and **none** of
-its declaration (a report never mixes two sources for one endpoint); an endpoint the file does
+its declaration (a report never mixes the file and the declaration for one endpoint); an endpoint the file does
 not name keeps its declaration; a proposal's `capacity` still overrides limit by limit in the
 proposed arm. The block's `limit_sources` names, per slug, `capacity_file` or
 `snapshot_declaration`, and the report prints it. A snapshot that declares a limit makes the

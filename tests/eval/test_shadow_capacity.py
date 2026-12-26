@@ -22,26 +22,14 @@ from datetime import timedelta
 
 import pytest
 
-from app.eval.capacity import (
-    NO_RANGE_NOTE,
-    NO_REMEDY_NOTE,
-    SOURCE_PROPOSAL,
-    CapacityPlan,
-    LoadCache,
-    arm_load,
-    capacity_block,
-    caveat_lines,
-    demand_differs,
-    shadow_plan,
-)
+from app.eval.capacity import (NO_RANGE_NOTE, NO_REMEDY_NOTE, PROPOSAL_SOURCE_NOTE,
+                               SOURCE_PROPOSAL, CapacityPlan, LoadCache, LoadCacheMismatch,
+                               arm_load, capacity_block, caveat_lines, demand_differs,
+                               shadow_plan, window_lines)
 from app.eval.outcomes import _round6
-from app.eval.shadow import (
-    LOAD_TABLE_NOTE,
-    PROTECTION_LOAD_NOTE,
-    render_shadow_section,
-    shadow_prices,
-)
-from app.eval.simulate import simulate
+from app.eval.shadow import (LOAD_CAVEAT_ABOVE, LOAD_TABLE_NOTE, PROTECTION_LOAD_NOTE,
+                             REPLAY_CAUTION, render_shadow_section, shadow_prices)
+from app.eval.simulate import RowResult, simulate
 from app.eval.uncertainty import UncertaintyPlan
 from app.policy.core import SECURITY_IDS
 from tests.eval.sim_fixtures import (
@@ -199,6 +187,79 @@ def test_two_code_paths_agree_for_an_app_local_edit(blocks):
                     assert pair[side] == {key: figures[key] for key in pair[side]}
 
 
+def test_two_code_paths_agree_for_an_endpoint_allowlist_and_a_cost_cap():
+    """Review M4. `endpoint_app_allowlist` re-simulates every row and its edit
+    is the endpoint's, so a proposal of the same edit agrees exactly; so
+    does an app-local `max_cost_usd_per_request`. Not covered, by
+    construction: `requested_model` (a row transform no proposal can
+    express), and `risk_floor` / `raw_sensitive` (security: no load, and a
+    global edit priced on one application's rows)."""
+    snapshot = make_snapshot(
+        onboarded=[onboarded_row("local-cheap", "cheap", allowed_app_ids=["app-b"]),
+                   onboarded_row("local-mid", "mid"), onboarded_row("local-big", "frontier")],
+        apps=[app_entry("app-a"), app_entry("app-b"),
+              app_entry("app-e", max_cost_usd_per_request=1e-9)])
+    records = (traffic([2] * 12, app="app-a", latency_ms=2000.0, attempts=["local-mid"],
+                       chosen="local-mid")
+               + traffic([2] * 12, app="app-b", latency_ms=6000.0)
+               + traffic([1] * 12, app="app-e", latency_ms=3000.0, attempts=["local-mid"],
+                         chosen="local-mid"))
+    plan = CapacityPlan(limits=LIMITS)
+    block = run(records, snapshot, capacity=plan)
+    cases = [
+        ([c for c in block["constraints"] if c["requirement"] == "endpoint_app_allowlist"
+          and c["scope"] == {"endpoint": "local-cheap"}],
+         {"endpoints": {"update": {"local-cheap": {"allowed_app_ids": None}}}}),
+        ([c for c in block["constraints"] if c["requirement"] == "max_cost_usd_per_request"
+          and c["scope"] == {"app": "app-e"}],
+         {"apps": {"app-e": {"max_cost_usd_per_request": 1e12}}}),
+    ]
+    for found, edit in cases:
+        assert len(found) == 1, (edit, [(c["requirement"], c["scope"])
+                                        for c in block["constraints"]])
+        body = {"schema": P, **edit}
+        results, excluded = asyncio.run(simulate(records, snapshot, body, base=BASE_SETTINGS))
+        expected = _round6(capacity_block(results, plan, body, excluded=excluded))
+        load = found[0]["capacity"]
+        assert load["endpoints"], edit
+        assert load["variant"] == expected["peak"]["proposed"]
+        for slug, limits in load["endpoints"].items():
+            for limit, pair in limits.items():
+                figures = expected["endpoints"][slug]["proposed"]["limits"][limit]
+                assert pair["variant"] == {key: figures[key] for key in pair["variant"]}
+
+
+def test_a_cache_reused_across_different_inputs_raises():
+    """Review M6: the cache's precondition is checked, not assumed."""
+    plan = CapacityPlan(limits=LIMITS)
+    body = {"schema": P, "apps": {"app-a": {"allowed_models": None}}}
+    results, excluded = asyncio.run(simulate(rows(), world(), body, base=BASE_SETTINGS))
+    cache = LoadCache()
+    capacity_block(results, plan, None, excluded=excluded, reuse=cache)
+    with pytest.raises(LoadCacheMismatch):
+        capacity_block(results[1:], plan, None, excluded=excluded, reuse=cache)
+    other = [RowResult(r.row, r.proposed, r.proposed) for r in results]
+    with pytest.raises(LoadCacheMismatch):
+        capacity_block(other, plan, None, excluded=excluded, reuse=cache)
+    # Same rows, the same current arm objects, any proposed arm: allowed.
+    again = [RowResult(r.row, r.current, r.current) for r in results]
+    capacity_block(again, plan, None, excluded=excluded, reuse=cache)
+
+
+def test_the_proposal_source_is_defined_where_it_is_printed():
+    """Review M2: `proposal` is per endpoint, the merge per limit; one
+    sentence says so wherever the label appears, and never elsewhere."""
+    head = {"window": {"buckets": 1, "first_bucket": "a", "last_bucket": "b",
+                       "arrival_buckets": 1},
+            "rows": {"simulated": 1, "without_ts": 0, "unusable_latency": 0,
+                     "excluded_not_counted": 0},
+            "bucket_seconds": 60, "volume_scale": {"base": {}, "proposal": {}}}
+    with_proposal = window_lines({**head, "limit_sources": {"local-cheap": SOURCE_PROPOSAL}})
+    assert with_proposal.count(PROPOSAL_SOURCE_NOTE) == 1
+    without = window_lines({**head, "limit_sources": {"local-cheap": "capacity_file"}})
+    assert PROPOSAL_SOURCE_NOTE not in without
+
+
 def test_a_security_entry_never_carries_a_load(blocks):
     _, loaded = blocks
     security = [c for c in loaded["constraints"] if c["security"]]
@@ -317,6 +378,14 @@ def test_no_new_key_or_sentence_uses_a_banned_word(blocks):
     # (design §3.3, verbatim); everything else is scanned.
     scanned = section.replace(LOAD_TABLE_NOTE, "")
     assert not [b for b in CAPACITY_BANNED if b in scanned.lower()]
+    # Review M5: the proposal-mode pointer and the too-short sentence too.
+    above = _load_section(render_shadow_section(loaded, capacity_caveat=False))
+    assert LOAD_CAVEAT_ABOVE in above
+    short = render_shadow_section(run(rows(), world(),
+                                      capacity=CapacityPlan(limits=LIMITS, min_buckets=50)))
+    for text in (above.replace(LOAD_TABLE_NOTE, ""), _load_section(short),
+                 LOAD_CAVEAT_ABOVE, PROPOSAL_SOURCE_NOTE, REPLAY_CAUTION):
+        assert not [b for b in CAPACITY_BANNED if b in text.lower()], text[:60]
 
 
 def test_ranges_keep_capacity_a_point(blocks):
@@ -360,4 +429,8 @@ def test_a_load_resting_on_replays_latency_says_so():
     cell = next(line for line in _load_section(render_shadow_section(block)).split("\n")
                 if line.startswith("| allowed_models |"))
     assert ("; 100.0% of the service time on local-cheap is replay's latency for it (signal), "
-            "not a recorded request's (baseline: ") in cell
+            "not a recorded request's; a signal may come from other traffic, so this "
+            "concurrency may be far from these requests' (baseline: ") in cell
+    assert REPLAY_CAUTION == ("a signal may come from other traffic, so this concurrency may "
+                              "be far from these requests'")
+    assert not [b for b in CAPACITY_BANNED if b in REPLAY_CAUTION.lower()]

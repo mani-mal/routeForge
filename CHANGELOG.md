@@ -15,7 +15,7 @@ No migration. Offline policy simulator only (`app/eval/shadow.py`, `app/eval/cap
   **non-security** relaxation, the relaxed arm's most loaded stated limit in the existing
   never-alone form (peak / avg / p95, share of buckets over 100%), the endpoints whose demand
   differs from the baseline, replay's share of a moved endpoint's service time when it is a
-  tenth or more, and the baseline's headline in brackets. The load is over every selected
+  tenth or more (with a fixed caution when it is the snapshot's latency signal), and the baseline's headline in brackets. The load is over every selected
   row (out-of-scope rows keep their baseline arm in both), at the baseline world's limits and
   volume in both arms (with `--proposal`, its proposed arm's). Its rows are the price
   tables' rows in their order, and it **changes no price, no count and no order** (tested,

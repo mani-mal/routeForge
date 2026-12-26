@@ -253,7 +253,9 @@ def build_plan(doc: dict | None, sha256: str | None, snapshot: dict, *,
             raise CapacityError(f"endpoints.{slug}",
                                 "not an onboarded endpoint or a priced model in the snapshot")
         # The file wins per endpoint: what it states for a slug replaces
-        # that slug's declaration whole, so a report never mixes two sources.
+        # that slug's declaration whole, so a report never mixes the file and
+        # the declaration for one endpoint. (Only a proposal's `capacity` key
+        # overrides limit by limit; `shadow_plan` labels that `proposal`.)
         limits[slug] = {key: float(stated[key]) for key in CAPACITY_LIMITS if key in stated}
         sources[slug] = SOURCE_FILE
     app_ids = {entry["application_id"] for entry in snapshot["apps"]}
@@ -288,6 +290,12 @@ def sets_volume(proposal: dict | None) -> bool:
 #: B66 item 4: an endpoint whose limits a proposal's `capacity` key overrides,
 #: in a plan built for shadow prices over that proposal (`shadow_plan`).
 SOURCE_PROPOSAL = "proposal"
+#: Defines `SOURCE_PROPOSAL` wherever it is printed (`window_lines`).
+PROPOSAL_SOURCE_NOTE = (
+    "`proposal` means the proposal's `capacity` key, laid over that endpoint's base limits "
+    "limit by limit: a limit the proposal does not state keeps its value from the "
+    "`--capacity` file or the snapshot's declaration."
+)
 
 
 def shadow_plan(plan: CapacityPlan, proposal: dict | None) -> CapacityPlan:
@@ -1117,6 +1125,26 @@ class LoadCache:
     fits: dict[str, ServiceFit] | None = None
     current: dict[str, EndpointLoad] | None = None
     proposed: dict[str, EndpointLoad] | None = None
+    #: What the cache was filled from: every row's request id and the
+    #: identity of its `current` arm, in order (`check`).
+    key: tuple | None = None
+
+    def check(self, results: list[RowResult]) -> None:
+        """Fill the key on first use; on reuse, raise `LoadCacheMismatch`
+        unless `results` hold the same rows, in the same order, with the
+        very same `current` arm objects. O(rows), no float."""
+        key = tuple((r.row.get("request_id"), id(r.current)) for r in results)
+        if self.key is None:
+            self.key = key
+        elif key != self.key:
+            raise LoadCacheMismatch(
+                "LoadCache reused across different rows or current arms; its baseline "
+                "load, means and fits would be stale")
+
+
+class LoadCacheMismatch(RuntimeError):
+    """A `LoadCache` reused outside its precondition: an internal bug, never
+    a reportable result."""
 
 
 def demand_differs(a: EndpointLoad | None, b: EndpointLoad | None) -> bool:
@@ -1207,6 +1235,7 @@ def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict 
                "proposed": lambda app_id: (volume_for(plan.volume, app_id)
                                            * volume_for(proposal_volume, app_id))}
     cache = reuse if reuse is not None else LoadCache()
+    cache.check(results)
     if cache.means is None:
         cache.means = endpoint_means(results)
     means = cache.means
@@ -1483,6 +1512,10 @@ def window_lines(block: dict) -> list[str]:
                   + ", ".join(f"{slug}: {source}"
                               for slug, source in sorted(block["limit_sources"].items()))
                   + ".", ""]
+        if SOURCE_PROPOSAL in block["limit_sources"].values():
+            # B66 item 4 (shadow prices over a proposal) only: never in a
+            # proposal's own capacity section, whose sources are the base's.
+            lines += [PROPOSAL_SOURCE_NOTE, ""]
     if rows["without_ts"]:
         lines += [f"**Note:** {rows['without_ts']} simulated row(s) have no timestamp and are "
                   "in no bucket: demand is understated by them.", ""]
