@@ -40,7 +40,8 @@ No migration. Offline evaluation bench only; nothing in the serving path changes
 ### Changed
 
 - The three escalation keys' refusal reason without `--escalation` is now "it needs
-  --escalation on a live run or --from-run".
+  --escalation on a live run". Offline replay of a recorded run (`--from-run`) comes with
+  branch 2 and is not available yet.
 
 ## 0.55.0 - B152
 

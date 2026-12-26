@@ -754,9 +754,10 @@ class OnlineArm:
         call, superseded and repeated ones included (`gateway.py`, after each
         generate). `observe`'s "a success only last / no repeat" rule is
         relaxed for exactly two shapes: a success followed by an `escalation`
-        hop, and a `repeat` hop (an endpoint already served on this case).
-        A chain longer than `max_attempts x (1 + max_escalations)` is
-        refused."""
+        hop, and a `repeat` hop (an endpoint already called on this case; a
+        `repeat` of an endpoint not yet called is refused). A hop's outcome
+        must agree with its row (`failed` exactly on an error row). A chain
+        longer than `max_attempts x (1 + max_escalations)` is refused."""
         if self._last_case is not None and case_index <= self._last_case:
             raise ValueError(
                 f"observe(case {case_index}) after case {self._last_case}: "
@@ -776,6 +777,12 @@ class OnlineArm:
             if hop.endpoint in seen and hop.outcome != "repeat":
                 raise ValueError(f"case {case_index}: repeated hop {hop.endpoint!r} "
                                  "not marked repeat")
+            if hop.outcome == "repeat" and hop.endpoint not in seen:
+                raise ValueError(f"case {case_index}: hop {hop.endpoint!r} is marked "
+                                 "repeat but was not called before on this case")
+            if (hop.outcome == "failed") != (row.error is not None):
+                raise ValueError(f"case {case_index}: hop {hop.endpoint!r} outcome "
+                                 f"{hop.outcome!r} disagrees with its matrix row")
             if row.error is None:
                 if pos != len(hops) - 1 and hops[pos + 1].kind != "escalation":
                     raise ValueError(

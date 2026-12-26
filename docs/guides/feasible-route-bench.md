@@ -466,7 +466,8 @@ echo $?    # 3: mean_chosen_cost regressed
   `confidence_escalation_threshold`, `max_escalations` and
   `confidence_logprob_temperature` (§6.6). Any other `routing.yaml` key is **refused with
   the reason** — for example `confidence_escalation_threshold` without `--escalation`
-  ("it needs --escalation on a live run or --from-run"). A candidate the deployment could
+  ("it needs --escalation on a live run"; offline replay of a recorded run comes with
+  B67 item 5 branch 2 and is not available yet). A candidate the deployment could
   not boot with (an unknown strategy, a tier that does not exist) is a load error.
 - The candidate is scored as three more router arms (`router_cold:candidate`,
   `router_online:candidate`, `router_warm_prior:candidate`) **over the same sweep** as
@@ -702,8 +703,9 @@ shows up in `pass_rate`, `quality_regret`, `cost_regret`, `mean_chosen_cost`,
 `--tolerance pass_rate=0.02 --tolerance cost_regret=0.0005`, a lower threshold passes only
 if it loses at most two points of pass rate **and** saves, or costs at most $0.0005 more per
 passing case, across the whole range. `check.json` and `check.md` gain an `escalation`
-block, shown and not judged: `cases_changed` (cases whose number of escalations differs
-between the arms; at 0 the check says "The candidate changes no escalation on this
+block, shown and not judged: `cases_changed` (cases whose escalation path differs between the
+arms: the number of escalations, whether one was skipped, or the tier of any hop from the
+first escalation on; at 0 the check says "The candidate changes no escalation on this
 suite"), and per arm its params, `escalated_cases`, `repeat_calls`,
 `escalation_skipped`, `exhausted_after_paid` and `default_confidence_share`. On the
 36-case starter suite few answers straddle a threshold, so `inconclusive` is the honest
@@ -712,7 +714,10 @@ result more often than not.
 **Rule 8, checked independently.** Every hop is chosen by the real `Router.select` with the
 escalation floor, and a second check recomputes each hop's floor from the case's policy
 context and the arm's `risk_floors` (`max(risk floor, escalation floor)`, clamped down to
-the best eligible tier) using the bench's own tier order. A hop below it, or a non-on-prem
+the best eligible tier) using the bench's own tier order. The escalation floor is derived
+from the hop sequence itself (a paid answer followed by another call was escalated, so
+every later hop must be at least one tier above it), never from the replay's own record of
+the floor, so a replay that dropped the floor is caught. A hop below it, or a non-on-prem
 hop on an `onprem_only` case, counts as `floor_violations` (`metrics.json` `policy`,
 per arm under `escalation`, and the check's hard checks); any count is **exit 2**, whatever
 the tolerances. An escalation only ever raises the floor: no threshold, temperature or
@@ -725,10 +730,12 @@ the baseline overlay has `reasoning_effort_routing.escalate_effort_first: true` 
 
 **Outputs.** `metrics.json` gains `escalation` (`params` and `arms` per router arm) and
 `policy.floor_violations`; `run.json` an `escalation` block and an `escalation` note;
-`report.md` an "Escalation replay" table. Without `--escalation` every output is
-byte-identical to a run before the flag existed. Replaying a recorded run offline
-(`--from-run`) and a descriptive threshold sweep (`--escalation-sweep`) are B67 item 5's
-second branch.
+`report.md` an "Escalation replay" table. Without `--escalation`, every existing output is
+byte-identical to a run before the flag existed, except that a **live** run (with or
+without the flag) also writes the `confidences.jsonl` sidecar and gains `run.json`'s
+`confidence` block (§4). A simulated run without the flag is byte-identical throughout.
+Replaying a recorded run offline and a descriptive threshold sweep are B67 item 5's
+second branch: neither flag (`--from-run`, `--escalation-sweep`) exists yet.
 
 ## 7. Exit codes
 

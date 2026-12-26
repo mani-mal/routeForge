@@ -268,7 +268,9 @@ def test_the_three_keys_are_refused_without_escalation(tmp_path):
         with pytest.raises(CandidateError, match="needs --escalation"):
             load_candidate(path)
         assert load_candidate(path, escalation=True).routing == {key: value}
-    assert "needs --escalation on a live run or --from-run" in NEEDS_ESCALATION
+    assert "needs --escalation on a live run" in NEEDS_ESCALATION
+    # M1: no flag that does not exist yet is offered as a way out.
+    assert "--from-run" not in NEEDS_ESCALATION and "not available yet" in NEEDS_ESCALATION
 
 
 @pytest.mark.parametrize("routing", [
@@ -377,10 +379,13 @@ def test_a_baseline_candidate_escalates_at_its_own_values(tmp_path, monkeypatch)
 # §3.9 rule 8
 # --------------------------------------------------------------------------
 
-def test_a_broken_mirror_trips_floor_violations_and_exits_2(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recorded_min_tier", ["kept", "dropped"])
+def test_a_broken_mirror_trips_floor_violations_and_exits_2(tmp_path, monkeypatch,
+                                                             recorded_min_tier):
     """§4 test 7: a mirror that drops the escalation floor -- serving the cheap
     endpoint again after an escalation to mid -- is caught by the independent
-    check, whatever the tolerances."""
+    check, whatever the tolerances, whether or not its hop record still
+    carries `min_tier` (I1: the check never reads it)."""
     real = strategies._router_escalation_chain
 
     def broken(*args, **kwargs):
@@ -391,8 +396,9 @@ def test_a_broken_mirror_trips_floor_violations_and_exits_2(tmp_path, monkeypatc
         if last.min_tier is None or last.outcome == "failed":
             return chain
         cheap = chain.hops[0].endpoint
-        hops = (*chain.hops[:-1], Hop(cheap, last.kind, "repeat", "cheap",
-                                      last.min_tier, last.confidence))
+        hops = (*chain.hops[:-1], Hop(
+            cheap, last.kind, "repeat", "cheap",
+            last.min_tier if recorded_min_tier == "kept" else None, last.confidence))
         return strategies.EscalationChain(hops, cheap, chain.escalations,
                                           chain.escalation_skipped, False)
 
@@ -406,6 +412,43 @@ def test_a_broken_mirror_trips_floor_violations_and_exits_2(tmp_path, monkeypatc
     assert result.metrics["exit_code"] == 2
     assert result.check["verdict"] == "hard_fail" and result.exit_code == 2
     assert result.check["hard"]["candidate_floor_violations"] > 0
+
+
+def test_failover_with_min_tier_dropped_onto_cheap_exits_2(tmp_path, monkeypatch):
+    """I1, the reviewer's scenario end to end: escalation from cheap, the mid
+    retry fails, and a mirror that drops `min_tier` on the failover re-select
+    (and records the drop) serves another cheap model. The record is
+    self-consistent, so only the rule-8 check can catch it."""
+    from tests.eval.test_runner import _endpoint
+    endpoints = [*DEFAULT_ENDPOINTS[:1],
+                 _endpoint("local-b", tier="mid", price=0.5, quality=0.95, latency=500,
+                           outages=[{"from": 0, "to": 99}]),
+                 *DEFAULT_ENDPOINTS[2:],
+                 _endpoint("local-d", tier="cheap", price=0.2, quality=0.8, latency=300)]
+    confs = {**LOW_CHEAP, "local-d": (0.95, "logprob")}
+    real = strategies._router_escalation_chain
+
+    def dropping(*args, **kwargs):
+        chain = real(*args, **kwargs)
+        h = chain.hops
+        if (len(h) >= 3 and h[0].endpoint == "local-a" and h[1].endpoint == "local-b"
+                and h[1].outcome == "failed"):
+            hops = (Hop("local-a", "first", "superseded", "cheap", None, h[0].confidence),
+                    Hop("local-b", "escalation", "failed", "mid", None),
+                    Hop("local-d", "failover", "served", "cheap", None, 0.95))
+            return strategies.EscalationChain(hops, "local-d", 1, False, False)
+        return chain
+
+    monkeypatch.setattr(strategies, "_router_escalation_chain", dropping)
+    suite, eps = _live(tmp_path, monkeypatch, confs, endpoints=endpoints)
+    out = tmp_path / "out"
+    result = _run(suite, eps, out, live=True, escalation=True)
+    dropped = [c for c in _choices(out, "router_cold")
+               if [h["endpoint"] for h in c["hops"]] == ["local-a", "local-b", "local-d"]]
+    assert dropped, "the scenario must occur on at least one case"
+    assert result.metrics["strategies"]["router_cold"]["violation_rate"] == 0.0
+    assert result.metrics["escalation"]["arms"]["router_cold"]["floor_violations"] > 0
+    assert result.metrics["exit_code"] == 2 and result.exit_code == 2
 
 
 # --------------------------------------------------------------------------
@@ -503,3 +546,21 @@ def test_the_live_budget_line_names_zero_extra_calls(tmp_path, monkeypatch):
         cli._confirm_live(suite, eps, True, 0)
     assert "escalation replay" not in buf.getvalue()
     assert len(DEFAULT_CASES) == 5 and Path(eps).is_file()
+
+
+def test_an_aborted_live_run_keeps_its_streamed_confidences(tmp_path, monkeypatch, capsys):
+    """M4: confidences.jsonl is streamed and flushed per row like matrix.jsonl,
+    so a run that stops after paid calls keeps the sidecar a replay needs."""
+    def stop(self, endpoint):
+        raise ConfidenceError(f"case {self.case_id!r}, endpoint {endpoint!r}: stop")
+
+    monkeypatch.setattr(ConfidenceTable, "conf_of", stop)
+    suite, eps = _live(tmp_path, monkeypatch, LOW_CHEAP)
+    out = tmp_path / "out"
+    result = _run(suite, eps, out, live=True, escalation=True)
+    assert result.exit_code == 1
+    lines = _jsonl(out / "confidences.jsonl")
+    matrix = [r for r in _jsonl(out / "matrix.jsonl") if r["error"] is None]
+    assert lines and len(lines) == len(matrix)
+    assert {(x["case_id"], x["endpoint"]) for x in lines} == \
+        {(r["case_id"], r["endpoint"]) for r in matrix}

@@ -294,15 +294,25 @@ def _escalation_outcome_raw(
 def _hops_consistent(rows_here: dict[str, MatrixRow], hops: tuple[tuple[str, str], ...],
                      attempts: tuple[str, ...], served: str | None) -> bool:
     """An escalation-aware record agrees with itself and with the matrix:
-    `attempts` is the hops' endpoints; a hop is `failed` exactly when its row
-    is an error row; an endpoint appears again only as a `repeat`; and the
-    served endpoint is the last paid hop's -- or None, when there are no hops
-    or the last call failed."""
+
+    - `attempts` is the hops' endpoints, in order;
+    - a hop is `failed` exactly when its row is an error row;
+    - an endpoint appears again only as a `repeat`, and a `repeat` only for an
+      endpoint already called on this case;
+    - `served` is the last PAID hop's endpoint, and that hop is `served` or
+      `repeat`; every earlier paid hop is `superseded` or `repeat` (never
+      `served`). After an escalation, a failed retry followed by "nothing
+      eligible" keeps the answer already served (`escalation_skipped`), so the
+      last paid hop need not be the last hop;
+    - `served` None means nothing stood: no hops, or the last call failed,
+      and then no hop is `served`."""
     if tuple(e for e, _ in hops) != tuple(attempts):
         return False
     seen: set[str] = set()
-    last_paid: str | None = None
-    for endpoint, outcome in hops:
+    paid: list[int] = []
+    for i, (endpoint, outcome) in enumerate(hops):
+        if outcome not in ("served", "failed", "superseded", "repeat"):
+            return False
         row = rows_here[endpoint]
         if (outcome == "failed") != (row.error is not None):
             return False
@@ -312,13 +322,15 @@ def _hops_consistent(rows_here: dict[str, MatrixRow], hops: tuple[tuple[str, str
             return False
         seen.add(endpoint)
         if outcome != "failed":
-            last_paid = endpoint
+            paid.append(i)
     if served is None:
-        # nothing stood: no hops, or the last call failed (exhausted)
-        return not hops or hops[-1][1] == "failed"
-    # The last PAID hop: after an escalation, a failed re-try followed by
-    # "nothing eligible" keeps the answer already served (`escalation_skipped`).
-    return served == last_paid
+        return ((not hops or hops[-1][1] == "failed")
+                and all(hops[i][1] != "served" for i in paid))
+    if not paid:
+        return False
+    last = paid[-1]
+    return (hops[last][0] == served and hops[last][1] in ("served", "repeat")
+            and all(hops[i][1] != "served" for i in paid[:-1]))
 
 
 def _oracle_raw(rows: list[MatrixRow]) -> dict:

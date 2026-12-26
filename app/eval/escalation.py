@@ -103,29 +103,58 @@ class ConfidenceTable:
 def floor_violations(chain: EscalationChain, ctx: ExecutionPolicyContext,
                      eligible: Iterable[PoolCandidate], risk_floors: Mapping[str, str],
                      tiers: list[str]) -> int:
-    """Rule 8, checked independently of the router (design §3.9): the hops
-    of `chain` that went below `max(risk floor, the hop's min_tier)` clamped
-    DOWN to the best tier among the case's eligible endpoints, or, on an
-    `onprem_only` case, to a provider other than `onprem`. Tier order is the
-    bench's own (`tiers`, the canonical cheap -> frontier list). A hop whose
-    endpoint is not eligible is not counted here: the eligibility check
-    already makes it a violation."""
+    """Rule 8, checked independently of the router AND of the mirror (design
+    §3.9): the hops of `chain` that went below `max(risk floor, escalation
+    floor)` clamped DOWN to the best tier among the case's eligible
+    endpoints, or, on an `onprem_only` case, to a provider other than
+    `onprem`.
+
+    The escalation floor is derived from the hop sequence itself, never from
+    the mirror's own `Hop.min_tier` (a mirror that dropped `min_tier` would
+    have recorded the drop too). A paid hop that is followed by any later hop
+    was escalated -- after a paid answer the gateway calls again only to
+    escalate -- so from the next hop on the floor is at least the tier above
+    that hop's tier, carried forward to every later hop, failovers included.
+    Tier order and tiers are the bench's own (`tiers`, the canonical cheap ->
+    frontier list, and each endpoint's eligible-set tier), never the
+    gateway's ladder. A hop whose endpoint is not eligible is not counted
+    here: the eligibility check already makes it a violation."""
     order = {t: i for i, t in enumerate(tiers)}
+    top = len(tiers) - 1
     by_name = {c.name: c for c in eligible}
     if not by_name:
         return 0
     best = max(order[c.tier] for c in by_name.values())
     risk = order[risk_floors[ctx.risk_class_for_floor]]
+    esc_floor: int | None = None
     count = 0
-    for hop in chain.hops:
+    hops = chain.hops
+    for i, hop in enumerate(hops):
         cand = by_name.get(hop.endpoint)
         if cand is None:
             continue
-        required = risk if hop.min_tier is None else max(risk, order[hop.min_tier])
+        required = risk if esc_floor is None else max(risk, esc_floor)
         required = min(required, best)
         if order[cand.tier] < required or (ctx.onprem_only and cand.provider != "onprem"):
             count += 1
+        if hop.outcome != "failed" and i < len(hops) - 1:
+            raised = min(order[cand.tier] + 1, top)
+            esc_floor = raised if esc_floor is None else max(esc_floor, raised)
     return count
+
+
+def escalation_path(chain: EscalationChain) -> tuple:
+    """A case's escalation path, for `cases_changed`: the number of
+    escalations, whether one was skipped, and the `(kind, tier)` of every hop
+    from the first escalation hop on. Two arms that escalate the same number
+    of times but land on different tiers have different paths."""
+    after = []
+    started = False
+    for hop in chain.hops:
+        started = started or hop.kind == "escalation"
+        if started:
+            after.append((hop.kind, hop.tier))
+    return (chain.escalations, chain.escalation_skipped, tuple(after))
 
 
 @dataclass
@@ -141,12 +170,14 @@ class ArmStats:
     floor_violations: int = 0
     reads: dict[str, int] = field(default_factory=dict)        # every hop the rule read
     first_reads: dict[str, int] = field(default_factory=dict)  # the first served hop
-    per_case: dict[str, int] = field(default_factory=dict)     # case -> escalations
+    # case -> its escalation path: the escalation count, whether it was
+    # skipped, and the tier of every hop after the first paid one.
+    per_case: dict[str, tuple] = field(default_factory=dict)
 
     def add(self, case_id: str, chain: EscalationChain, sources: Mapping[str, str],
             violations: int) -> None:
         self.cases += 1
-        self.per_case[case_id] = chain.escalations
+        self.per_case[case_id] = escalation_path(chain)
         self.escalations += chain.escalations
         self.escalated_cases += 1 if chain.escalations > 0 else 0
         self.repeat_calls += chain.repeat_calls
@@ -193,7 +224,7 @@ def check_escalation_doc(base: ArmStats, cand: ArmStats, arms: tuple[str, str],
     beside the verdict, neither judged nor counted, plus the candidate's
     floor violations (a hard failure)."""
     ids = sorted(set(base.per_case) | set(cand.per_case))
-    changed = sum(1 for i in ids if base.per_case.get(i, 0) != cand.per_case.get(i, 0))
+    changed = sum(1 for i in ids if base.per_case.get(i) != cand.per_case.get(i))
     first = {**{k: 0 for k in REPLAYABLE_SOURCES}}
     for stats in (base, cand):
         for src, n in stats.first_reads.items():

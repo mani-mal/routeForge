@@ -38,6 +38,7 @@ Offline harness code only -- never imported by the serving path.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import sys
@@ -938,8 +939,14 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     generate_mismatches = 0
     widened = 0
 
+    # B67 item 5: a live run's confidences.jsonl is streamed and flushed row by
+    # row like matrix.jsonl, so a run that stops after paid calls keeps both.
+    # Unrounded (JSON float repr round-trips): the replay compares a figure
+    # with a threshold by a strict `<`, and rounding could flip a decision.
     with open(out / "matrix.jsonl", "w", encoding="utf-8") as matrix_f, \
-            open(out / "choices.jsonl", "w", encoding="utf-8") as choices_f:
+            open(out / "choices.jsonl", "w", encoding="utf-8") as choices_f, \
+            (open(out / "confidences.jsonl", "w", encoding="utf-8") if live
+             else contextlib.nullcontext()) as conf_f:
         for index, case in enumerate(cases):
             app_policy = case.policy_view()
             messages = [Message.model_validate(m) for m in case.messages]
@@ -991,8 +998,10 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                     keep_text=keep_text, confidence_out=conf)
                 rows.append(row)
                 if conf:   # live, and the row did not error
-                    confidence_lines.append({"case_id": case.id, "endpoint": endpoint,
-                                             **conf})
+                    conf_line = {"case_id": case.id, "endpoint": endpoint, **conf}
+                    confidence_lines.append(conf_line)
+                    conf_f.write(json.dumps(conf_line, sort_keys=True) + "\n")
+                    conf_f.flush()
                     conf_table.by_endpoint[endpoint] = (
                         conf["answer_confidence"], conf["answer_confidence_source"])
                 matrix_f.write(json.dumps(line, sort_keys=True) + "\n")
@@ -1273,12 +1282,6 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         (out / "groups.json").write_text(_dump(groups_doc), encoding="utf-8")
         (out / "groups.md").write_text(
             render_group_report(groups_doc, detail=HEADLINE_ROUTER), encoding="utf-8")
-    if live:
-        # Unrounded (JSON float repr round-trips): the replay compares it with
-        # a threshold by a strict `<`, and rounding could flip a decision.
-        with open(out / "confidences.jsonl", "w", encoding="utf-8") as f:
-            for line in confidence_lines:
-                f.write(json.dumps(line, sort_keys=True) + "\n")
     if efforts:
         with open(out / "efforts.jsonl", "w", encoding="utf-8") as f:
             for line in effort_lines:

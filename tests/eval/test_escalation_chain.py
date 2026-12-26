@@ -63,6 +63,17 @@ def _entry(slug, provider, tier, price):
                           "latency_ms": {"mean": 100, "jitter": 0}}}
 
 
+def test_the_loaded_config_does_not_route_effort_first():
+    """M6 guard: the chain does not model effort-first escalation (the runner
+    refuses it). If config/routing.yaml turned it on in enforce, the
+    differential test below would compare different rules without saying why."""
+    eff = BASE.routing.reasoning_effort_routing
+    assert not (eff.escalate_effort_first and eff.mode == "enforce"), (
+        "config/routing.yaml enables effort-first escalation in enforce mode: the "
+        "gateway now re-sends to the same candidate first, which "
+        "_router_escalation_chain does not mirror")
+
+
 @pytest.fixture(scope="module")
 def world(tmp_path_factory):
     path = tmp_path_factory.mktemp("esc") / "endpoints.yaml"
@@ -385,6 +396,10 @@ class TestEscalationScoring:
         ((("b", "served"),), "b", ("a", "x")),                        # ineligible hop
         ((("x", "served"),), "x", ("a", "b", "x")),                   # error row "served"
         ((("a", "superseded"),), None, ("a", "b", "x")),              # nothing failed
+        ((("a", "served"), ("b", "served")), "b", ("a", "b", "x")),   # earlier not superseded
+        ((("a", "served"), ("x", "failed")), None, ("a", "b", "x")),  # exhausted, "served"
+        ((("a", "superseded"), ("b", "superseded")), "b", ("a", "b", "x")),  # final superseded
+        ((("b", "repeat"),), "b", ("a", "b", "x")),                   # repeat of nothing
     ])
     def test_self_contradicting_records_are_violations(self, hops, served, eligible):
         assert self._score(hops, served, eligible).violation
@@ -396,3 +411,111 @@ class TestEscalationScoring:
         choice = Choice(case_id="k", strategy="s", endpoint="b", attempts=("b", "b"),
                         hops=(("b", "superseded"), ("b", "repeat")))
         assert violations([info], [choice], []) == 2
+
+
+class TestObserveHopsConsistency:
+    def _arm(self, world):
+        settings, registry, _ = world
+        return OnlineArm(settings, registry, 2, seconds_per_case=30.0, max_escalations=1)
+
+    ROWS = {"c1": MatrixRow(case_id="c", endpoint="c1", quality=0.5, passed=True,
+                            cost_usd=0.0, latency_ms=1.0),
+            "m1": MatrixRow(case_id="c", endpoint="m1", quality=0.0, passed=False,
+                            cost_usd=0.0, latency_ms=None, error="E")}
+
+    def test_a_repeat_of_an_endpoint_not_yet_called_is_refused(self, world):
+        from app.eval.strategies import Hop
+        with pytest.raises(ValueError, match="not called before"):
+            self._arm(world).observe_hops(
+                0, (Hop("c1", "first", "repeat", "cheap", None, 0.9),), self.ROWS)
+
+    def test_an_outcome_that_disagrees_with_its_row_is_refused(self, world):
+        from app.eval.strategies import Hop
+        with pytest.raises(ValueError, match="disagrees"):
+            self._arm(world).observe_hops(
+                0, (Hop("m1", "first", "served", "mid", None, 0.9),), self.ROWS)
+        with pytest.raises(ValueError, match="disagrees"):
+            self._arm(world).observe_hops(
+                0, (Hop("c1", "first", "failed", "cheap", None),), self.ROWS)
+
+
+class TestFloorViolationsIndependent:
+    """I1: the rule-8 check derives the escalation floor from the hop
+    sequence, never from the mirror's recorded `Hop.min_tier`."""
+
+    def _check(self, world, hops, residency="any", risk="low"):
+        from app.eval.escalation import floor_violations
+        from app.eval.strategies import EscalationChain
+        settings, registry, ctxs = world
+        ctx = ctxs[residency].model_copy(update={"risk_class": risk})
+        eligible = feasible_set(settings, registry, ctx, tenant_id=ctx.tenant_id).eligible
+        paid = [h for h in hops if h.outcome != "failed"]
+        chain = EscalationChain(tuple(hops), paid[-1].endpoint if paid else None,
+                                1, False, False)
+        return floor_violations(chain, ctx, eligible, settings.routing.risk_floors,
+                                list(TIERS))
+
+    def test_failover_with_min_tier_dropped_onto_cheap_is_a_violation(self, world):
+        from app.eval.strategies import Hop
+        hops = [Hop("c1", "first", "superseded", "cheap", None, 0.1),
+                Hop("m1", "escalation", "failed", "mid", "mid"),
+                Hop("c2", "failover", "served", "cheap", None, 0.9)]   # floor dropped
+        assert self._check(world, hops) == 1
+
+    def test_an_escalation_hop_recorded_without_min_tier_is_a_violation(self, world):
+        from app.eval.strategies import Hop
+        hops = [Hop("c1", "first", "superseded", "cheap", None, 0.1),
+                Hop("c2", "escalation", "served", "cheap", None, 0.9)]
+        assert self._check(world, hops) == 1
+
+    def test_a_recorded_min_tier_is_not_read(self, world):
+        """A correct chain whose records claim a frontier floor is not
+        flagged: the check never reads them."""
+        from app.eval.strategies import Hop
+        hops = [Hop("c1", "first", "superseded", "cheap", "frontier", 0.1),
+                Hop("m1", "escalation", "served", "mid", "frontier", 0.9)]
+        assert self._check(world, hops) == 0
+
+    def test_the_onprem_clamp_repeat_is_not_a_violation(self, world):
+        from app.eval.strategies import Hop
+        hops = [Hop("m1", "first", "superseded", "mid", None, 0.1),
+                Hop("m1", "escalation", "repeat", "mid", "frontier", 0.1)]
+        assert self._check(world, hops, residency="onprem_only", risk="medium") == 0
+
+    def test_real_chains_never_violate(self, world):
+        from app.eval.escalation import floor_violations
+        settings, registry, ctxs = world
+        for residency in ("any", "onprem_only"):
+            for risk in ("low", "medium", "high"):
+                ctx = ctxs[residency].model_copy(update={"risk_class": risk,
+                                                         "max_cost_usd": 1000.0})
+                rows = {s: MatrixRow(case_id="c", endpoint=s, quality=0.5, passed=True,
+                                     cost_usd=0.001, latency_ms=10.0,
+                                     error="E" if s == "m1" else None)
+                        for s in ENDPOINTS}
+                s = _settings_for(settings, THRESHOLD, 2, 2)
+                chain = _chain_run(s, registry, ctx, rows, {k: 0.1 for k in ENDPOINTS})
+                eligible = feasible_set(s, registry, ctx, tenant_id=ctx.tenant_id).eligible
+                assert floor_violations(chain, ctx, eligible, s.routing.risk_floors,
+                                        list(TIERS)) == 0, (residency, risk, chain)
+
+
+def test_cases_changed_compares_the_escalation_path_not_only_its_count():
+    """M2: same count, different landing tier -> changed."""
+    from app.eval.escalation import ArmStats, check_escalation_doc
+    from app.eval.strategies import EscalationChain, Hop
+    base, cand = ArmStats(), ArmStats()
+    b = EscalationChain((Hop("c1", "first", "superseded", "cheap", None, 0.1),
+                         Hop("m1", "escalation", "served", "mid", "mid", 0.9)),
+                        "m1", 1, False, False)
+    c = EscalationChain((Hop("m1", "first", "superseded", "mid", None, 0.1),
+                         Hop("f1", "escalation", "served", "frontier", "frontier", 0.9)),
+                        "f1", 1, False, False)
+    srcs = {k: "logprob" for k in ENDPOINTS}
+    base.add("k", b, srcs, 0)
+    cand.add("k", c, srcs, 0)
+    p = EscalationParams(0.6, 1, 4.0, 4.0)
+    assert check_escalation_doc(base, cand, ("a", "b"), (p, p))["cases_changed"] == 1
+    same = ArmStats()
+    same.add("k", b, srcs, 0)
+    assert check_escalation_doc(base, same, ("a", "b"), (p, p))["cases_changed"] == 0

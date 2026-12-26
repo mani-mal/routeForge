@@ -751,8 +751,10 @@ def _escalation_lines(esc: dict) -> list[str]:
                 f"exhausted_after_paid {a['exhausted_after_paid']}, "
                 f"default_confidence_share {_num(a['default_confidence_share'])}")
     return ["## Escalation (shown, not judged)", "",
-            f"- **cases_changed** (cases whose number of escalations differs between "
-            f"the arms): {esc['cases_changed']}",
+            f"- **cases_changed** (cases whose escalation path -- the number of "
+            f"escalations, whether one was skipped, and the tier of every hop from "
+            f"the first escalation on -- differs between the arms): "
+            f"{esc['cases_changed']}",
             arm("baseline"), arm("candidate"),
             f"- **constant_confidence**: {'yes' if esc['constant_confidence'] else 'no'}",
             ""]
