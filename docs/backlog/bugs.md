@@ -3042,10 +3042,11 @@ fixed with a test, and the §21.5.3 mutation table re-run.
 **Status (Unreleased - B66 item 3): item 3 is built; item 6 ships as a disclosure only
 (owner decision D6); items 2 and 4 remain OPEN.** Item 3: a per-endpoint exact
 least-squares line of `backend_ms` on completion tokens, fitted on `backend_ms` rows only
-(D1), gated (30 rows, token spread, slope ≥ 0, ≥ 0 at the range start, a time-split check
-against the mean), clamped to the fitted range with the clamped share printed (D2), and on
+(D1), gated (30 rows, token spread, slope ≥ 0, ≥ 0 at the range start, a strict time-split
+check against the mean, `check_not_possible` when the earlier half lacks the spread), clamped to the fitted range with the clamped share printed (D2), and on
 by default whenever it passes (D3). It replaces the endpoint mean for moved rows and for
-routed failure rows; older exports are byte-identical. Item 6: `output_tokens_spanning_share`
+routed failure rows; older exports keep their figures (additive exceptions: item 6's key
+beside a stated `output_tokens_per_minute`, and the caveat text). Item 6: `output_tokens_spanning_share`
 beside a stated `output_tokens_per_minute`, with a sentence at 10% or more; nothing is
 spread. Design: `docs/features/b66-capacity-followups/design.md` (local).
 

@@ -17,12 +17,17 @@ path changes.
   gives that line, at the row's own completion count, to every row that used to get the
   endpoint's mean: a row an arm moves there, and a row recorded as failed that an arm routes
   there. Five gates (30 rows; 5 distinct counts over at least 32 tokens; slope ≥ 0; line ≥ 0
-  at the range start; a time-split check that the fit beats the mean on the later half)
-  decide whether it is used; a failed gate keeps the mean and is named. Completions outside
-  the fitted range are clamped, counted (`fit_clamped_rows`) and disclosed
-  (`fit_clamped_share`, a sentence at 10% or more). New keys: `capacity.service_fits`,
-  `service_time_sources.endpoint_fit`, `fit_clamped_rows`, `fit_clamped_share` — present
-  only when some endpoint has a fit set. **On by default** whenever a fit passes its gates;
+  at the range start; a time-split check — possible only when the earlier half itself has
+  that spread, else `check_not_possible` — that the earlier half's line beats its mean,
+  strictly, on the later half) decide whether it is used; a failed gate keeps the mean and is
+  named. Completions outside the fitted range are clamped, counted (`fit_clamped_rows`) and
+  disclosed (`fit_clamped_share`, a sentence at 10% or more); a failure row, fitted at
+  RouteForge's output estimate, is counted apart (`fit_estimated_rows`, with a note). New
+  keys: `capacity.service_fits`, `service_time_sources.endpoint_fit`, `fit_estimated_rows`,
+  `fit_clamped_rows`, `fit_clamped_share` — present only when some endpoint has a fit set.
+  A straight line under-predicts the shortest calls: on the lab's first `backend_ms` export
+  the bottom quartile was fitted 33.5% low (top quartile: fit +3.2%, mean −75.8%);
+  reference §11.9. **On by default** whenever a fit passes its gates;
   this changes the current arm's figures too on a new export with routed failure rows.
 - **A disclosure for output tokens counted in their arrival bucket (B66 item 6, disclosure
   only).** Beside a stated `output_tokens_per_minute`, each arm reports
@@ -37,8 +42,9 @@ path changes.
   now reads "otherwise, where the endpoint's own served calls support it, a straight-line
   fit of their backend time on completion tokens, else that endpoint's mean recorded
   latency" (every capacity report's text; reference §11.7 quotes it). An export written
-  before `backend_ms` (2026-12-25) has no fit set and its capacity figures are byte-identical
-  (pinned against blocks written by the previous code). Reference:
+  before `backend_ms` (2026-12-25) has no fit set and its capacity **figures are unchanged**
+  (pinned against blocks written by the previous code); the additive exceptions are item 6's
+  key beside a stated `output_tokens_per_minute` and this caveat text. Reference:
   `docs/reference/policy-simulator.md` §11.5, §11.7-§11.9.
 
 ## 0.55.0 - B152

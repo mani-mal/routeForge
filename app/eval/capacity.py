@@ -449,7 +449,7 @@ FIT_MIN_SPREAD = 32
 STREAMED_VERIFY_MODES = frozenset({"waived_stream", "incremental"})
 #: Why an endpoint's fit is not used, in the order the gates are checked.
 FIT_REJECTIONS = ("too_few_rows", "no_token_spread", "negative_slope",
-                  "negative_at_range_start", "no_better_than_mean")
+                  "negative_at_range_start", "check_not_possible", "no_better_than_mean")
 #: A share of an arm's fitted service time on an endpoint from clamped rows
 #: that gets a sentence.
 MATERIAL_CLAMPED_SHARE = 0.1
@@ -538,32 +538,42 @@ def fit_sets(results: list[RowResult]) -> dict[str, list[tuple[int, str, int, in
     alone (`served_alone_by`) with a usable `backend_ms`, a backend-reported
     completion count, and no streamed `verify_mode` (owner decision D1: rows
     without `backend_ms` -- every row written before the column -- never enter
-    a fit). Sorted by time, then request id."""
+    a fit) and a `ts`. Sorted by time, then request id."""
     sets: dict[str, list[tuple[int, str, int, int]]] = {}
     for r in results:
         slug = served_alone_by(r.row)
         backend = backend_ms(r.row)
         completion = fit_completion_tokens(r.row)
-        if (slug is None or backend is None or completion is None
+        written = written_ms(r.row)
+        # A row with no `ts` has no place in the time split (and none in a bucket).
+        if (slug is None or backend is None or completion is None or written is None
                 or r.row.get("verify_mode") in STREAMED_VERIFY_MODES):
             continue
-        written = written_ms(r.row)
         sets.setdefault(slug, []).append(
-            (-1 if written is None else written, str(r.row.get("request_id")), completion,
-             backend))
+            (written, str(r.row.get("request_id")), completion, backend))
     return {slug: sorted(points) for slug, points in sorted(sets.items())}
 
 
-def _time_split(points: list[tuple[int, str, int, int]]) -> tuple[Fraction, Fraction]:
+def _has_spread(counts: list[int]) -> bool:
+    """Gate 2's rule: enough distinct completion counts over a wide enough range."""
+    return (len(set(counts)) >= FIT_MIN_DISTINCT
+            and max(counts) - min(counts) >= FIT_MIN_SPREAD)
+
+
+def _time_split(points: list[tuple[int, str, int, int]]) -> tuple[Fraction, Fraction] | None:
     """`(mae_mean, mae_fit)`: fit on the earlier half of the (time-sorted)
     fit set and predict the later half, against the earlier half's mean. The
-    earlier half's line is clamped into its own range; with one completion
-    count in it, it is its mean."""
+    earlier half's line is clamped into its own range. None when the earlier
+    half does not meet gate 2's spread rule itself: its "line" would then be
+    its mean, the two errors equal by construction, and the check would test
+    nothing."""
     half = len(points) // 2
     first = [(c, s) for _, _, c, s in points[:half]]
     second = [(c, s) for _, _, c, s in points[half:]]
+    if not _has_spread([c for c, _ in first]):
+        return None
     mean = Fraction(sum(s for _, s in first), len(first))
-    line = _ols(first) or (mean, Fraction(0))
+    line = _ols(first)
     low, high = min(c for c, _ in first), max(c for c, _ in first)
 
     def mae(predict: Callable[[int], Fraction]) -> Fraction:
@@ -580,16 +590,20 @@ def fit_endpoint(points: list[tuple[int, str, int, int]]) -> ServiceFit:
     n, c_min, c_max = len(pairs), min(counts), max(counts)
     if n < FIT_MIN_ROWS:
         return ServiceFit(n, c_min, c_max, rejected="too_few_rows")
-    if len(set(counts)) < FIT_MIN_DISTINCT or c_max - c_min < FIT_MIN_SPREAD:
+    if not _has_spread(counts):
         return ServiceFit(n, c_min, c_max, rejected="no_token_spread")
     intercept, slope = _ols(pairs)
     if slope < 0:
         return ServiceFit(n, c_min, c_max, intercept, slope, rejected="negative_slope")
     if intercept + slope * c_min < 0:
         return ServiceFit(n, c_min, c_max, intercept, slope, rejected="negative_at_range_start")
-    mae_mean, mae_fit = _time_split(points)
+    check = _time_split(points)
+    if check is None:
+        return ServiceFit(n, c_min, c_max, intercept, slope, rejected="check_not_possible")
+    mae_mean, mae_fit = check
+    # Strict: a tie is no evidence that the line beats the mean.
     return ServiceFit(n, c_min, c_max, intercept, slope,
-                      rejected=None if mae_fit <= mae_mean else "no_better_than_mean",
+                      rejected=None if mae_fit < mae_mean else "no_better_than_mean",
                       mae_mean=mae_mean, mae_fit=mae_fit)
 
 
@@ -703,6 +717,9 @@ class EndpointLoad:
     fit_ms: int = 0
     fit_clamped_rows: int = 0
     fit_clamped_ms: int = 0
+    #: Fitted rows whose completion count is RouteForge's output estimate
+    #: (no backend count: a failure row): not counted as clamped.
+    fit_estimated_rows: int = 0
     #: B66 item 6: per application, the completion tokens of rows whose
     #: service interval ends after their arrival bucket (a disclosure: they
     #: are still counted in the arrival bucket).
@@ -755,12 +772,17 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
         if source == "replay":
             load.replay_ms += service
             load.replay_sources.add(result.latency_source or "unknown")
-        if replay_tokens(r.row)[2]:
+        estimated = replay_tokens(r.row)[2]
+        if estimated:
             load.estimated_token_rows += 1
         completion = result.completion_tokens or 0
         if source == "endpoint_fit":
             load.fit_ms += service
-            if fits[result.model].clamp(completion) != completion:
+            if estimated:
+                # Fitted at the router's output estimate (often `max_tokens`):
+                # not a recorded size, so not a recorded size clamped.
+                load.fit_estimated_rows += 1
+            elif fits[result.model].clamp(completion) != completion:
                 load.fit_clamped_rows += 1
                 load.fit_clamped_ms += service
         bucket = start // bucket_ms
@@ -993,6 +1015,7 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
         "limits": stated,
     }
     if fitted:
+        figures["fit_estimated_rows"] = load.fit_estimated_rows
         figures["fit_clamped_rows"] = load.fit_clamped_rows
         figures["fit_clamped_share"] = (load.fit_clamped_ms / load.fit_ms if load.fit_ms
                                         else None)
@@ -1461,6 +1484,12 @@ def _arm_notes(arm: str, figures: dict) -> list[str]:
                   "from rows with more or fewer completion tokens than any call this endpoint "
                   "served. They are given the time at the edge of that range, so a longer "
                   "request's service time is understated.", ""]
+    if figures.get("fit_estimated_rows"):
+        lines += [f"**Note:** {figures['fit_estimated_rows']} row(s) given a fitted service time "
+                  f"here in the {arm} arm have no backend completion count (a request recorded "
+                  "as failed): each is fitted at RouteForge's output estimate, often the "
+                  "request's `max_tokens`, so it usually sits at the top of the fitted range. "
+                  "That time is an estimate of an estimate, in either direction.", ""]
     spanning = figures.get("output_tokens_spanning_share")
     if spanning is not None and spanning >= MATERIAL_SPANNING_SHARE:
         lines += [f"**Note:** {_share(spanning)} of this endpoint's output tokens in the {arm} "
@@ -1490,10 +1519,10 @@ def fit_lines(slug: str, entry: dict, block: dict) -> list[str]:
     return [f"Service time of rows moved here (or recorded as failed) is fitted from this "
             f"endpoint's own served calls: {_num(round(fit['intercept_ms'], 1))} ms + "
             f"{_num(round(fit['ms_per_completion_token'], 2))} ms per completion token "
-            f"({fit['n']} calls, completions {low}-{high}; on the later half of the export the "
-            f"fit's mean error was {check['mae_fit_ms']} ms, the endpoint mean's "
-            f"{check['mae_mean_ms']} ms). Rows given it: current {counts['current']}, proposed "
-            f"{counts['proposed']}.", ""]
+            f"({fit['n']} calls, completions {low}-{high}; fitted on the earlier half of the "
+            f"export and checked on the later half, its mean error was {check['mae_fit_ms']} "
+            f"ms; the earlier half's mean's, {check['mae_mean_ms']} ms). Rows given it: "
+            f"current {counts['current']}, proposed {counts['proposed']}.", ""]
 
 
 def endpoint_lines(slug: str, entry: dict, block: dict, *, depth: int) -> list[str]:

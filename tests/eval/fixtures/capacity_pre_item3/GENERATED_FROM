@@ -1,3 +1,8 @@
 Written by app/eval/capacity.py of origin/main 80f0e99 (before B66 item 3),
 from the CASES of tests/eval/test_capacity_item3_regression.py.
 Never regenerate from a tree with item 3 in it.
+sha256 of each file as written (verified by the test):
+02f528a6411363a4b6a9a35928f6959160808788c6ff66efc2680e5869bf40b5  moved_rows_endpoint_mean.json
+b83381bd1d7f849b2fa384e6874e08495aac6078083879a45e000168fd04841c  one_endpoint_all_limits.json
+c67fcac5c5aeb80439eb77ae4b234be3b016723784422948eb7771d4b01fdbc6  one_endpoint_no_output_limit.json
+f237d3747ed7a54e7186b583307fecc5dba8172c467b5fa2a17ff4324469fa97  replayed_three_endpoints.json

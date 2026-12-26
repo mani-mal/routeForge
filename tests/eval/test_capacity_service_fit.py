@@ -137,6 +137,44 @@ def test_the_export_vetoes_a_fit_that_does_no_better_than_the_mean_on_its_later_
     assert block["used"] is False and block["fit_check"]["mae_mean_ms"] <= 1
 
 
+def test_a_check_with_no_evidence_is_not_possible():
+    """The review's reproduction (I1): 40 early calls all at `max_tokens` =
+    128, then 40 with varied completions. The whole set has spread, but the
+    earlier half has one completion count, so its "line" would be its mean
+    and the two errors equal by construction. That is no check at all."""
+    early = [_call(i, "e", at_ms=20_000 * i, c=128, backend=300 + 5 * 128 + (i % 7) * 10)
+             for i in range(40)]
+    late = [_call(100 + i, "e", at_ms=20_000 * (100 + i), c=c, backend=300 + 5 * c)
+            for i, c in enumerate(10 + (7 * i) % 190 for i in range(40))]
+    fit = endpoint_fits([*early, *late])["e"]
+    assert fit.rejected == "check_not_possible" and not fit.used
+    assert fit.mae_mean is None and fit.to_block()["fit_check"] is None
+    text = render_capacity_section(capacity_block([*early, *late], _plan()))
+    assert "No service-time fit for e (check_not_possible); moved rows get its mean." in text
+
+
+def test_a_narrow_earlier_half_is_not_a_check_either():
+    """Five distinct counts but a range of 28 in the earlier half."""
+    cs = [100 + (i % 5) * 7 for i in range(40)]                  # 100..128
+    early = [_call(i, "e", at_ms=20_000 * i, c=c, backend=200 + 5 * c) for i, c in enumerate(cs)]
+    late = _linear(40, start_ms=10_000_000)
+    assert endpoint_fits([*early, *late])["e"].rejected == "check_not_possible"
+
+
+def test_a_tie_on_the_check_does_not_pass(monkeypatch):
+    rows = _linear(40)
+    monkeypatch.setattr(capacity, "_time_split", lambda points: (Fraction(7), Fraction(7)))
+    assert endpoint_fits(rows)["e"].rejected == "no_better_than_mean"
+
+
+def test_rows_without_a_timestamp_never_enter_a_fit():                                  # M4
+    rows = _linear(40)
+    undated = _linear(10, start_ms=5)
+    for r in undated:
+        r.row["ts"] = None
+    assert len(fit_sets([*rows, *undated])["e"]) == 40
+
+
 def test_streamed_calls_rows_without_backend_time_and_estimated_tokens_never_enter_a_fit():  # P7
     good = _linear(30)
     streamed = [*_linear(40, "s", verify_mode="waived_stream"),
@@ -221,6 +259,46 @@ def test_a_completion_outside_the_fitted_range_is_clamped_and_counted():
     assert e["fit_clamped_share"] == pytest.approx(10 * 1095 / (10 * 1095 + 10 * 850))
 
 
+def test_a_failure_row_is_fitted_at_the_estimate_and_not_counted_as_clamped():         # M3
+    """A `backend_failed` row has no completion count: replay costs it at the
+    router's output estimate (here 32,000, a `max_tokens`), so the fit clamps it
+    to the top of the range. That is not a recorded size understated, so it is
+    counted apart and the clamped-share sentence does not claim it."""
+    rows = _linear(40)
+    failed = _call(0, "e", at_ms=5_000, c=0, backend=0, app="app-b", status="backend_failed",
+                   chosen=None, prompt_tokens=0, routing_tokens=900)
+    failed.row.pop("backend_ms")
+    failed = dataclasses.replace(failed, current=_arm("e", 32_000), proposed=_arm("e", 32_000))
+    block = capacity_block([*rows, failed], _plan())
+    arm = block["endpoints"]["e"]["current"]
+    assert arm["service_time_sources"]["endpoint_fit"] == 1
+    assert arm["service_time_ms"]["max"] == 100 + 5 * 199           # the top of the range
+    assert arm["fit_estimated_rows"] == 1
+    assert arm["fit_clamped_rows"] == 0 and arm["fit_clamped_share"] == 0
+    text = render_capacity_section(block)
+    assert "They are given the time at the edge of that range" not in text
+    assert ("1 row(s) given a fitted service time here in the current arm have no backend "
+            "completion count (a request recorded as failed): each is fitted at RouteForge's "
+            "output estimate, often the request's `max_tokens`, so it usually sits at the top "
+            "of the fitted range.") in text
+
+
+def test_service_time_is_conserved_with_fitted_rows():                                # M5 (C3)
+    """Every millisecond `arm_load` gives a fitted row lands in a bucket or in
+    `after_window`: the placement does not depend on where a time came from."""
+    rng = random.Random(9)
+    rows = _moved_world(c_moved=[rng.randrange(0, 400) for _ in range(30)])
+    for bucket_seconds in (1, 10, 60):
+        for arm in ("current", "proposed"):
+            for load in arm_load(rows, arm, bucket_seconds=bucket_seconds,
+                                 last_bucket=None).values():
+                placed = sum(cell[capacity.SERVICE_MS] for per in load.cells.values()
+                             for cell in per.values()) + sum(load.after_window.values())
+                assert placed == load.service_ms
+    load = arm_load(rows, "proposed", bucket_seconds=60)["e"]
+    assert load.sources["endpoint_fit"] == 30 and load.fit_ms > 0
+
+
 def test_p5_a_larger_completion_never_gets_a_shorter_time():                          # P5
     rng = random.Random(5)
     rows = [_call(i, "e", at_ms=20_000 * i, c=c, backend=200 + 4 * c + rng.randrange(-60, 60))
@@ -288,6 +366,7 @@ def test_p6_every_fit_rejected_gives_todays_figures(monkeypatch):               
         for arm, figures in entry.items():
             assert figures["service_time_sources"].pop("endpoint_fit") == 0
             assert figures.pop("fit_clamped_rows") == 0
+            assert figures.pop("fit_estimated_rows") == 0
             assert figures.pop("fit_clamped_share") is None
             assert figures == today["endpoints"][slug][arm]
 
@@ -405,8 +484,8 @@ def test_the_report_states_the_fit_its_check_and_the_assumption_once():
     text = render_capacity_section(capacity_block(rows, _plan(e={"max_concurrency": 1.0})))
     assert ("Service time of rows moved here (or recorded as failed) is fitted from this "
             "endpoint's own served calls: 100 ms + 5 ms per completion token (40 calls, "
-            "completions 10-199; on the later half of the export the fit's mean error was 0 ms, "
-            "the endpoint mean's ") in text
+            "completions 10-199; fitted on the earlier half of the export and checked on the "
+            "later half, its mean error was 0 ms; the earlier half's mean's, ") in text
     assert "Rows given it: current 0, proposed 20." in text
     assert text.count(capacity.FIT_ASSUMPTION_NOTE) == 1
     assert ("otherwise, where the endpoint's own served calls support it, a straight-line fit of "

@@ -15,6 +15,7 @@ byte for byte.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import timedelta
 from pathlib import Path
@@ -124,5 +125,13 @@ def test_moved_rows_still_get_the_endpoint_mean_on_an_old_export():
     assert not any("endpoint_fit" in s for s in sources)
 
 
-def test_the_expected_blocks_name_the_tree_they_came_from():
-    assert "80f0e99" in (EXPECTED / "GENERATED_FROM").read_text(encoding="utf-8")
+def test_the_expected_blocks_name_the_tree_they_came_from_and_are_unchanged():
+    """A checksum per file, recorded when they were written from 80f0e99: a
+    regenerated fixture fails here, not only in review."""
+    recorded = (EXPECTED / "GENERATED_FROM").read_text(encoding="utf-8")
+    assert "80f0e99" in recorded
+    sums = dict(line.split("  ")[::-1] for line in recorded.splitlines()
+                if len(line.split("  ")) == 2 and len(line.split("  ")[0]) == 64)
+    assert set(sums) == {f"{name}.json" for name in CASES}
+    for name, digest in sums.items():
+        assert hashlib.sha256((EXPECTED / name).read_bytes()).hexdigest() == digest, name

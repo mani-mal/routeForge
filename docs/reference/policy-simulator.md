@@ -1596,9 +1596,12 @@ nothing, even when the capacity model would have refused it with exit `2`.
     a usable `backend_ms`, a backend-reported `completion_tokens` (an integer ≥ 0, not the
     router's estimate) and a `verify_mode` other than `waived_stream` or `incremental` (a
     stream's `backend_ms` is how long it was open, not a function of tokens; streamed rows
-    keep their own `recorded` time). **Rows without `backend_ms` never enter a fit** — an
-    export written before 2026-12-25 has no fit set, and its figures are exactly what they
-    were (`tests/eval/test_capacity_item3_regression.py`).
+    keep their own `recorded` time), and a `ts` (a row without one has no place in the time
+    split). **Rows without `backend_ms` never enter a fit** — an export written before
+    2026-12-25 has no fit set, and its **figures are unchanged**
+    (`tests/eval/test_capacity_item3_regression.py`, pinned against blocks written by the
+    previous code). The additive exceptions: with a stated `output_tokens_per_minute`, each
+    arm gains `output_tokens_spanning_share` (§11.9); and the caveat's text names the fit.
   - **Fit:** ordinary least squares of `S = backend_ms` on `c = completion_tokens`, computed
     exactly (integer sums, `fractions.Fraction`), so it does not depend on row order and no
     float decides a gate. A prediction is rounded half up to whole milliseconds.
@@ -1607,14 +1610,20 @@ nothing, even when the capacity model would have refused it with exit `2`.
     counts spanning at least 32 tokens, else `no_token_spread`; (3) a slope ≥ 0, else
     `negative_slope`; (4) the line ≥ 0 at the smallest fitted count, else
     `negative_at_range_start`; (5) a **time-split check**: sort the fit set by (`ts`,
-    `request_id`), fit the earlier half (its line clamped into its own range) and predict
-    the later half; the fit's mean absolute error must be no worse than the earlier half's
-    mean predicting the same rows, else `no_better_than_mean`. Both errors are printed.
+    `request_id`) and split it into halves. The earlier half must itself meet gate 2's
+    spread rule (5 distinct counts over at least 32 tokens), else `check_not_possible`: its
+    "line" would be its mean and the check would test nothing. Fit the earlier half (its
+    line clamped into its own range) and predict the later half; that line's mean absolute
+    error must be **strictly** below the earlier half's mean predicting the same rows (a tie
+    is no evidence), else `no_better_than_mean`. Both errors are printed. If the check
+    passes, the line used is the one fitted on the whole fit set.
   - **Clamped, never extrapolated:** `c` is moved into the fit set's `[c_min, c_max]` before
     the line is applied. A clamped row is counted (`fit_clamped_rows`) and the share of the
     arm's fitted service time on the endpoint that came from clamped rows is reported
     (`fit_clamped_share`); at a tenth or more the report says so, and that a longer
-    request's time is understated.
+    request's time is understated. A fitted row whose completion count is RouteForge's own
+    output estimate (a request recorded as failed, §11.9) is not a recorded size, so it is
+    counted apart (`fit_estimated_rows`, with a note) and never as clamped.
   - **Never borrowed.** An endpoint with no fit set, or a rejected fit, gets its own mean —
     never another endpoint's line, even one with the same model behind it.
   - **The assumption it adds**, printed once when a fit is used: a moved request generates as
@@ -1623,6 +1632,13 @@ nothing, even when the capacity model would have refused it with exit `2`.
   - **Prompt tokens are not a predictor.** On the first real `backend_ms` export (lab,
     2026-12-26, `opencode` rows), a second term in prompt tokens changed the time-split
     error by +0.7% (worse); the rule was to add it only for a gain of 10% or more.
+  - **On real traffic** (the same export, `opencode` rows only, `inkling-2-mini`: 6,377
+    calls, completions 40–24,045): the fit is used — −12.3 ms + 2.50 ms per completion
+    token; on the later half, fitted on the earlier half, its mean error was 320 ms against
+    the earlier half's mean's 3,110 ms. Against the later half's actual means: over all
+    rows the mean was 18.8% low and the fit 1.7% high; in the **top quartile** of
+    completions the mean was **75.8% low** and the fit **3.2% high**; in the bottom
+    quartile the mean was over 10 times too high and the fit 33.5% low (§11.9).
 - **A tier default is not a service time.** The tier default (`config/routing.yaml`: 200 /
   500 / 1000 ms by tier) is a constant of the routing score. When it is all an arm has for
   an endpoint — no simulated row served by it alone, no usable latency signal in the
@@ -1802,8 +1818,8 @@ file — `bucket_seconds`, `min_buckets`), and nothing else changes:
 | `volume_scale` | `base` (the file's) and `proposal`, each `{"*": global, "<app>": value}` |
 | `not_modelled` | the nine ids of §11.7 |
 | `window_too_short` | when true, `endpoints` is empty, both `peak` entries are null and both `concurrency_not_computed` lists are empty |
-| `endpoints.<slug>.<arm>` | `requests` (volume-scaled); `active_buckets`; `service_time_sources` (`recorded`, `endpoint_mean`, `replay`, `asserted` — rows; plus `endpoint_fit` when the block has `service_fits`); `service_time_ms` (`mean`, `max` over those rows; null with none); `replay_share` (the share of the rows' service time that is `replay`) and `replay_source`; `service_ms_after_window` and `service_after_window_share` (that amount over all the service time the arm placed on the endpoint; null with no row there or with no service time); `estimated_token_rows`; `demand.<dimension>.{peak, p95, mean_window, mean_active}` (all null for `concurrency` when the arm has no service time for the endpoint, §11.5); and `limits.<limit>` — the §11.5 figures, only for limits stated for that arm; when the block has `service_fits`, `fit_clamped_rows` and `fit_clamped_share` (§11.5; null with no fitted row); beside a stated `output_tokens_per_minute` only, `output_tokens_spanning_share` (§11.9; null with no output tokens or no service time) |
-| `service_fits` | B66 item 3; present only when some endpoint has a non-empty fit set (never on an export without `backend_ms`): `{slug: {basis: "backend_ms", n, used, rejected (null or the §11.5 gate id), intercept_ms, ms_per_completion_token (null when the fit stopped at gate 1 or 2), completion_range: [c_min, c_max], fit_check: {mae_mean_ms, mae_fit_ms} (null unless gate 5 ran)}}` |
+| `endpoints.<slug>.<arm>` | `requests` (volume-scaled); `active_buckets`; `service_time_sources` (`recorded`, `endpoint_mean`, `replay`, `asserted` — rows; plus `endpoint_fit` when the block has `service_fits`); `service_time_ms` (`mean`, `max` over those rows; null with none); `replay_share` (the share of the rows' service time that is `replay`) and `replay_source`; `service_ms_after_window` and `service_after_window_share` (that amount over all the service time the arm placed on the endpoint; null with no row there or with no service time); `estimated_token_rows`; `demand.<dimension>.{peak, p95, mean_window, mean_active}` (all null for `concurrency` when the arm has no service time for the endpoint, §11.5); and `limits.<limit>` — the §11.5 figures, only for limits stated for that arm; when the block has `service_fits`, `fit_estimated_rows`, `fit_clamped_rows` and `fit_clamped_share` (§11.5; the share is null with no fitted row); beside a stated `output_tokens_per_minute` only, `output_tokens_spanning_share` (§11.9; null with no output tokens or no service time) |
+| `service_fits` | B66 item 3; present only when some endpoint has a non-empty fit set (never on an export without `backend_ms`): `{slug: {basis: "backend_ms", n, used, rejected (null or the §11.5 gate id), intercept_ms, ms_per_completion_token (null when the fit stopped at gate 1 or 2), completion_range: [c_min, c_max], fit_check: {mae_mean_ms, mae_fit_ms} (null unless gate 5 ran)}}`. `rejected` is one of `too_few_rows`, `no_token_spread`, `negative_slope`, `negative_at_range_start`, `check_not_possible`, `no_better_than_mean`. `fit_check` is gate 5's time-split check: `mae_fit_ms` is the mean absolute error, on the later half, of the line fitted on the **earlier half** (not of the printed whole-export line); `mae_mean_ms` is that of the **earlier half's `backend_ms` mean** (not the `endpoint_mean` a row would otherwise get, which on a mixed export also pools `latency_ms` rows) |
 | `limits.<limit>.not_computed` | null, or `"tier_default_service_time"` on a `max_concurrency` the arm has no service time for; `limit` is still the stated value and every other figure is null |
 | `peak.<arm>` | the arm's most loaded stated limit **among those with a figure**, with its context: `endpoint`, `limit`, `utilisation` (the peak), `bucket`, `p95`, `mean_window`, `buckets_over_share`, `bucket_seconds`, `buckets` (the window's), `service_after_window_share` (that endpoint's); null when the arm has no stated limit with a figure |
 | `concurrency_not_computed.<arm>` | the endpoints, sorted, whose stated `max_concurrency` has no figure in that arm: what `peak.<arm>` was chosen without. Usually empty |
@@ -1822,8 +1838,8 @@ of buckets above the limit, then per endpoint its requests, active buckets and s
 time (mean, longest, and how many rows used each source), the endpoint's service-time fit
 when it has a fit set — "Service time of rows moved here (or recorded as failed) is fitted
 from this endpoint's own served calls: `a` ms + `b` ms per completion token (`n` calls,
-completions `c_min`-`c_max`; on the later half of the export the fit's mean error was `x`
-ms, the endpoint mean's `y` ms). Rows given it: current `N`, proposed `M`." or "No
+completions `c_min`-`c_max`; fitted on the earlier half of the export and checked on the
+later half, its mean error was `x` ms; the earlier half's mean's, `y` ms). Rows given it: current `N`, proposed `M`." or "No
 service-time fit for `<slug>` (`<reason>`); moved rows get its mean." — a utilisation table (one row per
 stated limit per arm: stated, peak, avg (window), avg (active), buckets over 100%, requests
 arriving in those buckets, peak bucket) and a demand table. A comparison gets one more table
@@ -1852,7 +1868,13 @@ arrival pattern, run through `capacity_block` — and the method for each is in 
   wall-clock time** (`docs/reference/routing-outcomes.md` §3.2). The arrival estimate and
   the service time both rest on it; how far the sum is from wall-clock is unmeasured
   (research §21.5.4, E10c and E10e).
-- **A request recorded as failed gets the endpoint's fitted or mean service time.** A row recorded as
+- **A request recorded as failed gets the endpoint's fitted or mean service time.** Where it
+  is fitted, the count it is fitted at is **RouteForge's output estimate** — a failure row
+  has no backend completion count — which is often the request's `max_tokens`, so it
+  usually sits at the top of the fitted range (on the real `inkling-2-mini` line a 32k
+  `max_tokens` clamps to 24,045 tokens, about 60 s, where the mean gave 2.6 s; a timeout
+  may well have held the slot that long). Such rows are counted in `fit_estimated_rows`,
+  not as clamped. A row recorded as
   `backend_failed` or `verify_failed`, one that failed over, or one that was rejected, that
   an arm routes, never uses its own latency: a failure row's latency is wall-clock from the
   request handler, not a service time. So a failure that held a slot for a long timeout is
@@ -1863,6 +1885,15 @@ arrival pattern, run through `capacity_block` — and the method for each is in 
   it is moved to, at its own completion count, where that endpoint's `backend_ms` calls pass
   the fit's gates (§11.5); otherwise the endpoint's mean, whatever its size (or replay's
   latency for it; where that is only a tier default there is no concurrency figure at all).
+  **A straight line through a wide range under-predicts the shortest calls.** Gate 4 is a
+  physicality floor (the line ≥ 0 at the shortest fitted call), not a check of accuracy at
+  the low end, and the time-split check's aggregate error is dominated by the long calls.
+  On the real `inkling-2-mini` fit (intercept −12.3 ms) the bottom quartile of completions
+  was fitted 33.5% low, and the 26% of calls with 100 or fewer completion tokens 45% low
+  (a mean of 122 ms against 224 ms). So moving a short-completion application (a guard or a
+  classifier) onto such an endpoint understates that traffic's concurrency by about that
+  much — in absolute terms a small load, and the endpoint mean (2.6 s) would have
+  overstated it about tenfold. Top quartile: fit 3.2% high where the mean was 75.8% low.
   The fit is a straight line through the calls the endpoint served **under the load it had
   then**: `backend_ms` includes waiting inside the endpoint, so a congested period raises the
   line, and nothing feeds a moved row's extra load back into it. A level shift (the same mix
