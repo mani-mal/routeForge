@@ -1,9 +1,9 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.53.0).
+(the lab was last deployed at 0.54.0).
 
-## Unreleased - B66 part 2
+## 0.54.0 - B66 part 2
 
 **Migration: apply before rolling this image.** `routing_outcomes` gains two nullable
 columns; run `scripts/migrate_app_policies.py`, or the ALTERs, first:
@@ -47,7 +47,7 @@ ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS request_started_at TIMESTA
   `latency_ms` on its `endpoints.add` entry). The research mutation table
   (§21.5.3) is re-run on this engine.
 
-## Unreleased - B151
+## 0.54.0 - B151
 
 ### Fixed
 
