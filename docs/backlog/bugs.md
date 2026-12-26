@@ -1689,11 +1689,16 @@ the B109 harness.
 > 4. **Probes consume, they don't host.** They stay inside residency, count against budget,
 >    and are off by default.
 >
-## B94 — FEATURE (SMARt G0): governance interface spec for RouteForge's share  🔴 OPEN — draft delivered, sign-off pending
+## B94 — FEATURE (SMARt G0): governance interface spec for RouteForge's share  🟡 OWNER SIGNED (2026-12-26) — first-harness sign-off pending
 
 **Draft delivered (2026-12-24):** `docs/architecture/governance-interface.md`, marked DRAFT
 until the owner and the first consuming harness sign off. The header is in
 `docs/reference/api-reference.md#governance-hint`. Stays open until both sign-offs.
+
+**Owner signed 2026-12-26.** DevFoundry's impact check found no use of the header and no
+objection to freezing. DevFoundry reads three §2 version fields, now recorded as known
+readers in the spec. It declined to sign as the first harness, because the upgrade past its
+bundled 0.45.0 isn't decided, so that row stays open.
 
 
 **Deliver** `docs/architecture/governance-interface.md`. It says what RouteForge offers to
