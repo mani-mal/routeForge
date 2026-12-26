@@ -1,9 +1,9 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.54.0).
+(the lab was last deployed at 0.55.0).
 
-## Unreleased - B152
+## 0.55.0 - B152
 
 **Migration: run `ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS guard_block JSON;`
 before rolling** (or `scripts/migrate_app_policies.py`). `/health` `schema_missing` lists it
@@ -18,7 +18,7 @@ until then.
   Rejections panel. Docs: `docs/reference/routing-outcomes.md`, `content-guard.md`,
   `api-reference.md`.
 
-## Unreleased - B67 items 6-7
+## 0.55.0 - B67 items 6-7
 
 No migration. Offline evaluation bench only; nothing in the serving path changes.
 
