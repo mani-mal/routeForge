@@ -710,7 +710,8 @@ outcome row exists (outcome records off, or pruned). `guard` (B152) is the
 `routing_outcomes.guard_block` of a `content_blocked` / `content_guard_unavailable` row: the step
 (`content_guard`, or `content_guard_output` for an output-check 503), the verdict (`block` or
 `error`), and each non-`allow` layer's name, model slug, outcome, categories, rule ids and
-error code. It is `null` for every other refusal and when no outcome row exists. Rows hold ids, enums
+error code, plus `action` (`monitor` / `enforce`) when the app's guard uses `category_actions`; the
+console lists the enforcing layer first and marks the others "(monitor)". It is `null` for every other refusal and when no outcome row exists. Rows hold ids, enums
 and numbers only, never request or response text.
 
 ---

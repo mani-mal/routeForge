@@ -360,7 +360,9 @@ Blocked and unavailable requests export a **failure trace** (rejections used to 
 none) and appear on the live console stream; they also write an outcome row with status
 `content_blocked` / `content_guard_unavailable`. The row's `guard_block` column (B152) keeps
 which layer, categories, rule ids and error code refused the request (non-`allow` layers
-only; no score, latency, cost, rule value or text), and `GET /admin/rejections` returns it
+only, each with its `action` when `category_actions` is set; no score, latency, cost, rule
+value or text). The console's Rejections panel shows one line per layer, the enforcing layer
+first and monitor-only layers marked "(monitor)", and `GET /admin/rejections` returns it
 as `guard`.
 
 **Never content.** No request text, matched span, rule value, judge policy or raw model
