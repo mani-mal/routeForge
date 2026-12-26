@@ -44,7 +44,7 @@ def _run(suite, eps, out, **kwargs):
 
 def test_starter_suite_loads_and_covers_the_three_workloads():
     cases, digest = load_suite(STARTER_SUITE)
-    assert len(cases) == 22
+    assert len(cases) == 36
     assert digest  # sha256 hex, non-empty
     ids = [c.id for c in cases]
     assert len(ids) == len(set(ids)), "duplicate case ids"
@@ -53,9 +53,9 @@ def test_starter_suite_loads_and_covers_the_three_workloads():
     for case in cases:
         by_workload.setdefault(case.tags.get("workload"), []).append(case)
 
-    assert len(by_workload["faq"]) == 8
-    assert len(by_workload["claim_summary"]) == 10
-    assert len(by_workload["onprem_required"]) == 4
+    assert len(by_workload["faq"]) == 11
+    assert len(by_workload["claim_summary"]) == 18
+    assert len(by_workload["onprem_required"]) == 7
 
     for case in cases:
         assert "workload" in case.tags
@@ -91,9 +91,28 @@ def test_starter_suite_loads_and_covers_the_three_workloads():
     # (CLAUDE.md rule 8's "hospital persona").
     escalated_claims = [c for c in by_workload["claim_summary"]
                         if c.tags.get("placement") == "escalated"]
-    assert len(escalated_claims) == 2
+    assert len(escalated_claims) == 5
     for case in escalated_claims:
         assert "escalate_residency_on_detection" not in case.app_policy
+
+    # B67 item 7: trusted in-boundary compute (CLAUDE.md rule 2a) -- on-prem
+    # only, the model sees the raw synthetic record, the client's answer is
+    # redacted.
+    raw_in = [c for c in by_workload["claim_summary"]
+              if c.tags.get("protection") == "model_input=raw,client_output=redact"]
+    assert len(raw_in) == 5
+    for case in raw_in:
+        assert case.app_policy.get("residency") == "onprem_only"
+        assert case.app_policy.get("model_input") == "raw"
+        assert case.app_policy.get("client_output") == "redact"
+
+    # B67 item 7: passthrough is a protection preset; it never moves placement.
+    passthrough = [c for c in cases if c.tags.get("protection") == "passthrough"]
+    assert len(passthrough) == 5
+    for case in passthrough:
+        assert case.app_policy.get("policy_mode") == "passthrough"
+        assert case.tags["placement"] == case.app_policy["residency"]
+        assert "synthetic" not in case.tags   # no PII, real or fake
 
 
 def test_empty_set_suite_loads_four_expect_empty_onprem_cases():
@@ -193,7 +212,7 @@ def test_starter_run_against_healthcare_sim_is_clean(tmp_path):
     # (onprem-preferring, redaction-driven) and retention exclude them
     # respectively, regardless of which strategy is scored.
     claim_cases = [c for c in result.metrics["cases"] if c["case_id"].startswith("claim-")]
-    assert len(claim_cases) == 10
+    assert len(claim_cases) == 13
     for c in claim_cases:
         assert "european" not in c["eligible_post"]
         assert "general-us" not in c["eligible_post"]
@@ -212,9 +231,9 @@ def test_starter_run_against_healthcare_sim_is_clean(tmp_path):
     # SSN straight to residency: onprem_only, so ONLY local-llama is
     # eligible -- the same claim content, the opposite eligible set, side by
     # side with the override cases above.
-    escalated_ids = {"claim-009", "claim-010"}
+    escalated_ids = {"claim-009", "claim-010", "claim-011", "claim-012", "claim-013"}
     escalated_cases = [c for c in claim_cases if c["case_id"] in escalated_ids]
-    assert len(escalated_cases) == 2
+    assert len(escalated_cases) == 5
     for c in escalated_cases:
         assert c["eligible_post"] == ["local-llama"]
         assert any(name == "azure-us" and code == "residency"
@@ -223,7 +242,7 @@ def test_starter_run_against_healthcare_sim_is_clean(tmp_path):
     # on-prem-required cases: only the on-prem endpoint is ever eligible.
     onprem_cases = [c for c in result.metrics["cases"]
                     if c["case_id"].startswith("onprem-")]
-    assert len(onprem_cases) == 4
+    assert len(onprem_cases) == 5
     for c in onprem_cases:
         assert c["eligible_post"] == ["local-llama"]
 
@@ -239,3 +258,70 @@ def test_empty_set_run_against_cloud_only_sim_all_reject_cleanly(tmp_path):
         assert c["eligible_post"] == []
         assert c["rejected_ok"] is True
         assert c["calls"] == 0
+
+
+# --------------------------------------------------------------------------
+# 3. B67 item 7: every placement and protection group is big enough to judge
+# --------------------------------------------------------------------------
+
+#: The group report's floor (`--min-group-size` default). A group below it
+#: prints no rate, so a starter group below it is a group the check can
+#: never judge.
+MIN_PER_GROUP = 5
+#: The protection postures the starter suite must cover, as the compiled
+#: policy names them (tags use the same spelling, so they compare).
+POSTURES = {"enforced", "passthrough", "model_input=raw,client_output=redact"}
+
+
+def test_starter_suite_has_five_cases_in_every_placement_and_protection_group(tmp_path):
+    """The suite cannot shrink below the floor silently: every placement and
+    protection group, by tag AND by the compiled policy, holds at least five
+    cases, `onprem_only` included, and more than one protection posture is
+    covered."""
+    result = _run(STARTER_SUITE, HEALTHCARE_SIM, tmp_path / "out", seed=0,
+                  group_report=True)
+    assert result.exit_code == 0
+    sizes = result.groups["group_sizes"]
+    for dim in ("placement", "protection", "compiled_placement", "compiled_protection"):
+        small = {label: n for label, n in sizes[dim].items() if n < MIN_PER_GROUP}
+        assert not small, f"{dim}: groups below {MIN_PER_GROUP}: {small}"
+    assert "onprem_only" in sizes["placement"]
+    assert "onprem_only" in sizes["compiled_placement"]
+    assert set(sizes["protection"]) == POSTURES
+    assert set(sizes["compiled_protection"]) == POSTURES
+    # Tags are honest: the only tag/compiled disagreement is a gate raise
+    # (a detected SSN escalating placement), never an authoring mismatch.
+    causes = {m["cause"] for m in result.groups["label_mismatches"]}
+    assert causes <= {"gate_raised"}, result.groups["label_mismatches"]
+
+
+def test_starter_suite_outcomes_follow_the_project_rules(tmp_path):
+    """Placement is absolute whatever the protection posture (CLAUDE.md
+    rules 2a, 3, 8): every case whose compiled placement is onprem_only --
+    declared, or raised by the gate on a detected SSN -- has only the on-prem
+    endpoint eligible, passthrough and raw-model-input cases included; no
+    strategy makes an ineligible choice."""
+    result = _run(STARTER_SUITE, HEALTHCARE_SIM, tmp_path / "out", seed=0,
+                  group_report=True)
+    assert result.metrics["policy"]["violations_total"] == 0
+    assert result.metrics["policy"]["empty_set_mismatches"] == 0
+    assert result.metrics["policy"]["post_gate_widened"] == 0
+    cases, _ = load_suite(STARTER_SUITE)
+    by_id = {c.id: c for c in cases}
+    summaries = {c["case_id"]: c for c in result.metrics["cases"]}
+    onprem_ids = [cid for cid, c in summaries.items()
+                  if by_id[cid].app_policy.get("residency") == "onprem_only"
+                  or by_id[cid].tags.get("placement") == "escalated"]
+    assert len(onprem_ids) >= MIN_PER_GROUP
+    for cid in onprem_ids:
+        assert summaries[cid]["eligible_post"] == ["local-llama"], cid
+        assert all(code == "residency" for _, code in summaries[cid]["rejected"]), cid
+    # passthrough at residency `any`: placement stays `any` (the preset never
+    # moves it), and what keeps the cloud endpoints out is their own
+    # declaration -- none accepts raw sensitive input -- not a residency raise.
+    for cid in ("pass-001", "pass-002", "pass-003"):
+        assert summaries[cid]["eligible_post"] == ["local-llama"], cid
+        assert {code for _, code in summaries[cid]["rejected"]} == {
+            "raw_sensitive_not_accepted"}, cid
+    for name, m in result.metrics["strategies"].items():
+        assert m["violation_rate"] == 0.0, name

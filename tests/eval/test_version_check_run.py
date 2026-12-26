@@ -379,10 +379,17 @@ def test_starter_a_latency_only_candidate_regresses_on_cost(tmp_path):
     assert check["overall"]["mean_chosen_cost"]["change"] == "worse"
     assert {"scope": "overall", "metric": "mean_chosen_cost",
             "state": "regressed"} in check["regressed"]
-    # The two groups below the minimum are listed, never judged.
-    assert check["groups"]["placement"]["escalated"] == {
-        "n_cases": 2, "state": "insufficient_cases"}
-    assert not [r for r in check["regressed"] if "escalated" in r["scope"]]
+    # Every placement and protection group is large enough to be judged
+    # (B67 item 7); a group below the minimum is listed, never judged.
+    for dim in ("placement", "protection"):
+        for label, block in check["groups"][dim].items():
+            assert "metrics" in block, (dim, label)
+    small = {label: block for label, block in check["groups"]["application"].items()
+             if block["n_cases"] < 5}
+    assert sorted(b["n_cases"] for b in small.values()) == [2, 3]
+    for label, block in small.items():
+        assert block == {"n_cases": block["n_cases"], "state": "insufficient_cases"}
+        assert not [r for r in check["regressed"] if label in r["scope"]]
 
 
 # --- CLI ------------------------------------------------------------------------
