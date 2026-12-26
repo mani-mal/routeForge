@@ -1,0 +1,258 @@
+{
+ "method": "spread_offered_load",
+ "bucket_seconds": 60,
+ "min_buckets": 10,
+ "window": {
+  "first_bucket": "2026-09-20T12:00:00+00:00",
+  "last_bucket": "2026-09-20T12:29:00+00:00",
+  "buckets": 30,
+  "arrival_buckets": 30
+ },
+ "rows": {
+  "simulated": 160,
+  "without_ts": 0,
+  "unusable_latency": 0,
+  "excluded_not_counted": 0
+ },
+ "volume_scale": {
+  "base": {},
+  "proposal": {}
+ },
+ "limit_sources": {},
+ "not_modelled": [
+  "queueing",
+  "batching",
+  "autoscaling",
+  "engine_concurrency",
+  "external_load",
+  "sub_bucket_bursts",
+  "failover_load",
+  "moved_request_latency",
+  "overload_behaviour"
+ ],
+ "window_too_short": false,
+ "endpoints": {
+  "local-cheap": {
+   "current": {
+    "requests": 160.0,
+    "active_buckets": 30,
+    "service_time_sources": {
+     "recorded": 160,
+     "endpoint_mean": 0,
+     "replay": 0,
+     "asserted": 0
+    },
+    "service_time_ms": {
+     "mean": 6000.0,
+     "max": 6000
+    },
+    "replay_share": 0.0,
+    "replay_source": null,
+    "service_ms_after_window": 0.0,
+    "service_after_window_share": 0.0,
+    "estimated_token_rows": 0,
+    "demand": {
+     "concurrency": {
+      "peak": 1.2,
+      "p95": 1.2,
+      "mean_window": 0.5333333333333333,
+      "mean_active": 0.5333333333333333
+     },
+     "requests_per_minute": {
+      "peak": 12.0,
+      "p95": 12.0,
+      "mean_window": 5.333333333333333,
+      "mean_active": 5.333333333333333
+     },
+     "tokens_per_minute": {
+      "peak": 12000.0,
+      "p95": 12000.0,
+      "mean_window": 5333.333333333333,
+      "mean_active": 5333.333333333333
+     },
+     "output_tokens_per_minute": {
+      "peak": 1200.0,
+      "p95": 1200.0,
+      "mean_window": 533.3333333333334,
+      "mean_active": 533.3333333333334
+     }
+    },
+    "limits": {
+     "max_concurrency": {
+      "limit": 1.0,
+      "not_computed": null,
+      "peak": 1.2,
+      "p95": 1.2,
+      "peak_bucket": "2026-09-20T12:20:00+00:00",
+      "mean_window": 0.5333333333333333,
+      "mean_active": 0.5333333333333333,
+      "buckets_over": 10,
+      "buckets_over_share": 0.3333333333333333,
+      "requests_over_share": 0.75
+     },
+     "requests_per_minute": {
+      "limit": 10.0,
+      "not_computed": null,
+      "peak": 1.2,
+      "p95": 1.2,
+      "peak_bucket": "2026-09-20T12:20:00+00:00",
+      "mean_window": 0.5333333333333333,
+      "mean_active": 0.5333333333333333,
+      "buckets_over": 10,
+      "buckets_over_share": 0.3333333333333333,
+      "requests_over_share": 0.75
+     },
+     "tokens_per_minute": {
+      "limit": 10000.0,
+      "not_computed": null,
+      "peak": 1.2,
+      "p95": 1.2,
+      "peak_bucket": "2026-09-20T12:20:00+00:00",
+      "mean_window": 0.5333333333333333,
+      "mean_active": 0.5333333333333333,
+      "buckets_over": 10,
+      "buckets_over_share": 0.3333333333333333,
+      "requests_over_share": 0.75
+     },
+     "output_tokens_per_minute": {
+      "limit": 500.0,
+      "not_computed": null,
+      "peak": 2.4,
+      "p95": 2.4,
+      "peak_bucket": "2026-09-20T12:20:00+00:00",
+      "mean_window": 1.0666666666666667,
+      "mean_active": 1.0666666666666667,
+      "buckets_over": 10,
+      "buckets_over_share": 0.3333333333333333,
+      "requests_over_share": 0.75
+     }
+    }
+   },
+   "proposed": {
+    "requests": 160.0,
+    "active_buckets": 30,
+    "service_time_sources": {
+     "recorded": 160,
+     "endpoint_mean": 0,
+     "replay": 0,
+     "asserted": 0
+    },
+    "service_time_ms": {
+     "mean": 6000.0,
+     "max": 6000
+    },
+    "replay_share": 0.0,
+    "replay_source": null,
+    "service_ms_after_window": 0.0,
+    "service_after_window_share": 0.0,
+    "estimated_token_rows": 0,
+    "demand": {
+     "concurrency": {
+      "peak": 1.2,
+      "p95": 1.2,
+      "mean_window": 0.5333333333333333,
+      "mean_active": 0.5333333333333333
+     },
+     "requests_per_minute": {
+      "peak": 12.0,
+      "p95": 12.0,
+      "mean_window": 5.333333333333333,
+      "mean_active": 5.333333333333333
+     },
+     "tokens_per_minute": {
+      "peak": 12000.0,
+      "p95": 12000.0,
+      "mean_window": 5333.333333333333,
+      "mean_active": 5333.333333333333
+     },
+     "output_tokens_per_minute": {
+      "peak": 1200.0,
+      "p95": 1200.0,
+      "mean_window": 533.3333333333334,
+      "mean_active": 533.3333333333334
+     }
+    },
+    "limits": {
+     "max_concurrency": {
+      "limit": 1.0,
+      "not_computed": null,
+      "peak": 1.2,
+      "p95": 1.2,
+      "peak_bucket": "2026-09-20T12:20:00+00:00",
+      "mean_window": 0.5333333333333333,
+      "mean_active": 0.5333333333333333,
+      "buckets_over": 10,
+      "buckets_over_share": 0.3333333333333333,
+      "requests_over_share": 0.75
+     },
+     "requests_per_minute": {
+      "limit": 10.0,
+      "not_computed": null,
+      "peak": 1.2,
+      "p95": 1.2,
+      "peak_bucket": "2026-09-20T12:20:00+00:00",
+      "mean_window": 0.5333333333333333,
+      "mean_active": 0.5333333333333333,
+      "buckets_over": 10,
+      "buckets_over_share": 0.3333333333333333,
+      "requests_over_share": 0.75
+     },
+     "tokens_per_minute": {
+      "limit": 10000.0,
+      "not_computed": null,
+      "peak": 1.2,
+      "p95": 1.2,
+      "peak_bucket": "2026-09-20T12:20:00+00:00",
+      "mean_window": 0.5333333333333333,
+      "mean_active": 0.5333333333333333,
+      "buckets_over": 10,
+      "buckets_over_share": 0.3333333333333333,
+      "requests_over_share": 0.75
+     },
+     "output_tokens_per_minute": {
+      "limit": 500.0,
+      "not_computed": null,
+      "peak": 2.4,
+      "p95": 2.4,
+      "peak_bucket": "2026-09-20T12:20:00+00:00",
+      "mean_window": 1.0666666666666667,
+      "mean_active": 1.0666666666666667,
+      "buckets_over": 10,
+      "buckets_over_share": 0.3333333333333333,
+      "requests_over_share": 0.75
+     }
+    }
+   }
+  }
+ },
+ "peak": {
+  "current": {
+   "endpoint": "local-cheap",
+   "limit": "output_tokens_per_minute",
+   "utilisation": 2.4,
+   "bucket": "2026-09-20T12:20:00+00:00",
+   "p95": 2.4,
+   "mean_window": 1.0666666666666667,
+   "buckets_over_share": 0.3333333333333333,
+   "bucket_seconds": 60,
+   "buckets": 30,
+   "service_after_window_share": 0.0
+  },
+  "proposed": {
+   "endpoint": "local-cheap",
+   "limit": "output_tokens_per_minute",
+   "utilisation": 2.4,
+   "bucket": "2026-09-20T12:20:00+00:00",
+   "p95": 2.4,
+   "mean_window": 1.0666666666666667,
+   "buckets_over_share": 0.3333333333333333,
+   "bucket_seconds": 60,
+   "buckets": 30,
+   "service_after_window_share": 0.0
+  }
+ },
+ "concurrency_not_computed": {
+  "current": [],
+  "proposed": []
+ }
+}

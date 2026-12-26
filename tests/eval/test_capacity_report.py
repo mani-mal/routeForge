@@ -32,26 +32,27 @@ def test_c12_the_caveat_is_the_spec_text():                                     
         "the record was written minus its recorded latency) and is in service from then for its\n"
         "service time: requests and tokens are counted in the bucket of arrival, service time in\n"
         "every bucket it runs through. Service time is the request's own recorded latency where\n"
-        "replay serves it on the endpoint that served it alone; otherwise that endpoint's mean\n"
-        "recorded latency; otherwise replay's latency for the endpoint, unless that is only a tier\n"
-        "default, which is not a service time: no concurrency figure is then computed. A latency the\n"
-        "proposal asserts replaces all three. A recorded latency is what RouteForge recorded for the\n"
-        "whole request, not the backend's own time: it includes the time RouteForge spent before and\n"
-        "after the backend call and any time the request waited in the endpoint's own queue, and for\n"
-        "a request that failed over it cannot be attributed to one endpoint, so it is not used. So\n"
-        "concurrency from recorded requests is the number in flight as recorded, waiting included,\n"
-        "not the number an idle endpoint would have had in service. The window ends when the last\n"
-        "recorded request ended; service time that runs past it is in no bucket and is reported as a\n"
-        "share. A peak is a maximum over buckets: it grows with a longer window and with a shorter\n"
-        "bucket even for a steady stream, so every peak is printed with the average over the whole\n"
-        "window and the share of buckets above the limit. Nothing here models queueing, batching,\n"
-        "autoscaling, the serving engine's real concurrency behaviour, load that reaches an endpoint\n"
-        "without passing through RouteForge, bursts shorter than a bucket, or the load of failover\n"
-        "attempts. RouteForge does not know what an endpoint does above a stated limit (queue, shed\n"
-        "or slow down), so no rejection and no delay is predicted. An export of a few buckets says\n"
-        "little."
+        "replay serves it on the endpoint that served it alone; otherwise, where the endpoint's own\n"
+        "served calls support it, a straight-line fit of their backend time on completion tokens,\n"
+        "else that endpoint's mean recorded latency; otherwise replay's latency for the endpoint,\n"
+        "unless that is only a tier default, which is not a service time: no concurrency figure is\n"
+        "then computed. A latency the proposal asserts replaces all three. A recorded latency is\n"
+        "what RouteForge recorded for the whole request, not the backend's own time: it includes the\n"
+        "time RouteForge spent before and after the backend call and any time the request waited in\n"
+        "the endpoint's own queue, and for a request that failed over it cannot be attributed to one\n"
+        "endpoint, so it is not used. So concurrency from recorded requests is the number in flight\n"
+        "as recorded, waiting included, not the number an idle endpoint would have had in service.\n"
+        "The window ends when the last recorded request ended; service time that runs past it is in\n"
+        "no bucket and is reported as a share. A peak is a maximum over buckets: it grows with a\n"
+        "longer window and with a shorter bucket even for a steady stream, so every peak is printed\n"
+        "with the average over the whole window and the share of buckets above the limit. Nothing\n"
+        "here models queueing, batching, autoscaling, the serving engine's real concurrency\n"
+        "behaviour, load that reaches an endpoint without passing through RouteForge, bursts shorter\n"
+        "than a bucket, or the load of failover attempts. RouteForge does not know what an endpoint\n"
+        "does above a stated limit (queue, shed or slow down), so no rejection and no delay is\n"
+        "predicted. An export of a few buckets says little."
     )
-    assert len(caveat_lines()) == 24 and all(line.startswith("> ") for line in caveat_lines())
+    assert len(caveat_lines()) == 25 and all(line.startswith("> ") for line in caveat_lines())
     assert NOT_MODELLED == ("queueing", "batching", "autoscaling", "engine_concurrency",
                             "external_load", "sub_bucket_bursts", "failover_load",
                             "moved_request_latency", "overload_behaviour")
@@ -68,8 +69,8 @@ def test_c12_the_section_opens_with_the_caveat_and_the_no_remedy_sentence():    
     text = render_capacity_section(_block())
     lines = text.split("\n")
     assert lines[0] == "## Capacity" and lines[1] == ""
-    assert lines[2:26] == caveat_lines() and lines[26] == ""
-    assert lines[27] == NO_REMEDY_NOTE
+    assert lines[2:27] == caveat_lines() and lines[27] == ""
+    assert lines[28] == NO_REMEDY_NOTE
     assert ("Buckets of 60 s. The window is 30 bucket(s), from the first estimated arrival to "
             "the end of the last recorded request (2026-09-20T12:00:00+00:00 to "
             "2026-09-20T12:29:00+00:00); a request arrived in 30 of them; 160 simulated "
@@ -99,7 +100,9 @@ def test_the_section_shows_each_stated_limit_per_arm_and_the_demand():
     assert ("Service time: current mean 6000 ms, longest 6000 ms over 160 row(s) (160 "
             "recorded); proposed mean 6000 ms, longest 6000 ms over 160 row(s) (160 "
             "recorded).") in text
-    assert "tier default" not in text and "**Note:**" not in text
+    # Outside the caveat, which names the tier default as a source.
+    body = text.replace("\n".join(caveat_lines()), "")
+    assert "tier default" not in body and "**Note:**" not in body
     assert ("| limit | arm | stated | peak | avg (window) | avg (active) | buckets over 100% | "
             "requests arriving in those buckets | peak bucket |") in text
     assert ("| max_concurrency | current | 1 | 120.0% | 53.3% | 53.3% | 10 of 30 | 75.0% | "
