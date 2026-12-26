@@ -247,8 +247,12 @@ _MAY_IMPORT = {
     "version_check.py": {"app.eval.groups", "app.eval.oracle", "app.eval.uncertainty"},
     "candidate.py": {"yaml", "app.config.lint", "app.config.schema",
                      "app.eval.strategies", "app.routing.strategy"},
+    # B67 item 5: the escalation replay's helpers.
+    "escalation.py": {"app.config.schema", "app.eval.candidate", "app.eval.strategies",
+                      "app.models"},
 }
-_STDLIB = {"__future__", "copy", "dataclasses", "hashlib", "json", "math", "pathlib"}
+_STDLIB = {"__future__", "copy", "dataclasses", "hashlib", "json", "math", "pathlib",
+           "collections.abc"}
 _WRITES = {"write_text", "write_bytes", "unlink", "mkdir", "rename",
            "post", "put", "patch", "delete", "request", "commit", "execute", "open"}
 

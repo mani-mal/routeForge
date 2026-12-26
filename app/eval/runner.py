@@ -56,6 +56,17 @@ from app.eval.baseline_overlay import baseline_overlay_settings
 from app.eval.candidate import Candidate, CandidateError, candidate_settings, load_candidate
 from app.eval.cases import Case, SuiteError, load_suite
 from app.eval import floor_fit
+from app.eval.escalation import (
+    ArmStats,
+    ConfidenceError,
+    ConfidenceTable,
+    candidate_params,
+    check_escalation_doc,
+    effort_first_refusal,
+    floor_violations,
+    params_doc,
+    params_from_routing,
+)
 from app.eval.endpoints import (
     EndpointFileError,
     build_registry,
@@ -76,6 +87,7 @@ from app.eval.oracle import (
     Choice,
     MatrixRow,
     attempt_outcome,
+    escalation_outcome,
     case_scores,
     grouped,
     headline,
@@ -96,6 +108,7 @@ from app.eval.strategies import (
     DEFAULT_SECONDS_PER_CASE,
     AttemptStrategy,
     LeakageError,
+    EscalationParams,
     OnlineArm,
     StrategyInput,
     attempt_cap,
@@ -105,6 +118,7 @@ from app.eval.strategies import (
     fixed_attempts,
     min_seconds_per_case,
     router_attempts,
+    router_escalation_attempts,
     variant_settings,
     warm_prior_signals,
 )
@@ -201,6 +215,19 @@ FLOOR_ARM_NOTE = (
     "one scored (--floor-split heldout); --floor-allow-unsplit grades the arm "
     "on its own calibration cases and is flagged as such. A floor that makes it dearer or no better than "
     "router_cold is reported as such.")
+
+# run.json `escalation` / `notes`, report.md -- only with `--escalation`
+# (B67 item 5).
+ESCALATION_NOTE = (
+    "Every router arm replayed confidence escalation from the confidences recorded "
+    "in this live run (confidences.jsonl): each hop's answer is that endpoint's sweep "
+    "answer, graded once, and no extra call was made. The baseline arms escalate at "
+    "the deployment's values (or the baseline candidate's), the candidate arms at the "
+    "candidate's. A repeat call to an endpoint already served on a case (the onprem "
+    "clamp) reuses that endpoint's row: it assumes a repeat returns an answer of the "
+    "same grade. The online arm applies a case's hops after the whole chain is "
+    "chosen; the gateway observes each one before its next select. cheapest, "
+    "best_published_quality and fixed:<slug> do not escalate.")
 
 DEFERRED_METRICS = (
     "calibration (the router emits no confidence)",
@@ -392,7 +419,8 @@ def _backend_exception(exc: BaseException) -> BaseException | None:
 
 async def _sweep_one(pipeline: Pipeline, backend: _CountingBackend, case: Case,
                      endpoint: str, app_policy, index: int, *, keep_text: bool,
-                     effort: str | None = None
+                     effort: str | None = None,
+                     confidence_out: dict | None = None
                      ) -> tuple[MatrixRow, dict, str | None, int | None]:
     """One pinned call. Returns `(row, jsonl_row, served, tokens_after)` --
     `served` is `None` when the call raised (nothing was served).
@@ -408,7 +436,13 @@ async def _sweep_one(pipeline: Pipeline, backend: _CountingBackend, case: Case,
 
     `effort` (B81 step 2a, `--efforts`) is sent as the CLIENT's
     `reasoning_effort`: forwarded verbatim, never changed, and never a
-    router choice. None sends none -- the ordinary sweep."""
+    router choice. None sends none -- the ordinary sweep.
+
+    `confidence_out` (B67 item 5), when given, receives the served answer's
+    `answer_confidence` / `answer_confidence_source` from the same
+    `step="router"` record the latency comes from -- the gateway's own
+    figure. It is filled only for a row that did not error, and changes
+    nothing else."""
     backend.set_case(case, index)
     calls_before = backend.calls.get(case.id, 0)
     request = ChatRequest(
@@ -460,6 +494,11 @@ async def _sweep_one(pipeline: Pipeline, backend: _CountingBackend, case: Case,
         cost = float(resp["cost"]["total_usd"])
         routed = _trace_step(resp, "router")
         latency = float(routed[-1]["latency_ms"]) if routed else None
+        if confidence_out is not None:
+            last = routed[-1] if routed else {}
+            confidence_out["answer_confidence"] = last.get("answer_confidence")
+            confidence_out["answer_confidence_source"] = last.get(
+                "answer_confidence_source")
     else:
         quality, cost, latency, tokens_after = 0.0, 0.0, None, None
 
@@ -503,7 +542,8 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
                     floor_split: str | None = None,
                     split_seed: int | None = None,
                     floor_allow_unsplit: bool = False,
-                    efforts: tuple[str, ...] = ()) -> RunResult:
+                    efforts: tuple[str, ...] = (),
+                    escalation: bool = False) -> RunResult:
     """Run the benchmark end to end. Load/usage errors print to stderr and
     return exit code 1 before `out_dir` is touched.
 
@@ -555,7 +595,25 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
     matrix any strategy reads, so every other output is unchanged. They go
     to `efforts.jsonl`, `efforts.json` (per endpoint x level: graded
     quality, pass rate, completion tokens, cost, latency) and
-    `RunResult.effort_rows`. Without `efforts` no output changes."""
+    `RunResult.effort_rows`. Without `efforts` no output changes.
+
+    Every live run (B67 item 5) also writes `confidences.jsonl` -- one line
+    per successful ordinary-sweep row: `case_id`, `endpoint`,
+    `answer_confidence` (unrounded) and `answer_confidence_source` -- and a
+    `confidence` block in `run.json`. Content-free; no extra call.
+
+    `escalation` (B67 item 5, needs `live`) makes every router arm replay
+    the gateway's confidence escalation over the sweep matrix from those
+    recorded confidences (`strategies._router_escalation_chain`), with no
+    extra call: the baseline arms at the deployment's (or the baseline
+    candidate's) values, the candidate arms at the candidate's, which may
+    then state `confidence_escalation_threshold`, `max_escalations` and
+    `confidence_logprob_temperature`. `choices.jsonl` gains `hops`,
+    `metrics.json` an `escalation` section and `policy.floor_violations` (an
+    independent rule-8 check: any count is exit 2), `run.json` an
+    `escalation` block, and `check.json` an `escalation` block. Refused (exit
+    1) without `live`, and when the effective config turns on effort-first
+    escalation in enforce mode. Without it no output changes."""
     args = {"suite": suite_path, "endpoints": endpoints_path, "seed": seed,
             "live": live, "keep_text": keep_text, "variants": variants_path,
             "parity_tol": parity_tol, "fixed": fixed,
@@ -572,8 +630,15 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
     efforts = tuple(efforts)
     if efforts:   # only then: keeps an unflagged run's keys
         args.update(efforts=list(efforts))
+    if escalation:   # only then: keeps an unflagged run's keys
+        args.update(escalation=True)
     started = _now()
     try:
+        if escalation and not live:
+            raise BenchError(
+                "--escalation needs --live: the simulated backend's confidence is a "
+                "constant 1.0, so no threshold could ever fire and the flag would "
+                "silently do nothing")
         unknown = [e for e in efforts if e not in REASONING_EFFORTS]
         if unknown or len(set(efforts)) != len(efforts):
             raise BenchError(f"efforts must be distinct levels from "
@@ -603,7 +668,8 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
         baseline_settings = settings
         if baseline_candidate_path is not None:
             try:
-                baseline_cand = load_candidate(baseline_candidate_path)
+                baseline_cand = load_candidate(baseline_candidate_path,
+                                               escalation=escalation)
                 overlay_base = baseline_overlay_settings(baseline_cand)
             except CandidateError as exc:
                 raise BenchError(f"baseline candidate: {exc}") from exc
@@ -639,11 +705,27 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
             if CANDIDATE_ARM in variants:
                 raise BenchError(f"variant name {CANDIDATE_ARM!r} is reserved when a "
                                  "candidate is given")
-            candidate = load_candidate(candidate_path)
+            candidate = load_candidate(candidate_path, escalation=escalation)
             # Scored exactly like a weight variant: its own Settings, its own
             # three router arms, the shared sweep matrix.
             variant_cfgs[CANDIDATE_ARM] = candidate_settings(settings, candidate)
             check_plan = replace(check_plan or CheckPlan(), min_group_size=min_group_size)
+        esc_plan = None
+        if escalation:
+            esc_plan = _escalation_plan(base, settings, baseline, candidate, variants)
+            max_esc = max(p.max_escalations for p in
+                          [*esc_plan["by_variant"].values(), esc_plan["floor"]])
+            # An online arm may apply one sub-step per hop: up to
+            # attempt_cap x (1 + max_escalations) of them (design §3.2).
+            n_substeps = max(len(specs), max_attempts * (1 + max_esc))
+            floor = min_seconds_per_case(n_substeps)
+            if not seconds_per_case > floor:
+                raise BenchError(
+                    f"seconds_per_case={seconds_per_case} is too small for this run: "
+                    f"{n_substeps} sub-step(s) may be applied within one case "
+                    f"(max(len(endpoints)={len(specs)}, attempt_cap={max_attempts} x "
+                    f"(1 + max_escalations={max_esc}))), so seconds_per_case must be "
+                    f"> {floor}")
         try:
             detector = make_detector(settings.serving.pii_detection)
         except ImportError as exc:
@@ -670,7 +752,7 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
                 group_report=group_report, min_group_size=min_group_size,
                 candidate=candidate, check_plan=check_plan, floor_plan=floor_plan,
                 efforts=efforts, baseline_settings=baseline_settings,
-                baseline=baseline,
+                baseline=baseline, esc_plan=esc_plan,
                 stamp={"suite_hash": suite_hash, "endpoints_hash": endpoints_hash,
                        "args": args, "started_at": started})
         except LeakageError as exc:
@@ -681,8 +763,42 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
             # integrity failure (`_exit_code`).
             print(f"feasible_bench: integrity error: {exc}", file=sys.stderr)
             return RunResult(exit_code=2, out_dir=out_dir, metrics={})
+        except ConfidenceError as exc:
+            # B67 item 5 (design §3.10): a served row the replay must read has
+            # no usable recorded confidence. The replay never guesses one.
+            print(f"feasible_bench: confidence error: {exc}", file=sys.stderr)
+            return RunResult(exit_code=1, out_dir=out_dir, metrics={})
     finally:
         await db.dispose()
+
+
+def _escalation_plan(base, settings, baseline, candidate, variants) -> dict:
+    """B67 item 5: each router arm's `EscalationParams`, read from configs
+    BEFORE `harness_settings` zeroes `max_escalations` for the sweep.
+    `by_variant[None]` (the baseline arms, the breaker control and every
+    weight variant) is the loaded config's, or the baseline overlay's;
+    `by_variant["candidate"]` is the loaded config with the candidate's
+    stated keys laid over it (the candidate is laid over the loaded config);
+    `floor` (the router_floor arm, on the loaded config) is the loaded
+    config's. The recorded temperature is the harness's, which never
+    overrides it. Refuses effort-first escalation (design §3.3)."""
+    run_t = settings.routing.confidence_logprob_temperature
+    configs = [(base, "the loaded routing config")]
+    if baseline is not None:
+        configs.append((baseline[1], "the baseline candidate overlay"))
+    for cfg, label in configs:
+        why = effort_first_refusal(cfg, label)
+        if why is not None:
+            raise BenchError(why)
+    loaded = params_from_routing(base.routing, run_t)
+    base_params = (params_from_routing(baseline[1].routing, run_t)
+                   if baseline is not None else loaded)
+    by_variant: dict[str | None, EscalationParams] = {None: base_params}
+    for name in variants:
+        by_variant[name] = base_params
+    if candidate is not None:
+        by_variant[CANDIDATE_ARM] = candidate_params(loaded, candidate.routing)
+    return {"by_variant": by_variant, "floor": loaded, "run_temperature": run_t}
 
 
 async def _run_loaded(*, cases, specs, settings, registry, detector,
@@ -690,7 +806,8 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                       out_dir, seed, live, keep_text, parity_tol, fixed,
                       group_report, min_group_size, candidate, check_plan,
                       stamp, floor_plan=None, efforts: tuple[str, ...] = (),
-                      baseline_settings=None, baseline=None) -> RunResult:
+                      baseline_settings=None, baseline=None,
+                      esc_plan: dict | None = None) -> RunResult:
     inner = make_backend(settings, registry) if live else SimulatedBackend(specs, seed)
     backend = _CountingBackend(inner)
     gate = Gate(settings, detector, registry=registry)
@@ -734,10 +851,21 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     for variant, cfg in scored_cfgs.items():
         static[arm_name("router_cold", variant)] = router_attempts(
             cfg, registry, cold_store, max_attempts)
+    # B67 item 5: with `--escalation`, every router arm's escalation params
+    # and the config its risk floors come from (the rule-8 check).
+    esc = esc_plan is not None
+    esc_params: dict[str, EscalationParams] = {}
+    esc_cfg: dict[str, object] = {}
+
+    def params_of(variant: str | None) -> EscalationParams | None:
+        return esc_plan["by_variant"][variant] if esc else None
+
     # router_online: one arm per variant, each learning only from ITS OWN
     # attempts, observed after each case in suite order.
     online = {arm_name("router_online", variant): OnlineArm(
-                  cfg, registry, max_attempts, seconds_per_case=seconds_per_case)
+                  cfg, registry, max_attempts, seconds_per_case=seconds_per_case,
+                  **({"max_escalations": params_of(variant).max_escalations}
+                     if esc else {}))
               for variant, cfg in scored_cfgs.items()}
     # router_online:breaker_off: the base (unvaried) config's control arm --
     # the same online arm with the step-7 breaker (Task 2/3) forced off, so
@@ -749,7 +877,8 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     if baseline_settings.routing.breaker.enabled:
         online["router_online:breaker_off"] = OnlineArm(
             baseline_settings, registry, max_attempts, seconds_per_case=seconds_per_case,
-            breaker=False)
+            breaker=False,
+            **({"max_escalations": params_of(None).max_escalations} if esc else {}))
     warm_prior_names = {arm_name("router_warm_prior", variant): cfg
                         for variant, cfg in scored_cfgs.items()}
     # router_floor (B80): only with a bounds file. Its own context per case
@@ -766,13 +895,32 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         print(f"feasible_bench: warning: {UNSPLIT_WARNING}", file=sys.stderr)
     strategy_names = (list(static) + floor_names + list(online)
                       + list(warm_prior_names))
+    esc_static: dict[str, object] = {}
+    if esc:
+        for variant, cfg in scored_cfgs.items():
+            for arm in ("router_cold", "router_online", "router_warm_prior"):
+                esc_params[arm_name(arm, variant)] = params_of(variant)
+                esc_cfg[arm_name(arm, variant)] = cfg
+            esc_static[arm_name("router_cold", variant)] = router_escalation_attempts(
+                cfg, registry, cold_store, max_attempts, params_of(variant))
+        if "router_online:breaker_off" in online:
+            esc_params["router_online:breaker_off"] = params_of(None)
+            esc_cfg["router_online:breaker_off"] = baseline_settings
+        if floor_arm is not None:
+            esc_params[floor_fit.ARM] = esc_plan["floor"]
+            esc_cfg[floor_fit.ARM] = floor_arm.settings
+            esc_static[floor_fit.ARM] = router_escalation_attempts(
+                floor_arm.settings, registry, None, max_attempts, esc_plan["floor"],
+                rt=floor_arm.router)
+    arm_stats = {name: ArmStats() for name in esc_params}
     case_index = {case.id: index for index, case in enumerate(cases)}
     output_tokens = expected_output_tokens(settings, None)
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     for stale in ("metrics.json", "report.md", "run.json", "groups.json", "groups.md",
-                  "check.json", "check.md", "efforts.jsonl", "efforts.json"):
+                  "check.json", "check.md", "efforts.jsonl", "efforts.json",
+                  "confidences.jsonl"):
         (out / stale).unlink(missing_ok=True)
 
     case_infos: list[CaseInfo] = []
@@ -784,6 +932,8 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     choices: list[Choice] = []
     sweep_served: list[tuple[str, str]] = []
     effort_lines: list[dict] = []
+    # B67 item 5: one line per successful ordinary-sweep row of a live run.
+    confidence_lines: list[dict] = []
     pinned_mismatches = 0
     generate_mismatches = 0
     widened = 0
@@ -833,11 +983,18 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
 
             tokens_seen: int | None = None
             rows_before_case = len(rows)   # rows[:rows_before_case] = cases < index
+            conf_table = ConfidenceTable(case.id)
             for endpoint in post_names:
+                conf: dict | None = {} if live else None
                 row, line, served, tokens_after = await _sweep_one(
                     pipeline, backend, case, endpoint, app_policy, index,
-                    keep_text=keep_text)
+                    keep_text=keep_text, confidence_out=conf)
                 rows.append(row)
+                if conf:   # live, and the row did not error
+                    confidence_lines.append({"case_id": case.id, "endpoint": endpoint,
+                                             **conf})
+                    conf_table.by_endpoint[endpoint] = (
+                        conf["answer_confidence"], conf["answer_confidence_source"])
                 matrix_f.write(json.dumps(line, sort_keys=True) + "\n")
                 matrix_f.flush()
                 if served is not None:
@@ -908,15 +1065,33 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                 row = rows_here.get(slug)
                 return row is None or row.error is not None
 
-            chains: dict[str, tuple[str, ...]] = {
-                name: strategy(inp, failed) for name, strategy in static.items()}
+            # B67 item 5: with `--escalation`, a router arm's chain is an
+            # `EscalationChain` replayed over this case's rows and confidences.
+            row_of = rows_by_endpoint.get
+            conf_of = conf_table.conf_of
+            esc_chains: dict = {}
+            chains: dict[str, tuple[str, ...]] = {}
+            for name, strategy in static.items():
+                if name in esc_static:
+                    esc_chains[name] = esc_static[name](inp, row_of, conf_of)
+                else:
+                    chains[name] = strategy(inp, failed)
+            floor_inp = None
             if floor_arm is not None:
                 floor_inp = replace(inp, ctx=floor_arm.context(case, ctx))
                 floor_modes[case.id] = floor_inp.ctx.quality_floor_mode
-                chains[floor_fit.ARM] = floor_arm(floor_inp, failed)
+                if esc:
+                    esc_chains[floor_fit.ARM] = esc_static[floor_fit.ARM](
+                        floor_inp, row_of, conf_of)
+                else:
+                    chains[floor_fit.ARM] = floor_arm(floor_inp, failed)
                 floor_statuses[case.id] = floor_arm.status(floor_inp)
             for name, arm in online.items():
-                chains[name] = arm.choose(inp, failed, case_index=index)
+                if esc:
+                    esc_chains[name] = arm.choose_escalation(
+                        inp, row_of, conf_of, esc_params[name], case_index=index)
+                else:
+                    chains[name] = arm.choose(inp, failed, case_index=index)
             # router_warm_prior: every row of cases < index, read at t_index.
             # Only rows swept BEFORE this case are passed; the store refuses
             # any row of this case or later (LeakageError).
@@ -924,16 +1099,37 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                 settings, rows[:rows_before_case], case_index=case_index,
                 scoring_case=index, seconds_per_case=seconds_per_case)
             for name, cfg in warm_prior_names.items():
-                chains[name] = router_attempts(cfg, registry, prior_store,
-                                               max_attempts)(inp, failed)
+                if esc:
+                    esc_chains[name] = router_escalation_attempts(
+                        cfg, registry, prior_store, max_attempts,
+                        esc_params[name])(inp, row_of, conf_of)
+                else:
+                    chains[name] = router_attempts(cfg, registry, prior_store,
+                                                   max_attempts)(inp, failed)
+            sources = {ep: src for ep, (_c, src) in conf_table.by_endpoint.items()}
+            for name, chain in esc_chains.items():
+                chains[name] = chain.attempts
+                arm_ctx = floor_inp.ctx if name == floor_fit.ARM else ctx
+                arm_stats[name].add(case.id, chain, sources, floor_violations(
+                    chain, arm_ctx, inp.eligible, esc_cfg[name].routing.risk_floors,
+                    list(settings.routing.tiers)))
 
             for name in strategy_names:
                 attempts = tuple(chains[name])
-                served = _served(attempts, rows_by_endpoint)
-                choices.append(Choice(case_id=case.id, strategy=name, endpoint=served,
-                                      attempts=attempts))
+                chain = esc_chains.get(name)
+                if chain is not None:
+                    served = chain.served
+                    choices.append(Choice(
+                        case_id=case.id, strategy=name, endpoint=served,
+                        attempts=attempts,
+                        hops=tuple((h.endpoint, h.outcome) for h in chain.hops)))
+                else:
+                    served = _served(attempts, rows_by_endpoint)
+                    choices.append(Choice(case_id=case.id, strategy=name,
+                                          endpoint=served, attempts=attempts))
                 record = _choice_record(case.id, name, attempts, served,
-                                        rows_by_endpoint, fixed)
+                                        rows_by_endpoint, fixed,
+                                        hops=chain.hops if chain is not None else None)
                 if name == floor_fit.ARM:
                     record["floor_status"] = floor_statuses[case.id]
                 choices_f.write(json.dumps(record, sort_keys=True) + "\n")
@@ -947,7 +1143,11 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                 chain = chains[name]
                 if not all(slug in rows_by_endpoint for slug in chain):
                     chain = ()
-                arm.observe(index, chain, rows_by_endpoint)
+                if esc:
+                    arm.observe_hops(index, esc_chains[name].hops if chain else (),
+                                     rows_by_endpoint)
+                else:
+                    arm.observe(index, chain, rows_by_endpoint)
 
     per_strategy = {n: strategy_metrics(case_infos, rows, choices, n)
                     for n in strategy_names}
@@ -962,8 +1162,9 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         1 for c in case_infos
         if c.expect_empty != (not c.eligible) or (not c.eligible and not c.rejected_ok))
 
+    floor_total = sum(st.floor_violations for st in arm_stats.values())
     exit_code = _exit_code(total_violations, per_strategy, empty_mismatches,
-                           widened, pinned_mismatches)
+                           widened, pinned_mismatches, floor_violations=floor_total)
 
     metrics = {
         "strategies": per_strategy,
@@ -982,6 +1183,12 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         "cases": case_summaries,
         "exit_code": exit_code,
     }
+    if esc:   # only then: an unflagged run's `metrics.json` keeps its keys
+        metrics["policy"]["floor_violations"] = floor_total
+        metrics["escalation"] = {
+            "params": {name: params_doc(p) for name, p in esc_params.items()},
+            "arms": {name: st.doc() for name, st in arm_stats.items()},
+        }
     if floor_arm is not None:
         metrics[floor_fit.ARM] = _floor_section(
             floor_plan, floor_arm, floor_statuses, floor_modes, per_strategy, fixed)
@@ -1017,6 +1224,19 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         run_stamp["baseline"] = baseline_doc
     if floor_arm is not None:
         run_stamp["notes"][floor_fit.ARM] = FLOOR_ARM_NOTE
+    if live:   # B67 item 5: only on a live run (simulated keeps its keys)
+        counts: dict[str, int] = {}
+        for line in confidence_lines:
+            src = str(line.get("answer_confidence_source"))
+            counts[src] = counts.get(src, 0) + 1
+        run_stamp["confidence"] = {
+            "temperature": settings.routing.confidence_logprob_temperature,
+            "rows": len(confidence_lines), "sources": dict(sorted(counts.items()))}
+    if esc:
+        run_stamp["escalation"] = {
+            "params": {name: params_doc(p) for name, p in esc_params.items()},
+            "note": ESCALATION_NOTE}
+        run_stamp["notes"]["escalation"] = ESCALATION_NOTE
     groups_doc: dict | None = None
     check_doc: dict | None = None
     keys = {case.id: case_keys(case.tags, case.app_policy, compiled=compiled.get(case.id))
@@ -1033,7 +1253,10 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             candidate_doc={"id": candidate.id, "name": candidate.name,
                            "routing": candidate.routing},
             run_exit_code=exit_code, mode=run_stamp["mode"], mismatches=mismatches,
-            baseline_doc=baseline_doc)))
+            baseline_doc=baseline_doc,
+            escalation_doc=(check_escalation_doc(
+                arm_stats[arms[0]], arm_stats[arms[1]], arms,
+                (esc_params[arms[0]], esc_params[arms[1]])) if esc else None))))
         (out / "check.json").write_text(_dump(check_doc), encoding="utf-8")
         (out / "check.md").write_text(render_check(check_doc), encoding="utf-8")
         # The process exit code. `metrics.json`'s `exit_code` stays the bench
@@ -1050,6 +1273,12 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         (out / "groups.json").write_text(_dump(groups_doc), encoding="utf-8")
         (out / "groups.md").write_text(
             render_group_report(groups_doc, detail=HEADLINE_ROUTER), encoding="utf-8")
+    if live:
+        # Unrounded (JSON float repr round-trips): the replay compares it with
+        # a threshold by a strict `<`, and rounding could flip a decision.
+        with open(out / "confidences.jsonl", "w", encoding="utf-8") as f:
+            for line in confidence_lines:
+                f.write(json.dumps(line, sort_keys=True) + "\n")
     if efforts:
         with open(out / "efforts.jsonl", "w", encoding="utf-8") as f:
             for line in effort_lines:
@@ -1234,13 +1463,18 @@ def _served(attempts: tuple[str, ...], rows_by_endpoint: dict[str, MatrixRow]
 
 def _choice_record(case_id: str, strategy: str, attempts: tuple[str, ...],
                    served: str | None, rows_by_endpoint: dict[str, MatrixRow],
-                   fixed: str | None) -> dict:
+                   fixed: str | None, hops=None) -> dict:
     """One `choices.jsonl` line: the attempt chain, the served endpoint and
     the chain's outcome (`oracle.attempt_outcome`). Outcome fields are
     `None` when the chain names an endpoint with no row on this case (a
     violation, scored by `strategy_metrics`)."""
     scorable = all(slug in rows_by_endpoint for slug in attempts)
-    outcome = attempt_outcome(rows_by_endpoint, attempts) if scorable else None
+    if hops is not None:   # B67 item 5: an escalation-aware chain
+        outcome = (escalation_outcome(
+            rows_by_endpoint, tuple((h.endpoint, h.outcome) for h in hops), served)
+            if scorable else None)
+    else:
+        outcome = attempt_outcome(rows_by_endpoint, attempts) if scorable else None
     served_row = rows_by_endpoint.get(served) if served is not None else None
     record = {
         "case_id": case_id, "strategy": strategy, "endpoint": served,
@@ -1255,11 +1489,15 @@ def _choice_record(case_id: str, strategy: str, attempts: tuple[str, ...],
     }
     if strategy.startswith("fixed:"):
         record["fallback_used"] = not attempts or attempts[0] != fixed
+    if hops is not None:   # only then: an unflagged run's lines keep their keys
+        record["hops"] = [{"endpoint": h.endpoint, "kind": h.kind, "outcome": h.outcome}
+                          for h in hops]
     return record
 
 
 def _exit_code(total_violations: int, per_strategy: dict[str, dict],
-               empty_mismatches: int, widened: int, pinned_mismatches: int) -> int:
+               empty_mismatches: int, widened: int, pinned_mismatches: int,
+               floor_violations: int = 0) -> int:
     """`2` on any integrity failure, else `0`: a policy violation (raw count
     or any strategy's rate), an empty-set mismatch, a gate that widened the
     eligible set, or a pinned call served by another endpoint (impossible by
@@ -1270,6 +1508,8 @@ def _exit_code(total_violations: int, per_strategy: dict[str, dict],
         or empty_mismatches > 0
         or widened > 0
         or pinned_mismatches > 0
+        # B67 item 5: a replayed hop below its rule-8 floor (`--escalation`).
+        or floor_violations > 0
     )
     return 2 if failed else 0
 
@@ -1377,11 +1617,37 @@ def _report(metrics: dict, run: dict) -> str:
     floor = metrics.get(floor_fit.ARM)
     if floor is not None:
         lines += _floor_report(floor)
+    if "escalation" in metrics:   # B67 item 5: only with --escalation
+        lines += _escalation_report(metrics)
 
     lines += ["## Deferred metrics", ""]
     lines += [f"- {item}" for item in DEFERRED_METRICS]
     lines.append("")
     return "\n".join(lines)
+
+
+#: report.md's escalation table columns (B67 item 5).
+ESCALATION_COLS = ("escalated_share", "escalations", "repeat_calls", "escalation_skipped",
+                   "exhausted_after_paid", "floor_violations", "default_confidence_share")
+
+
+def _escalation_report(metrics: dict) -> list[str]:
+    """report.md's escalation section: each router arm's params and counts."""
+    esc = metrics["escalation"]
+    lines = ["## Escalation replay", "", ESCALATION_NOTE, "",
+             f"- **floor_violations (rule 8, every arm)**: "
+             f"{_fmt(metrics['policy']['floor_violations'])}", "",
+             "| strategy | threshold | max_escalations | temperature | "
+             + " | ".join(ESCALATION_COLS) + " |",
+             "|---|---|---|---|" + "---|" * len(ESCALATION_COLS)]
+    for name, arm in esc["arms"].items():
+        p = esc["params"][name]
+        lines.append(
+            f"| {name} | {_fmt(p['confidence_escalation_threshold'])} | "
+            f"{p['max_escalations']} | {_fmt(p['confidence_logprob_temperature'])} | "
+            + " | ".join(_fmt(arm[c]) for c in ESCALATION_COLS) + " |")
+    lines.append("")
+    return lines
 
 
 def _floor_report(floor: dict) -> list[str]:
