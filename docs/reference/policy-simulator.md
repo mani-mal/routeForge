@@ -1574,16 +1574,55 @@ nothing, even when the capacity model would have refused it with exit `2`.
      whole-request `latency_ms` of old ones, as they are. Old rows' figures include
      RouteForge's own time, so the mean of such an export sits between the two; the
      counts `rows.backend_ms` and `rows.simulated` say how mixed it is.
-  3. `endpoint_mean` — otherwise the endpoint's **mean** recorded latency over the simulated
+  3. `endpoint_fit` (B66 item 3) — otherwise, where the endpoint's own served calls support
+     it, a **straight line of their `backend_ms` on completion tokens**, at the row's
+     completion count in that arm (the count it is priced at). It applies to every row that
+     would otherwise get the mean: a row the arm **moves** to the endpoint, and a row recorded
+     as failed that the arm routes there — so on an export with `backend_ms` the current arm
+     can change too. See "The service-time fit" below.
+  4. `endpoint_mean` — otherwise the endpoint's **mean** recorded latency over the simulated
      rows it served alone. The mean, not the median §4.1 reports as the replayed latency:
      offered load is the arrival rate times the mean service time, and with skewed service
      times the median understates it badly (research §21.5).
-  4. `replay` — the endpoint served no simulated row alone: replay's one latency for it, its
+  5. `replay` — the endpoint served no simulated row alone: replay's one latency for it, its
      observed median, else the snapshot's signal, else the tier default (`replay_source`
      says which).
 
   `service_time_sources` counts the rows under each, per endpoint and arm. The report prints
   a sentence when a tenth or more of an endpoint's service time is `replay`.
+- **The service-time fit** (B66 item 3; `app/eval/capacity.py::endpoint_fits`). Per
+  endpoint, from the recorded rows alone, so the same for both arms and every scenario:
+  - **Fit set:** the simulated rows the endpoint served alone (`served_alone_by`) that carry
+    a usable `backend_ms`, a backend-reported `completion_tokens` (an integer ≥ 0, not the
+    router's estimate) and a `verify_mode` other than `waived_stream` or `incremental` (a
+    stream's `backend_ms` is how long it was open, not a function of tokens; streamed rows
+    keep their own `recorded` time). **Rows without `backend_ms` never enter a fit** — an
+    export written before 2026-12-25 has no fit set, and its figures are exactly what they
+    were (`tests/eval/test_capacity_item3_regression.py`).
+  - **Fit:** ordinary least squares of `S = backend_ms` on `c = completion_tokens`, computed
+    exactly (integer sums, `fractions.Fraction`), so it does not depend on row order and no
+    float decides a gate. A prediction is rounded half up to whole milliseconds.
+  - **Gates**, in order; the first that fails names the reason and the endpoint's rows get
+    its mean: (1) at least 30 rows, else `too_few_rows`; (2) at least 5 distinct completion
+    counts spanning at least 32 tokens, else `no_token_spread`; (3) a slope ≥ 0, else
+    `negative_slope`; (4) the line ≥ 0 at the smallest fitted count, else
+    `negative_at_range_start`; (5) a **time-split check**: sort the fit set by (`ts`,
+    `request_id`), fit the earlier half (its line clamped into its own range) and predict
+    the later half; the fit's mean absolute error must be no worse than the earlier half's
+    mean predicting the same rows, else `no_better_than_mean`. Both errors are printed.
+  - **Clamped, never extrapolated:** `c` is moved into the fit set's `[c_min, c_max]` before
+    the line is applied. A clamped row is counted (`fit_clamped_rows`) and the share of the
+    arm's fitted service time on the endpoint that came from clamped rows is reported
+    (`fit_clamped_share`); at a tenth or more the report says so, and that a longer
+    request's time is understated.
+  - **Never borrowed.** An endpoint with no fit set, or a rejected fit, gets its own mean —
+    never another endpoint's line, even one with the same model behind it.
+  - **The assumption it adds**, printed once when a fit is used: a moved request generates as
+    many tokens on its new endpoint as it was recorded (or estimated) generating — the same
+    assumption its cost already makes.
+  - **Prompt tokens are not a predictor.** On the first real `backend_ms` export (lab,
+    2026-12-26, `opencode` rows), a second term in prompt tokens changed the time-split
+    error by +0.7% (worse); the rule was to add it only for a gain of 10% or more.
 - **A tier default is not a service time.** The tier default (`config/routing.yaml`: 200 /
   500 / 1000 ms by tier) is a constant of the routing score. When it is all an arm has for
   an endpoint — no simulated row served by it alone, no usable latency signal in the
@@ -1710,30 +1749,32 @@ Every capacity section opens with this, verbatim:
 > the record was written minus its recorded latency) and is in service from then for its
 > service time: requests and tokens are counted in the bucket of arrival, service time in
 > every bucket it runs through. Service time is the request's own recorded latency where
-> replay serves it on the endpoint that served it alone; otherwise that endpoint's mean
-> recorded latency; otherwise replay's latency for the endpoint, unless that is only a tier
-> default, which is not a service time: no concurrency figure is then computed. A latency the
-> proposal asserts replaces all three. A recorded latency is what RouteForge recorded for the
-> whole request, not the backend's own time: it includes the time RouteForge spent before and
-> after the backend call and any time the request waited in the endpoint's own queue, and for
-> a request that failed over it cannot be attributed to one endpoint, so it is not used. So
-> concurrency from recorded requests is the number in flight as recorded, waiting included,
-> not the number an idle endpoint would have had in service. The window ends when the last
-> recorded request ended; service time that runs past it is in no bucket and is reported as a
-> share. A peak is a maximum over buckets: it grows with a longer window and with a shorter
-> bucket even for a steady stream, so every peak is printed with the average over the whole
-> window and the share of buckets above the limit. Nothing here models queueing, batching,
-> autoscaling, the serving engine's real concurrency behaviour, load that reaches an endpoint
-> without passing through RouteForge, bursts shorter than a bucket, or the load of failover
-> attempts. RouteForge does not know what an endpoint does above a stated limit (queue, shed
-> or slow down), so no rejection and no delay is predicted. An export of a few buckets says
-> little.
+> replay serves it on the endpoint that served it alone; otherwise, where the endpoint's own
+> served calls support it, a straight-line fit of their backend time on completion tokens,
+> else that endpoint's mean recorded latency; otherwise replay's latency for the endpoint,
+> unless that is only a tier default, which is not a service time: no concurrency figure is
+> then computed. A latency the proposal asserts replaces all three. A recorded latency is
+> what RouteForge recorded for the whole request, not the backend's own time: it includes the
+> time RouteForge spent before and after the backend call and any time the request waited in
+> the endpoint's own queue, and for a request that failed over it cannot be attributed to one
+> endpoint, so it is not used. So concurrency from recorded requests is the number in flight
+> as recorded, waiting included, not the number an idle endpoint would have had in service.
+> The window ends when the last recorded request ended; service time that runs past it is in
+> no bucket and is reported as a share. A peak is a maximum over buckets: it grows with a
+> longer window and with a shorter bucket even for a steady stream, so every peak is printed
+> with the average over the whole window and the share of buckets above the limit. Nothing
+> here models queueing, batching, autoscaling, the serving engine's real concurrency
+> behaviour, load that reaches an endpoint without passing through RouteForge, bursts shorter
+> than a bucket, or the load of failover attempts. RouteForge does not know what an endpoint
+> does above a stated limit (queue, shed or slow down), so no rejection and no delay is
+> predicted. An export of a few buckets says little.
 
 `capacity.not_modelled` carries the exclusions as ids: `queueing`, `batching`,
 `autoscaling`, `engine_concurrency`, `external_load`, `sub_bucket_bursts`, `failover_load`,
 `moved_request_latency`, `overload_behaviour`. (`moved_request_latency`: a request replay
-moves to an endpoint it never ran on gets that endpoint's mean service time, not a
-prediction of its own.)
+moves to an endpoint it never ran on gets a model of its service time there — the
+endpoint's fitted line on completion tokens where the fit passes its gates (§11.5), else the
+endpoint's mean — not a time of its own. A fit is still a model, so the id stays.)
 
 - **No predicted rejection.** `newly_rejected` stays a policy figure. Nothing in the capacity
   block counts a request as lost: live, a refused request fails over to the next candidate,
@@ -1761,7 +1802,8 @@ file — `bucket_seconds`, `min_buckets`), and nothing else changes:
 | `volume_scale` | `base` (the file's) and `proposal`, each `{"*": global, "<app>": value}` |
 | `not_modelled` | the nine ids of §11.7 |
 | `window_too_short` | when true, `endpoints` is empty, both `peak` entries are null and both `concurrency_not_computed` lists are empty |
-| `endpoints.<slug>.<arm>` | `requests` (volume-scaled); `active_buckets`; `service_time_sources` (`recorded`, `endpoint_mean`, `replay`, `asserted` — rows); `service_time_ms` (`mean`, `max` over those rows; null with none); `replay_share` (the share of the rows' service time that is `replay`) and `replay_source`; `service_ms_after_window` and `service_after_window_share` (that amount over all the service time the arm placed on the endpoint; null with no row there or with no service time); `estimated_token_rows`; `demand.<dimension>.{peak, p95, mean_window, mean_active}` (all null for `concurrency` when the arm has no service time for the endpoint, §11.5); and `limits.<limit>` — the §11.5 figures, only for limits stated for that arm |
+| `endpoints.<slug>.<arm>` | `requests` (volume-scaled); `active_buckets`; `service_time_sources` (`recorded`, `endpoint_mean`, `replay`, `asserted` — rows; plus `endpoint_fit` when the block has `service_fits`); `service_time_ms` (`mean`, `max` over those rows; null with none); `replay_share` (the share of the rows' service time that is `replay`) and `replay_source`; `service_ms_after_window` and `service_after_window_share` (that amount over all the service time the arm placed on the endpoint; null with no row there or with no service time); `estimated_token_rows`; `demand.<dimension>.{peak, p95, mean_window, mean_active}` (all null for `concurrency` when the arm has no service time for the endpoint, §11.5); and `limits.<limit>` — the §11.5 figures, only for limits stated for that arm; when the block has `service_fits`, `fit_clamped_rows` and `fit_clamped_share` (§11.5; null with no fitted row); beside a stated `output_tokens_per_minute` only, `output_tokens_spanning_share` (§11.9; null with no output tokens or no service time) |
+| `service_fits` | B66 item 3; present only when some endpoint has a non-empty fit set (never on an export without `backend_ms`): `{slug: {basis: "backend_ms", n, used, rejected (null or the §11.5 gate id), intercept_ms, ms_per_completion_token (null when the fit stopped at gate 1 or 2), completion_range: [c_min, c_max], fit_check: {mae_mean_ms, mae_fit_ms} (null unless gate 5 ran)}}` |
 | `limits.<limit>.not_computed` | null, or `"tier_default_service_time"` on a `max_concurrency` the arm has no service time for; `limit` is still the stated value and every other figure is null |
 | `peak.<arm>` | the arm's most loaded stated limit **among those with a figure**, with its context: `endpoint`, `limit`, `utilisation` (the peak), `bucket`, `p95`, `mean_window`, `buckets_over_share`, `bucket_seconds`, `buckets` (the window's), `service_after_window_share` (that endpoint's); null when the arm has no stated limit with a figure |
 | `concurrency_not_computed.<arm>` | the endpoints, sorted, whose stated `max_concurrency` has no figure in that arm: what `peak.<arm>` was chosen without. Usually empty |
@@ -1777,7 +1819,12 @@ window is too short) and `peak_concurrency_not_computed` (the proposed arm's lis
 stated limits and proposes no remedy…", the window and what the two averages are over, the
 volume sentence when a scale is in use, each arm's peak load with its average and the share
 of buckets above the limit, then per endpoint its requests, active buckets and service
-time (mean, longest, and how many rows used each source), a utilisation table (one row per
+time (mean, longest, and how many rows used each source), the endpoint's service-time fit
+when it has a fit set — "Service time of rows moved here (or recorded as failed) is fitted
+from this endpoint's own served calls: `a` ms + `b` ms per completion token (`n` calls,
+completions `c_min`-`c_max`; on the later half of the export the fit's mean error was `x`
+ms, the endpoint mean's `y` ms). Rows given it: current `N`, proposed `M`." or "No
+service-time fit for `<slug>` (`<reason>`); moved rows get its mean." — a utilisation table (one row per
 stated limit per arm: stated, peak, avg (window), avg (active), buckets over 100%, requests
 arriving in those buckets, peak bucket) and a demand table. A comparison gets one more table
 column, last — `peak / avg load (proposed)`, in the form of §11.6 — one `## Capacity`
@@ -1805,16 +1852,25 @@ arrival pattern, run through `capacity_block` — and the method for each is in 
   wall-clock time** (`docs/reference/routing-outcomes.md` §3.2). The arrival estimate and
   the service time both rest on it; how far the sum is from wall-clock is unmeasured
   (research §21.5.4, E10c and E10e).
-- **A request recorded as failed gets the endpoint's mean service time.** A row recorded as
+- **A request recorded as failed gets the endpoint's fitted or mean service time.** A row recorded as
   `backend_failed` or `verify_failed`, one that failed over, or one that was rejected, that
   an arm routes, never uses its own latency: a failure row's latency is wall-clock from the
   request handler, not a service time. So a failure that held a slot for a long timeout is
-  counted at the mean: with one row in ten recorded as a 120 s `backend_failed` timeout
+  counted at the fitted time for its (estimated) completion count, else at the mean: with one row in ten recorded as a 120 s `backend_failed` timeout
   among 10 s requests, mean concurrency read 0.968 where holding the slot for 120 s would
   give 2.03.
-- **A moved request has no service time of its own.** It gets the mean of the endpoint it is
-  moved to (or replay's latency for it), whatever its size; where that latency is only a
-  tier default there is no concurrency figure at all (§11.5).
+- **A moved request has no service time of its own.** It gets the fitted line of the endpoint
+  it is moved to, at its own completion count, where that endpoint's `backend_ms` calls pass
+  the fit's gates (§11.5); otherwise the endpoint's mean, whatever its size (or replay's
+  latency for it; where that is only a tier default there is no concurrency figure at all).
+  The fit is a straight line through the calls the endpoint served **under the load it had
+  then**: `backend_ms` includes waiting inside the endpoint, so a congested period raises the
+  line, and nothing feeds a moved row's extra load back into it. A level shift (the same mix
+  served slower later) is not something a per-token line can follow. Synthetic (two
+  endpoints, 3 and 12 ms per token, a long-completion application moved onto the slow one):
+  the fit's `mean_window` on the destination was within 0.2–0.7% of the truth where the mean
+  read 50–54% low; with a per-token rate of 12 ms calm and 20 ms busy the fit carried 17 ms
+  throughout; with moved completions ten times the fitted range the clamp read 77% low.
 - **The export is right-truncated, which understates an arm whose service time is not the
   recorded one.** The window ends when the last recorded request ended; service time an
   asserted, mean or replayed latency places after it is in no bucket. On a 30-minute export
@@ -1844,7 +1900,16 @@ arrival pattern, run through `capacity_block` — and the method for each is in 
   moving more traffic onto that endpoint multiplies the inflated service time, and nothing
   feeds the extra load back into it (no queue is modelled).
 - **Tokens are not spread.** A long generation's tokens are all counted in the bucket it
-  arrived in, although the endpoint produces them over the whole service time.
+  arrived in, although the endpoint produces them over the whole service time. Beside a
+  stated `output_tokens_per_minute`, `output_tokens_spanning_share` (B66 item 6) says how
+  much this can matter: the share of the arm's output tokens on the endpoint from requests
+  whose service interval ends after their arrival bucket. At a tenth or more the report
+  says that a busy bucket's output-token rate is overstated and the buckets after it
+  understated. It is a disclosure, not a correction: no figure changes with it. It is an
+  upper bound on the tokens a spread would move (all of a spanning request's tokens are
+  counted, not only the part after its bucket). On the lab's 2026-10-08 run 2 it was
+  0.6–1.8% per endpoint; on the 2026-12-26 `opencode` export (agent-loop generations up to
+  24k tokens) it was **20.7%** on `inkling-2-mini` at 60 s buckets.
 - **Arrival is an estimate** (`ts` minus the recorded latency) on a row written before
   `request_started_at` (B66 item 9), and a failure row's latency includes gate time
   (`docs/reference/routing-outcomes.md` §3.2).

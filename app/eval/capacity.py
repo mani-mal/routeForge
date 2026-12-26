@@ -66,6 +66,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 
 from app.eval.proposal import (CAPACITY_LIMITS, MAX_VOLUME_SCALE, ProposalError, _check_keys,
                                _finite_number, _finite_positive, _opt_dict, validate_capacity_limits,
@@ -95,7 +96,8 @@ DEMANDS = tuple(DEMAND_FOR[limit] for limit in CAPACITY_LIMITS)
 
 #: What a capacity figure does NOT model, as stable ids for `capacity.not_modelled`.
 #: `moved_request_latency`: a request replay moves to an endpoint it never ran
-#: on gets that endpoint's mean service time, not one of its own.
+#: on gets a MODEL of its service time there -- the endpoint's fitted line on
+#: completion tokens (B66 item 3) or its mean -- not one of its own.
 NOT_MODELLED = ("queueing", "batching", "autoscaling", "engine_concurrency", "external_load",
                 "sub_bucket_bursts", "failover_load", "moved_request_latency",
                 "overload_behaviour")
@@ -394,8 +396,10 @@ def volume_for(volume: dict[str, float], app_id: str) -> float:
 
 # --- service time (spec §5.4) -------------------------------------------------------
 
-#: Where a row's service time came from, in the order they are tried.
-SERVICE_TIME_SOURCES = ("recorded", "endpoint_mean", "replay", "asserted")
+#: Where a row's service time came from. `asserted` is tried first and
+#: replaces the rest; then `recorded`, `endpoint_fit` (B66 item 3),
+#: `endpoint_mean` and `replay`, in that order.
+SERVICE_TIME_SOURCES = ("recorded", "endpoint_fit", "endpoint_mean", "replay", "asserted")
 
 
 def served_alone_by(row: dict) -> str | None:
@@ -432,6 +436,171 @@ def endpoint_means(results: list[RowResult]) -> dict[str, int]:
     return {slug: (2 * total + n) // (2 * n) for slug, (total, n) in sums.items()}
 
 
+# --- service time of a row that moves (B66 item 3) -----------------------------------
+
+#: The fewest rows a fit is made from: the same floor as `--min-rows`.
+FIT_MIN_ROWS = 30
+#: The fewest distinct completion counts, and the narrowest range of them, a
+#: fit needs: a line through one cluster of sizes says nothing about others.
+FIT_MIN_DISTINCT = 5
+FIT_MIN_SPREAD = 32
+#: `verify_mode`s whose `backend_ms` is the time a stream was OPEN (per-chunk
+#: redaction, slow-client backpressure): occupancy, not a function of tokens.
+STREAMED_VERIFY_MODES = frozenset({"waived_stream", "incremental"})
+#: Why an endpoint's fit is not used, in the order the gates are checked.
+FIT_REJECTIONS = ("too_few_rows", "no_token_spread", "negative_slope",
+                  "negative_at_range_start", "no_better_than_mean")
+#: A share of an arm's fitted service time on an endpoint from clamped rows
+#: that gets a sentence.
+MATERIAL_CLAMPED_SHARE = 0.1
+
+
+def fit_completion_tokens(row: dict) -> int | None:
+    """The row's BACKEND-reported completion count, or None when it has none:
+    not an integer >= 0, or the row's token counts are RouteForge's own
+    estimate (`replay_tokens`: a served call that reported no usage)."""
+    value = row.get("completion_tokens")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return None if replay_tokens(row)[2] else value
+
+
+def _ols(points: list[tuple[int, int]]) -> tuple[Fraction, Fraction] | None:
+    """`(intercept, slope)` of the least-squares line of `S` on `c` over
+    `(c, S)` integer pairs, as exact `Fraction`s, or None when every `c` is
+    the same. Integer sums, so the result does not depend on their order."""
+    n = len(points)
+    sc = sum(c for c, _ in points)
+    ss = sum(s for _, s in points)
+    scc = sum(c * c for c, _ in points)
+    scs = sum(c * s for c, s in points)
+    denominator = n * scc - sc * sc
+    if not denominator:
+        return None
+    slope = Fraction(n * scs - sc * ss, denominator)
+    return Fraction(ss) / n - slope * Fraction(sc, n), slope
+
+
+def _half_up(value: Fraction) -> int:
+    """`value` rounded half up to an integer, exactly."""
+    return math.floor(value + Fraction(1, 2))
+
+
+@dataclass(frozen=True)
+class ServiceFit:
+    """One endpoint's straight line of `backend_ms` on completion tokens over
+    the calls it served alone (`endpoint_fits`), and whether it passed every
+    gate. Every number is an exact `Fraction`: no float decides a gate."""
+
+    n: int
+    c_min: int
+    c_max: int
+    intercept: Fraction | None = None
+    slope: Fraction | None = None
+    rejected: str | None = None
+    mae_mean: Fraction | None = None     # the first half's mean, on the second half
+    mae_fit: Fraction | None = None      # the first half's fit, on the second half
+
+    @property
+    def used(self) -> bool:
+        return self.rejected is None
+
+    def clamp(self, completion: int) -> int:
+        """`completion` moved into the fitted range `[c_min, c_max]` (owner
+        decision D2): never a prediction past the endpoint's own evidence."""
+        return min(max(completion, self.c_min), self.c_max)
+
+    def exact(self, completion: int) -> Fraction:
+        """The unrounded fitted service time at `completion`, clamped."""
+        return self.intercept + self.slope * self.clamp(completion)
+
+    def predict(self, completion: int) -> int:
+        """The fitted service time in whole milliseconds (half up), clamped."""
+        return _half_up(self.exact(completion))
+
+    def to_block(self) -> dict:
+        def num(value: Fraction | None) -> float | None:
+            return None if value is None else float(value)
+
+        checked = self.mae_mean is not None
+        return {"basis": "backend_ms", "n": self.n, "used": self.used,
+                "rejected": self.rejected,
+                "intercept_ms": num(self.intercept),
+                "ms_per_completion_token": num(self.slope),
+                "completion_range": [self.c_min, self.c_max],
+                "fit_check": ({"mae_mean_ms": _half_up(self.mae_mean),
+                               "mae_fit_ms": _half_up(self.mae_fit)} if checked else None)}
+
+
+def fit_sets(results: list[RowResult]) -> dict[str, list[tuple[int, str, int, int]]]:
+    """Per endpoint, the calls a fit is made from: `(written ms, request_id,
+    completion tokens, backend_ms)` for every simulated row the endpoint served
+    alone (`served_alone_by`) with a usable `backend_ms`, a backend-reported
+    completion count, and no streamed `verify_mode` (owner decision D1: rows
+    without `backend_ms` -- every row written before the column -- never enter
+    a fit). Sorted by time, then request id."""
+    sets: dict[str, list[tuple[int, str, int, int]]] = {}
+    for r in results:
+        slug = served_alone_by(r.row)
+        backend = backend_ms(r.row)
+        completion = fit_completion_tokens(r.row)
+        if (slug is None or backend is None or completion is None
+                or r.row.get("verify_mode") in STREAMED_VERIFY_MODES):
+            continue
+        written = written_ms(r.row)
+        sets.setdefault(slug, []).append(
+            (-1 if written is None else written, str(r.row.get("request_id")), completion,
+             backend))
+    return {slug: sorted(points) for slug, points in sorted(sets.items())}
+
+
+def _time_split(points: list[tuple[int, str, int, int]]) -> tuple[Fraction, Fraction]:
+    """`(mae_mean, mae_fit)`: fit on the earlier half of the (time-sorted)
+    fit set and predict the later half, against the earlier half's mean. The
+    earlier half's line is clamped into its own range; with one completion
+    count in it, it is its mean."""
+    half = len(points) // 2
+    first = [(c, s) for _, _, c, s in points[:half]]
+    second = [(c, s) for _, _, c, s in points[half:]]
+    mean = Fraction(sum(s for _, s in first), len(first))
+    line = _ols(first) or (mean, Fraction(0))
+    low, high = min(c for c, _ in first), max(c for c, _ in first)
+
+    def mae(predict: Callable[[int], Fraction]) -> Fraction:
+        return Fraction(sum(abs(s - predict(c)) for c, s in second)) / len(second)
+
+    return mae(lambda c: mean), mae(lambda c: line[0] + line[1] * min(max(c, low), high))
+
+
+def fit_endpoint(points: list[tuple[int, str, int, int]]) -> ServiceFit:
+    """The fit for one endpoint's fit set (`fit_sets`), gated: the first gate
+    that fails names the reason, and a rejected fit is never used."""
+    pairs = [(c, s) for _, _, c, s in points]
+    counts = [c for c, _ in pairs]
+    n, c_min, c_max = len(pairs), min(counts), max(counts)
+    if n < FIT_MIN_ROWS:
+        return ServiceFit(n, c_min, c_max, rejected="too_few_rows")
+    if len(set(counts)) < FIT_MIN_DISTINCT or c_max - c_min < FIT_MIN_SPREAD:
+        return ServiceFit(n, c_min, c_max, rejected="no_token_spread")
+    intercept, slope = _ols(pairs)
+    if slope < 0:
+        return ServiceFit(n, c_min, c_max, intercept, slope, rejected="negative_slope")
+    if intercept + slope * c_min < 0:
+        return ServiceFit(n, c_min, c_max, intercept, slope, rejected="negative_at_range_start")
+    mae_mean, mae_fit = _time_split(points)
+    return ServiceFit(n, c_min, c_max, intercept, slope,
+                      rejected=None if mae_fit <= mae_mean else "no_better_than_mean",
+                      mae_mean=mae_mean, mae_fit=mae_fit)
+
+
+def endpoint_fits(results: list[RowResult]) -> dict[str, ServiceFit]:
+    """`{endpoint: ServiceFit}` for every endpoint with a non-empty fit set
+    (`fit_sets`), used or rejected. Empty on an export without `backend_ms`.
+    A fit is never borrowed from another endpoint, even one with the same
+    model behind it."""
+    return {slug: fit_endpoint(points) for slug, points in fit_sets(results).items()}
+
+
 #: Where replay's own latency for an endpoint came from, by
 #: `ArmResult.latency_source`: `(the location to name, what to call it)`.
 #: Nobody wrote `endpoints.<slug>.latency_ms` for these.
@@ -460,7 +629,8 @@ def _placeable_ms(latency: float | None, slug: str, source: str | None) -> int:
                f"finite number of milliseconds from 0 to {MAX_SERVICE_MS} (24 hours)")
 
 
-def service_time(r: RowResult, arm: str, means: dict[str, int]) -> tuple[int, str]:
+def service_time(r: RowResult, arm: str, means: dict[str, int],
+                 fits: dict[str, ServiceFit] | None = None) -> tuple[int, str]:
     """`(milliseconds, source)` for a row `arm` routed (spec §5.4):
 
     - `asserted`: the proposal asserts a latency for the arm's endpoint. It
@@ -468,6 +638,11 @@ def service_time(r: RowResult, arm: str, means: dict[str, int]) -> tuple[int, st
       replaces every other source;
     - `recorded`: the arm serves the row on the endpoint that served it
       alone, so the row's own recorded latency is its service time there;
+    - `endpoint_fit` (B66 item 3): the endpoint has a fit that passed every
+      gate (`fits`, `endpoint_fits`): its straight line of `backend_ms` on
+      completion tokens at the arm's completion count, clamped into the
+      fitted range. It applies to every row that would otherwise get the
+      mean: a row the arm moves, and a row recorded as failed that it routes;
     - `endpoint_mean`: the endpoint's mean recorded latency (`means`);
     - `replay`: no simulated row was served alone by the endpoint, so the
       one latency replay has for it -- the snapshot's signal, else the tier
@@ -479,6 +654,9 @@ def service_time(r: RowResult, arm: str, means: dict[str, int]) -> tuple[int, st
         return _placeable_ms(result.latency_ms, result.model, "proposal"), "asserted"
     if served_alone_by(r.row) == result.model:
         return service_ms_recorded(r.row), "recorded"
+    fit = (fits or {}).get(result.model)
+    if fit is not None and fit.used:
+        return fit.predict(result.completion_tokens or 0), "endpoint_fit"
     if result.model in means:
         return means[result.model], "endpoint_mean"
     return _placeable_ms(result.latency_ms, result.model, result.latency_source), "replay"
@@ -519,6 +697,16 @@ class EndpointLoad:
     #: placed from a TIER DEFAULT. Not a service time, so a bucket it alone
     #: reaches is not active when concurrency is withheld (`_arm_block`).
     default_ms: dict[int, int] = field(default_factory=dict)
+    #: B66 item 3: the part of `service_ms` from source `endpoint_fit`, and
+    #: the rows (and their milliseconds) whose completion count was clamped
+    #: into the fitted range.
+    fit_ms: int = 0
+    fit_clamped_rows: int = 0
+    fit_clamped_ms: int = 0
+    #: B66 item 6: per application, the completion tokens of rows whose
+    #: service interval ends after their arrival bucket (a disclosure: they
+    #: are still counted in the arrival bucket).
+    spanning_output: dict[str, int] = field(default_factory=dict)
 
     def cell(self, bucket: int, app_id: str) -> list[int]:
         return self.cells.setdefault(bucket, {}).setdefault(app_id, [0, 0, 0, 0])
@@ -526,7 +714,8 @@ class EndpointLoad:
 
 def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
              last_bucket: int | None = None,
-             means: dict[str, int] | None = None) -> dict[str, EndpointLoad]:
+             means: dict[str, int] | None = None,
+             fits: dict[str, ServiceFit] | None = None) -> dict[str, EndpointLoad]:
     """`{endpoint: EndpointLoad}` for one arm: every row the arm ROUTED, on
     the endpoint replay served it from. A rejected row adds nothing; a row
     with no `ts` cannot be placed and adds nothing (the block counts those).
@@ -534,8 +723,10 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
 
     Service time past `last_bucket` (the window's last) goes to
     `after_window` instead of a bucket; with `last_bucket=None` nothing is
-    cut off. `means` defaults to `endpoint_means(results)`."""
+    cut off. `means` defaults to `endpoint_means(results)`, `fits` to
+    `endpoint_fits(results)`."""
     means = endpoint_means(results) if means is None else means
+    fits = endpoint_fits(results) if fits is None else fits
     bucket_ms = bucket_seconds * 1000
     loads: dict[str, EndpointLoad] = {}
     # B66 item 8: per (endpoint, application), the runs of FULL buckets a
@@ -555,7 +746,7 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
             continue
         app_id = r.row["application_id"]
         load = loads.setdefault(result.model, EndpointLoad())
-        service, source = service_time(r, arm, means)
+        service, source = service_time(r, arm, means, fits)
         load.rows += 1
         load.sources[source] += 1
         load.service_ms += service
@@ -567,6 +758,11 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
         if replay_tokens(r.row)[2]:
             load.estimated_token_rows += 1
         completion = result.completion_tokens or 0
+        if source == "endpoint_fit":
+            load.fit_ms += service
+            if fits[result.model].clamp(completion) != completion:
+                load.fit_clamped_rows += 1
+                load.fit_clamped_ms += service
         bucket = start // bucket_ms
         arrived = load.cell(bucket, app_id)
         arrived[REQUESTS] += 1
@@ -579,6 +775,7 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
         if last == bucket:
             _place(load, bucket, app_id, service, last_bucket, default)
             continue
+        load.spanning_output[app_id] = load.spanning_output.get(app_id, 0) + completion
         _place(load, bucket, app_id, (bucket + 1) * bucket_ms - start, last_bucket, default)
         _place(load, last, app_id, end - last * bucket_ms, last_bucket, default)
         if last - bucket > 1:                  # full buckets bucket+1 .. last-1
@@ -682,7 +879,7 @@ def window_p95(values: list[float], window_buckets: int) -> float:
 
 def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
                volume: Callable[[str], float], *, window_buckets: int,
-               bucket_seconds: int) -> dict:
+               bucket_seconds: int, fitted: bool = False) -> dict:
     """One endpoint in one arm: demand per dimension, and utilisation of
     each STATED limit. Three figures per demand, never a peak alone:
 
@@ -699,7 +896,13 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
     default is a routing-score constant (200 / 500 / 1000 ms by tier), and
     placing real requests at it reads as a load cut that never happened. So
     `demand.concurrency` is all null and a stated `max_concurrency` carries
-    `not_computed` and null figures. Requests and tokens are unaffected."""
+    `not_computed` and null figures. Requests and tokens are unaffected.
+
+    `fitted` (B66 item 3): some endpoint of the block has a fit set, so the
+    arm reports `endpoint_fit` among its sources and its clamped rows. Without
+    one the keys are exactly what they were before the fit existed.
+    `output_tokens_spanning_share` (B66 item 6) is reported only beside a
+    stated `output_tokens_per_minute`."""
     load = load or EndpointLoad()
     no_service_time = "tier_default" in load.replay_sources
     scaled = {index: _scaled(per_app, volume) for index, per_app in sorted(load.cells.items())}
@@ -772,10 +975,12 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
     # endpoint's concurrency the window does not show.
     after = _scaled_sum(load.after_window, volume)
     placed = whole[SERVICE_MS] + after
-    return {
+    sources = {source: n for source, n in load.sources.items()
+               if fitted or source != "endpoint_fit"}
+    figures = {
         "requests": whole[REQUESTS],
         "active_buckets": active,
-        "service_time_sources": dict(load.sources),
+        "service_time_sources": sources,
         "service_time_ms": {"mean": load.service_ms / load.rows if load.rows else None,
                             "max": load.service_max_ms if load.rows else None},
         "replay_share": load.replay_ms / load.service_ms if load.service_ms else None,
@@ -787,6 +992,17 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
         "demand": demand,
         "limits": stated,
     }
+    if fitted:
+        figures["fit_clamped_rows"] = load.fit_clamped_rows
+        figures["fit_clamped_share"] = (load.fit_clamped_ms / load.fit_ms if load.fit_ms
+                                        else None)
+    if "output_tokens_per_minute" in limits:
+        # B66 item 6: a disclosure, not a correction -- how much of the output
+        # tokens counted in an arrival bucket were produced after it.
+        figures["output_tokens_spanning_share"] = (
+            None if no_service_time or not whole[OUTPUT_TOKENS]
+            else _scaled_sum(load.spanning_output, volume) / whole[OUTPUT_TOKENS])
+    return figures
 
 
 def _peak(endpoints: dict, arm: str, *, bucket_seconds: int, window_buckets: int) -> dict | None:
@@ -906,13 +1122,18 @@ def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict 
                "proposed": lambda app_id: (volume_for(plan.volume, app_id)
                                            * volume_for(proposal_volume, app_id))}
     means = endpoint_means(results)
+    # B66 item 3: from the recorded rows alone, so the same for both arms and
+    # every scenario. Empty -- and the block exactly what it was -- on an
+    # export without `backend_ms`.
+    fits = endpoint_fits(results)
     loads = {arm: arm_load(results, arm, bucket_seconds=bucket_seconds, last_bucket=last,
-                           means=means)
+                           means=means, fits=fits)
              for arm in ARMS}
     slugs = sorted({slug for arm in ARMS for slug in (*loads[arm], *limits[arm])})
     block["endpoints"] = {
         slug: {arm: _arm_block(loads[arm].get(slug), limits[arm].get(slug, {}), volumes[arm],
-                               window_buckets=window_buckets, bucket_seconds=bucket_seconds)
+                               window_buckets=window_buckets, bucket_seconds=bucket_seconds,
+                               fitted=bool(fits))
                for arm in ARMS}
         for slug in slugs}
     block["peak"] = {arm: _peak(block["endpoints"], arm, bucket_seconds=bucket_seconds,
@@ -920,6 +1141,8 @@ def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict 
                      for arm in ARMS}
     block["concurrency_not_computed"] = {arm: _not_computed(block["endpoints"], arm)
                                          for arm in ARMS}
+    if fits:
+        block["service_fits"] = {slug: fit.to_block() for slug, fit in sorted(fits.items())}
     return block
 
 
@@ -934,24 +1157,25 @@ CAPACITY_CAVEAT = (
     "the record was written minus its recorded latency) and is in service from then for its\n"
     "service time: requests and tokens are counted in the bucket of arrival, service time in\n"
     "every bucket it runs through. Service time is the request's own recorded latency where\n"
-    "replay serves it on the endpoint that served it alone; otherwise that endpoint's mean\n"
-    "recorded latency; otherwise replay's latency for the endpoint, unless that is only a tier\n"
-    "default, which is not a service time: no concurrency figure is then computed. A latency the\n"
-    "proposal asserts replaces all three. A recorded latency is what RouteForge recorded for the\n"
-    "whole request, not the backend's own time: it includes the time RouteForge spent before and\n"
-    "after the backend call and any time the request waited in the endpoint's own queue, and for\n"
-    "a request that failed over it cannot be attributed to one endpoint, so it is not used. So\n"
-    "concurrency from recorded requests is the number in flight as recorded, waiting included,\n"
-    "not the number an idle endpoint would have had in service. The window ends when the last\n"
-    "recorded request ended; service time that runs past it is in no bucket and is reported as a\n"
-    "share. A peak is a maximum over buckets: it grows with a longer window and with a shorter\n"
-    "bucket even for a steady stream, so every peak is printed with the average over the whole\n"
-    "window and the share of buckets above the limit. Nothing here models queueing, batching,\n"
-    "autoscaling, the serving engine's real concurrency behaviour, load that reaches an endpoint\n"
-    "without passing through RouteForge, bursts shorter than a bucket, or the load of failover\n"
-    "attempts. RouteForge does not know what an endpoint does above a stated limit (queue, shed\n"
-    "or slow down), so no rejection and no delay is predicted. An export of a few buckets says\n"
-    "little."
+    "replay serves it on the endpoint that served it alone; otherwise, where the endpoint's own\n"
+    "served calls support it, a straight-line fit of their backend time on completion tokens,\n"
+    "else that endpoint's mean recorded latency; otherwise replay's latency for the endpoint,\n"
+    "unless that is only a tier default, which is not a service time: no concurrency figure is\n"
+    "then computed. A latency the proposal asserts replaces all three. A recorded latency is\n"
+    "what RouteForge recorded for the whole request, not the backend's own time: it includes the\n"
+    "time RouteForge spent before and after the backend call and any time the request waited in\n"
+    "the endpoint's own queue, and for a request that failed over it cannot be attributed to one\n"
+    "endpoint, so it is not used. So concurrency from recorded requests is the number in flight\n"
+    "as recorded, waiting included, not the number an idle endpoint would have had in service.\n"
+    "The window ends when the last recorded request ended; service time that runs past it is in\n"
+    "no bucket and is reported as a share. A peak is a maximum over buckets: it grows with a\n"
+    "longer window and with a shorter bucket even for a steady stream, so every peak is printed\n"
+    "with the average over the whole window and the share of buckets above the limit. Nothing\n"
+    "here models queueing, batching, autoscaling, the serving engine's real concurrency\n"
+    "behaviour, load that reaches an endpoint without passing through RouteForge, bursts shorter\n"
+    "than a bucket, or the load of failover attempts. RouteForge does not know what an endpoint\n"
+    "does above a stated limit (queue, shed or slow down), so no rejection and no delay is\n"
+    "predicted. An export of a few buckets says little."
 )
 
 #: Printed under the caveat, verbatim (spec §9.4, invariant C10).
@@ -996,6 +1220,18 @@ P95_NOTE = (
     "order, empty ones counted as 0): a value some bucket had, never an interpolation. It sits "
     "beside the peak and is not an expected peak."
 )
+
+#: Printed once in a capacity section when some endpoint's service-time fit
+#: is used (B66 item 3): the assumption the fit adds, which cost already makes.
+FIT_ASSUMPTION_NOTE = (
+    "Where a service time is fitted on completion tokens, a request moved to another endpoint "
+    "is assumed to generate as many tokens there as it was recorded generating, or as it was "
+    "estimated to generate. Its cost assumes the same."
+)
+
+#: A share of an endpoint's output tokens from requests that run past their
+#: arrival bucket that gets a sentence (B66 item 6), like the other shares.
+MATERIAL_SPANNING_SHARE = 0.1
 
 #: A share of an endpoint's service time from replay's latency for the
 #: endpoint, rather than from recorded requests, that gets a sentence.
@@ -1067,7 +1303,7 @@ def _service_text(arm: dict) -> str:
     if not rows:
         return "none (no row routed there)"
     used = ", ".join(f"{sources[source]} {source}" for source in SERVICE_TIME_SOURCES
-                     if sources[source])
+                     if sources.get(source))
     return (f"mean {_num(arm['service_time_ms']['mean'])} ms, longest "
             f"{_num(arm['service_time_ms']['max'])} ms over {rows} row(s) ({used})")
 
@@ -1147,6 +1383,8 @@ def window_lines(block: dict) -> list[str]:
                   "latency RouteForge recorded for the whole request, and a failover before it "
                   "no longer stops it being used. It still includes any time the request "
                   "waited in the endpoint's own queue.", ""]
+    if any(fit["used"] for fit in (block.get("service_fits") or {}).values()):
+        lines += [FIT_ASSUMPTION_NOTE, ""]
     if rows.get("request_started_at"):
         lines += [f"**Note:** {rows['request_started_at']} simulated row(s) record when the "
                   "request started (`request_started_at`): each arrives then, not at the "
@@ -1217,11 +1455,45 @@ def _arm_notes(arm: str, figures: dict) -> list[str]:
                   f"({_seconds(figures['service_ms_after_window'])}) falls after the window's "
                   "last bucket and is in no bucket, so this arm's average on this endpoint is "
                   "understated and its peak may be.", ""]
+    clamped = figures.get("fit_clamped_share")
+    if clamped is not None and clamped >= MATERIAL_CLAMPED_SHARE:
+        lines += [f"**Note:** {_share(clamped)} of the {arm} arm's fitted service time here is "
+                  "from rows with more or fewer completion tokens than any call this endpoint "
+                  "served. They are given the time at the edge of that range, so a longer "
+                  "request's service time is understated.", ""]
+    spanning = figures.get("output_tokens_spanning_share")
+    if spanning is not None and spanning >= MATERIAL_SPANNING_SHARE:
+        lines += [f"**Note:** {_share(spanning)} of this endpoint's output tokens in the {arm} "
+                  "arm are from requests that run past the bucket they arrived in. They are "
+                  "counted in their arrival bucket, so a busy bucket's output-token rate is "
+                  "overstated and the buckets after it understated.", ""]
     if figures["estimated_token_rows"]:
         lines += [f"**Note:** {figures['estimated_token_rows']} row(s) routed here in the {arm} "
                   "arm have no backend token count; their token demand is RouteForge's own "
                   "estimate.", ""]
     return lines
+
+
+def fit_lines(slug: str, entry: dict, block: dict) -> list[str]:
+    """B66 item 3: what the endpoint's service-time fit is, or why it has
+    none. Nothing for an endpoint with no fit set (every endpoint of an
+    export without `backend_ms`)."""
+    fit = (block.get("service_fits") or {}).get(slug)
+    if fit is None:
+        return []
+    if not fit["used"]:
+        return [f"No service-time fit for {slug} ({fit['rejected']}); moved rows get its mean.",
+                ""]
+    counts = {arm: entry[arm]["service_time_sources"].get("endpoint_fit", 0) for arm in ARMS}
+    check = fit["fit_check"]
+    low, high = fit["completion_range"]
+    return [f"Service time of rows moved here (or recorded as failed) is fitted from this "
+            f"endpoint's own served calls: {_num(round(fit['intercept_ms'], 1))} ms + "
+            f"{_num(round(fit['ms_per_completion_token'], 2))} ms per completion token "
+            f"({fit['n']} calls, completions {low}-{high}; on the later half of the export the "
+            f"fit's mean error was {check['mae_fit_ms']} ms, the endpoint mean's "
+            f"{check['mae_mean_ms']} ms). Rows given it: current {counts['current']}, proposed "
+            f"{counts['proposed']}.", ""]
 
 
 def endpoint_lines(slug: str, entry: dict, block: dict, *, depth: int) -> list[str]:
@@ -1236,7 +1508,8 @@ def endpoint_lines(slug: str, entry: dict, block: dict, *, depth: int) -> list[s
              f"service): current {current['active_buckets']} of {window_buckets}, proposed "
              f"{proposed['active_buckets']} of {window_buckets}.", "",
              f"Service time: current {_service_text(current)}; proposed "
-             f"{_service_text(proposed)}.", ""]
+             f"{_service_text(proposed)}.", "",
+             *fit_lines(slug, entry, block)]
     for arm in ARMS:
         lines += _arm_notes(arm, entry[arm])
     limit_rows = _limit_rows(slug, entry, window_buckets)
