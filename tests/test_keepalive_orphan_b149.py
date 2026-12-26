@@ -317,3 +317,29 @@ def test_capped_credential_settles_once_to_the_served_cost_after_an_orphan(monke
                    if t["id"] == tid)
     assert tok["spent_usd"] == pytest.approx(usage[0].cost_usd)
     assert tok["reserved_usd"] == 0.0
+
+
+# --- B151: the task finished in the window before the disconnect branch's cancel --
+
+def test_disconnect_branch_records_a_finished_task_ok_not_cancelled(monkeypatch):
+    from starlette.requests import Request
+    with conformance_client() as c:
+        app, events = _setup(monkeypatch, c, "b151-finished", backend_delay=0.12)
+
+        async def is_disconnected(self):
+            await asyncio.sleep(0.4)   # the task completes during the poll,
+            return True                # after the wait timed out, before cancel()
+        monkeypatch.setattr(Request, "is_disconnected", is_disconnected)
+
+        async def send(message):
+            pass
+
+        async def go():
+            await c.app(_scope(app), _receive_once(), send)
+        c.portal.call(go)
+        usage = _rows(c, UsageRecord, application_id=app.app_id)
+        assert [u.status for u in usage] == ["ok"]
+        assert usage[0].cost_usd > 0
+        assert [o.status for o in _rows(c, RoutingOutcome, application_id=app.app_id)] == ["ok"]
+        assert "metered_cancelled" not in events
+        assert c.portal.call(c.app.state.admission.in_flight, app.app_id) == 0
