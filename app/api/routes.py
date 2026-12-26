@@ -55,7 +55,7 @@ from app.apps.tokens import hash_token
 from app.apps.secret_box import scrub_secrets, scrubbed_exception
 from app.apps.outcomes import (
     backend_errors as outcome_backend_errors, build_failure_outcome, build_ok_outcome,
-    feedback_values, parse_workload, response_evidence,
+    feedback_values, guard_block_record, parse_workload, response_evidence,
 )
 from app.apps.policy import AppPolicyView, day_spend_usd, policy_view_from
 from app.apps.privacy import AppPrivacyProfile
@@ -1140,7 +1140,8 @@ async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
                                   workload: str | None = None,
                                   workload_source: str = "none",
                                   outcome_session: str | None = None,
-                                  requested_alias: str | None = None) -> None:
+                                  requested_alias: str | None = None,
+                                  guard_block: dict | None = None) -> None:
     """Build and write a failed request's outcome row. Content-free: the
     gate's `outcome_ctx` (ids, enums, entity TYPES), the candidate names
     tried, and the `{name, code}` of each policy rejection -- never the
@@ -1181,7 +1182,8 @@ async def _record_failure_outcome(request: Request, status: str, *, tenant: str,
             attempts=tuple(attempts), rejected=tuple(rejected),
             latency_ms=(time.monotonic() - started) * 1000,
             conflicting_core=_core_record(core),
-            routing_trace=routing_trace, no_failover=no_failover, **served)
+            routing_trace=routing_trace, no_failover=no_failover,
+            guard_block=guard_block, **served)
         # Content guard spend (spec 5.7) is part of what the request cost,
         # on every failure row after the guard ran -- a served-then-refused
         # `verify_failed` adds it to the model cost, a refusal is only it.
@@ -1360,7 +1362,9 @@ async def _record_guard_rejection(request: Request,
         request, status, tenant=tenant, request_id=request_id, started=started,
         s=s, internals=internals, workload=workload,
         workload_source=workload_source, outcome_session=outcome_session,
-        requested_alias=requested_alias)
+        requested_alias=requested_alias,
+        # B152: the record that refused (the output check's for a B130 503).
+        guard_block=guard_block_record(output_record or record))
     _export_failure_trace(
         status=status, tenant=tenant, request_id=request_id, started=started,
         attempts=(), app_langfuse=app_langfuse, session_id=session_id,

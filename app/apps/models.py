@@ -720,6 +720,13 @@ class RoutingOutcome(Base):
     # table shipped: scripts/migrate_app_policies.py adds them.
     floor_risk_class: Mapped[str | None] = mapped_column(String(8), nullable=True)
     risk_ignored_entities: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # B152: which guard layer / category / rule id refused the request. Set only
+    # on `content_blocked` / `content_guard_unavailable` rows (NULL on every
+    # other row, monitor-mode would-blocks included). Layer names, operator
+    # category slugs / protocol codes, rule ids and reason codes only -- never a
+    # rule value, matched text, judge policy or model output. Added after the
+    # table shipped: scripts/migrate_app_policies.py adds it.
+    guard_block: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # B66 item 9: the SERVED backend call's own duration in whole
     # milliseconds -- the attempt that produced the answer, as the backend
     # adapter timed it, never RouteForge's own steps, a failed attempt or an
