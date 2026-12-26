@@ -61,6 +61,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 from app.eval.proposal import (CAPACITY_LIMITS, MAX_VOLUME_SCALE, ProposalError, _check_keys,
                                _finite_number, _finite_positive, _opt_dict, validate_capacity_limits,
@@ -462,6 +463,10 @@ class EndpointLoad:
     replay_ms: int = 0               # the part of `service_ms` from source "replay"
     replay_sources: set[str] = field(default_factory=set)
     estimated_token_rows: int = 0
+    #: B66 item 10: per bucket, the part of `SERVICE_MS` (all applications)
+    #: placed from a TIER DEFAULT. Not a service time, so a bucket it alone
+    #: reaches is not active when concurrency is withheld (`_arm_block`).
+    default_ms: dict[int, int] = field(default_factory=dict)
 
     def cell(self, bucket: int, app_id: str) -> list[int]:
         return self.cells.setdefault(bucket, {}).setdefault(app_id, [0, 0, 0, 0])
@@ -481,6 +486,14 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
     means = endpoint_means(results) if means is None else means
     bucket_ms = bucket_seconds * 1000
     loads: dict[str, EndpointLoad] = {}
+    # B66 item 8: per (endpoint, application), the runs of FULL buckets a
+    # request is in service through, as a difference array: +1 at the run's
+    # first bucket, -1 after its last. Taken as one running sum per endpoint
+    # and application once every row is in, so a row costs O(1), not a step
+    # per bucket. The two partial buckets at either end are placed exactly.
+    # Keyed by (application, tier default?) so the tier-default share of each
+    # bucket stays known (`EndpointLoad.default_ms`).
+    runs: dict[str, dict[tuple[str, bool], dict[int, int]]] = {}
     for r in results:
         result = getattr(r, arm)
         if result.outcome != "routed":
@@ -495,6 +508,7 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
         load.sources[source] += 1
         load.service_ms += service
         load.service_max_ms = max(load.service_max_ms, service)
+        default = source == "replay" and result.latency_source == "tier_default"
         if source == "replay":
             load.replay_ms += service
             load.replay_sources.add(result.latency_source or "unknown")
@@ -506,15 +520,61 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
         arrived[REQUESTS] += 1
         arrived[TOKENS] += (result.prompt_tokens or 0) + completion
         arrived[OUTPUT_TOKENS] += completion
+        if service <= 0:
+            continue
         end = start + service
-        while bucket * bucket_ms < end:
-            overlap = min(end, (bucket + 1) * bucket_ms) - max(start, bucket * bucket_ms)
-            if last_bucket is not None and bucket > last_bucket:
-                load.after_window[app_id] = load.after_window.get(app_id, 0) + overlap
-            else:
-                load.cell(bucket, app_id)[SERVICE_MS] += overlap
-            bucket += 1
+        last = (end - 1) // bucket_ms          # the bucket of the last millisecond
+        if last == bucket:
+            _place(load, bucket, app_id, service, last_bucket, default)
+            continue
+        _place(load, bucket, app_id, (bucket + 1) * bucket_ms - start, last_bucket, default)
+        _place(load, last, app_id, end - last * bucket_ms, last_bucket, default)
+        if last - bucket > 1:                  # full buckets bucket+1 .. last-1
+            diff = runs.setdefault(result.model, {}).setdefault((app_id, default), {})
+            diff[bucket + 1] = diff.get(bucket + 1, 0) + 1
+            diff[last] = diff.get(last, 0) - 1
+    for slug, per_key in runs.items():
+        load = loads[slug]
+        for (app_id, default), diff in per_key.items():
+            _sweep(load, app_id, diff, bucket_ms, last_bucket, default)
     return loads
+
+
+def _place(load: EndpointLoad, bucket: int, app_id: str, ms: int,
+           last_bucket: int | None, default: bool = False) -> None:
+    """`ms` of one application's service time in `bucket`: into the bucket's
+    cell, or -- past the window's last bucket -- into `after_window`.
+    `default`: the milliseconds come from a tier default (`default_ms`)."""
+    if last_bucket is not None and bucket > last_bucket:
+        load.after_window[app_id] = load.after_window.get(app_id, 0) + ms
+    else:
+        load.cell(bucket, app_id)[SERVICE_MS] += ms
+        if default:
+            load.default_ms[bucket] = load.default_ms.get(bucket, 0) + ms
+
+
+def _sweep(load: EndpointLoad, app_id: str, diff: dict[int, int], bucket_ms: int,
+           last_bucket: int | None, default: bool = False) -> None:
+    """The running sum of one application's difference array: each bucket
+    between two change points holds `running * bucket_ms` of full-bucket
+    service. A run past the window's last bucket is added to `after_window`
+    in one multiplication, never bucket by bucket. Exact integers, and the
+    result does not depend on the order the runs were recorded in."""
+    running = 0
+    points = sorted(diff)
+    for here, after in zip(points, points[1:]):
+        running += diff[here]
+        if not running:
+            continue
+        inside_end = after if last_bucket is None else min(after, last_bucket + 1)
+        for bucket in range(here, inside_end):
+            load.cell(bucket, app_id)[SERVICE_MS] += running * bucket_ms
+            if default:
+                load.default_ms[bucket] = load.default_ms.get(bucket, 0) + running * bucket_ms
+        outside = after - max(here, inside_end)
+        if outside > 0:
+            load.after_window[app_id] = (load.after_window.get(app_id, 0)
+                                         + outside * running * bucket_ms)
 
 
 def _scaled_sum(per_app: dict[str, int], volume: Callable[[str], float]) -> float:
@@ -601,7 +661,15 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
                 total[i] += cell[i]
     whole = _scaled(totals, volume)
     whole_rates = _rates(whole, bucket_seconds)
-    active = len(load.cells)
+    if no_service_time:
+        # B66 item 10: a tier default is not a service time, so a bucket that
+        # only it reaches had no arrival and no request in service.
+        active = sum(1 for index, per_app in load.cells.items()
+                     if any(cell[REQUESTS] for cell in per_app.values())
+                     or sum(cell[SERVICE_MS] for cell in per_app.values())
+                     > load.default_ms.get(index, 0))
+    else:
+        active = len(load.cells)
     demand, peak_at = {}, {}
     for name in DEMANDS:
         if name == "concurrency" and no_service_time:
@@ -883,7 +951,14 @@ def _num(value: float | None) -> str:
     text = f"{value:.6g}"
     if "e" not in text:
         return text
-    return f"{value:,.0f}" if abs(value) >= 1 else f"{value:.12f}".rstrip("0")
+    if abs(value) >= 1:
+        return f"{value:,.0f}"
+    fixed = f"{value:.12f}".rstrip("0")
+    if fixed.rstrip(".") not in ("0", "-0"):
+        return fixed
+    # B66 item 10: below 5e-13 twelve places round to `0.`, which reads as
+    # zero. Write the six significant figures out in full instead.
+    return format(Decimal(text), "f")
 
 
 def _share(value: float) -> str:
@@ -893,7 +968,10 @@ def _share(value: float) -> str:
 
 def _seconds(milliseconds: float) -> str:
     """Milliseconds as seconds, for a sentence: `17,760 s`, `0.4 s`. Never an
-    exponent, however long."""
+    exponent, however long. A non-zero time under 50 ms, which one decimal
+    place would print as `0 s`, is `less than 0.1 s` (B66 item 10)."""
+    if 0 < milliseconds < 50:
+        return "less than 0.1 s"
     return f"{milliseconds / 1000:,.1f}".removesuffix(".0") + " s"
 
 
@@ -933,7 +1011,7 @@ def too_short_text(block: dict) -> str:
 
 def peak_text(block: dict, arm: str) -> str:
     """One arm's most loaded stated limit, for a table cell or a line:
-    `peak 355.2% / avg 59.3%, over 100% in 17.6% of 10082 buckets (local-llama,
+    `peak 355.2% / avg 59.3%, over 100% in 17.6% of 10081 buckets (local-llama,
     max_concurrency, 60 s buckets)`, `not stated`, or the window-too-short
     state. Never a peak without the average over the window AND the share of
     the window's buckets above the limit beside it (invariant C20): peak and
@@ -1008,7 +1086,8 @@ def _no_service_time_text(slug: str, arm: str) -> str:
     proposal's `latency_ms` is the proposed arm's, so the current arm's row
     names what the record lacks and no key."""
     if arm == "proposed":
-        return f"n/a (no service time: state endpoints.{slug}.latency_ms)"
+        return (f"n/a (no service time: state endpoints.update.{slug}.latency_ms, or "
+                "latency_ms on its endpoints.add entry)")
     return f"n/a (no service time: no recorded request or latency signal for {slug})"
 
 

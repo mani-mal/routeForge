@@ -230,7 +230,8 @@ def test_a_tier_default_prints_a_state_and_never_a_concurrency_percentage():
     text = render_capacity_section(block)
     section = text.split("### new")[1]
     assert ("| max_concurrency | proposed | 1 | n/a (no service time: state "
-            "endpoints.new.latency_ms) | n/a | n/a | n/a | n/a | n/a |") in section
+            "endpoints.update.new.latency_ms, or latency_ms on its endpoints.add entry) | "
+            "n/a | n/a | n/a | n/a | n/a |") in section
     assert "| max_concurrency | current | 1 | 0.0% | 0.0% | 0.0% |" in section   # no row there
     assert "| concurrency | proposed | n/a | n/a | n/a |" in section
     assert "| requests_per_minute | proposed | 6 | " in section
@@ -268,7 +269,8 @@ def test_the_current_arm_cannot_be_given_a_latency_so_its_state_names_no_proposa
     assert ("| max_concurrency | current | 2 | n/a (no service time: no recorded request or "
             "latency signal for local-mid) | n/a | n/a | n/a | n/a | n/a |") in section
     assert ("| max_concurrency | proposed | 2 | n/a (no service time: state "
-            "endpoints.local-mid.latency_ms) | n/a | n/a | n/a | n/a | n/a |") in section
+            "endpoints.update.local-mid.latency_ms, or latency_ms on its endpoints.add entry) | "
+            "n/a | n/a | n/a | n/a | n/a |") in section
     assert section.count("is a tier default: no simulated row was served by it alone") == 2
 
 
