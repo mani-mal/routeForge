@@ -1622,7 +1622,7 @@ nothing, even when the capacity model would have refused it with exit `2`.
     arm's fitted service time on the endpoint that came from clamped rows is reported
     (`fit_clamped_share`); at a tenth or more the report says so, and that a longer
     request's time is understated. A fitted row whose completion count is RouteForge's own
-    output estimate (a request recorded as failed, §11.9) is not a recorded size, so it is
+    output estimate (a request recorded as failed, §11.9, or one served with no reported usage) is not a recorded size, so it is
     counted apart (`fit_estimated_rows`, with a note) and never as clamped.
   - **Never borrowed.** An endpoint with no fit set, or a rejected fit, gets its own mean —
     never another endpoint's line, even one with the same model behind it.

@@ -1487,7 +1487,7 @@ def _arm_notes(arm: str, figures: dict) -> list[str]:
     if figures.get("fit_estimated_rows"):
         lines += [f"**Note:** {figures['fit_estimated_rows']} row(s) given a fitted service time "
                   f"here in the {arm} arm have no backend completion count (a request recorded "
-                  "as failed): each is fitted at RouteForge's output estimate, often the "
+                  "as failed, or one served with no reported usage): each is fitted at RouteForge's output estimate, often the "
                   "request's `max_tokens`, so it usually sits at the top of the fitted range. "
                   "That time is an estimate of an estimate, in either direction.", ""]
     spanning = figures.get("output_tokens_spanning_share")

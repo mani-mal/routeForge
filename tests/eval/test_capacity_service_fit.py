@@ -278,7 +278,7 @@ def test_a_failure_row_is_fitted_at_the_estimate_and_not_counted_as_clamped():  
     text = render_capacity_section(block)
     assert "They are given the time at the edge of that range" not in text
     assert ("1 row(s) given a fitted service time here in the current arm have no backend "
-            "completion count (a request recorded as failed): each is fitted at RouteForge's "
+            "completion count (a request recorded as failed, or one served with no reported usage): each is fitted at RouteForge's "
             "output estimate, often the request's `max_tokens`, so it usually sits at the top "
             "of the fitted range.") in text
 
