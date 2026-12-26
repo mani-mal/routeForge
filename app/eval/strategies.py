@@ -28,6 +28,14 @@ read on one synthetic case clock -- case `k` is scored at `t_k = k *
 seconds_per_case` (spec §6, amended). No arm replays the case being scored;
 `warm_signals` stays as a generic replay primitive only.
 
+Escalation-aware chains (B67 item 5): `_router_escalation_chain` replays
+`Gateway.run`'s failover AND confidence escalation over one case's matrix
+rows and recorded confidences, returning an `EscalationChain` of `Hop`s (a
+served answer may be superseded, and an endpoint may be called again under
+the onprem clamp). `router_escalation_attempts` and
+`OnlineArm.choose_escalation` / `observe_hops` are its arm forms; the runner
+uses them only with `--escalation`.
+
 Offline harness code only -- never imported by the serving path.
 """
 from __future__ import annotations
@@ -43,6 +51,11 @@ from app.errors import NoEligibleCandidate
 from app.eval.cases import Case
 from app.eval.endpoints import deployment_failover_cap
 from app.gateway.breaker import CircuitBreaker
+# The gateway's own tier ladder, imported rather than restated: the
+# escalation chain mirrors `Gateway.run`, and the differential test pins the
+# two together. The rule-8 check (`app/eval/escalation.py`) deliberately does
+# NOT use it.
+from app.gateway.gateway import _NEXT as _GATEWAY_NEXT
 from app.models import ExecutionPolicyContext
 from app.routing.observations import Observation
 from app.routing.pricing import price_call
@@ -622,9 +635,12 @@ class OnlineArm:
 
     def __init__(self, settings: Settings, registry: "ModelRegistry",
                  max_attempts: int, weights: dict[str, float] | None = None, *,
-                 seconds_per_case: float, breaker: bool | None = None) -> None:
+                 seconds_per_case: float, breaker: bool | None = None,
+                 max_escalations: int = 0) -> None:
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
+        # B67 item 5: only `observe_hops` reads it (its chain-length bound).
+        self._max_escalations = max_escalations
         scored = settings if weights is None else variant_settings(settings, weights)
         self._max_attempts = max_attempts
         self._seconds_per_case = check_seconds_per_case(seconds_per_case)
@@ -709,3 +725,284 @@ class OnlineArm:
             self._applied.append(AppliedObservation(
                 case_index, slug, "ok" if row.error is None else "error", t))
             self._store.advance_read_clock(t)
+
+    # B67 item 5 (design §3.2): the escalation-aware form of choose/observe.
+    def choose_escalation(self, inp: StrategyInput,
+                          row_of: Callable[[str], "MatrixRow | None"],
+                          conf_of: Callable[[str], tuple[float, str]],
+                          params: "EscalationParams", *,
+                          case_index: int) -> "EscalationChain":
+        """`choose` with confidence escalation replayed (`_router_escalation_chain`),
+        on the same read clock, breaker and leak guard."""
+        if self._last_case is not None and case_index <= self._last_case:
+            raise LeakageError(
+                f"scoring case {case_index} after case {self._last_case} was "
+                "already observed")
+        t = case_read_time(case_index, self._seconds_per_case)
+        self._store.advance_read_clock(t)
+        open_circuits = (lambda: self._breaker.open_set(now=t)) if self._breaker else None
+        return _router_escalation_chain(
+            self._router, inp, row_of, conf_of, threshold=params.threshold,
+            max_escalations=params.max_escalations,
+            temperature_map=params.temperature_map,
+            max_failover=self._max_attempts - 1, open_circuits=open_circuits)
+
+    def observe_hops(self, case_index: int, hops: "tuple[Hop, ...]",
+                     rows_by_endpoint: Mapping[str, "MatrixRow"]) -> None:
+        """`observe` for an escalation-aware chain: EVERY hop is applied in
+        order, on the same synthetic clock -- the gateway observes every paid
+        call, superseded and repeated ones included (`gateway.py`, after each
+        generate). `observe`'s "a success only last / no repeat" rule is
+        relaxed for exactly two shapes: a success followed by an `escalation`
+        hop, and a `repeat` hop (an endpoint already served on this case).
+        A chain longer than `max_attempts x (1 + max_escalations)` is
+        refused."""
+        if self._last_case is not None and case_index <= self._last_case:
+            raise ValueError(
+                f"observe(case {case_index}) after case {self._last_case}: "
+                "cases must be observed once each, in order")
+        bound = self._max_attempts * (1 + self._max_escalations)
+        if len(hops) > bound:
+            raise ValueError(
+                f"case {case_index}: {len(hops)} hops exceed max_attempts x "
+                f"(1 + max_escalations) = {bound}")
+        rows: list["MatrixRow"] = []
+        seen: set[str] = set()
+        for pos, hop in enumerate(hops):   # validate the whole chain first
+            row = rows_by_endpoint.get(hop.endpoint)
+            if row is None:
+                raise ValueError(
+                    f"no matrix row for hop {hop.endpoint!r} in case {case_index}")
+            if hop.endpoint in seen and hop.outcome != "repeat":
+                raise ValueError(f"case {case_index}: repeated hop {hop.endpoint!r} "
+                                 "not marked repeat")
+            if row.error is None:
+                if pos != len(hops) - 1 and hops[pos + 1].kind != "escalation":
+                    raise ValueError(
+                        f"hop {hop.endpoint!r} served case {case_index} but is "
+                        "neither the last hop nor followed by an escalation")
+                if row.latency_ms is None:
+                    raise ValueError(
+                        f"success row {row.case_id}/{hop.endpoint} has no latency_ms")
+            seen.add(hop.endpoint)
+            rows.append(row)
+        self._last_case = case_index
+        j = 0
+        for hop, row in zip(hops, rows):
+            slug = hop.endpoint
+            if row.error is None:
+                t = _case_time(case_index, j, self._seconds_per_case)
+                self._store.observe_success(slug, float(row.latency_ms), now=t)
+                if self._breaker is not None:
+                    self._breaker.record_success(slug, now=t)
+            elif row.counts_unhealth is True:
+                t = _case_time(case_index, j, self._seconds_per_case)
+                self._store.observe_error(slug, now=t)
+                if self._breaker is not None:
+                    self._breaker.record_failure(slug, now=t)
+            else:
+                continue
+            j += 1
+            self._applied.append(AppliedObservation(
+                case_index, slug, "ok" if row.error is None else "error", t))
+            self._store.advance_read_clock(t)
+
+
+# --------------------------------------------------------------------------
+# B67 item 5: escalation-aware attempt chains (design §3.2)
+# --------------------------------------------------------------------------
+
+#: `Hop.kind` values: the call that opened the chain, a re-select after a
+#: failed call, and a re-select after a confidence escalation.
+HOP_KINDS = ("first", "failover", "escalation")
+#: `Hop.outcome` values. `served`: the answer the case ended with;
+#: `superseded`: an answer that was served and then replaced by an
+#: escalation (or paid for, before a failover past the cap failed the case);
+#: `repeat`: a call to an endpoint already served on this case (the onprem
+#: clamp), which reuses that endpoint's row; `failed`: an error row.
+HOP_OUTCOMES = ("served", "failed", "superseded", "repeat")
+
+
+@dataclass(frozen=True)
+class EscalationParams:
+    """One router arm's escalation settings (design §3.4): the threshold
+    (strict `<`), `max_escalations`, the temperature the arm's backend would
+    run with, and the temperature the confidences were RECORDED at
+    (`run_temperature`). `temperature_map` re-maps a recorded figure to this
+    arm's temperature: a `logprob` figure `c` recorded at `T_run` reads
+    `c ** (T_run / T)` at `T` (exact: `c = exp(m / T_run)` with `m <= 0`, so
+    the backend's `min(1, ...)` clamp never binds); a `default` figure is
+    returned unchanged (the backend does not apply `T` to it); 0.0 and 1.0
+    are fixed points."""
+
+    threshold: float
+    max_escalations: int
+    temperature: float
+    run_temperature: float
+
+    def temperature_map(self, confidence: float, source: str) -> float:
+        return remap_confidence(confidence, source, self.run_temperature,
+                                self.temperature)
+
+
+def remap_confidence(confidence: float, source: str, run_temperature: float,
+                     temperature: float) -> float:
+    """`EscalationParams.temperature_map` as a function (design §3.4)."""
+    if source != "logprob" or temperature == run_temperature:
+        return confidence
+    if confidence <= 0.0 or confidence >= 1.0:
+        return confidence
+    return confidence ** (run_temperature / temperature)
+
+
+@dataclass(frozen=True)
+class Hop:
+    """One call of an escalation-aware chain. Content-free: a slug, enums,
+    one tier and one number."""
+
+    endpoint: str
+    kind: str          # HOP_KINDS
+    outcome: str       # HOP_OUTCOMES
+    tier: str          # the chosen candidate's tier
+    min_tier: str | None  # the escalation floor the select ran under
+    confidence: float | None = None   # the (re-mapped) figure the rule read; None on failure
+
+
+@dataclass(frozen=True)
+class EscalationChain:
+    """`_router_escalation_chain`'s result. `served` is the endpoint the case
+    ended with, or None (no choice, exhausted, or `exhausted_after_paid`)."""
+
+    hops: tuple[Hop, ...]
+    served: str | None
+    escalations: int               # escalation decisions taken (`escalations += 1`)
+    escalation_skipped: bool       # the re-select found nothing; the served answer kept
+    exhausted_after_paid: bool     # failover past the cap after a paid answer
+
+    @property
+    def attempts(self) -> tuple[str, ...]:
+        return tuple(h.endpoint for h in self.hops)
+
+    @property
+    def repeat_calls(self) -> int:
+        return sum(1 for h in self.hops if h.outcome == "repeat")
+
+
+def _router_escalation_chain(
+        rt: Router, inp: StrategyInput,
+        row_of: Callable[[str], "MatrixRow | None"],
+        conf_of: Callable[[str], tuple[float, str]], *,
+        threshold: float, max_escalations: int,
+        temperature_map: Callable[[float, str], float],
+        max_failover: int,
+        open_circuits: Callable[[], frozenset[str]] | None = None) -> EscalationChain:
+    """`Gateway.run`'s non-streaming loop (failover AND confidence
+    escalation) over the REAL `Router.select`, hop for hop, over one case's
+    matrix rows (design §3.2). No model call: every outcome is a lookup.
+
+    - Select with `min_tier=None`, `exclude` = the slugs that failed so far.
+      An error row (or a slug with no row on this case) is a failed call:
+      `failover_attempts += 1`, and past `max_failover` the case is
+      exhausted -- `exhausted_after_paid` when an answer was already paid for.
+    - A served row's recorded confidence goes through `temperature_map`. If it
+      is strictly below `threshold`, `escalations < max_escalations` and the
+      tier has a next tier, then `min_tier` = that tier and the router
+      re-selects. The served slug is NOT excluded, exactly as in the gateway,
+      so under the onprem clamp it may be chosen again: that hop reuses its
+      row (`repeat`).
+    - `NoEligibleCandidate` after an escalation keeps the answer already
+      served (`escalation_skipped`); checked before exhaustion, as the
+      gateway checks it. Otherwise it ends the chain (no choice, or
+      exhausted when something failed).
+    - `min_tier` persists for every later re-select of the case.
+
+    Effort-first escalation is not modelled (the runner refuses it).
+    `conf_of(slug)` returns the recorded `(confidence, source)` of that
+    slug's row on this case; it is only called for served rows."""
+    complexity = min(1.0, inp.tokens_after / 2000)
+    hops: list[Hop] = []
+    failed: set[str] = set()
+    served_slugs: set[str] = set()
+    min_tier: str | None = None
+    escalations = 0
+    failover_attempts = 0
+    have_answer = False
+    skipped = False
+    after_paid = False
+    next_kind = "first"
+    while True:
+        try:
+            decision = rt.select(inp.ctx, inp.tokens_after, complexity, min_tier,
+                                 exclude=frozenset(failed),
+                                 output_tokens=inp.output_tokens,
+                                 open_circuits=(open_circuits() if open_circuits
+                                               is not None else frozenset()),
+                                 output_capped=False)   # no client cap (see `router`)
+        except NoEligibleCandidate:
+            if have_answer and escalations > 0 and min_tier is not None:
+                skipped = True
+            break
+        cand = decision.chosen
+        slug = cand.name
+        row = row_of(slug)
+        if row is None or row.error is not None:
+            hops.append(Hop(slug, next_kind, "failed", cand.tier, min_tier))
+            failed.add(slug)
+            failover_attempts += 1
+            if failover_attempts > max_failover:
+                after_paid = have_answer
+                break
+            next_kind = "failover"
+            continue
+        raw, source = conf_of(slug)
+        confidence = temperature_map(raw, source)
+        outcome = "repeat" if slug in served_slugs else "served"
+        hops.append(Hop(slug, next_kind, outcome, cand.tier, min_tier, confidence))
+        served_slugs.add(slug)
+        have_answer = True
+        nxt = _GATEWAY_NEXT[cand.tier]
+        if confidence < threshold and escalations < max_escalations and nxt is not None:
+            escalations += 1
+            min_tier = nxt
+            next_kind = "escalation"
+            continue
+        break
+    # Every answer but the last one standing was superseded; after a failover
+    # past the cap, none stands.
+    final_idx = None
+    if not after_paid:
+        for i in range(len(hops) - 1, -1, -1):
+            if hops[i].outcome != "failed":
+                final_idx = i
+                break
+    out = tuple(h if h.outcome != "served" or i == final_idx
+                else Hop(h.endpoint, h.kind, "superseded", h.tier, h.min_tier, h.confidence)
+                for i, h in enumerate(hops))
+    return EscalationChain(
+        hops=out, served=out[final_idx].endpoint if final_idx is not None else None,
+        escalations=escalations, escalation_skipped=skipped,
+        exhausted_after_paid=after_paid)
+
+
+EscalationStrategy = Callable[
+    [StrategyInput, Callable[[str], "MatrixRow | None"],
+     Callable[[str], tuple[float, str]]], EscalationChain]
+
+
+def router_escalation_attempts(settings: Settings, registry: "ModelRegistry",
+                               signals: SignalStore, max_attempts: int,
+                               params: EscalationParams,
+                               quality: QualityResolver | None = None,
+                               rt: Router | None = None) -> EscalationStrategy:
+    """`router_attempts` with confidence escalation replayed
+    (`_router_escalation_chain`). `signals` is read, never written. `rt`, when
+    given, is used as the router (the floor arm passes its own)."""
+    rt = rt or Router(settings, quality_resolver=quality, registry=registry,
+                      signals=signals)
+
+    def _router_escalation(inp: StrategyInput, row_of, conf_of) -> EscalationChain:
+        return _router_escalation_chain(
+            rt, inp, row_of, conf_of, threshold=params.threshold,
+            max_escalations=params.max_escalations,
+            temperature_map=params.temperature_map, max_failover=max_attempts - 1)
+    return _router_escalation
