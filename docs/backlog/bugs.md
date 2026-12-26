@@ -443,7 +443,9 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
-## B151 — Keepalive settlement edge cases left after B149: a second cancel can lose the row; a near-finished task is labelled `cancelled`  🔴 OPEN
+## B151 — Keepalive settlement edge cases left after B149: a second cancel can lose the row; a near-finished task is labelled `cancelled`  ✅ FIXED
+
+**Fixed:** `settle()` now writes the row as its own shielded task (like `release_shielded`), and the disconnect branch records `cancelled` only if `task.cancelled()`; tests in `tests/test_keepalive_settlement_b151.py`.
 
 **Severity:** low. Both are rare timing windows. Neither has a privacy effect, and
 neither leaves an orphaned backend call.

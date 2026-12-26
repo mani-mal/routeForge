@@ -3,6 +3,17 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.53.0).
 
+## Unreleased - B151
+
+### Fixed
+
+- **A keepalive-streamed request keeps its usage and outcome row through a second cancel,
+  and a task that finished is not recorded `cancelled` (B151).** The settlement now writes
+  the row as its own shielded task, so a second native cancel of the caller (for example a
+  shutdown during a client-abort cleanup) can't lose it. The disconnect branch records
+  `cancelled` only when the task was actually cancelled; one that completed is settled as
+  served, with its real cost.
+
 ## 0.53.0 - B81 step 2a
 
 **Ships OFF.** The `reasoning_effort_routing` block in `config/routing.yaml` is shipped

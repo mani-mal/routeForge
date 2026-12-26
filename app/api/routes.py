@@ -2032,18 +2032,32 @@ class _KeepaliveSettlement:
             # Retrieve the outcome on every exit path, or asyncio logs "Task
             # exception was never retrieved".
             await asyncio.gather(self.task, return_exceptions=True)
-            if self.metered:
-                return
-            if self.task.cancelled():
-                await self.record_cancelled()
-            elif self.task.exception() is not None:
-                e = self.task.exception()
-                _observe_keepalive_failure(e, self.request_id)
-                await self.meter_exception(e)
-            else:
-                # Served but never delivered: the backend was paid, so the
-                # row carries the real cost through the same `_finalize`.
-                await self.meter_served(self.task.result())
+            # B151: the row write is its own task, shielded the way
+            # `release_shielded` runs the admission release, so a second
+            # native cancel of the caller cannot interrupt it. A cancelled
+            # caller leaves it running to completion.
+            write = asyncio.ensure_future(self._write_row())
+            _SETTLE_WRITES.add(write)
+            write.add_done_callback(_SETTLE_WRITES.discard)
+            await asyncio.shield(write)
+
+    async def _write_row(self) -> None:
+        if self.metered:
+            return
+        if self.task.cancelled():
+            await self.record_cancelled()
+        elif self.task.exception() is not None:
+            e = self.task.exception()
+            _observe_keepalive_failure(e, self.request_id)
+            await self.meter_exception(e)
+        else:
+            # Served but never delivered: the backend was paid, so the
+            # row carries the real cost through the same `_finalize`.
+            await self.meter_served(self.task.result())
+
+
+# Keeps a reference to in-flight settlement row writes (B151).
+_SETTLE_WRITES: set = set()
 
 
 def _keepalive_settlement(request: Request, task: "asyncio.Task[dict]", *,
@@ -3038,7 +3052,11 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
                 # wait happens here.
                 with anyio.CancelScope(shield=True):
                     await asyncio.gather(task, return_exceptions=True)
-                    await settlement.record_cancelled()
+                    # B151: a task that finished between the wait timeout and
+                    # `cancel()` is not "cancelled"; `settle()` records it as
+                    # served (or as its exception).
+                    if task.cancelled():
+                        await settlement.record_cancelled()
                 return  # client is gone -- no keepalive/answer/error frame follows
             yield SSE_KEEPALIVE
         try:
