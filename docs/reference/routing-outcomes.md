@@ -248,6 +248,15 @@ ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS risk_ignored_entities JSON
 
 (SQLite: without `IF NOT EXISTS`. `scripts/migrate_app_policies.py` adds both.)
 
+**Upgrade: `guard_block` (B152, 2026-12-26).** One nullable JSON column. **Release note: run
+this ALTER before rolling this image**, as for `cached_prompt_tokens`.
+
+```sql
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS guard_block JSON;
+```
+
+(SQLite: without `IF NOT EXISTS`. `scripts/migrate_app_policies.py` adds it.)
+
 **Upgrade: `backend_ms` and `request_started_at` (B66 item 9, 2026-12-25).** Two nullable
 columns: the served backend call's own duration, and when the request entered RouteForge.
 **Release note: run these ALTERs before rolling this image**, as for `cached_prompt_tokens`.
@@ -453,6 +462,7 @@ filled on it exactly as on an `ok` row.
 | `risk_class` | str | From the gate. |
 | `floor_risk_class` | str, nullable | The risk class the router's tier floor read (`ctx.risk_class_for_floor`, B150): `low` \| `medium` \| `high`. Equal to `risk_class` unless the app's `risk_min_score` lowered it (never a `high` one). Written on every row from the gate on, so a routed row with the axis unset records `floor_risk_class == risk_class`. Null only on rows written before the column. The policy simulator and shadow replay prefer it over the class rebuilt from `detected_entity_types` (`docs/reference/policy-simulator.md`). Added 2026-12-25. |
 | `risk_ignored_entities` | JSON object, nullable | `{entity TYPE: span count}` the bar set aside for the floor (B150). `{}` when nothing was; types and counts only, never a value or a detector score. Those types are still in `detected_entity_types`. Null only on rows written before the column. Included in `GET /admin/outcomes/export`. Added 2026-12-25. |
+| `guard_block` | JSON object, nullable | B152: which content-guard layer refused the request. Set only on `content_blocked` and `content_guard_unavailable` rows; NULL on every other row, `ok` rows and monitor-mode would-blocks included. Shape: `{"step": "content_guard" \| "content_guard_output", "verdict": "block" \| "error", "layers": [{"layer", "model", "outcome": "block" \| "error" \| "oversize", "categories", "rule_ids", "error", "action"?}]}`, non-`allow` layers only. `action` (`monitor` \| `enforce`) is present only when the guard config has `category_actions` (B133); a `monitor` layer was flagged but did not refuse. A B130 output-check 503 records the output record (`content_guard_output`). Operator category slugs / protocol codes, rule ids and reason codes only: never a score, latency, cost, rule value, matched text, judge policy or model output. Returned as `guard` by `GET /admin/rejections` and included in `GET /admin/outcomes/export`. Added 2026-12-26. |
 | `onprem_only` | bool | From the gate. |
 | `detected_entity_types` | JSON list[str] | Entity **types** the gate detected (`US_SSN`, `EMAIL_ADDRESS`), sorted and de-duplicated. Never values. |
 | `requested_model` | str, nullable | The model slug the client pinned in the request's `model` field. Null when the request was unpinned (`model: "auto"` or omitted -- the gate's own meaning of "auto"). Written on every status, failure rows included. A pin the app may not use is a `model_not_found` 422 and writes no row (§3.1). Added 2026-09-24 (B55). |

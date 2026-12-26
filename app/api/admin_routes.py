@@ -1667,6 +1667,8 @@ async def rejections(
         "cost_usd": float(r.cost_usd or 0.0),
         "guard_cost_usd": float(r.guard_cost_usd or 0.0),
         "outcome_status": res["outcome_status"].get((r.application_id, r.request_id)),
+        # B152: which guard layer/category/rule refused it (null if none).
+        "guard": res["guard_blocks"].get((r.application_id, r.request_id)),
     } for r in res["rows"]]
     return {"items": items, "total": res["total"], "limit": limit, "offset": offset,
             "since": _export_iso(since_dt), "until": _export_iso(until_dt),

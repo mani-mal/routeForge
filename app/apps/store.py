@@ -278,20 +278,23 @@ async def list_rejections(
         .limit(limit).offset(offset))).scalars().all())
 
     outcome_status: dict[tuple[str, str], str] = {}
+    guard_blocks: dict[tuple[str, str], dict | None] = {}
     names: dict[str, str] = {}
     if rows:
         for o in (await session.execute(
                 select(RoutingOutcome.application_id, RoutingOutcome.request_id,
-                       RoutingOutcome.status).where(
+                       RoutingOutcome.status, RoutingOutcome.guard_block).where(
                     RoutingOutcome.request_id.in_({r.request_id for r in rows}))
         )).all():
             outcome_status[(o[0], o[1])] = o[2]
+            guard_blocks[(o[0], o[1])] = o[3]
         for a in (await session.execute(
                 select(Application.id, Application.name).where(
                     Application.id.in_({r.application_id for r in rows})))).all():
             names[a[0]] = a[1]
     return {"rows": rows, "total": total, "counts": counts,
-            "outcome_status": outcome_status, "names": names}
+            "outcome_status": outcome_status, "guard_blocks": guard_blocks,
+            "names": names}
 
 
 async def cache_reporting_status(session: AsyncSession, models: list[str], *,

@@ -254,6 +254,9 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     # `risk_min_score` set aside ({TYPE: count}). NULL = not recorded.
     ("floor_risk_class", "VARCHAR(8)", "VARCHAR(8)"),
     ("risk_ignored_entities", "JSON", "JSON"),
+    # 2026-12-26 B152 -- which guard layer/category/rule refused the request
+    # (content_blocked / content_guard_unavailable rows only). NULL elsewhere.
+    ("guard_block", "JSON", "JSON"),
     # 2026-12-25 B66 item 9 -- the served backend call's own duration and the
     # request's start. NULL = not recorded (every existing row).
     ("backend_ms", "INTEGER", "INTEGER"),

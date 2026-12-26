@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clampedOffset, reasonLabel } from "./RejectionsPanel";
+import { clampedOffset, guardLines, reasonLabel } from "./RejectionsPanel";
 
 describe("reasonLabel", () => {
   it("maps known reasons", () => {
@@ -40,5 +40,42 @@ describe("clampedOffset", () => {
   it("an exact multiple of the page size lands on the previous page", () => {
     expect(clampedOffset(200, 0, 400, 100)).toBe(100);
     expect(clampedOffset(100, 0, 200, 100)).toBe(0);
+  });
+});
+
+describe("guardLines (B152)", () => {
+  it("one line per layer: layer, model, categories, rule ids, error", () => {
+    expect(
+      guardLines({
+        step: "content_guard",
+        verdict: "block",
+        layers: [
+          { layer: "deterministic", model: null, outcome: "block", categories: ["confidential_topic"], rule_ids: ["no-falcon"], error: null },
+          { layer: "classifier", model: "cs-1", outcome: "block", categories: ["S1"], rule_ids: [], error: null },
+          { layer: "classifier", model: "cs-1", outcome: "error", categories: [], rule_ids: [], error: "timeout" },
+        ],
+      }),
+    ).toEqual([
+      "deterministic · confidential_topic · rule no-falcon",
+      "classifier cs-1 · S1",
+      "classifier cs-1 · error timeout",
+    ]);
+  });
+  it("no guard detail gives no lines", () => {
+    expect(guardLines(null)).toEqual([]);
+    expect(guardLines(undefined)).toEqual([]);
+  });
+  it("lists enforcing layers first and marks monitor-only layers", () => {
+    const base = { model: null, outcome: "block" as const, rule_ids: [], error: null };
+    expect(
+      guardLines({
+        step: "content_guard",
+        verdict: "block",
+        layers: [
+          { ...base, layer: "deterministic", categories: ["pii_hint"], rule_ids: ["r2"], action: "monitor" },
+          { ...base, layer: "classifier", model: "m", categories: ["S1"], action: "enforce" },
+        ],
+      }),
+    ).toEqual(["classifier m · S1", "deterministic · pii_hint · rule r2 (monitor)"]);
   });
 });

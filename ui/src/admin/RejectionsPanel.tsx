@@ -3,7 +3,7 @@
 // cost only. An older server without the endpoint gets a short note.
 import { useEffect, useState } from "react";
 import { adminApi } from "../api";
-import type { AdminApp, RejectionsResponse } from "../api";
+import type { AdminApp, GuardBlock, GuardBlockLayer, RejectionsResponse } from "../api";
 import { Panel, formatUsd } from "../components/common";
 
 const REASON_LABELS: Record<string, string> = {
@@ -22,6 +22,24 @@ const REASON_LABELS: Record<string, string> = {
 
 export function reasonLabel(reason: string | null): string {
   return REASON_LABELS[reason ?? "unknown"] ?? reason ?? "Not recorded";
+}
+
+/** B152: one short line per refusing guard layer, e.g.
+ *  `deterministic · confidential_topic · rule no-falcon` or
+ *  `classifier some-model · error timeout`. Empty when no guard detail. */
+export function guardLines(guard: GuardBlock | null | undefined): string[] {
+  const layers = guard?.layers ?? [];
+  // Enforcing layers first; a layer that only monitored is suffixed.
+  const monitorOnly = (l: GuardBlockLayer) => l.action === "monitor";
+  const ordered = [...layers.filter((l) => !monitorOnly(l)), ...layers.filter(monitorOnly)];
+  return ordered.map((l) =>
+    [
+      l.model ? `${l.layer} ${l.model}` : l.layer,
+      ...l.categories,
+      ...l.rule_ids.map((id) => `rule ${id}`),
+      ...(l.error ? [`error ${l.error}`] : []),
+    ].join(" · ") + (monitorOnly(l) ? " (monitor)" : ""),
+  );
 }
 
 const PAGE = 100;
@@ -166,8 +184,15 @@ export function RejectionsPanel() {
                     {new Date(it.created_at).toLocaleString()}
                   </span>
                   <span className="truncate text-sm text-gray-100">{it.application_name}</span>
-                  <span className="truncate text-sm text-gray-200">
-                    {it.status === "error" ? "Backend error" : reasonLabel(it.reason)}
+                  <span className="text-sm text-gray-200">
+                    <span className="block truncate">
+                      {it.status === "error" ? "Backend error" : reasonLabel(it.reason)}
+                    </span>
+                    {guardLines(it.guard).map((line, i) => (
+                      <span key={i} className="block truncate text-xs font-mono text-gray-400">
+                        {line}
+                      </span>
+                    ))}
                   </span>
                   <span className="truncate text-xs font-mono text-gray-400">{it.model}</span>
                   <span className="text-sm font-mono text-gray-200">{formatUsd(it.cost_usd)}</span>

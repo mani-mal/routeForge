@@ -490,7 +490,9 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
-## B152 — Console can't show which guard layer, rule or category blocked a request  🔴 OPEN
+## B152 — Console can't show which guard layer, rule or category blocked a request  ✅ FIXED
+
+**Fixed:** `routing_outcomes.guard_block` (migration in `scripts/migrate_app_policies.py`), `guard` on `/admin/rejections`, one line per layer in the Rejections panel. Tests: `tests/guard/test_guard_block_detail.py` (`test_deterministic_block_records_layer_category_rule_and_surfaces_in_rejections`, `test_only_non_allow_layers_are_recorded_and_no_score_or_cost`, `test_classifier_error_in_enforce_records_error_code`, `test_output_check_refusal_records_the_output_step`, `test_ok_and_monitor_would_block_rows_have_null_guard_block`, `test_rejection_without_a_guard_block_has_guard_null`); `ui/src/admin/RejectionsPanel.test.ts` (`guardLines`). The original report follows.
 
 **Found 2026-12-26** in the B138 lab check (0.54.0). `docs/reference/content-guard.md`
 §"Categories policy" says block categories appear "in the block response, the trace and

@@ -665,6 +665,23 @@ export interface RejectionItem {
   cost_usd: number;
   guard_cost_usd: number;
   outcome_status: string | null; // routing_outcomes.status when a row exists
+  guard: GuardBlock | null; // B152: which guard layer/category/rule refused it
+}
+
+// B152: content-free record of the refusing guard (routing_outcomes.guard_block).
+export interface GuardBlockLayer {
+  layer: "deterministic" | "classifier" | "judge";
+  model: string | null;
+  outcome: "block" | "error" | "oversize";
+  categories: string[];
+  rule_ids: string[];
+  error: string | null;
+  action?: "monitor" | "enforce"; // B133; absent for a v1 guard
+}
+export interface GuardBlock {
+  step: "content_guard" | "content_guard_output";
+  verdict: "block" | "error";
+  layers: GuardBlockLayer[];
 }
 
 export interface RejectionsResponse {

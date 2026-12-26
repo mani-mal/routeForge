@@ -287,7 +287,9 @@ with `model_input: redact`.
 
 ### Categories policy
 
-Categories appear in the block response, the trace and the console, so
+Categories appear in the block response, the trace and the console (the live decision
+stream, and afterwards the **Rejections** panel, which reads them from the outcome row's
+`guard_block`), so
 they are **never free text from a model**:
 
 - **Deterministic:** the operator's own rule `category` slug.
@@ -356,7 +358,12 @@ The per-layer `GuardRecord` (layer, model slug, outcome, categories, rule ids, s
 code, latency, cost) is a child step in the trace and shows in the console drill-down.
 Blocked and unavailable requests export a **failure trace** (rejections used to export
 none) and appear on the live console stream; they also write an outcome row with status
-`content_blocked` / `content_guard_unavailable`.
+`content_blocked` / `content_guard_unavailable`. The row's `guard_block` column (B152) keeps
+which layer, categories, rule ids and error code refused the request (non-`allow` layers
+only, each with its `action` when `category_actions` is set; no score, latency, cost, rule
+value or text). The console's Rejections panel shows one line per layer, the enforcing layer
+first and monitor-only layers marked "(monitor)", and `GET /admin/rejections` returns it
+as `guard`.
 
 **Never content.** No request text, matched span, rule value, judge policy or raw model
 output appears in any record, trace attribute, log line, error, outcome row or metric
