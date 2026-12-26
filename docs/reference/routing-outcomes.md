@@ -248,6 +248,18 @@ ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS risk_ignored_entities JSON
 
 (SQLite: without `IF NOT EXISTS`. `scripts/migrate_app_policies.py` adds both.)
 
+**Upgrade: `backend_ms` and `request_started_at` (B66 item 9, 2026-12-25).** Two nullable
+columns: the served backend call's own duration, and when the request entered RouteForge.
+**Release note: run these ALTERs before rolling this image**, as for `cached_prompt_tokens`.
+
+```sql
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS backend_ms INTEGER;
+ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS request_started_at TIMESTAMP WITH TIME ZONE;
+```
+
+(SQLite: without `IF NOT EXISTS`, and `DATETIME` for the timestamp.
+`scripts/migrate_app_policies.py` adds both.)
+
 **Upgrade: tool-argument bar counts (B69, 2026-11-11).** Three nullable columns record what
 the tool-argument bar did — `tool_arg_redactions`, `tool_arg_skipped` and
 `tool_arg_skipped_types` (§3.2). Null on older rows. Same failure mode as above if the
@@ -422,6 +434,7 @@ filled on it exactly as on an `ok` row.
 | `request_id` | str, PK | The response `id`: `req-` followed by the 32 hex digits of a random UUID4 (36 characters, 128 random bits), so ids do not collide within the retention window. |
 | `application_id` | str, indexed | The tenant. Foreign key to `applications`, `ON DELETE CASCADE`, like `usage_records`. |
 | `ts` | datetime, indexed | When the row was written (UTC). |
+| `request_started_at` | datetime, nullable | When the request entered RouteForge (UTC): the start of the `/v1/chat/completions` handler, the same instant a failure row's `latency_ms` is measured from. On every row of a request that has one, whatever its status. Exported in ISO-8601 with an offset, like `ts`. Null only on rows written before the column. With it, a request's arrival is recorded rather than estimated as `ts − latency_ms` (the capacity model, `docs/reference/policy-simulator.md`). Added 2026-12-25 (B66 item 9). |
 | `trace_id` | str, nullable, indexed | The Langfuse trace id, present only when telemetry exported one. Always null on failure rows. A join key for `/v1/feedback`. |
 | `status` | enum | §3.1. |
 | `app_policy_version` | str | The app's compiled policy version, from the gate. |
@@ -453,6 +466,7 @@ filled on it exactly as on an `ok` row.
 | `cache_hit` | bool | True when a semantic-cache entry served the request (§3.4). False otherwise, and on every failure row. |
 | `cost_usd` | float | The total cost across hops (`cost.total_usd`). On `verify_failed` rows the served attempt's cost, which was incurred. `0` on other failure rows. |
 | `latency_ms` | float | **Two definitions.** `ok` rows: the sum of the trace records' `latency_ms` (the same figure the usage row carries). Failure rows: wall-clock time from the start of the request handler to the failure, which includes authentication and gate time. Do not pool the two. |
+| `backend_ms` | int, nullable | The **served** backend call's own duration, in whole milliseconds (rounded down): the `latency_ms` of the router hop whose answer was returned -- the backend adapter's timing of that one call (`app/gateway/backends/litellm_backend.py`), with any queueing inside the endpoint, but none of RouteForge's own steps. After a failover it is the attempt that served, never a failed one; after a confidence escalation it is the last call, whose answer was returned. Null on a semantic-cache hit and on every row with no served call (`backend_failed`, `no_eligible`, a refusal); set on a `verify_failed` row, whose call was served and then refused. Null on rows written before the column. On an `ok` row it is never more than `latency_ms`. Added 2026-12-25 (B66 item 9). |
 | `prompt_tokens`, `completion_tokens` | int | The **backend's** billed counts, from the response `usage` (on `verify_failed`, the served attempt's). `0` on other failure rows: no backend answered, so nothing was billed. For how large such a request was, read `routing_tokens`. |
 | `verify_required`, `verify_performed`, `verify_passed` | bool, nullable | From the trace's `verify` record. On `verify_failed` rows `true`, `true`, `false`. Null on other failure rows. |
 | `verify_mode` | enum, nullable | See below. `failed` on `verify_failed` rows; null on other failure rows. |
@@ -535,7 +549,8 @@ different hops, on purpose:
   `circuit_bypass` on a failed hop too, so there is no fallback to a later router hop
   (whose target can differ after an escalation). `circuit_bypass` is true when any
   decision hop, router or failed gateway, bypassed an open circuit.
-- `chosen` is the **served** model: the last router hop that chose one.
+- `chosen` is the **served** model: the last router hop that chose one. `backend_ms`
+  (B66 item 9) is that same hop's backend-call duration.
 - `attempts` lists every model tried, in order, so the path between the two is visible.
 
 So the scoring record ranks the first attempt, not necessarily `chosen`. It is enough to
@@ -703,8 +718,8 @@ per page by `(application_id, request_id)`, never by `request_id` alone.
 
 (Wrapped here for reading; on the wire each record is one line. Values are illustrative.)
 
-- `outcome` carries every `routing_outcomes` column. `ts` is ISO-8601 with an explicit
-  offset.
+- `outcome` carries every `routing_outcomes` column. `ts` and `request_started_at` (when
+  not null) are ISO-8601 with an explicit offset.
 - `feedback` lists that request's `outcome_feedback` rows. `value` is `value_num` when set,
   otherwise `value_cat`.
 - The schema tag's major version (`v1`) changes only on an incompatible change. The loader

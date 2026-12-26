@@ -445,7 +445,8 @@ def build_ok_outcome(resp: dict, *, request_id: str, application_id: str,
                       workload: str | None, workload_source: str,
                       outcome_session: str | None = None,
                       requested_alias: str | None = None,
-                      request_shape: dict | None = None) -> dict:
+                      request_shape: dict | None = None,
+                      request_started_at=None) -> dict:
     """A `routing_outcomes` row for a request that was served (`status ==
     "ok"`), built entirely from `resp` (a finished `Pipeline.run` response
     dict) and the caller-supplied ids/versions/workload tag. Reads only the
@@ -501,6 +502,9 @@ def build_ok_outcome(resp: dict, *, request_id: str, application_id: str,
         "cached_prompt_tokens": usage.get("cached_prompt_tokens"),
         # P3b: only a `no_eligible` row has a conflicting core.
         "conflicting_core": None,
+        # B66 item 9: when the request entered RouteForge (the caller's clock;
+        # this module reads none). `backend_ms` comes from the trace below.
+        "request_started_at": request_started_at,
     }
     row.update(trace_features(trace, outcome_ctx.get("complexity_tier"),
                                   applied_advisor_tier(outcome_ctx)))
@@ -668,6 +672,11 @@ def trace_features(trace: list[dict], complexity_tier: str | None = None,
         # escalation it is the served answer's. Later hops' figures are on
         # their own hops in the trace. Null with no served hop or on a trace
         # written before the fields existed.
+        # B66 item 9: the SERVED call's own duration -- the last router hop
+        # with a `chosen` is the answer's (`_keep_served` keeps it last too) --
+        # never a failed attempt (recorded at 0) or an earlier escalated call.
+        # None with no served hop: a cache hit, a failure.
+        "backend_ms": _served_backend_ms(chosen_hops[-1] if chosen_hops else None),
         "answer_confidence": chosen_hops[0].get("answer_confidence") if chosen_hops else None,
         "answer_confidence_source": (chosen_hops[0].get("answer_confidence_source")
                                      if chosen_hops else None),
@@ -680,6 +689,18 @@ def trace_features(trace: list[dict], complexity_tier: str | None = None,
         **_effort_columns(chosen_hops[0] if chosen_hops
                           else (decision_hops[0] if decision_hops else None)),
     }
+
+
+def _served_backend_ms(hop: dict | None) -> int | None:
+    """The served router hop's `latency_ms` -- the backend adapter's own timing
+    of that one call -- in whole milliseconds, rounded DOWN so it is never more
+    than the row's `latency_ms` (a sum that includes it). None with no hop or
+    an unusable figure (missing, not finite, negative)."""
+    latency = hop.get("latency_ms") if hop else None
+    if (not isinstance(latency, (int, float)) or isinstance(latency, bool)
+            or not math.isfinite(latency) or latency < 0):
+        return None
+    return math.floor(latency)
 
 
 _EFFORT_KEYS = ("reasoning_effort_sent", "reasoning_effort_source",
@@ -714,7 +735,8 @@ def build_failure_outcome(*, status: str, request_id: str, application_id: str,
                            cost_usd: float = 0.0,
                            conflicting_core: dict | None = None,
                            routing_trace: list[dict] | None = None,
-                           no_failover: bool = False) -> dict:
+                           no_failover: bool = False,
+                           request_started_at=None) -> dict:
     """A `routing_outcomes` row for a request that never reached (or never
     completed) a served response. Fills what it is given -- `status`, the
     ids/versions, the policy-context features (known once the gate ran,
@@ -797,6 +819,10 @@ def build_failure_outcome(*, status: str, request_id: str, application_id: str,
         "answer_confidence": None,
         "answer_confidence_source": None,
         **{k: None for k in _EFFORT_KEYS},
+        # B66 item 9: no call was served (a `verify_failed` row's trace below
+        # says otherwise); the start is known whatever happened after.
+        "backend_ms": None,
+        "request_started_at": request_started_at,
     }
     if trace is None and routing_trace:
         f = trace_features(routing_trace, outcome_ctx.get("complexity_tier"),

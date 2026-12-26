@@ -2445,6 +2445,10 @@ def _export_iso(ts: dt.datetime) -> str:
 def _export_outcome_dict(row: RoutingOutcome) -> dict:
     d = {c.name: getattr(row, c.name) for c in RoutingOutcome.__table__.columns}
     d["ts"] = _export_iso(row.ts)
+    # B66 item 9: the request's start, exported like `ts`; null on a row
+    # written before the column.
+    if row.request_started_at is not None:
+        d["request_started_at"] = _export_iso(row.request_started_at)
     return d
 
 
