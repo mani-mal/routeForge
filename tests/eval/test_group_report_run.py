@@ -184,14 +184,23 @@ def test_the_starter_suite_groups(tmp_path):
     doc = _run("eval/suites/starter.jsonl", "eval/endpoints/healthcare-sim.yaml",
                tmp_path / "out", group_report=True).groups
     assert doc["group_sizes"]["placement"] == {
-        "any": 8, "escalated": 2, "onprem_only": 4, "us_only": 8}
+        "any": 11, "escalated": 5, "onprem_only": 12, "us_only": 8}
     assert doc["group_sizes"]["workload"] == {
-        "claim_summary": 10, "faq": 8, "onprem_required": 4}
-    assert sorted(doc["group_sizes"]["application"].values()) == [2, 4, 8, 8]
+        "claim_summary": 18, "faq": 11, "onprem_required": 7}
+    assert sorted(doc["group_sizes"]["application"].values()) == [2, 3, 5, 5, 5, 8, 8]
+    small = [label for label, n in doc["group_sizes"]["application"].items() if n < 5]
+    assert len(small) == 2
     for block in doc["strategies"].values():
         assert block["overall"]["violations"] == 0
+        # B67 item 7: every placement group now prints its rate ...
         escalated = block["dimensions"]["placement"]["escalated"]
-        assert escalated["metrics"]["pass_rate"] == {"state": INSUFFICIENT, "n": 2}
+        assert escalated["metrics"]["pass_rate"]["n"] == 5
+        assert "state" not in escalated["metrics"]["pass_rate"]
+        # ... and a group below the minimum still prints none.
+        for label in small:
+            n = doc["group_sizes"]["application"][label]
+            assert block["dimensions"]["application"][label]["metrics"]["pass_rate"] == {
+                "state": INSUFFICIENT, "n": n}
 
 
 # --- CLI ------------------------------------------------------------------------

@@ -94,6 +94,15 @@ def _read(config_dir: str, name: str) -> dict:
     return raw
 
 
+def read_config_file(config_dir: str, name: str) -> dict:
+    """One config file as a boot reads it: the shipped file under
+    `config_dir`, with the same-named file from `SP_CONFIG_OVERLAY_DIR`
+    merged over it when there is one. The public form of `_read`, for code
+    outside the loader that must see exactly what a boot loads (the bench's
+    baseline overlay, B67 item 6)."""
+    return _read(config_dir, name)
+
+
 def _policy_version(routing_raw: dict, pricing_raw: dict) -> str:
     """First 12 hex of sha256 over the canonicalized routing + pricing config.
     Sorted-key JSON makes it stable across boots for identical config and

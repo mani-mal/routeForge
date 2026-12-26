@@ -3,11 +3,12 @@
     uv run python eval/suites/build_extended.py            # rewrite the suite
     uv run python eval/suites/build_extended.py --check    # fail if the file is stale
 
-Why it exists. The 22-case starter suite has two placement groups below the
-five-case minimum, every case is short enough to target the cheap tier (so no
-scoring weight ever has a choice to make), and some of its cases cannot be
-answered from the prompt. This suite is generated, so every case is answerable
-from its own text, and it is balanced:
+Why it exists. The 22-case starter suite it was written beside had two placement
+groups below the five-case minimum (B67 item 7 has since grown it to 36), every
+case is short enough to target the cheap tier (so no scoring weight ever has a
+choice to make), and some of its cases cannot be answered from the prompt. This
+suite is generated, so every case is answerable from its own text, and it is
+balanced:
 
   placement   any | onprem_only | us_only | no_retention | escalated   (18 each; `any` 36)
   protection  enforced (90) | passthrough (18)

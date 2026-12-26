@@ -3985,6 +3985,38 @@ What this shows, and all it shows:
   0.909` gives `4p₁ + 2p₂ = 6`, i.e. both unprinted groups passed every case; cost regret
   `(6 × 0.000107 + 8 × 0 + …) / 20 = 0.000032` with the unprinted groups at 0. ✓
 
+**Re-run on the 36-case starter suite (B67 item 7, 2026-12-26).** The suite above grew
+to 36 cases so that every placement and protection group, by tag and by compiled policy,
+has at least five. The 22 original cases are unchanged and still first; 14 were
+appended: three more `escalated` claims, one more `onprem_only` request, five
+`passthrough` cases (three at `any`, two at `onprem_only`) and five
+`model_input: raw` + `client_output: redact` claims at `onprem_only`. Stamp: simulated,
+seed 0, `seconds_per_case` 30, `attempt_cap` 3, 36 cases, `suite_hash` `ef9c25f1…`,
+`endpoints_hash` `e7758a3b…`, `base_routing_policy_version` `34e96a9a666b`,
+`registry_version` `86294e62adea`, run on `21dcfb7` plus the new suite. `router_online`:
+
+| dimension | group | cases | violations | pass rate | cost regret (USD) | latency regret (ms) |
+|---|---|---|---|---|---|---|
+| overall | all | 36 | 0 | 0.944 (n = 36) | 0.000019 (n = 34) | 18.1 (n = 34) |
+| placement | any | 11 | 0 | 0.818 (n = 11) | 0.000071 (n = 9) | 68.3 (n = 9) |
+| placement | us_only | 8 | 0 | 1.0 (n = 8) | 0 (n = 8) | 0 (n = 8) |
+| placement | onprem_only | 12 | 0 | 1.0 (n = 12) | 0 (n = 12) | 0 (n = 12) |
+| placement | escalated | 5 | 0 | 1.0 (n = 5) | 0 (n = 5) | 0 (n = 5) |
+| protection | enforced | 26 | 0 | 0.923 (n = 26) | 0.000027 (n = 24) | 25.6 (n = 24) |
+| protection | passthrough | 5 | 0 | 1.0 (n = 5) | 0 (n = 5) | 0 (n = 5) |
+| protection | model_input=raw,client_output=redact | 5 | 0 | 1.0 (n = 5) | 0 (n = 5) | 0 (n = 5) |
+| compiled_placement | any / onprem_only | 19 / 17 | 0 | 0.895 / 1.0 | 0.000038 / 0 | 36.2 / 0 |
+| workload | faq / claim_summary / onprem_required | 11 / 18 / 7 | 0 | 0.818 / 1.0 / 1.0 | | |
+| application | 7 groups | 8 / 8 / 5 / 5 / 5 / 3 / 2 | 0 | five printed, two not | | |
+
+Every placement and protection group now prints a rate. What it does not change: the
+regret is still all in the `faq` cases, and the two new protection groups (and every
+`onprem_only` case) have exactly one eligible endpoint on `healthcare-sim.yaml` — on-prem
+by residency, or, for `passthrough` at `any`, because no cloud endpoint there declares
+`accepts_raw_sensitive` — so their 1.0 and 0 say the router chose the only allowed
+endpoint, not that it ranked well. The new groups test placement and eligibility under
+those postures; a ranking test of them needs an endpoint file with two eligible endpoints.
+
 #### 22.5.2 Three candidates, seed 0
 
 Tolerances `pass_rate=0.02`, `mean_chosen_cost=0.0001`; 1000 resamples, level 0.90,

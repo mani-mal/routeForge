@@ -35,6 +35,10 @@ runs the check at every simulation seed from A to B (each into
 `seed-<seed>/`, exactly the single run at that seed) and writes `seeds.json` /
 `seeds.md`: when the seeds disagree the verdict is inconclusive (exit 4),
 never a pass; a hard failure at any seed exits 2. Not with `--seed` or `--live`.
+`--baseline-candidate FILE` compares the candidate with a second candidate
+instead of the loaded config: FILE is laid over the loaded config in a scratch
+config directory that must pass the boot config lint (deleted after; the real
+config is never written), and every output names it as an overlay.
 
 `--efforts low,medium,high` (B81 step 2a) also sweeps every case x endpoint
 once per reasoning-effort level, sent as the client's own `reasoning_effort`,
@@ -81,6 +85,7 @@ from app.models import REASONING_EFFORTS  # noqa: E402
 from app.eval.version_check import (  # noqa: E402
     CHECK_METRICS,
     CheckPlan,
+    baseline_label,
     parse_seed_range,
     parse_tolerances,
     seeds_text,
@@ -141,6 +146,12 @@ def _parser() -> argparse.ArgumentParser:
                    help="with --candidate: also judge the compiled-policy groups "
                         "(compiled_placement, compiled_protection); by default they are "
                         "shown, not judged")
+    p.add_argument("--baseline-candidate", default=None, metavar="FILE",
+                   help="with --candidate: compare the candidate with this one instead "
+                        "of with the routing config as loaded -- a second "
+                        "routeforge.router-candidate/v1 file, laid over the loaded "
+                        "config in a scratch config directory that must pass the boot "
+                        "config lint; the real config is never written")
     p.add_argument("--check-seeds", default=None, metavar="A-B",
                    help="with --candidate: run the check at every simulation seed from "
                         "A to B and report the spread of verdicts; seeds that disagree "
@@ -220,7 +231,8 @@ def main(argv: list[str] | None = None) -> int:
                    "--check-interval": args.check_interval, "--check-seed": args.check_seed,
                    "--check-holm": args.check_holm or None,
                    "--judge-compiled-groups": args.judge_compiled_groups or None,
-                   "--check-seeds": args.check_seeds}
+                   "--check-seeds": args.check_seeds,
+                   "--baseline-candidate": args.baseline_candidate}
     given = [flag for flag, value in check_flags.items() if value is not None]
     if given and args.candidate is None:
         print(f"feasible_bench: load error: {', '.join(given)} needs --candidate",
@@ -278,6 +290,7 @@ def main(argv: list[str] | None = None) -> int:
         min_group_size=(DEFAULT_MIN_GROUP_SIZE if args.min_group_size is None
                         else args.min_group_size),
         candidate_path=args.candidate, check_plan=check_plan,
+        baseline_candidate_path=args.baseline_candidate,
         floor_bounds_path=args.floor_bounds, floor_split=args.floor_split,
         split_seed=args.split_seed, floor_allow_unsplit=args.floor_allow_unsplit,
         efforts=efforts)
@@ -290,6 +303,10 @@ def main(argv: list[str] | None = None) -> int:
             seed=0 if args.seed is None else args.seed, **common))
     if result.exit_code != 1:
         print(f"feasible_bench: results in {result.out_dir} (exit {result.exit_code})")
+    if result.check is not None and "baseline" in result.check:   # B67 item 6
+        name = (result.check.get("candidate") or {}).get("name")
+        print(f"feasible_bench: baseline: {baseline_label(result.check['baseline'])}, "
+              f"candidate: {f'`{name}`' if name else 'the --candidate file'}")
     if result.check is not None and seeds is not None:
         doc = result.check
         spread = ", ".join(f"{v} {n}" for v, n in doc["spread"].items())

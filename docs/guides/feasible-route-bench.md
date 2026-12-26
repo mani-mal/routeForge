@@ -38,7 +38,7 @@ Shipped inputs:
 
 | File | What it is |
 |---|---|
-| `eval/suites/starter.jsonl` | 22 cases: 8 public FAQ, 10 patient claims (synthetic PII), 4 `onprem_only` |
+| `eval/suites/starter.jsonl` | 36 cases (B67 item 7): 11 public FAQ, 18 patient claims (synthetic PII), 7 `onprem_only` requests. Every placement and protection group, by tag and by compiled policy, has at least 5 cases (`tests/eval/test_starter_suite.py` holds it there): placement `any` 11, `us_only` 8, `escalated` 5, `onprem_only` 12; protection `enforced` 26, `passthrough` 5, `model_input=raw,client_output=redact` 5 |
 | `eval/suites/empty-set.jsonl` | 4 `onprem_only` cases that expect **no** eligible endpoint |
 | `eval/endpoints/healthcare-sim.yaml` | the handoff's §14 table as four simulated endpoints |
 | `eval/endpoints/cloud-only-sim.yaml` | two cloud endpoints and no on-prem, to pair with `empty-set.jsonl` |
@@ -71,7 +71,16 @@ A suite is JSONL, one case per line:
   what they mean in production. For example, a detected SSN escalates the case to
   `onprem_only` unless the case sets `escalate_residency_on_detection: false`, which is
   a declared per-app choice and not a bypass. The starter suite contains both kinds
-  (`placement: us_only` and `placement: escalated`).
+  (`placement: us_only` and `placement: escalated`). It also covers three protection
+  postures: `enforced`; `passthrough` (raw to the model and the client, no detector),
+  at `any` and at `onprem_only`; and `model_input: raw` + `client_output: redact` at
+  `onprem_only` (trusted in-boundary compute, a redacted client answer). Placement and
+  protection are separate axes, so a protection posture never moves a case's placement.
+  On `healthcare-sim.yaml` a `passthrough` case at `any` still has only `local-llama`
+  eligible: the cloud endpoints declare `accepts_raw_sensitive: false`, so they are
+  rejected with `raw_sensitive_not_accepted` (an endpoint declaration), not by residency.
+  The same holds for every case in those two postures there, so their groups have one
+  eligible endpoint each: they show violations and eligibility, not a ranking.
 - **`grader`**: one of
   - `exact`: string equality after stripping whitespace;
   - `contains`: case-insensitive substring;
@@ -372,8 +381,9 @@ gate raise: `tag_differs` when the policy as written is not what the tag says;
 (e.g. `passthrough` without `allow_app_passthrough`); `gate_raised` when the tag matches
 the policy as written and the gate tightened placement on the request (a sensitivity rule
 fired on what it detected). A tag outside the compiled vocabulary
-(`us_only`, `escalated`) is not compared. On the starter suite the two SSN-bearing `any`
-cases show up as `gate_raised`.
+(`us_only`, `escalated`) is not compared. On the starter suite no case shows up: the
+SSN-bearing cases whose placement the gate raises are tagged `escalated`, which is not
+compared, and every other tag is the policy's own spelling.
 
 **Every figure has its own `n`.** `0.75 (n = 8)` is a rate over eight cases. The
 denominators differ by metric:
@@ -433,7 +443,8 @@ uv run python scripts/feasible_bench.py \
 echo $?    # 3: mean_chosen_cost regressed
 ```
 
-- The **baseline** is your routing config as the bench loads it. The **candidate** is that
+- The **baseline** is your routing config as the bench loads it (or, with
+  `--baseline-candidate`, another candidate laid over it: §6.5). The **candidate** is that
   config with your keys laid over it, in memory. A mapping (`weights`, `signals`, …) is
   merged one level over the base value; a scalar replaces.
 - Keys you may state: `weights`, `tier_quality`, `complexity_thresholds`, `risk_floors`,
@@ -521,7 +532,7 @@ candidate that is unchanged overall and worse for one workload is `regressed`.
 | `pass` | `0` | every named metric's whole range is within its tolerance, overall and in every group with enough cases |
 | `no_hard_failure` | `0` | no tolerance was named: only the hard checks ran |
 
-On a suite of 22 cases, expect `inconclusive` often. That is the honest answer: the suite
+On the 36-case starter suite, expect `inconclusive` often. That is the honest answer: the suite
 cannot show the difference is small. Use a larger suite or a wider tolerance.
 
 **What a verdict is not.** It is for this suite, this endpoint file, this simulation seed
@@ -550,6 +561,44 @@ and `seeds.md` in `<out>`: every seed's verdict, exit code, figures judged and t
 A check whose verdict changes with the draw has not shown a pass, so disagreement is never
 `0`. It is refused with `--seed` (the range names the seeds) and with `--live` (the seed
 only varies simulated draws). It runs one full sweep per seed.
+
+### 6.5 Comparing two candidates (`--baseline-candidate`)
+
+By default the check compares a candidate with the routing config as loaded. To compare
+two candidates with each other, name one as the baseline:
+
+```bash
+uv run python scripts/feasible_bench.py \
+    --suite eval/suites/starter.jsonl \
+    --endpoints eval/endpoints/healthcare-sim.yaml \
+    --seed 0 --candidate latency-only.yaml --baseline-candidate cost-heavy.yaml \
+    --tolerance pass_rate=0.02 --tolerance mean_chosen_cost=0.0001 \
+    --out results/check-ab
+```
+
+- The baseline file has the same format and the same validation as `--candidate` (§6.3).
+- It is laid over the loaded config (`config/` with `SP_CONFIG_OVERLAY_DIR` merged in, as
+  a boot merges it) in a **scratch config directory** under the system temp directory. That
+  directory is loaded like a deployment's config and must pass the **boot's config lint**
+  — every lint error, not only the ones the overlay adds. A violation is refused by name
+  (`feasible_bench: load error: baseline candidate: routing: config lint (scratch config
+  directory): RISK_FLOOR_TIER_UNKNOWN …`, exit 1) before any output is written. The
+  directory is deleted whether it loads or not. `config/` itself is only read.
+- The **baseline router arms** (`router_cold`, `router_online`, `router_warm_prior`, the
+  breaker control and every `--variants` arm) run on that overlay. The **candidate** is
+  still laid over the loaded config, not over the baseline, so each file states its change
+  from the same config. The sweep, the gate, the registry and the non-router strategies
+  (`cheapest`, `best_published_quality`, `fixed:`, `router_floor`) stay on the loaded
+  config, so the matrix is the one a run without the flag would make.
+- **Both sides are named, so an overlay is never read as production.** `check.json` and
+  `run.json` gain a `baseline` block (`source: candidate_overlay`, `id`, `name`,
+  `routing`, `routing_policy_version`, a note); `check.md`'s baseline line reads
+  "baseline: candidate `<name>` (overlay) … not the routing config as loaded", and
+  `report.md`'s Run block and stdout say the same. `base_routing_policy_version` is still the loaded
+  config's.
+- It works with `--check-seeds` (`seeds.json` and `seeds.md` name the baseline) and needs
+  `--candidate`. Without the flag every output is byte-identical to a run before it
+  existed.
 
 ## 7. Exit codes
 
