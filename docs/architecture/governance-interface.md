@@ -60,7 +60,8 @@ The hint is a **second declared, raise-only cross-axis input**, beside `config/p
 `sensitivity_rules` (CLAUDE.md rule 2a names the rules as the declared cross-axis path; the
 hint follows the same contract: declared, raise-only, placement only, named on the response
 and trace). When it requests placement it is recorded in `cross_axis_rules_fired` as
-`governance:placement`. Amending rule 2a's wording to name it is the owner's call.
+`governance:placement`. CLAUDE.md rule 2a names it as the second of exactly two declared
+cross-axis paths.
 
 Each narrowing reuses a mechanism RouteForge already enforces. None of them widens
 anything, so **a client that lies can only restrict itself**.
