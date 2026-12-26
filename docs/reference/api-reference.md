@@ -698,13 +698,19 @@ a NULL reason counts as `unknown`. Each item:
 {"request_id": "...", "created_at": "2026-12-01T12:03:00+00:00",
  "application_id": "default", "application_name": "Demo", "status": "rejected",
  "reason": "content_blocked", "model": "-", "provider": "-", "tier": "-",
- "cost_usd": 0.1, "guard_cost_usd": 0.1, "outcome_status": "content_blocked"}
+ "cost_usd": 0.1, "guard_cost_usd": 0.1, "outcome_status": "content_blocked",
+ "guard": {"step": "content_guard", "verdict": "block", "layers": [
+   {"layer": "deterministic", "model": null, "outcome": "block",
+    "categories": ["confidential_topic"], "rule_ids": ["no-falcon"], "error": null}]}}
 ```
 
 `model`, `provider` and `tier` are `-` when the request was refused before routing.
 `outcome_status` is the `routing_outcomes.status` for the request, or `null` when no
-outcome row exists (outcome records off, or pruned). The content-guard layer and category
-detail is not stored in `routing_outcomes`, so it is not on this view. Rows hold ids, enums
+outcome row exists (outcome records off, or pruned). `guard` (B152) is the
+`routing_outcomes.guard_block` of a `content_blocked` / `content_guard_unavailable` row: the step
+(`content_guard`, or `content_guard_output` for an output-check 503), the verdict (`block` or
+`error`), and each non-`allow` layer's name, model slug, outcome, categories, rule ids and
+error code. It is `null` for every other refusal and when no outcome row exists. Rows hold ids, enums
 and numbers only, never request or response text.
 
 ---

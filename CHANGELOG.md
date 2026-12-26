@@ -3,6 +3,21 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.54.0).
 
+## Unreleased - B152
+
+**Migration: run `ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS guard_block JSON;`
+before rolling** (or `scripts/migrate_app_policies.py`). `/health` `schema_missing` lists it
+until then.
+
+### Added
+
+- **A refused request now records which guard layer, category and rule refused it (B152).**
+  `routing_outcomes.guard_block` (content-free JSON; `content_blocked` and
+  `content_guard_unavailable` rows only) feeds a new `guard` field on `GET /admin/rejections`
+  items, the outcomes export, and one line per layer under the reason in the console's
+  Rejections panel. Docs: `docs/reference/routing-outcomes.md`, `content-guard.md`,
+  `api-reference.md`.
+
 ## Unreleased - B67 items 6-7
 
 No migration. Offline evaluation bench only; nothing in the serving path changes.
