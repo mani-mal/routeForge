@@ -3019,7 +3019,7 @@ See also B46 (weak test oracles) and research §14.4 (what online exploration wo
 "FeasibleRouteBench wired in as a pre-apply gate" there is this check, run by hand or in
 CI — still not wired into anything).
 
-## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 7, 8, 9 and 10 built; 2, 3, 4 and 6 OPEN; 5 not wanted)
+## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 3, 7, 8, 9 and 10 built; item 6 disclosure only; 2 and 4 OPEN; 5 not wanted)
 
 **Severity:** low (the capacity section works from a hand-written file; these make it less
 manual and less coarse).
@@ -3039,6 +3039,16 @@ nullable `routing_outcomes.backend_ms` (the served call's own duration, rounded 
 them when present and places pre-column rows exactly as before. Item 10: each edge case
 fixed with a test, and the §21.5.3 mutation table re-run.
 
+**Status (Unreleased - B66 item 3): item 3 is built; item 6 ships as a disclosure only
+(owner decision D6); items 2 and 4 remain OPEN.** Item 3: a per-endpoint exact
+least-squares line of `backend_ms` on completion tokens, fitted on `backend_ms` rows only
+(D1), gated (30 rows, token spread, slope ≥ 0, ≥ 0 at the range start, a time-split check
+against the mean), clamped to the fitted range with the clamped share printed (D2), and on
+by default whenever it passes (D3). It replaces the endpoint mean for moved rows and for
+routed failure rows; older exports are byte-identical. Item 6: `output_tokens_spanning_share`
+beside a stated `output_tokens_per_minute`, with a sentence at 10% or more; nothing is
+spread. Design: `docs/features/b66-capacity-followups/design.md` (local).
+
 1. **Capacity declared on the onboarded endpoint** *(built — see status)*. Today the limits live in a
    `--capacity` file the operator writes by hand, keyed by slug. An optional declaration on
    `POST /admin/infra/models` (the four limits of `app/eval/proposal.py::CAPACITY_LIMITS`),
@@ -3051,7 +3061,8 @@ fixed with a test, and the §21.5.3 mutation table re-run.
    bootstrap destroys arrival order. Resampling whole time blocks keeps it. Needs a block
    length rule, enough blocks to resample (most exports today are too short), and a
    statement of what a range on a maximum means.
-3. **Service time for requests that move, and backend time for all of them.** A row that
+3. **Service time for requests that move, and backend time for all of them** *(built — see
+   status)*. A row that
    stays on its recorded endpoint already uses its own recorded latency (built, spec §15
    A3). A row that moves gets the new endpoint's mean recorded latency, whatever its size:
    it needs a model (latency against tokens, per endpoint) and its validation. Separately,
@@ -3064,7 +3075,8 @@ fixed with a test, and the §21.5.3 mutation table re-run.
    above the limit and what the gateway's failover then does to the next endpoint; replay
    follows neither. See the spec §9.2. Revisit only if failover is ever replayed, and then
    as an operator-stated assumption, labelled as one.
-6. **Tokens spread over the generation.** Token demand is counted at arrival; a long
+6. **Tokens spread over the generation** *(disclosure only — see status; the spreading is
+   not built)*. Token demand is counted at arrival; a long
    completion is produced over the whole service time. Matters only for a
    generation-throughput limit with responses longer than a bucket.
 7. **A p95-bucket figure beside the peak** *(built — see status)* (final review, 2026-10-07). The peak is a maximum

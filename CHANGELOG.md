@@ -3,6 +3,44 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.55.0).
 
+## Unreleased - B66 item 3
+
+No migration. Offline policy simulator only (`app/eval/capacity.py`); nothing in the serving
+path changes.
+
+### Added
+
+- **A moved request's service time is fitted on its completion tokens (B66 item 3).** Where
+  an endpoint's own served calls carry `backend_ms`, the capacity model fits a straight
+  line of `backend_ms` on completion tokens per endpoint (exact least squares; fit set:
+  calls served alone, backend-reported completion count, no streamed `verify_mode`) and
+  gives that line, at the row's own completion count, to every row that used to get the
+  endpoint's mean: a row an arm moves there, and a row recorded as failed that an arm routes
+  there. Five gates (30 rows; 5 distinct counts over at least 32 tokens; slope ≥ 0; line ≥ 0
+  at the range start; a time-split check that the fit beats the mean on the later half)
+  decide whether it is used; a failed gate keeps the mean and is named. Completions outside
+  the fitted range are clamped, counted (`fit_clamped_rows`) and disclosed
+  (`fit_clamped_share`, a sentence at 10% or more). New keys: `capacity.service_fits`,
+  `service_time_sources.endpoint_fit`, `fit_clamped_rows`, `fit_clamped_share` — present
+  only when some endpoint has a fit set. **On by default** whenever a fit passes its gates;
+  this changes the current arm's figures too on a new export with routed failure rows.
+- **A disclosure for output tokens counted in their arrival bucket (B66 item 6, disclosure
+  only).** Beside a stated `output_tokens_per_minute`, each arm reports
+  `output_tokens_spanning_share`: the share of its output tokens on the endpoint from
+  requests that run past their arrival bucket, with a sentence at 10% or more. No figure
+  changes; tokens are still not spread. **A run that states `output_tokens_per_minute` gains
+  this one key on every export, old ones included.**
+
+### Changed
+
+- **The capacity caveat names the fit.** "otherwise that endpoint's mean recorded latency"
+  now reads "otherwise, where the endpoint's own served calls support it, a straight-line
+  fit of their backend time on completion tokens, else that endpoint's mean recorded
+  latency" (every capacity report's text; reference §11.7 quotes it). An export written
+  before `backend_ms` (2026-12-25) has no fit set and its capacity figures are byte-identical
+  (pinned against blocks written by the previous code). Reference:
+  `docs/reference/policy-simulator.md` §11.5, §11.7-§11.9.
+
 ## 0.55.0 - B152
 
 **Migration: run `ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS guard_block JSON;`
