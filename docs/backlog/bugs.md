@@ -445,7 +445,7 @@ build line. Tests: `tests/test_health_version_b148.py`.
 
 ## B151 — Keepalive settlement edge cases left after B149: a second cancel can lose the row; a near-finished task is labelled `cancelled`  ✅ FIXED
 
-**Fixed:** `settle()` now writes the row as its own shielded task (like `release_shielded`), and the disconnect branch records `cancelled` only if `task.cancelled()`; tests in `tests/test_keepalive_settlement_b151.py`.
+**Fixed:** every settlement row write (and `settle()`'s task retrieval) runs as its own shielded task (like `release_shielded`), and the disconnect branch records `cancelled` only if `task.cancelled()`; tests in `tests/test_keepalive_settlement_b151.py`.
 
 **Severity:** low. Both are rare timing windows. Neither has a privacy effect, and
 neither leaves an orphaned backend call.

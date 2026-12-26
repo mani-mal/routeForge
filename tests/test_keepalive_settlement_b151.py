@@ -93,3 +93,74 @@ def test_task_finished_before_cancel_is_recorded_served_not_cancelled():
         assert log == ["served"], log
 
     asyncio.run(main())
+
+
+def test_second_cancel_during_slow_task_unwind_still_writes_the_row():
+    """The cancel lands in `settle()`'s gather, while the task is still
+    unwinding (a slow-cancelling backend call)."""
+    async def main():
+        log: list[str] = []
+
+        async def work():
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await asyncio.shield(asyncio.sleep(0.2))
+                raise
+
+        task = asyncio.ensure_future(work())
+        await asyncio.sleep(0)
+        st = _settlement(task, log)
+        c = asyncio.ensure_future(st.settle())
+        await asyncio.sleep(0.05)
+        c.cancel()
+        try:
+            await c
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0.5)
+        assert log == ["cancelled"]
+        await st.settle()
+        assert log == ["cancelled"]
+
+    asyncio.run(main())
+
+
+def test_second_cancel_during_the_generators_served_write_keeps_the_row():
+    async def main():
+        log: list[str] = []
+
+        async def work():
+            return {"choices": [{"message": {"content": "hi"},
+                                 "finish_reason": "stop"}], "model": "m"}
+
+        task = asyncio.ensure_future(work())
+        await asyncio.sleep(0)
+        st = _settlement(task, log, write_s=0.2)
+
+        class Req:
+            async def is_disconnected(self):
+                return False
+
+        gen = routes._keepalive_stream(
+            Req(), task=task, keepalive_s=0.01, request_id="r", body=None,
+            tenant="t", app_policy=None, app_langfuse=None, profile=None,
+            session_id=None, s=None, started=0.0, settlement=st)
+
+        async def drive():
+            async for _ in gen:
+                pass
+
+        c = asyncio.ensure_future(drive())
+        await asyncio.sleep(0.1)   # inside the served write
+        c.cancel()
+        await asyncio.sleep(0.02)
+        c.cancel()
+        try:
+            await c
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0.4)
+        assert log == ["served"]
+
+    asyncio.run(main())

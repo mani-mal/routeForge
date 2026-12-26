@@ -2002,50 +2002,46 @@ class _KeepaliveSettlement:
         self.metered = True
         return True
 
+    async def _detached(self, coro: Awaitable[None]) -> None:
+        """B151: run `coro` as its own task, shielded the way
+        `release_shielded` runs the admission release. A native cancel of the
+        caller (even a second one) raises here but leaves the task running to
+        completion; `_SETTLE_WRITES` keeps it referenced, and a recorder
+        failure is logged, never silently dropped."""
+        task = asyncio.ensure_future(coro)
+        _SETTLE_WRITES.add(task)
+
+        def _done(t: "asyncio.Task[None]") -> None:
+            _SETTLE_WRITES.discard(t)
+            if not t.cancelled() and t.exception() is not None:
+                logging.getLogger("serving.api").error(
+                    "keepalive settlement write failed for %s", self.request_id,
+                    exc_info=scrubbed_exception(t.exception()))
+        task.add_done_callback(_done)
+        await asyncio.shield(task)
+
     async def record_cancelled(self) -> None:
         if self._claim():
-            await self._cancelled()
+            await self._detached(self._cancelled())
 
     async def meter_served(self, resp: dict) -> None:
         if self._claim():
-            await self._served(resp)
+            await self._detached(self._served(resp))
 
     async def meter_exception(self, e: BaseException) -> None:
         if self._claim():
-            await self._exception(e)
+            await self._detached(self._exception(e))
 
-    async def settle(self) -> None:
-        if self.settled:
-            return
-        self.settled = True
-        if not self.task.done():
-            self.task.cancel()
-        # Shielded: on a real ASGI disconnect (uvicorn ASGI spec 2.3 +
-        # Starlette 1.3.1), `StreamingResponse` runs `listen_for_disconnect`
-        # in an anyio task group whose cancel scope cancels the generator AND
-        # KEEPS RE-CANCELLING it, and a server shutdown cancels the ASGI call
-        # itself -- so an unshielded await here would raise CancelledError
-        # and the row would never be written. `task.cancel()` above stays
-        # unshielded (no await); only retrieving the already-cancelled task
-        # and writing the row are shielded -- never a long backend wait.
-        with anyio.CancelScope(shield=True):
-            # Retrieve the outcome on every exit path, or asyncio logs "Task
-            # exception was never retrieved".
-            await asyncio.gather(self.task, return_exceptions=True)
-            # B151: the row write is its own task, shielded the way
-            # `release_shielded` runs the admission release, so a second
-            # native cancel of the caller cannot interrupt it. A cancelled
-            # caller leaves it running to completion.
-            write = asyncio.ensure_future(self._write_row())
-            _SETTLE_WRITES.add(write)
-            write.add_done_callback(_SETTLE_WRITES.discard)
-            await asyncio.shield(write)
-
-    async def _write_row(self) -> None:
+    async def _retire(self, *, only_if_cancelled: bool) -> None:
+        # Retrieve the outcome on every exit path, or asyncio logs "Task
+        # exception was never retrieved".
+        await asyncio.gather(self.task, return_exceptions=True)
         if self.metered:
             return
         if self.task.cancelled():
             await self.record_cancelled()
+        elif only_if_cancelled:
+            return  # finished first: `settle()` records it as served/raised
         elif self.task.exception() is not None:
             e = self.task.exception()
             _observe_keepalive_failure(e, self.request_id)
@@ -2054,6 +2050,31 @@ class _KeepaliveSettlement:
             # Served but never delivered: the backend was paid, so the
             # row carries the real cost through the same `_finalize`.
             await self.meter_served(self.task.result())
+
+    async def after_disconnect(self) -> None:
+        """The generator's disconnect branch, after `task.cancel()`: retrieve
+        the task and record `cancelled` only if it really was cancelled (B151)."""
+        with anyio.CancelScope(shield=True):
+            await self._detached(self._retire(only_if_cancelled=True))
+
+    async def settle(self) -> None:
+        """Meter whatever is still unmetered, once. Retrieving the cancelled
+        task and writing the row are ONE detached task (B151): a second native
+        cancel of the caller, even while a slow-cancelling backend call is
+        still unwinding, cannot stop either. After such a cancel the caller
+        returns -- and the admission slot may be released -- while the write is
+        still running, so a new request can pass admission before this one's
+        cost lands; the row is never lost, but the budget can lag briefly."""
+        if self.settled:
+            return
+        self.settled = True
+        if not self.task.done():
+            self.task.cancel()
+        # The anyio shield covers a real ASGI disconnect (Starlette's cancel
+        # scope keeps re-cancelling the generator) for the common case; the
+        # detached task covers a native asyncio cancel it cannot.
+        with anyio.CancelScope(shield=True):
+            await self._detached(self._retire(only_if_cancelled=False))
 
 
 # Keeps a reference to in-flight settlement row writes (B151).
@@ -3050,13 +3071,10 @@ async def _keepalive_stream(request: Request, *, task: "asyncio.Task[dict]",
                 # ever ran. Only retrieving the just-cancelled task and
                 # writing the cancelled row are shielded -- no long backend
                 # wait happens here.
-                with anyio.CancelScope(shield=True):
-                    await asyncio.gather(task, return_exceptions=True)
-                    # B151: a task that finished between the wait timeout and
-                    # `cancel()` is not "cancelled"; `settle()` records it as
-                    # served (or as its exception).
-                    if task.cancelled():
-                        await settlement.record_cancelled()
+                # B151: a task that finished between the wait timeout and
+                # `cancel()` is not "cancelled"; `settle()` records it as
+                # served (or as its exception).
+                await settlement.after_disconnect()
                 return  # client is gone -- no keepalive/answer/error frame follows
             yield SSE_KEEPALIVE
         try:
