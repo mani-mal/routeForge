@@ -873,8 +873,9 @@ def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict 
         "rows": {
             "simulated": len(results),
             "without_ts": stamped.count(None),
-            # Placed at `ts` with a service time not its own: neither a recorded
-            # start nor a usable latency (a usable `backend_ms` is its own).
+            # Rows with a `ts` but no usable `latency_ms` and no usable recorded
+            # start: their arrival falls back to `ts`. (Their service time may
+            # still be their own `backend_ms`; that is not checked here.)
             "unusable_latency": sum(1 for r, index in zip(results, stamped)
                                     if index is not None and recorded_ms(r.row) is None
                                     and started_ms(r.row) is None),

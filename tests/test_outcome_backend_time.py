@@ -228,3 +228,51 @@ def test_the_export_carries_both_columns_with_an_explicit_utc_offset(client):
     assert lines["new"]["request_started_at"] == "2026-12-25T09:30:00.123000+00:00"
     assert dt.datetime.fromisoformat(lines["new"]["request_started_at"]) == STARTED
     assert lines["old"]["backend_ms"] is None and lines["old"]["request_started_at"] is None
+
+
+# --- streamed requests (review fix round 1) ----------------------------------
+
+def _stream_rows(c: TestClient, headers: dict) -> tuple[str, list[RoutingOutcome]]:
+    with c.stream("POST", "/v1/chat/completions", headers=headers,
+                  json={**BODY, "stream": True}) as r:
+        assert r.status_code == 200
+        body = "".join(r.iter_text())
+    return body, list(_rows(c).values())
+
+
+def test_a_stream_unverified_request_records_backend_time_and_start(monkeypatch):
+    """A real-token stream: `backend_ms` is the time the backend stream was
+    open (`generate_stream`), set and never above `latency_ms`."""
+    from tests.onboarding.harness import install_dual_fake, onboard
+    install_dual_fake(monkeypatch)
+    with _client() as c:
+        app = onboard(c, "oc-bt-stream", stream_mode="stream_unverified")
+        body, rows = _stream_rows(c, app.headers)
+    assert "data:" in body
+    assert [row.status for row in rows] == ["ok"]
+    row = rows[0]
+    assert row.verify_mode == "waived_stream"
+    assert row.backend_ms is not None and row.backend_ms <= row.latency_ms
+    assert row.request_started_at is not None
+
+
+def test_a_keepalive_streamed_request_records_backend_time_and_start(monkeypatch):
+    from tests.onboarding.harness import onboard
+    real = litellm_backend.acompletion
+
+    async def _slow(**kw):
+        await asyncio.sleep(0.15)
+        return await real(**kw)
+
+    monkeypatch.setattr(litellm_backend, "acompletion", _slow)
+    with _client() as c:
+        app = onboard(c, "oc-bt-keepalive", stream_mode="verified_then_stream")
+        s = c.app.state.settings
+        c.app.state.settings = s.model_copy(update={
+            "serving": s.serving.model_copy(update={"stream_keepalive_s": 0.05})})
+        body, rows = _stream_rows(c, app.headers)
+    assert body.startswith(": keepalive")
+    assert [row.status for row in rows] == ["ok"]
+    row = rows[0]
+    assert row.backend_ms is not None and 150 <= row.backend_ms <= row.latency_ms
+    assert row.request_started_at is not None

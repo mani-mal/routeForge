@@ -145,3 +145,19 @@ def test_a_row_with_a_start_and_an_unusable_latency_is_not_counted_as_placed_at_
     others = [_row(i, start_s=60 * i, latency_s=1.0, backend_s=0.5) for i in range(1, 12)]
     block = capacity_block([r, *others], CapacityPlan(min_buckets=1))
     assert block["rows"]["unusable_latency"] == 0
+
+
+def test_a_mixed_export_pools_backend_time_with_whole_request_latency():
+    """An export spanning the upgrade: rows written before the columns carry
+    only `latency_ms` (the whole request), newer ones `backend_ms`. The
+    endpoint's mean pools the two kinds as they are -- documented in
+    policy-simulator.md §11.5, not corrected."""
+    new = [_row(i, start_s=60 * i, latency_s=9.0, backend_s=1.0) for i in range(2)]
+    old = [_row(10 + i, start_s=600 + 60 * i, latency_s=5.0, backend_s=None, started=False)
+           for i in range(2)]
+    # (1000 + 1000 + 5000 + 5000) / 4
+    assert endpoint_means([*new, *old]) == {"e": 3000}
+    block = capacity_block([*new, *old], CapacityPlan(min_buckets=1))
+    assert block["rows"]["backend_ms"] == 2 and block["rows"]["request_started_at"] == 2
+    assert block["endpoints"]["e"]["current"]["service_time_ms"] == {"mean": 3000.0,
+                                                                     "max": 5000}

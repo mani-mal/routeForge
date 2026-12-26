@@ -1560,7 +1560,20 @@ nothing, even when the capacity model would have refused it with exit `2`.
      uses that instead, and is served by `chosen` even after a failover or an escalation,
      because `backend_ms` is the served attempt's alone. `rows.backend_ms` counts them, and
      the report says so in a note. A `backend_ms` that is not a number from 0 to 24 hours is
-     not used.
+     not used. On a streamed request `backend_ms` is the time the backend stream was open,
+     which includes RouteForge's per-chunk redaction and slow-client backpressure: endpoint
+     occupancy, not pure generation time.
+
+     Such a row's service is placed at `[request_started_at, request_started_at +
+     backend_ms)`. The backend call really began later -- after the gate, compression, and
+     any failed attempt -- so after a slow gate or a failover the interval sits **earlier**
+     than the real call: an offset in time, not extra duration.
+
+     **A mixed export** (rows from before and after the upgrade) pools both kinds in
+     `endpoint_mean`: an endpoint's mean is taken over the `backend_ms` of new rows and the
+     whole-request `latency_ms` of old ones, as they are. Old rows' figures include
+     RouteForge's own time, so the mean of such an export sits between the two; the
+     counts `rows.backend_ms` and `rows.simulated` say how mixed it is.
   3. `endpoint_mean` — otherwise the endpoint's **mean** recorded latency over the simulated
      rows it served alone. The mean, not the median §4.1 reports as the replayed latency:
      offered load is the arrival rate times the mean service time, and with skewed service
