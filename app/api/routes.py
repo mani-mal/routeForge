@@ -2077,7 +2077,10 @@ class _KeepaliveSettlement:
             await self._detached(self._retire(only_if_cancelled=False))
 
 
-# Keeps a reference to in-flight settlement row writes (B151).
+# Keeps a reference to in-flight settlement row writes (B151). Nothing awaits
+# these at shutdown: a write still running when the event loop closes is lost.
+# That is a far narrower window than the second-cancel one B151 closed, and it
+# never blocks shutdown.
 _SETTLE_WRITES: set = set()
 
 
