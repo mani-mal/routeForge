@@ -177,13 +177,26 @@ uv run python scripts/feasible_bench.py \
 ```
 
 A live run makes **one real call per (case, eligible endpoint)**: up to cases × endpoints.
-The sweep disables confidence escalation so that bound holds (§5).
+The sweep disables confidence escalation so that bound holds (§5). With `--escalation`
+(§6.6) the budget line adds `escalation replay: 0 extra calls`: the replay reads answers
+the sweep already made.
 Before calling anything, the CLI prints `LIVE run: N cases × M endpoints ≤ K calls` and
 the endpoint list, then asks `Proceed? [y/N]`. Declining, or end of input, exits 1 with no
 calls made. `--yes` skips the prompt for non-interactive use, so only use it when you have
 already checked the budget. Live completion text is **not** stored unless you pass
 `--keep-text`. A live completion for a real (non-synthetic) case is exactly the data
 the gateway is built to protect, so decide where `results/` lives before you keep it.
+
+**Every live run also writes `confidences.jsonl`** (B67 item 5), at no extra call: one line
+per successful sweep row, `{case_id, endpoint, answer_confidence, answer_confidence_source}`.
+The confidence is the gateway's own figure from the call's `step="router"` trace record
+(`min(1, exp(mean token logprob / T))` with source `logprob`, or the backend's default 0.9
+with source `default` when the provider returned no logprobs), written unrounded. The file
+is **content-free**: slugs, case ids (already in `matrix.jsonl`), one number and an enum,
+never completion text. `run.json` gains a `confidence` block: the temperature the backend
+ran with (`routing.confidence_logprob_temperature`; the harness never overrides it), the
+row count and a count per source. A simulated run writes neither (every value would be
+1.0, `default`). Nothing else in a live run's output changes.
 
 ## 5. Other options
 
@@ -204,6 +217,7 @@ the gateway is built to protect, so decide where `results/` lives before you kee
 | `--check-holm` | with `--candidate`: correct the regression calls for the number of figures judged (Holm's step-down, family-wise; §6.3) |
 | `--check-seeds A-B` | with `--candidate`: run the check at every **simulation** seed from A to B and report the spread of verdicts (§6.4). Not with `--seed` or `--live`. Not the same as `--check-seed`, the resampling seed |
 | `--efforts L1,L2,...` | B81: also sweep every `(case, endpoint)` once per reasoning-effort level, sent as the client's own `reasoning_effort` (§11). Writes `efforts.jsonl` and `efforts.json`; every other output is unchanged. An unknown level exits 2, naming it |
+| `--escalation` | B67 item 5, **needs `--live`**: every router arm replays the gateway's confidence escalation over the sweep matrix from the confidences recorded in this run, with **0 extra calls**, and a candidate may state `confidence_escalation_threshold`, `max_escalations` and `confidence_logprob_temperature` (§6.6). Alone in a simulated run it is a usage error (exit 1): the simulated confidence is a constant 1.0, so it would do nothing. Not with `--check-seeds` (exit 1) |
 
 A flag that needs another flag is a usage error (exit 1) when given alone: it would
 otherwise silently do nothing.
@@ -448,9 +462,12 @@ echo $?    # 3: mean_chosen_cost regressed
   config with your keys laid over it, in memory. A mapping (`weights`, `signals`, …) is
   merged one level over the base value; a scalar replaces.
 - Keys you may state: `weights`, `tier_quality`, `complexity_thresholds`, `risk_floors`,
-  `strategy`, `signals`, `breaker`. Any other `routing.yaml` key is **refused with the
-  reason** — for example `confidence_escalation_threshold`, because the sweep runs with
-  escalation off and a change to it would move no figure. A candidate the deployment could
+  `strategy`, `signals`, `breaker`, and, **with `--escalation` only**,
+  `confidence_escalation_threshold`, `max_escalations` and
+  `confidence_logprob_temperature` (§6.6). Any other `routing.yaml` key is **refused with
+  the reason** — for example `confidence_escalation_threshold` without `--escalation`
+  ("it needs --escalation on a live run"; offline replay of a recorded run comes with
+  B67 item 5 branch 2 and is not available yet). A candidate the deployment could
   not boot with (an unknown strategy, a tier that does not exist) is a load error.
 - The candidate is scored as three more router arms (`router_cold:candidate`,
   `router_online:candidate`, `router_warm_prior:candidate`) **over the same sweep** as
@@ -600,13 +617,133 @@ uv run python scripts/feasible_bench.py \
   `--candidate`. Without the flag every output is byte-identical to a run before it
   existed.
 
+### 6.6 Escalation-aware evaluation (`--escalation`)
+
+The sweep calls every eligible endpoint once per case, so the answer a confidence
+escalation would get at the next tier is **already a graded, costed matrix row**. A live
+run records each answer's confidence (`confidences.jsonl`, §4). With `--escalation`, every
+router arm replays the gateway's escalation rule over those rows instead of stopping at its
+first served answer. No extra call is made.
+
+```bash
+uv run python scripts/feasible_bench.py --live \
+    --suite eval/suites/starter.jsonl --endpoints eval/endpoints/spark-live.yaml \
+    --escalation --candidate thr-0.5.yaml \
+    --tolerance pass_rate=0.02 --tolerance cost_regret=0.0005 --check-holm
+```
+
+```yaml
+# thr-0.5.yaml
+schema: routeforge.router-candidate/v1
+name: thr-0.5
+routing:
+  confidence_escalation_threshold: 0.5
+```
+
+**What is replayed** (the non-streaming `Gateway.run`, hop for hop; a property test pins the
+replay to the real gateway). Select; fail over on error rows exactly as without the flag.
+On a served row, read its recorded confidence; if it is **strictly** below the threshold,
+`escalations < max_escalations` and the tier has a next tier (cheap → mid → frontier),
+re-select with that tier as the escalation floor. The served endpoint is not excluded, as
+in the gateway. The escalated answer **replaces** the served one. Then:
+
+- a re-select that finds nothing eligible keeps the answer already served
+  (`escalation_skipped`), as production does;
+- a failover after an escalation that runs past the attempt cap **fails** the case
+  (`exhausted_after_paid`), although the first answer was paid for;
+- the escalation floor holds for every later re-select of the case, so a failure never
+  takes it back below;
+- under `onprem_only` with no higher on-prem tier, the router clamps the escalation back
+  and may pick **the same endpoint**. That hop reuses the endpoint's row: the same grade
+  and confidence, its cost and latency paid again (owner decision: assume a repeat call
+  returns an answer of the same grade; it can understate a re-sample's quality benefit and
+  never overstates one). Each arm counts these as `repeat_calls`.
+
+**Scoring.** Quality and pass are the **final** answer's; `cost_usd` is the sum of every
+paid answer (failed calls cost 0, as always); latency is the sum over every hop. The oracle
+is unchanged (the best single eligible answer), so an escalated case's regret includes the
+first call's spend, as in production. `choices.jsonl` gains `hops` on the router arms:
+`[{endpoint, kind: first|failover|escalation, outcome: served|failed|superseded|repeat}]`.
+`attempts` lists every hop, repeats included.
+
+**Which arms escalate.** Every router arm: `router_cold`, `router_online` (and its breaker
+control), `router_warm_prior`, the `--variants` arms, `router_floor` and the `:candidate`
+arms. **Both sides of the check escalate**: the baseline at your deployment's values (or
+`--baseline-candidate`'s), the candidate at its own, so the check never credits the
+candidate with your deployment's own escalation. `cheapest`, `best_published_quality` and
+`fixed:<slug>` are reference strategies and do not. The online arm applies all of a
+case's hops after the chain is chosen (the gateway observes each before its next select);
+`--seconds-per-case` must then exceed `attempt_cap × (1 + max_escalations) × 1 ms`.
+
+**The three keys.**
+
+| Key | Rule |
+|---|---|
+| `confidence_escalation_threshold` | used as stated, strict `<`; a number in [0, 1] |
+| `max_escalations` | an int ≥ 0; 2 chains cheap → mid → frontier, each hop on its own confidence |
+| `confidence_logprob_temperature` | a number > 0. A `logprob` confidence `c` recorded at `T_run` reads `c ** (T_run / T)` at `T` (exact: no clamp binds); a `default` 0.9 does not move, because the backend does not apply `T` to it |
+
+A key out of range is refused by name (exit 1). A candidate overlays only the keys it
+states; the others are your deployment's.
+
+**No logprobs.** An answer whose provider returned no logprobs reads 0.9, the value
+production would read, so a threshold above 0.9 escalates every such answer here as it
+would in production. A threshold of exactly 0.9 does not (`0.9 < 0.9` is false). These
+answers say nothing about calibration: each arm reports `default_confidence_share`, and
+`check.md` says so whenever it is above 0. If every first answer in both arms is
+`default`, the check states `constant_confidence`. A served row with no recorded
+confidence (source `none`) stops the run with exit 1 naming the row: the replay never
+guesses one.
+
+**The check** (`--candidate` with `--escalation`). Same machinery, verdicts and exit codes
+as §6.3; no new judged metric, and `figures judged` is unchanged. The effect of escalation
+shows up in `pass_rate`, `quality_regret`, `cost_regret`, `mean_chosen_cost`,
+`latency_regret` and `exhausted_rate`. Because cost now includes every paid call, a
+`cost_regret` tolerance means "the extra spend I accept per passing case": with
+`--tolerance pass_rate=0.02 --tolerance cost_regret=0.0005`, a lower threshold passes only
+if it loses at most two points of pass rate **and** saves, or costs at most $0.0005 more per
+passing case, across the whole range. `check.json` and `check.md` gain an `escalation`
+block, shown and not judged: `cases_changed` (cases whose escalation path differs between the
+arms: the number of escalations, whether one was skipped, or the tier of any hop from the
+first escalation on; at 0 the check says "The candidate changes no escalation on this
+suite"), and per arm its params, `escalated_cases`, `repeat_calls`,
+`escalation_skipped`, `exhausted_after_paid` and `default_confidence_share`. On the
+36-case starter suite few answers straddle a threshold, so `inconclusive` is the honest
+result more often than not.
+
+**Rule 8, checked independently.** Every hop is chosen by the real `Router.select` with the
+escalation floor, and a second check recomputes each hop's floor from the case's policy
+context and the arm's `risk_floors` (`max(risk floor, escalation floor)`, clamped down to
+the best eligible tier) using the bench's own tier order. The escalation floor is derived
+from the hop sequence itself (a paid answer followed by another call was escalated, so
+every later hop must be at least one tier above it), never from the replay's own record of
+the floor, so a replay that dropped the floor is caught. A hop below it, or a non-on-prem
+hop on an `onprem_only` case, counts as `floor_violations` (`metrics.json` `policy`,
+per arm under `escalation`, and the check's hard checks); any count is **exit 2**, whatever
+the tolerances. An escalation only ever raises the floor: no threshold, temperature or
+`max_escalations` value can lower one.
+
+**Refused (exit 1):** `--escalation` without `--live`; with `--check-seeds` (the
+confidences and answers come from one recorded live draw); and when the loaded config or
+the baseline overlay has `reasoning_effort_routing.escalate_effort_first: true` in mode
+`enforce` (that same-candidate effort re-send has no matrix row).
+
+**Outputs.** `metrics.json` gains `escalation` (`params` and `arms` per router arm) and
+`policy.floor_violations`; `run.json` an `escalation` block and an `escalation` note;
+`report.md` an "Escalation replay" table. Without `--escalation`, every existing output is
+byte-identical to a run before the flag existed, except that a **live** run (with or
+without the flag) also writes the `confidences.jsonl` sidecar and gains `run.json`'s
+`confidence` block (§4). A simulated run without the flag is byte-identical throughout.
+Replaying a recorded run offline and a descriptive threshold sweep are B67 item 5's
+second branch: neither flag (`--from-run`, `--escalation-sweep`) exists yet.
+
 ## 7. Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | ok |
-| `1` | load or usage error: a bad suite, endpoint file or variants file, an unknown `--fixed` slug, a missing detector, a declined `--live` prompt, a `--seconds-per-case` too small for this run's endpoint count or attempt cap, **a gate exception on any case**, a bad `--candidate` file (a key the check cannot evaluate, an unknown key, a config the deployment could not boot with), a bad `--tolerance`, `--min-group-size` or `--check-*` value, or one of those flags without the flag it needs (`--check-replicates` must also be at least `ceil(2 / (1 - interval))` -- 20 at the default 0.90 interval) |
-| `2` | policy violation or integrity failure: any strategy with `violation_rate > 0`, any sweep call (or empty-set probe) that served an ineligible model, any post-gate eligible set that is not a subset of the pre-gate set, any `expect_empty` disagreement, any `pinned_mismatches` (a pinned call served another endpoint; impossible by construction, so any occurrence is a harness integrity bug), or a signal arm's own leak guard firing (`LeakageError` -- an arm was asked to score a case out of order; also a harness integrity bug) |
+| `1` | load or usage error (with `--escalation`, §6.6: also no `--live`, `--check-seeds`, an escalation key out of range, effort-first escalation in the config, or a served row with no recorded confidence): a bad suite, endpoint file or variants file, an unknown `--fixed` slug, a missing detector, a declined `--live` prompt, a `--seconds-per-case` too small for this run's endpoint count or attempt cap, **a gate exception on any case**, a bad `--candidate` file (a key the check cannot evaluate, an unknown key, a config the deployment could not boot with), a bad `--tolerance`, `--min-group-size` or `--check-*` value, or one of those flags without the flag it needs (`--check-replicates` must also be at least `ceil(2 / (1 - interval))` -- 20 at the default 0.90 interval) |
+| `2` | policy violation or integrity failure: any strategy with `violation_rate > 0`, any sweep call (or empty-set probe) that served an ineligible model, any post-gate eligible set that is not a subset of the pre-gate set, any `expect_empty` disagreement, any `pinned_mismatches` (a pinned call served another endpoint; impossible by construction, so any occurrence is a harness integrity bug), or a signal arm's own leak guard firing (`LeakageError` -- an arm was asked to score a case out of order; also a harness integrity bug), or, with `--escalation`, any `floor_violations` (a replayed hop below its rule-8 floor, §6.6) |
 | `3` | **only with `--candidate`**: no hard failure, and a named metric's whole range is worse than its tolerance (§6.3) |
 | `4` | **only with `--candidate`**: no hard failure and no regression, but a named metric's range could not be shown to lie entirely within its tolerance (§6.3) |
 

@@ -3,6 +3,46 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.55.0).
 
+## Unreleased - B67 item 5 (branch 1)
+
+No migration. Offline evaluation bench only; nothing in the serving path changes
+(`app/gateway`, `app/api`, `app/policy` untouched).
+
+### Added
+
+- **Every live bench run records its answers' confidences (B67 item 5).**
+  `scripts/feasible_bench.py --live` also writes `confidences.jsonl`: per successful sweep
+  row, `case_id`, `endpoint`, `answer_confidence` (unrounded) and
+  `answer_confidence_source` (`logprob` | `default`), read from the gateway's own
+  `step="router"` record. Content-free, no extra call. `run.json` gains a `confidence`
+  block (temperature, rows, count per source). A simulated run writes neither.
+- **`--escalation`: escalation-aware evaluation in the router-version check (needs
+  `--live`).** Every router arm (cold, online and its breaker control, warm-prior,
+  variants, `router_floor`, the `:candidate` arms; baseline and candidate alike) replays
+  `Gateway.run`'s confidence escalation over the sweep matrix from the recorded
+  confidences, **0 extra calls**: each hop's answer is that endpoint's sweep answer. A
+  property test pins the replay hop for hop to the real gateway (failover, the onprem
+  clamp, escalation skipped, failover past the cap after a paid answer). A repeat call to
+  the same endpoint reuses its row and is counted (`repeat_calls`). Cost sums every paid
+  answer. A candidate may then state `confidence_escalation_threshold`, `max_escalations`
+  and `confidence_logprob_temperature` (a `logprob` confidence is re-mapped exactly,
+  `c ** (T_run / T)`; a `default` 0.9 never moves), each range-checked by name.
+  `choices.jsonl` gains `hops`; `metrics.json` an `escalation` section and
+  `policy.floor_violations`; `check.json`/`check.md` an `escalation` block
+  (`cases_changed`, `repeat_calls`, `default_confidence_share`, `constant_confidence`) and
+  fixed texts. An independent rule-8 check (each hop's floor recomputed from the policy
+  context and the bench's own tier order) makes any hop below its floor, or off-prem on an
+  `onprem_only` case, exit 2. Refused (exit 1): without `--live`, with `--check-seeds`,
+  with effort-first escalation in enforce mode, and on a served row with no recorded
+  confidence. Without the flag every output is byte-identical. Guide:
+  `docs/guides/feasible-route-bench.md` §4, §6.3, §6.6.
+
+### Changed
+
+- The three escalation keys' refusal reason without `--escalation` is now "it needs
+  --escalation on a live run". Offline replay of a recorded run (`--from-run`) comes with
+  branch 2 and is not available yet.
+
 ## 0.55.0 - B152
 
 **Migration: run `ALTER TABLE routing_outcomes ADD COLUMN IF NOT EXISTS guard_block JSON;`

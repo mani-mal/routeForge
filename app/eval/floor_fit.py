@@ -298,6 +298,13 @@ class FloorArm:
                  ) -> tuple[str, ...]:
         return self._attempts(inp, failed)
 
+    @property
+    def router(self) -> Router:
+        """The arm's router (floors on `enforce`, the fitted resolver, a cold
+        store) -- the same configuration its failover chain uses. B67 item 5
+        replays escalation over it."""
+        return self._probe
+
     def status(self, inp: StrategyInput) -> str | None:
         try:
             decision = self._probe.select(

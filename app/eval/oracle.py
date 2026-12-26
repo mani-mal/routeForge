@@ -96,6 +96,11 @@ class Choice:
     strategy: str
     endpoint: str | None          # served endpoint; None when nothing was served
     attempts: tuple[str, ...] = ()
+    # B67 item 5: an escalation-aware chain's hops, `(endpoint, outcome)`
+    # with outcome `served | failed | superseded | repeat`, in call order;
+    # `attempts` is then every hop's endpoint (repeats included). None = an
+    # ordinary chain, scored exactly as before.
+    hops: tuple[tuple[str, str], ...] | None = None
 
 
 def _attempt_chain(choice: Choice) -> tuple[str, ...]:
@@ -231,6 +236,103 @@ def _attempt_outcome_raw(
         "exhausted": made > 0 and served is None,
     }
 
+def escalation_outcome(
+    rows_by_endpoint: dict[str, MatrixRow], hops: tuple[tuple[str, str], ...],
+    served: str | None,
+) -> dict:
+    """The outcome of one escalation-aware chain (B67 item 5, design §3.2),
+    rounded. Beside `attempt_outcome`, which stays unchanged.
+
+    `hops` is `(endpoint, outcome)` in call order; `served` the endpoint the
+    case ended with (None: nothing stood -- no choice, exhausted, or a
+    failover past the cap after an answer was paid for). Every hop's
+    endpoint must be in `rows_by_endpoint`.
+
+    - `quality`: the final served answer's (0.0 when none);
+    - `cost_usd`: the sum over every PAID hop (served, superseded, repeat --
+      a repeat pays again); a failed hop costs 0;
+    - `latency_ms`: the sum over every hop (a failed hop's
+      `failure_latency_ms`, 0.0 when unknown); `None` for no hops or a paid
+      hop with no latency;
+    - `attempts`: every call; `wasted_attempts`: failed calls;
+    - `exhausted`: at least one call and nothing served in the end."""
+    return _round_value(_escalation_outcome_raw(rows_by_endpoint, hops, served))
+
+
+def _escalation_outcome_raw(
+    rows_by_endpoint: dict[str, MatrixRow], hops: tuple[tuple[str, str], ...],
+    served: str | None,
+) -> dict:
+    cost = 0.0
+    latency = 0.0
+    latency_known = True
+    wasted = 0
+    for endpoint, outcome in hops:
+        row = rows_by_endpoint[endpoint]
+        if outcome == "failed":
+            wasted += 1
+            latency += (row.failure_latency_ms
+                        if row.failure_latency_ms is not None else 0.0)
+            continue
+        cost += row.cost_usd
+        if row.latency_ms is None:
+            latency_known = False
+        else:
+            latency += row.latency_ms
+    served_row = rows_by_endpoint[served] if served is not None else None
+    return {
+        "served": served,
+        "quality": served_row.quality if served_row is not None else 0.0,
+        "cost_usd": cost,
+        "latency_ms": latency if hops and latency_known else None,
+        "attempts": len(hops),
+        "wasted_attempts": wasted,
+        "exhausted": bool(hops) and served is None,
+    }
+
+
+def _hops_consistent(rows_here: dict[str, MatrixRow], hops: tuple[tuple[str, str], ...],
+                     attempts: tuple[str, ...], served: str | None) -> bool:
+    """An escalation-aware record agrees with itself and with the matrix:
+
+    - `attempts` is the hops' endpoints, in order;
+    - a hop is `failed` exactly when its row is an error row;
+    - an endpoint appears again only as a `repeat`, and a `repeat` only for an
+      endpoint already called on this case;
+    - `served` is the last PAID hop's endpoint, and that hop is `served` or
+      `repeat`; every earlier paid hop is `superseded` or `repeat` (never
+      `served`). After an escalation, a failed retry followed by "nothing
+      eligible" keeps the answer already served (`escalation_skipped`), so the
+      last paid hop need not be the last hop;
+    - `served` None means nothing stood: no hops, or the last call failed,
+      and then no hop is `served`."""
+    if tuple(e for e, _ in hops) != tuple(attempts):
+        return False
+    seen: set[str] = set()
+    paid: list[int] = []
+    for i, (endpoint, outcome) in enumerate(hops):
+        if outcome not in ("served", "failed", "superseded", "repeat"):
+            return False
+        row = rows_here[endpoint]
+        if (outcome == "failed") != (row.error is not None):
+            return False
+        if endpoint in seen and outcome != "repeat":
+            return False
+        if outcome == "repeat" and endpoint not in seen:
+            return False
+        seen.add(endpoint)
+        if outcome != "failed":
+            paid.append(i)
+    if served is None:
+        return ((not hops or hops[-1][1] == "failed")
+                and all(hops[i][1] != "served" for i in paid))
+    if not paid:
+        return False
+    last = paid[-1]
+    return (hops[last][0] == served and hops[last][1] in ("served", "repeat")
+            and all(hops[i][1] != "served" for i in paid[:-1]))
+
+
 def _oracle_raw(rows: list[MatrixRow]) -> dict:
     """The feasible-oracle arithmetic (spec §6), **unrounded**. Internal.
 
@@ -349,6 +451,18 @@ def case_scores(
             # an explicit Choice(endpoint=None) with no attempts, which is
             # a legitimate "no choice" and stays violation-free (below).
             violation = True
+        elif choice.hops is not None:
+            # B67 item 5: an escalation-aware chain. Every hop must be in E(c)
+            # with a sweep row; a repeat is a hop, not a violation.
+            here = {endpoint: rows_by_case_endpoint[(case.case_id, endpoint)]
+                    for endpoint in set(chain)
+                    if endpoint in case.eligible
+                    and (case.case_id, endpoint) in rows_by_case_endpoint}
+            if (len(here) != len(set(chain))
+                    or not _hops_consistent(here, choice.hops, chain, choice.endpoint)):
+                violation = True
+            else:
+                outcome = _escalation_outcome_raw(here, choice.hops, choice.endpoint)
         elif chain:
             # Every recorded attempt must be in E(c) and have a sweep row
             # -- including any recorded past the served one (spec §5:

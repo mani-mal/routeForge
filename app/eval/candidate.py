@@ -43,14 +43,21 @@ ARM = "candidate"
 ALLOWED_KEYS = ("weights", "tier_quality", "complexity_thresholds", "risk_floors",
                 "strategy", "signals", "breaker")
 
+#: B67 item 5: the reason the three escalation keys are refused without
+#: `--escalation`. With it they are stateable (`ESCALATION_KEYS`).
+NEEDS_ESCALATION = ("it needs --escalation on a live run: the router arms then replay "
+                    "confidence escalation from the confidences that run records "
+                    "(offline replay of a recorded run comes with B67 item 5 branch 2 "
+                    "and is not available yet)")
+#: The keys `--escalation` opens (`app/eval/escalation.py`, design §3.4).
+ESCALATION_KEYS = ("confidence_escalation_threshold", "max_escalations",
+                   "confidence_logprob_temperature")
+
 #: Known `routing.yaml` keys a candidate may NOT state, and why.
 NOT_EVALUABLE = {
-    "confidence_escalation_threshold":
-        "the bench sweep makes one call per case and endpoint with escalation off, "
-        "so a change to it moves no bench figure",
-    "confidence_logprob_temperature":
-        "it shapes a live backend's confidence, which the bench does not score",
-    "max_escalations": "the harness sets it to 0 for the sweep",
+    "confidence_escalation_threshold": NEEDS_ESCALATION,
+    "confidence_logprob_temperature": NEEDS_ESCALATION,
+    "max_escalations": NEEDS_ESCALATION,
     "max_failover_attempts":
         "the attempt cap is read from the deployment's own config for every arm",
     "tiers": "the tier list is shared with the endpoint file and the policy config",
@@ -98,10 +105,15 @@ def candidate_id(routing: dict) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
 
 
-def load_candidate(path: str) -> Candidate:
+def load_candidate(path: str, *, escalation: bool = False) -> Candidate:
     """Read and validate a `routeforge.router-candidate/v1` file. Raises
     `CandidateError` naming the file and the offending key; `OSError` when
-    the file cannot be read."""
+    the file cannot be read.
+
+    `escalation` (B67 item 5, `--escalation`) also accepts the three
+    `ESCALATION_KEYS`, each range-checked by name (a threshold in [0, 1], an
+    int `max_escalations` >= 0, a temperature > 0). Without it they are
+    refused with `NEEDS_ESCALATION`, never ignored."""
     try:
         doc = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
@@ -123,6 +135,8 @@ def load_candidate(path: str) -> Candidate:
         raise CandidateError(f"{path}: routing",
                              "must be a non-empty mapping of routing.yaml keys")
     for key in sorted(routing, key=str):
+        if escalation and key in ESCALATION_KEYS:
+            continue
         if key in NOT_EVALUABLE:
             raise CandidateError(f"{path}: routing.{key}",
                                  f"cannot be evaluated by this check: {NOT_EVALUABLE[key]}")
@@ -130,7 +144,37 @@ def load_candidate(path: str) -> Candidate:
             raise CandidateError(f"{path}: routing.{key}",
                                  f"is not a key a candidate may state "
                                  f"(allowed: {list(ALLOWED_KEYS)})")
+    if escalation:
+        for key, message in check_candidate_values(routing):
+            raise CandidateError(f"{path}: routing.{key}", message)
     return Candidate(name=name, routing=copy.deepcopy(routing), id=candidate_id(routing))
+
+
+def check_candidate_values(routing: dict) -> list[tuple[str, str]]:
+    """`(key, message)` for every escalation key in `routing` the bench
+    refuses (design §3.4): a threshold outside [0, 1], a `max_escalations`
+    that is not an int >= 0, a temperature that is not > 0. A bench-side
+    check only: serving validation is not touched."""
+    errors: list[tuple[str, str]] = []
+
+    def number(v) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    if "confidence_escalation_threshold" in routing:
+        v = routing["confidence_escalation_threshold"]
+        if not number(v) or not 0.0 <= float(v) <= 1.0:
+            errors.append(("confidence_escalation_threshold",
+                           f"must be a number in [0, 1]; got {v!r}"))
+    if "max_escalations" in routing:
+        v = routing["max_escalations"]
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            errors.append(("max_escalations", f"must be an int >= 0; got {v!r}"))
+    if "confidence_logprob_temperature" in routing:
+        v = routing["confidence_logprob_temperature"]
+        if not number(v) or not float(v) > 0.0:
+            errors.append(("confidence_logprob_temperature",
+                           f"must be a number > 0; got {v!r}"))
+    return errors
 
 
 def candidate_settings(harness: Settings, candidate: Candidate) -> Settings:

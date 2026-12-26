@@ -50,6 +50,15 @@ declares (the rest are listed as skipped); an undeclared one at every level. Sim
 every level gets the same answer -- the simulated backend has no effort
 model. An unknown level exits 2, like any other argument error, naming it.
 
+Every `--live` run also writes `confidences.jsonl` (B67 item 5): each successful
+sweep answer's recorded confidence and its source (`logprob` | `default`),
+content-free, at no extra call. `--escalation` (needs `--live`) makes every router
+arm replay the gateway's confidence escalation over the sweep matrix from those
+confidences -- each hop's answer is that endpoint's sweep answer, so it costs 0
+extra calls -- and lets a candidate state `confidence_escalation_threshold`,
+`max_escalations` and `confidence_logprob_temperature`. A hop below its rule-8
+floor exits 2. Not with `--check-seeds`.
+
 Exit codes: 0 ok; 1 load/usage error (or a declined live run); 2 policy
 violation, empty-set mismatch, post-gate widening or pinned-served mismatch
 (with `--candidate`: also any ineligible choice by the candidate, whatever the
@@ -175,6 +184,11 @@ def _parser() -> argparse.ArgumentParser:
                         "level, sent as the client's reasoning_effort (levels: "
                         f"{','.join(REASONING_EFFORTS)}); writes efforts.jsonl and "
                         "efforts.json and changes no other output")
+    p.add_argument("--escalation", action="store_true",
+                   help="B67 item 5, needs --live: every router arm replays confidence "
+                        "escalation from the confidences recorded in this run (0 extra "
+                        "calls); a candidate may then state confidence_escalation_"
+                        "threshold, max_escalations and confidence_logprob_temperature")
     return p
 
 
@@ -193,7 +207,8 @@ def parse_efforts(text: str) -> tuple[str, ...]:
     return levels
 
 
-def _confirm_live(suite: str, endpoints: str, assume_yes: bool, n_efforts: int = 0) -> bool:
+def _confirm_live(suite: str, endpoints: str, assume_yes: bool, n_efforts: int = 0,
+                  escalation: bool = False) -> bool:
     """Print the live call budget and endpoint list; ask unless `--yes`.
     Load errors here raise, exactly as they would inside the run."""
     cases, _ = load_suite(suite)
@@ -202,6 +217,8 @@ def _confirm_live(suite: str, endpoints: str, assume_yes: bool, n_efforts: int =
     k = 1 + n_efforts
     per = f" × {k} (default + {n_efforts} effort level(s))" if n_efforts else ""
     print(f"LIVE run: {n} cases × {m} endpoints{per} ≤ {n * m * k} calls")
+    if escalation:
+        print("  escalation replay: 0 extra calls")
     for spec in specs:
         print(f"  - {spec.slug} ({spec.provider}/{spec.tier}) -> {spec.live.endpoint}")
     if assume_yes:
@@ -237,6 +254,16 @@ def main(argv: list[str] | None = None) -> int:
     if given and args.candidate is None:
         print(f"feasible_bench: load error: {', '.join(given)} needs --candidate",
               file=sys.stderr)
+        return 1
+    if args.escalation and args.check_seeds is not None:
+        print("feasible_bench: load error: --check-seeds cannot be used with "
+              "--escalation: the confidences and answers come from one recorded live "
+              "draw; --check-seeds varies a simulated draw", file=sys.stderr)
+        return 1
+    if args.escalation and not args.live:
+        print("feasible_bench: load error: --escalation needs --live: the simulated "
+              "backend's confidence is a constant 1.0, so no threshold could fire and "
+              "the flag would silently do nothing", file=sys.stderr)
         return 1
     seeds: list[int] | None = None
     if args.check_seeds is not None:
@@ -274,7 +301,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.live:
         try:
-            if not _confirm_live(args.suite, args.endpoints, args.yes, len(efforts)):
+            if not _confirm_live(args.suite, args.endpoints, args.yes, len(efforts),
+                                 escalation=args.escalation):
                 print("feasible_bench: live run declined; no calls made", file=sys.stderr)
                 return 1
         except (SuiteError, EndpointFileError, OSError, ValueError) as exc:
@@ -294,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
         floor_bounds_path=args.floor_bounds, floor_split=args.floor_split,
         split_seed=args.split_seed, floor_allow_unsplit=args.floor_allow_unsplit,
         efforts=efforts)
+    if args.escalation:   # only then: run_bench keeps its default call
+        common["escalation"] = True
     if seeds is not None:
         result = asyncio.run(run_check_seeds(
             args.suite, args.endpoints, out_dir=out, seeds=seeds, **common))
