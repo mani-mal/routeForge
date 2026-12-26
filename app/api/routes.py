@@ -529,6 +529,17 @@ def _content_guard_extra(record: GuardRecord) -> dict | None:
         return None
 
 
+def _safe_guard_block(record: GuardRecord | None) -> dict | None:
+    """B152: `guard_block_record`, best effort -- a failure to build the
+    detail must never turn a 400/503 into a 500 or lose the outcome row."""
+    try:
+        return guard_block_record(record)
+    except Exception:
+        logging.getLogger("serving.obs").warning(
+            "guard_block build failed (omitted)", exc_info=True)
+        return None
+
+
 def _guard_record(internals: dict | None) -> GuardRecord | None:
     """The request's `GuardRecord`, if the content guard ran (spec 5.9 stashes
     it in `internals` before any raise)."""
@@ -1364,7 +1375,7 @@ async def _record_guard_rejection(request: Request,
         workload_source=workload_source, outcome_session=outcome_session,
         requested_alias=requested_alias,
         # B152: the record that refused (the output check's for a B130 503).
-        guard_block=guard_block_record(output_record or record))
+        guard_block=_safe_guard_block(output_record or record))
     _export_failure_trace(
         status=status, tenant=tenant, request_id=request_id, started=started,
         attempts=(), app_langfuse=app_langfuse, session_id=session_id,

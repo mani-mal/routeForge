@@ -65,4 +65,17 @@ describe("guardLines (B152)", () => {
     expect(guardLines(null)).toEqual([]);
     expect(guardLines(undefined)).toEqual([]);
   });
+  it("lists enforcing layers first and marks monitor-only layers", () => {
+    const base = { model: null, outcome: "block" as const, rule_ids: [], error: null };
+    expect(
+      guardLines({
+        step: "content_guard",
+        verdict: "block",
+        layers: [
+          { ...base, layer: "deterministic", categories: ["pii_hint"], rule_ids: ["r2"], action: "monitor" },
+          { ...base, layer: "classifier", model: "m", categories: ["S1"], action: "enforce" },
+        ],
+      }),
+    ).toEqual(["classifier m · S1", "deterministic · pii_hint · rule r2 (monitor)"]);
+  });
 });

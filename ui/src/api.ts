@@ -676,6 +676,7 @@ export interface GuardBlockLayer {
   categories: string[];
   rule_ids: string[];
   error: string | null;
+  action?: "monitor" | "enforce"; // B133; absent for a v1 guard
 }
 export interface GuardBlock {
   step: "content_guard" | "content_guard_output";

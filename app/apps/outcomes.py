@@ -722,20 +722,24 @@ def _effort_columns(hop: dict | None) -> dict:
 def guard_block_record(record) -> dict | None:
     """B152: the content-free shape of the `GuardRecord` that refused a
     request, for `routing_outcomes.guard_block`: the step, the verdict, and
-    each non-`allow` layer's name, model slug, outcome, categories, rule ids
-    and reason code. Never a score, latency, cost, rule value or any text;
+    each non-`allow` layer's name, model slug, outcome, categories, rule ids,
+    reason code and (B133, when set) `action`. Never a score, latency, cost, rule value or any text;
     categories/rule ids are copied as the record holds them."""
     if record is None:
         return None
-    return {
-        "step": record.step,
-        "verdict": record.verdict,
-        "layers": [
-            {"layer": l.layer, "model": l.model, "outcome": l.outcome,
+    layers = []
+    for l in record.layers:
+        if l.outcome == "allow":
+            continue
+        d = {"layer": l.layer, "model": l.model, "outcome": l.outcome,
              "categories": list(l.categories), "rule_ids": list(l.rule_ids),
              "error": l.error}
-            for l in record.layers if l.outcome != "allow"],
-    }
+        # B133 `category_actions`: a monitor-only layer stays in the record
+        # beside the layer that enforced. Key omitted when unset (v1 guard).
+        if l.action is not None:
+            d["action"] = l.action
+        layers.append(d)
+    return {"step": record.step, "verdict": record.verdict, "layers": layers}
 
 
 def build_failure_outcome(*, status: str, request_id: str, application_id: str,
