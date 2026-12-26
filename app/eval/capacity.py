@@ -29,7 +29,11 @@ is what RouteForge recorded for the whole request: it includes RouteForge's
 own time around the backend call and any time the request waited in the
 endpoint's queue. Concurrency built from recorded rows is therefore the
 number in flight at RouteForge AS RECORDED, waiting included -- not the
-number an idle endpoint would have had in service. Only an asserted
+number an idle endpoint would have had in service. A row that records
+`backend_ms` and `request_started_at` (B66 item 9) is placed by them
+instead: its arrival is recorded, and its service time is the served
+backend call's own duration (still including the endpoint's own queue).
+Rows written before those columns are placed exactly as before. Only an asserted
 latency is a service time free of waiting, and only if the operator's
 figure is. A tier default is neither: it is a routing constant, and no
 concurrency figure is computed from it (`TIER_DEFAULT_SERVICE_TIME`).
@@ -308,15 +312,55 @@ def recorded_ms(row: dict) -> int | None:
     return round(latency)
 
 
-def arrival_ms(row: dict) -> int | None:
-    """The row's ESTIMATED ARRIVAL in milliseconds since the epoch, or None
-    with no `ts`. `ts` is when the outcome row was written -- the END of the
-    request (`docs/reference/routing-outcomes.md` §3.2) -- so arrival is `ts`
-    minus the row's recorded latency; an unusable latency subtracts nothing.
-    It is a property of the recorded request: the same in both arms,
-    whichever service time an arm gives the row."""
+def started_ms(row: dict) -> int | None:
+    """B66 item 9: the row's RECORDED start (`request_started_at`, when the
+    request entered RouteForge) in whole milliseconds since the epoch (floor),
+    or None when it is unusable: missing (every row written before the
+    column), not an ISO-8601 string, or after the row was written."""
+    value = row.get("request_started_at")
+    if not isinstance(value, str):
+        return None
+    try:
+        started = (_utc(_parse_ts(value)) - _EPOCH) // _MILLISECOND
+    except ValueError:
+        return None
     written = written_ms(row)
-    return None if written is None else written - (recorded_ms(row) or 0)
+    return None if written is None or started > written else started
+
+
+def backend_ms(row: dict) -> int | None:
+    """B66 item 9: the row's `backend_ms` -- the served backend call's own
+    duration -- or None when it is unusable: missing (every row written
+    before the column), not a number, a bool, negative, non-finite or above
+    `MAX_SERVICE_MS`."""
+    value = row.get("backend_ms")
+    if isinstance(value, bool) or not _finite_number(value) or not 0 <= value <= MAX_SERVICE_MS:
+        return None
+    return round(value)
+
+
+def service_ms_recorded(row: dict) -> int | None:
+    """The row's own recorded service time in whole milliseconds: its usable
+    `backend_ms` (`backend_ms`), else its recorded `latency_ms`
+    (`recorded_ms`) -- RouteForge's figure for the whole request."""
+    backend = backend_ms(row)
+    return backend if backend is not None else recorded_ms(row)
+
+
+def arrival_ms(row: dict) -> int | None:
+    """The row's ARRIVAL in milliseconds since the epoch, or None with no
+    `ts`. Recorded when the row carries a usable `request_started_at`
+    (`started_ms`, B66 item 9). Otherwise ESTIMATED: `ts` is when the outcome
+    row was written -- the END of the request
+    (`docs/reference/routing-outcomes.md` §3.2) -- so arrival is `ts` minus
+    the row's recorded latency; an unusable latency subtracts nothing. It is
+    a property of the recorded request: the same in both arms, whichever
+    service time an arm gives the row."""
+    written = written_ms(row)
+    if written is None:
+        return None
+    started = started_ms(row)
+    return started if started is not None else written - (recorded_ms(row) or 0)
 
 
 def arrival_bucket(row: dict, bucket_seconds: int) -> int | None:
@@ -335,7 +379,7 @@ def _last_recorded_bucket(row: dict, bucket_seconds: int) -> int | None:
     written = written_ms(row)
     if written is None:
         return None
-    return (written - (1 if recorded_ms(row) else 0)) // (bucket_seconds * 1000)
+    return (written - (1 if written > arrival_ms(row) else 0)) // (bucket_seconds * 1000)
 
 
 def bucket_start(index: int, bucket_seconds: int) -> str:
@@ -355,12 +399,20 @@ SERVICE_TIME_SOURCES = ("recorded", "endpoint_mean", "replay", "asserted")
 
 
 def served_alone_by(row: dict) -> str | None:
-    """The endpoint whose service time the row's recorded latency is: the
-    one that served it (`status == "ok"`) on a single attempt, when that
-    latency is usable. None otherwise -- a row that failed over carries the
-    failed attempts' time too, and it cannot be divided between them."""
+    """The endpoint whose service time the row records: the one that served
+    it (`status == "ok"`) on a single attempt, when its latency is usable.
+    None otherwise -- a row that failed over carries the failed attempts'
+    time too, and it cannot be divided between them.
+
+    B66 item 9: a row with a usable `backend_ms` records the SERVED call's
+    own duration and nothing else, so it is served by `chosen` whatever came
+    before it -- a failover or an escalation."""
+    if row.get("status") != "ok":
+        return None
+    if backend_ms(row) is not None:
+        return row.get("chosen") or None
     attempts = row.get("attempts") or []
-    if row.get("status") != "ok" or len(attempts) != 1 or row.get("chosen") != attempts[0]:
+    if len(attempts) != 1 or row.get("chosen") != attempts[0]:
         return None
     return attempts[0] if recorded_ms(row) is not None else None
 
@@ -374,7 +426,7 @@ def endpoint_means(results: list[RowResult]) -> dict[str, int]:
         slug = served_alone_by(r.row)
         if slug is not None:
             pair = sums.setdefault(slug, [0, 0])
-            pair[0] += recorded_ms(r.row)
+            pair[0] += service_ms_recorded(r.row)
             pair[1] += 1
     # Round half up, in integers: independent of the order rows came in.
     return {slug: (2 * total + n) // (2 * n) for slug, (total, n) in sums.items()}
@@ -426,7 +478,7 @@ def service_time(r: RowResult, arm: str, means: dict[str, int]) -> tuple[int, st
     if result.latency_source == "proposal":
         return _placeable_ms(result.latency_ms, result.model, "proposal"), "asserted"
     if served_alone_by(r.row) == result.model:
-        return recorded_ms(r.row), "recorded"
+        return service_ms_recorded(r.row), "recorded"
     if result.model in means:
         return means[result.model], "endpoint_mean"
     return _placeable_ms(result.latency_ms, result.model, result.latency_source), "replay"
@@ -769,6 +821,16 @@ def _not_computed(endpoints: dict, arm: str) -> list[str]:
             if (endpoints[slug][arm]["limits"].get("max_concurrency") or {}).get("not_computed")]
 
 
+def _recorded_counts(results: list[RowResult], stamped: list[int | None]) -> dict[str, int]:
+    """`{"backend_ms": n, "request_started_at": m}` over the rows with a `ts`
+    -- each key only when its count is above zero (B66 item 9)."""
+    counts = {"backend_ms": sum(1 for r, index in zip(results, stamped)
+                                if index is not None and backend_ms(r.row) is not None),
+              "request_started_at": sum(1 for r, index in zip(results, stamped)
+                                        if index is not None and started_ms(r.row) is not None)}
+    return {key: n for key, n in counts.items() if n}
+
+
 #: Excluded rows that load no endpoint inside the window, so are not "missing demand".
 _NOT_DEMAND = ("cache_hit", "before_since")
 
@@ -811,10 +873,17 @@ def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict 
         "rows": {
             "simulated": len(results),
             "without_ts": stamped.count(None),
+            # Placed at `ts` with a service time not its own: neither a recorded
+            # start nor a usable latency (a usable `backend_ms` is its own).
             "unusable_latency": sum(1 for r, index in zip(results, stamped)
-                                    if index is not None and recorded_ms(r.row) is None),
+                                    if index is not None and recorded_ms(r.row) is None
+                                    and started_ms(r.row) is None),
             "excluded_not_counted": sum(n for reason, n in (excluded or {}).items()
-                                        if reason not in _NOT_DEMAND)},
+                                        if reason not in _NOT_DEMAND),
+            # B66 item 9: how many placed rows record the served call's own
+            # duration, and their start. Present only when some row does, so
+            # a block over rows written before the columns is what it was.
+            **_recorded_counts(results, stamped)},
         "volume_scale": {"base": dict(plan.volume), "proposal": proposal_volume},
         "limit_sources": dict(plan.sources),
         "not_modelled": list(NOT_MODELLED),
@@ -1070,6 +1139,17 @@ def window_lines(block: dict) -> list[str]:
     if rows["without_ts"]:
         lines += [f"**Note:** {rows['without_ts']} simulated row(s) have no timestamp and are "
                   "in no bucket: demand is understated by them.", ""]
+    if rows.get("backend_ms"):
+        lines += [f"**Note:** {rows['backend_ms']} simulated row(s) record the served backend "
+                  "call's own duration (`backend_ms`). Where replay serves such a row on the "
+                  "endpoint that answered it, that duration is its service time, not the "
+                  "latency RouteForge recorded for the whole request, and a failover before it "
+                  "no longer stops it being used. It still includes any time the request "
+                  "waited in the endpoint's own queue.", ""]
+    if rows.get("request_started_at"):
+        lines += [f"**Note:** {rows['request_started_at']} simulated row(s) record when the "
+                  "request started (`request_started_at`): each arrives then, not at the "
+                  "estimate of the time written minus its recorded latency.", ""]
     if rows["unusable_latency"]:
         lines += [f"**Note:** {rows['unusable_latency']} simulated row(s) have no usable "
                   "recorded latency (missing, negative, or above 24 hours): each is placed at "
