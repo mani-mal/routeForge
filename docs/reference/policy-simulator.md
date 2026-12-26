@@ -310,7 +310,7 @@ uv run python scripts/policy_simulate.py \
 | `--min-agreement` | off | `0 ≤ X ≤ 1`. Compared with the **lower** of the two baseline agreements (§5): model agreement and outcome agreement. If either is not computable, or the lower one is below `X`, print both and exit `4` before any file or directory is written. Applies to every mode |
 | `--uncertainty` | off | add a range to every headline figure (P3c-3, §10): a percentile interval from a bootstrap over the simulated rows. Sampling variability only. Applies to every mode |
 | `--bootstrap`, `--interval`, `--seed`, `--min-rows`, `--quality-posteriors` | `1000`, `0.90`, `0`, `30`, none | tuning for `--uncertainty` (§10.3); each is exit `2` without it |
-| `--capacity` | off | a `routeforge.capacity-assumptions/v1` file: the limits the operator states for endpoints as they are, for both arms (P3c-4, §11). Needs `--proposal` or `--scenarios` |
+| `--capacity` | off | a `routeforge.capacity-assumptions/v1` file: the limits the operator states for endpoints as they are, for both arms (P3c-4, §11). Needs `--proposal`, `--scenarios` or `--shadow-prices` (with shadow prices it adds the load under each relaxation, §8.8) |
 | `--capacity-bucket`, `--capacity-min-buckets` | `60`, `10` | tuning for the capacity section (§11.4); each is exit `2` when no capacity is stated |
 
 `--proposal` is required unless `--shadow-prices` or `--scenarios` is given — with none of
@@ -321,7 +321,7 @@ the three, the CLI exits `2` (an argparse usage error, since there is nothing to
 | Code | Meaning |
 |---|---|
 | `0` | `simulation.json` and `report.md` written (`--proposal`, or `--shadow-prices` alone); `comparison.json` and `report.md` written (`--scenarios`, §9.4) |
-| `2` | an input failed to load, validate or apply — a bad export, an invalid proposal (unknown key, bad value, a container of the wrong type), a malformed snapshot (a missing or mistyped nested key, named by its dotted path), a snapshot that loads structurally but fails **deep** validation during `simulate()`/`shadow_prices()` (for example a provider the running deployment's own `config/` never declared), a `--config-dir` that cannot load (missing key, bad YAML, a failed config lint), neither `--proposal` nor `--shadow-prices` given, `--max-relaxations < 1`, or a shadow-prices eligible-superset invariant breach (`ShadowInvariantError`, printed as `error: internal invariant: ...` — spec §3; a relaxation narrowed some row's eligible set, which should never happen since every relaxation only widens eligibility, so it means a bug, not a reportable finding). A relaxation that newly **rejects** a baseline-routed row is *not* a breach — it is reported as `newly_rejected` (§8.4) and exits `0`. `--scenarios` combined with `--proposal` or `--shadow-prices` (an argparse usage error), neither `--proposal` nor `--shadow-prices` nor `--scenarios` given (also an argparse usage error), an invalid scenarios file (named `scenarios[<i>](<name>).proposal.<path>`), a `--since` that is not a timestamp, a `--min-agreement` outside `[0, 1]`, and a `--scenarios` comparison invariant breach (`ComparisonInvariantError`, printed as `error: internal invariant: ...` — two scenarios disagreed about the rows, excluded counts or baseline they share by construction, which means a bug, never a reportable result) are also exit `2`. So are an `--uncertainty` tuning flag given without `--uncertainty`, a tuning value out of range, and a `--quality-posteriors` file that does not load or does not match its own `set_id` (§10.3). So are a `--capacity` file that does not load or validate, a capacity flag out of range, a capacity tuning flag or a `workload.volume_scale` with no capacity stated anywhere, `--capacity` with `--shadow-prices` and no `--proposal`, and an asserted endpoint latency above 24 hours when a capacity is stated (§11.4) — each printed as `error: capacity: …`. Nothing is written; the offending location is on stderr — never a traceback. |
+| `2` | an input failed to load, validate or apply — a bad export, an invalid proposal (unknown key, bad value, a container of the wrong type), a malformed snapshot (a missing or mistyped nested key, named by its dotted path), a snapshot that loads structurally but fails **deep** validation during `simulate()`/`shadow_prices()` (for example a provider the running deployment's own `config/` never declared), a `--config-dir` that cannot load (missing key, bad YAML, a failed config lint), neither `--proposal` nor `--shadow-prices` given, `--max-relaxations < 1`, or a shadow-prices eligible-superset invariant breach (`ShadowInvariantError`, printed as `error: internal invariant: ...` — spec §3; a relaxation narrowed some row's eligible set, which should never happen since every relaxation only widens eligibility, so it means a bug, not a reportable finding). A relaxation that newly **rejects** a baseline-routed row is *not* a breach — it is reported as `newly_rejected` (§8.4) and exits `0`. `--scenarios` combined with `--proposal` or `--shadow-prices` (an argparse usage error), neither `--proposal` nor `--shadow-prices` nor `--scenarios` given (also an argparse usage error), an invalid scenarios file (named `scenarios[<i>](<name>).proposal.<path>`), a `--since` that is not a timestamp, a `--min-agreement` outside `[0, 1]`, and a `--scenarios` comparison invariant breach (`ComparisonInvariantError`, printed as `error: internal invariant: ...` — two scenarios disagreed about the rows, excluded counts or baseline they share by construction, which means a bug, never a reportable result) are also exit `2`. So are an `--uncertainty` tuning flag given without `--uncertainty`, a tuning value out of range, and a `--quality-posteriors` file that does not load or does not match its own `set_id` (§10.3). So are a `--capacity` file that does not load or validate, a capacity flag out of range, a capacity tuning flag or a `workload.volume_scale` with no capacity stated anywhere, `--capacity` with none of `--proposal`, `--scenarios` and `--shadow-prices` (for example with `--switchyard-report`), and an asserted endpoint latency above 24 hours when a capacity is stated (§11.4) — each printed as `error: capacity: …`. Nothing is written; the offending location is on stderr — never a traceback. |
 | `3` | the proposal (or any scenario) introduces new rejections and `--fail-on-new-rejections` was passed |
 | `4` | the lower of model agreement and outcome agreement (§5) is below `--min-agreement`, or there is no comparable row. Nothing is written. The message names both rates and both outcome-disagreement counts |
 
@@ -937,12 +937,108 @@ From spec §2, deliberate non-goals for this sub-project:
 - **A point estimate unless asked.** Every figure is a point estimate from replaying the
   recorded rows once. `--uncertainty` adds a range for each binding relaxation's cost and
   counts (§10); it is sampling variability only, not a sensitivity analysis.
-- **No capacity effects.** A relaxation that would route far more traffic onto one endpoint
-  is priced as if that endpoint has unlimited headroom. The capacity section (§11, P3c-4) is
-  produced for a proposal or a scenario, never for a relaxation.
+- **No capacity effect on a price.** A relaxation that would route far more traffic onto one
+  endpoint is still priced as if that endpoint had unlimited room. With a stated capacity
+  (B66 item 4, §8.8) the load it would put on the endpoints is shown **beside** the price, in
+  its own table, never inside it and never changing the order.
 - Every §6 non-goal above still applies to shadow prices too: no live dry-run, no
   re-running PII detection, no daily-spend/RPM admission, breaker state and failed attempts
   only as each row records them (§5.1), no confidence-escalation replay.
+
+### 8.8 Load under each relaxation (B66 item 4)
+
+**When.** Whenever a capacity is stated, by the same rule as a proposal run (§11.2): a
+`--capacity` file, or limits declared on the snapshot's onboarded rows. `--capacity` with
+`--shadow-prices` and no `--proposal` is no longer refused. With nothing stated, the
+shadow-prices output is **byte-identical** to what it was before (pinned against the golden
+files, which predate this). A shadow-only run against a snapshot that **declares** limits
+now gains the table, as proposal runs already did.
+
+**Arms.** The baseline is the shadow baseline (the snapshot, or the snapshot with
+`--proposal` applied). For each binding relaxation the load is computed over **every**
+selected row: a row in the relaxation's scope (§8.3) carries its relaxed arm, every other row
+its baseline arm in both — an endpoint shared with other applications carries them too. The
+limits and volume are the **same in both arms**: without `--proposal`, the plan's base limits
+and volume; with `--proposal`, its proposed-arm limits and volume (`capacity.shadow_plan`:
+base limits overridden limit by limit by the proposal's `capacity`, base volume times the
+proposal's `workload.volume_scale`). A relaxation changes policy, not capacity. The window
+is the recorded rows' (§11.5), so the baseline and every relaxation share it, and
+`window_too_short` applies once to the whole table. The baseline's load is computed once and
+reused; each relaxation recomputes only its relaxed arm (`capacity.LoadCache`). Everything
+inside is §11's method unchanged — tier-default not-computed, the after-window share, `p95`,
+item 3's service-time fit (a relaxation's moved rows are exactly the rows the fit is for).
+
+**Security relaxations carry no load** (owner decision D4). A protection's row reads `not
+shown (price of a protection)`, and one sentence is printed once: "Load is not shown for a
+protection: a protection is never presented as a way to change how loaded an endpoint is
+(spec §9.4)." Relaxing `residency` typically **lowers** on-prem load; printing that beside a
+protection would present the protection as a capacity lever. No security entry has a
+`capacity` key, and none is computed.
+
+**`simulation.json`** (additive):
+
+- `shadow_prices.capacity`: `method`, `bucket_seconds`, `min_buckets`, `window`,
+  `window_too_short`, `rows` (as §11.8), `limit_sources` (§11.2; `proposal` for an endpoint
+  whose limits a `--proposal`'s `capacity` key overrides), `volume_scale` (the one volume
+  both arms are at, `{"*": global, "<app>": value}`), `not_modelled`, `baseline` (the
+  baseline arm's peak object, §11.8 `peak.<arm>`), `concurrency_not_computed.baseline`,
+  `service_after_window_share.baseline` (`{slug: share}` for each endpoint with a computed
+  stated `max_concurrency`), and `service_fits` when §11.8 would carry it.
+- On every binding **non-security** entry, `capacity`: `variant` (the relaxed arm's peak
+  object), `endpoints` — only the endpoints with a stated limit whose demand **differs**
+  between the two arms (an exact comparison of the integer cells: requests, tokens, output
+  tokens and service milliseconds per bucket and application, and the service time past the
+  window) — as `{slug: {limit: {"baseline": {peak, p95, mean_window, buckets_over_share},
+  "variant": {…}}}}`, `concurrency_not_computed.variant`,
+  `service_after_window_share.variant`, and `replay_service_time.variant`: `{slug: {share,
+  source}}` for each listed endpoint with a computed stated `max_concurrency` some of whose
+  relaxed-arm service time is replay's latency for it (§11.5) rather than a recorded one.
+  Absent when the window is too short.
+- Key names avoid the word `relax` (the capacity vocabulary rule); the sub-objects say
+  `baseline` / `variant`. The `constraints` list, every price, every count and their order
+  are identical with and without a stated capacity (tested).
+
+**`report.md`.** A subsection "Load under each relaxation" after the price tables (and after
+"Ranges"), before the footer. It opens with the §11.7 caveat and the no-remedy sentence — or,
+when the report already has a `## Capacity` section (`--proposal` with a stated capacity),
+with one sentence pointing at it — then the window, the averages and `p95` notes, where the
+limits came from, and the volume sentence when a scale is in use. Then one table with **the
+same rows in the same order as the price tables** (operational, then protection): requirement,
+scope, and one cell — the relaxed arm's headline in the §11.6 form (`peak X% / avg Y% / p95
+P%, over 100% in Z% of N buckets (endpoint, limit, T s buckets)`, with the after-window and
+not-computed clauses), then `demand differs from baseline on <endpoints>` (or `demand
+unchanged on every endpoint with a stated limit`), then — when a tenth or more of a listed
+endpoint's service time is replay's latency for it — `<p>% of the service time on <slug> is
+replay's latency for it (<source>), not a recorded request's`, then `(baseline: <the
+baseline's headline in the same form>)`. Under the table, verbatim:
+
+> This table shows the load each relaxation would put on endpoints with a stated capacity.
+> It does not change any price and does not change the order of the table above. RouteForge
+> does not know what an endpoint does above a stated limit, so a saving that needs more room
+> than an endpoint was stated to have is shown here as load, not as a lost saving.
+
+then the security sentence above when the table has a protection row, and §11's "Capacity
+figures are points…" sentence with `--uncertainty`: the figures here are points, and
+`shadow_prices.uncertainty` is unchanged. A window too short has no table, only "No load
+figure: window too short (`k` of the `n` buckets needed)…".
+
+**Checked.** Two code paths agree: for an app-local edit (`allowed_*`, `max_cost`), the
+shadow `variant` peak object and per-endpoint figures equal the `proposed` ones of a
+`--proposal` run of the same edit (not for `risk_floor` or `raw_sensitive`, whose global
+edit is priced on one application's rows here while a proposal re-simulates every row).
+On the lab's 2026-10-08 run 2 (its own `capacity-assumptions.json`, stated for that
+experiment), the `max_cost_usd_per_request` entries of `paper-claims` and `paper-dev`
+matched a `--proposal` run of the edit exactly, and `glm-flash-east`'s requests rose by 7
+— the entry's 4 route changes plus 3 rejections avoided.
+
+**Limits.** Every §11.9 limit applies. In particular a row a relaxation moves onto an
+endpoint that served no row alone gets replay's latency for it — the snapshot's latency
+signal, which may come from other traffic — and the cell says so. On the 2026-12-26
+`opencode` export the one binding operational relaxation (`requested_model`) moved all
+6,548 rows from `inkling-2-mini` to `qwen3.8-27b`, whose only latency was a 95 ms signal,
+against a fitted 2.5 ms per completion token on `inkling-2-mini`: its concurrency there is
+understated many times over, and the cell reads "100.0% of the service time on qwen3.8-27b
+is replay's latency for it (signal)".
 
 ## 9. Scenario comparison (P3c-2)
 
@@ -1410,7 +1506,8 @@ It is a comparison of two things, and only that:
   arm, per time bucket.
 
 It is **off unless a capacity is stated**: a `--capacity` file, a `capacity` key in the
-proposal or in any scenario, or limits declared on the snapshot's onboarded endpoints (§11.2). With none, every output file is byte-identical to what it was
+proposal or in any scenario, or limits declared on the snapshot's onboarded endpoints (§11.2). With `--shadow-prices` the same statement adds the load
+under each relaxation (§8.8). With none, every output file is byte-identical to what it was
 before this feature (`tests/eval/test_uncertainty_golden.py` still pins that).
 
 ### 11.2 Stating capacity
@@ -1421,7 +1518,8 @@ when onboarding it ([onboarding-models §b5](../guides/onboarding-models.md)). T
 admission limit, read here as `max_concurrency`; there is no second concurrency field) and
 the declaration-only `declared_requests_per_minute`, `declared_tokens_per_minute`,
 `declared_output_tokens_per_minute` (read as the limit of the same name without the prefix; all null/absent = not declared; older snapshots carry none and are unchanged). They are the
-**base limits, for both arms**, whenever the run has a proposed arm. **Precedence, per
+**base limits, for both arms**, whenever the run has a second arm — a proposal's, or (B66
+item 4) each shadow-price relaxation's. **Precedence, per
 slug:** an endpoint named in a `--capacity` file takes the file's limits and **none** of
 its declaration (a report never mixes two sources for one endpoint); an endpoint the file does
 not name keeps its declaration; a proposal's `capacity` still overrides limit by limit in the
@@ -1504,8 +1602,9 @@ uv run python scripts/policy_simulate.py \
   [--capacity-bucket 60] [--capacity-min-buckets 10]
 ```
 
-The same flags work with `--proposal`. `--capacity` with `--shadow-prices` and no
-`--proposal` is exit `2` (there is no proposed arm to measure).
+The same flags work with `--proposal`, and with `--shadow-prices` alone (B66 item 4, §8.8).
+`--capacity` with none of `--proposal`, `--scenarios` and `--shadow-prices` is exit `2`
+(there is no second arm to measure).
 
 | Flag | Default | Valid | Meaning |
 |---|---|---|---|
@@ -1951,7 +2050,8 @@ arrival pattern, run through `capacity_block` — and the method for each is in 
 - **`volume_scale` is a multiplier**, not an arrival process (§11.3).
 - **A stated limit is not a measurement**, and one number per endpoint ignores that capacity
   depends on the prompt and completion lengths being served.
-- No capacity figure for a shadow-price relaxation (§8.7).
+- A shadow-price relaxation's load is shown beside its price, never in it (§8.8), and
+  never for a security relaxation.
 - Nothing has been run on recorded traffic: research §21.5.4.
 
 ## 12. Switchyard advisor report (B105)
