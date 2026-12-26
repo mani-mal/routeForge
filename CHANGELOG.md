@@ -1,9 +1,9 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.52.0).
+(the lab was last deployed at 0.53.0).
 
-## Unreleased - B81 step 2a
+## 0.53.0 - B81 step 2a
 
 **Ships OFF.** The `reasoning_effort_routing` block in `config/routing.yaml` is shipped
 commented out, so the mode is `off`, the shipped `routing_policy_version` is unchanged on
