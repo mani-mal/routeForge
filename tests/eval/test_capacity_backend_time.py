@@ -14,7 +14,7 @@ from datetime import timedelta
 
 import pytest
 
-from app.eval.capacity import (CapacityPlan, arrival_ms, capacity_block, endpoint_means,
+from app.eval.capacity import (REQUESTS, CapacityPlan, arm_load, arrival_ms, capacity_block, endpoint_means,
                                render_capacity_section, served_alone_by, service_ms_recorded,
                                service_time, written_ms)
 from app.eval.simulate import RowResult
@@ -45,12 +45,14 @@ def _ms(seconds: float) -> int:
 
 
 def test_a_recorded_start_is_the_arrival():
-    r = _row(0, start_s=10.0, latency_s=4.0, backend_s=3.0)
-    assert arrival_ms(r.row) == _ms(10.0)
-    # Without the column, arrival is estimated from the end-to-end latency.
-    r.row.pop("request_started_at")
-    assert arrival_ms(r.row) == _ms(10.0)          # ts - latency_ms: the same here
+    """`latency_ms` on an `ok` row is a sum of trace latencies, not wall-clock
+    time, so `ts - latency_ms` can miss the real start. Here the request ran
+    4 s wall-clock but recorded 1 s: the start says 10 s, the estimate 13 s."""
+    r = _row(0, start_s=10.0, latency_s=4.0, backend_s=0.5)
     r.row["latency_ms"] = 1000.0
+    assert arrival_ms(r.row) == _ms(10.0)
+    # Without the column, arrival is estimated from the recorded latency.
+    r.row.pop("request_started_at")
     assert arrival_ms(r.row) == _ms(13.0)
 
 
@@ -102,12 +104,19 @@ def test_the_block_places_requests_by_their_recorded_start_and_backend_time():
     and its own steps, then 20 s in the backend. Concurrency is the backend's
     20 s, starting where the request really started."""
     rows = [_row(i, start_s=60 * i + 5, latency_s=50.0, backend_s=20.0) for i in range(12)]
+    for r in rows:
+        r.row["latency_ms"] = 20_000.0        # the trace sum missed 30 s of wall-clock
     block = capacity_block(rows, CapacityPlan(min_buckets=1,
                                               limits={"e": {"max_concurrency": 1.0}}))
     arm = block["endpoints"]["e"]["current"]
     assert arm["service_time_ms"] == {"mean": 20000.0, "max": 20000}
     assert arm["demand"]["concurrency"]["peak"] == pytest.approx(20 / 60)
     assert block["window"]["first_bucket"] == T0.isoformat()
+    # In 10 s buckets: each request arrives in the minute's first bucket
+    # (:05, its recorded start), not its fourth (:35, `ts - latency_ms`).
+    load = arm_load(rows, "current", bucket_seconds=10)["e"]
+    starts = sorted(b for b, per in load.cells.items() if any(c[REQUESTS] for c in per.values()))
+    assert [b % 6 for b in starts] == [0] * 12
     assert block["rows"]["backend_ms"] == 12 and block["rows"]["request_started_at"] == 12
     text = render_capacity_section(block)
     assert ("**Note:** 12 simulated row(s) record the served backend call's own duration "

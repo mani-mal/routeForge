@@ -3327,9 +3327,9 @@ real traffic or of a real endpoint. It checks that the code computes the model o
 model's summary figures mean what they are labelled as — not that the model describes a
 deployment. §21.5.4 lists what has to be measured for that.
 
-Machine and date: Linux x86_64 (WSL2, kernel 6.18), Python 3.12.3; §21.5.1–§21.5.3 on
-2026-10-06, §21.5.5 on 2026-10-07. The arithmetic is deterministic, so the figures do not
-depend on the machine. Printed headlines quoted from §21.5.1–§21.5.2 predate the share
+Machine and date: Linux x86_64 (WSL2, kernel 6.18), Python 3.12.3; §21.5.1–§21.5.2 on
+2026-10-06, §21.5.3 re-run on 2026-12-25 (first run 2026-10-06), §21.5.5 on 2026-10-07.
+The arithmetic is deterministic, so the figures do not depend on the machine. Printed headlines quoted from §21.5.1–§21.5.2 predate the share
 clause of §21.5.5 (`…, over 100% in Z% of N buckets`); the numbers in them are unchanged.
 
 #### 21.5.1 Two hand-computed patterns (synthetic; replayed through the real `simulate()`)
@@ -3477,9 +3477,12 @@ latency is not a pure backend time (§21.6).
 
 #### 21.5.3 Mutations (synthetic)
 
-Thirteen single-line changes to the engine as built (`app/eval/capacity.py`), each applied
-alone and the four capacity test modules run until the first failure (2026-10-06). Every one
-was caught:
+Single-line changes to the engine (`app/eval/capacity.py`), each applied alone and every
+capacity test module (`tests/eval/test_capacity*.py`, 334 tests) run until the first
+failure. **Re-run on 2026-12-25 on the engine of B66 part 2** (the difference-array
+accumulation, `backend_ms` / `request_started_at`, the item-10 fixes), with the thirteen
+mutations of the first run (2026-10-06) restated against the code as it now reads, and
+six more for what B66 part 2 added. The script is not kept; each row names the change.
 
 | mutation | first test to fail |
 |---|---|
@@ -3489,18 +3492,28 @@ was caught:
 | the proposal's volume scale is ignored | `test_c14_exactly_at_the_limit_is_not_over_it` |
 | rejected rows are counted | `test_c3_requests_tokens_and_service_time_are_conserved` |
 | `mean_window` over the endpoint's active buckets | `test_c18_twelve_requests_two_hours_apart_never_exceed_one_in_service` |
-| replay's one latency per endpoint instead of the row's own (the first model) | `test_rows_with_an_unusable_latency_are_counted_and_placed_at_ts` |
-| volume-scaled floats added one by one in row order (the first model) | `test_c2_the_block_is_byte_identical_whatever_the_row_order` |
+| replay's one latency per endpoint instead of the row's own (the first model) | `test_a_row_served_where_it_was_recorded_keeps_its_own_service_time` |
+| volume-scaled floats added one by one in row order (the first model) | `test_c4_a_uniform_scale_over_several_applications_moves_no_peak_bucket` |
 | a wrong endpoint mean for a moved row | `test_rows_with_an_unusable_latency_are_counted_and_placed_at_ts` |
 | a failed-over row lends its latency | `test_a_failed_over_row_never_lends_its_latency` |
 | a latency above 24 hours is usable | `test_c16_an_unusable_latency_subtracts_nothing` |
 | the headline peak drops its window mean | `test_c14_utilisation_matches_the_closed_form` |
-| a printed peak drops its average | `test_the_section_shows_each_stated_limit_per_arm_and_the_demand` |
+| a printed peak drops its average | `test_c14_the_cli_reports_the_hand_computed_utilisation` |
+| a run's `-1` one bucket late (B66 item 8) | `test_c3_service_time_after_the_window_is_kept_and_reported` |
+| a run past the window dropped, not kept after it (B66 item 8) | `test_c3_service_time_after_the_window_is_kept_and_reported` |
+| `backend_ms` ignored (B66 item 9) | `test_the_served_calls_own_time_is_the_service_time` |
+| `request_started_at` ignored (B66 item 9) | `test_a_recorded_start_is_the_arrival` |
+| a failed-over row with `backend_ms` still lends nothing (B66 item 9) | `test_a_failed_over_row_with_a_backend_time_is_served_by_the_endpoint_that_answered` |
+| tier-default service time counts a bucket as active (B66 item 10) | `test_active_buckets_with_concurrency_withheld_count_arrivals_not_tier_default_service` |
 
-These thirteen were run on the engine before the final-review changes of §21.5.5 and have
-**not been re-run** since; the tests they name all still exist and pass.
+Every one was caught. Three first-failing tests differ from the 2026-10-06 table (rows 7, 8
+and 13): another test, in run order, fails first. One was
+caught only after a test was fixed: `request_started_at` ignored **survived** the first
+re-run, because every test row's recorded start equalled `ts − latency_ms`; the test now
+uses a row whose recorded latency (a trace sum) is shorter than its wall-clock time, as on
+a real `ok` row, and catches it.
 
-One further change **survived** and is recorded as that: replacing `math.fsum` in sorted
+One further change **survives**, as in the first run: replacing `math.fsum` in sorted
 order with Python's built-in `sum` in row order. On Python 3.12 `sum` over floats is itself
 compensated, and it produced the same bytes on every stream tried, including one built to
 separate them (`test_c2_many_applications_in_one_bucket_sum_the_same_in_any_order`). The

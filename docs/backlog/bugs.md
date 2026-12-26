@@ -2929,18 +2929,25 @@ See also B46 (weak test oracles) and research §14.4 (what online exploration wo
 "FeasibleRouteBench wired in as a pre-apply gate" there is this check, run by hand or in
 CI — still not wired into anything).
 
-## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1 and 7 shipped; the rest OPEN)
+## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 7, 8, 9 and 10 built; 2, 3, 4 and 6 OPEN; 5 not wanted)
 
 **Severity:** low (the capacity section works from a hand-written file; these make it less
 manual and less coarse).
 **Found:** 2026-10-07, the P3c-4 design
 (the p3c4-capacity design spec §13, as amended in §15).
 
-**Status (Unreleased - B66 part): items 1 and 7 are built; items 2-6, 8 and 9 remain OPEN.**
+**Status (Unreleased - B66 part 2): items 1, 7, 8, 9 and 10 are built; items 2, 3, 4 and 6
+remain OPEN; item 5 stays not wanted.**
 Item 1: `declared_requests_per_minute`, `declared_tokens_per_minute`, `declared_output_tokens_per_minute` on
 `onboarded_models` (declaration only), exported with `max_concurrent` (B82, enforced, read by
 the simulator as `max_concurrency`) in the config snapshot; a `--capacity` file wins per
 endpoint. Item 7: `p95` (nearest rank, empty buckets as 0) beside every peak.
+Item 8: a difference-array accumulation (two exact partial buckets plus one run per row,
+swept once per endpoint and application), property-tested against the stepping. Item 9:
+nullable `routing_outcomes.backend_ms` (the served call's own duration, rounded down) and
+`request_started_at` (an `ALTER` on deployed databases), exported; the capacity model uses
+them when present and places pre-column rows exactly as before. Item 10: each edge case
+fixed with a test, and the §21.5.3 mutation table re-run.
 
 1. **Capacity declared on the onboarded endpoint** *(built — see status)*. Today the limits live in a
    `--capacity` file the operator writes by hand, keyed by slug. An optional declaration on
@@ -2980,13 +2987,13 @@ endpoint. Item 7: `p95` (nearest rank, empty buckets as 0) beside every peak.
    which quantile, and the same "never alone" presentation rule the peak has. It would sit
    beside the peak, not replace it. Considered and **not** wanted: a modelled "expected peak
    of a steady stream" — it needs an arrival assumption RouteForge does not have.
-8. **A difference-array accumulation.** Service time is spread by stepping through every
+8. **A difference-array accumulation** *(built — see status)*. Service time is spread by stepping through every
    bucket a request runs through, so one row costs O(service time ÷ bucket length): a day
    of service time in 1 s buckets is 86,400 steps for one request. Adding `+1` at the start
    bucket and `−1` after the end bucket (with the two partial buckets handled exactly, in
    integer milliseconds) and taking a running sum is O(1) per row. It must stay exact and
    keep conservation (C3) and row-order independence (C2).
-9. **A backend-time field on the outcome record.** `latency_ms` on an `ok` row is the sum of
+9. **A backend-time field on the outcome record** *(built — see status)*. `latency_ms` on an `ok` row is the sum of
    the trace records' latencies (`docs/reference/routing-outcomes.md` §3.2): RouteForge's
    own steps plus the backend call, with any endpoint queueing inside it, and not wall-clock
    time. The capacity model uses it both as the service time and to estimate arrival. A
@@ -2994,7 +3001,7 @@ endpoint. Item 7: `p95` (nearest rank, empty buckets as 0) beside every peak.
    would remove both approximations. A serving change (a column, an `ALTER`, the export),
    with its own review; item 3 above mentions the same field for moved requests.
 
-10. **Presentation edge cases from the fix-wave re-review (2026-10-07).** `_num` prints a
+10. **Presentation edge cases from the fix-wave re-review (2026-10-07)** *(built — see status)*. `_num` prints a
     non-zero value below 5e-13 as `0.` and `_seconds` prints a remainder under 50 ms as `0 s`;
     for an endpoint whose concurrency is withheld, `active_buckets` still counts buckets
     touched only by the tier-default service time; the hint `state
