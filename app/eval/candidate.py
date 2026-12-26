@@ -145,14 +145,7 @@ def candidate_settings(harness: Settings, candidate: Candidate) -> Settings:
     refused here.
 
     Raises `CandidateError`."""
-    merged = harness.routing.model_dump()
-    for key, value in candidate.routing.items():
-        if isinstance(merged.get(key), dict):
-            if not isinstance(value, dict):
-                raise CandidateError(f"routing.{key}", "must be a mapping")
-            merged[key] = {**merged[key], **value}
-        else:
-            merged[key] = value
+    merged = lay_over(harness.routing.model_dump(), candidate.routing)
     settings = copy.deepcopy(harness)
     try:
         settings.routing = RoutingCfg.model_validate(merged)
@@ -175,3 +168,18 @@ def candidate_settings(harness: Settings, candidate: Candidate) -> Settings:
     if errors:
         raise CandidateError("routing", "config lint: " + "; ".join(errors))
     return settings
+
+
+def lay_over(base: dict, routing: dict) -> dict:
+    """`routing` laid over `base` (a routing mapping): a mapping-valued key is
+    merged ONE level deep over the base value, a scalar replaces. The one
+    merge rule for a candidate, in memory or in a scratch directory."""
+    merged = dict(base)
+    for key, value in routing.items():
+        if isinstance(merged.get(key), dict):
+            if not isinstance(value, dict):
+                raise CandidateError(f"routing.{key}", "must be a mapping")
+            merged[key] = {**merged[key], **value}
+        else:
+            merged[key] = value
+    return merged

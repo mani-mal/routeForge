@@ -3,6 +3,36 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.54.0).
 
+## Unreleased - B67 items 6-7
+
+No migration. Offline evaluation bench only; nothing in the serving path changes.
+
+### Added
+
+- **A baseline overlay for the router-version check (B67 item 6).**
+  `scripts/feasible_bench.py --candidate B.yaml --baseline-candidate A.yaml` compares two
+  candidate files with each other. `A.yaml` (same `routeforge.router-candidate/v1` format
+  and validation as `--candidate`) is laid over the loaded config in a scratch config
+  directory, which is loaded and must pass the boot's config lint, then deleted; the real
+  config is never written. A violation is refused by name (exit 1, before any output). The
+  baseline router arms run on that overlay; the candidate is laid over the loaded config;
+  the sweep, the gate and the non-router strategies stay on the loaded config.
+  `check.json`, `run.json` and `seeds.json` gain a `baseline` block (`source:
+  candidate_overlay`, id, name, routing, `routing_policy_version`); `check.md`,
+  `report.md`, `seeds.md` and stdout say `baseline: candidate <name> (overlay)`. Without
+  the flag every output is byte-identical. Guide: `docs/guides/feasible-route-bench.md` §6.5.
+
+### Changed
+
+- **The starter suite is 36 cases (B67 item 7).** 14 synthetic cases appended (the 22
+  originals unchanged and first): three more `escalated` claims, one more `onprem_only`
+  request, five `passthrough` cases (`any` and `onprem_only`) and five
+  `model_input: raw` + `client_output: redact` claims at `onprem_only`. Every placement and
+  protection group, by tag and by compiled policy, has at least five cases;
+  `tests/eval/test_starter_suite.py` fails if one drops below. Figures from the starter
+  suite change with it (research §22.5.1 has the re-run); the bench goldens do not, since
+  they run on their own copy of the suite.
+
 ## 0.54.0 - B66 part 2
 
 **Migration: apply before rolling this image.** `routing_outcomes` gains two nullable

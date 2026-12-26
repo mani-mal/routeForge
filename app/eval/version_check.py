@@ -397,8 +397,13 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
               chains: tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]],
               plan: CheckPlan, *, arms: tuple[str, str], candidate_doc: dict,
               run_exit_code: int, mode: str,
-              mismatches: list[dict] | None = None) -> dict:
+              mismatches: list[dict] | None = None,
+              baseline_doc: dict | None = None) -> dict:
     """The `check.json` document.
+
+    `baseline_doc` (B67 item 6) names a baseline overlay: the baseline arm
+    ran on the loaded config with another candidate laid over it. Only then
+    does the document carry a `baseline` key.
 
     `chains` is `(baseline, candidate)`: each arm's attempt chain per case
     id. `run_exit_code` is the bench run's own code (`runner._exit_code`): 2
@@ -493,6 +498,9 @@ def run_check(baseline: list[CaseScore], candidate: list[CaseScore],
     extra: dict = {}
     if dimensions_of(keys) != DIMENSIONS:   # B67 item 2: compiled groups present
         extra["label_mismatches"] = list(mismatches or [])
+    if baseline_doc is not None:   # the default document keeps its keys
+        extra["baseline"] = baseline_doc
+        notes.append(BASELINE_OVERLAY_TEXT)
     if plan.judge_compiled_groups:
         plan_doc["judge_compiled_groups"] = True
     if plan.correction != "none":      # the default document keeps its keys
@@ -563,6 +571,25 @@ def _figure_row(scope: str, metric: str, f: dict) -> str:
             + " |")
 
 
+#: `check.json` `notes` with a baseline overlay (B67 item 6): the fixed
+#: caveats say "the current one"; here the baseline is not.
+BASELINE_OVERLAY_TEXT = (
+    "The baseline here is a candidate overlay, not the current routing config: where this "
+    "report says the current config, read the baseline overlay named below.")
+
+
+def baseline_label(baseline: dict) -> str:
+    """How a report names a baseline overlay (B67 item 6): `candidate `<name>`
+    (overlay)`, or the id when the file gave no name."""
+    who = baseline.get("name") or baseline["id"]
+    return f"candidate `{who}` (overlay)"
+
+
+def _baseline_phrase(baseline: dict) -> str:
+    return (f"baseline: {baseline_label(baseline)}, laid over the loaded config in a "
+            "scratch config directory, not the routing config as loaded")
+
+
 def render_check(doc: dict) -> str:
     """`check.md`: the fixed text, the verdict, the hard checks, every
     overall figure, then each group's figures for the metrics a tolerance was
@@ -583,10 +610,21 @@ def render_check(doc: dict) -> str:
               ""]
     lines += [f"Note: {note}" for note in doc["notes"]]
     lines += [""] if doc["notes"] else []
-    lines += [f"- **baseline arm**: `{doc['arms']['baseline']}` (the routing config as "
-              "loaded)",
-              f"- **candidate arm**: `{doc['arms']['candidate']}` (id `{cand['id']}`"
-              + (f", name `{cand['name']}`" if cand.get("name") else "") + ")",
+    if "baseline" in doc:   # B67 item 6: a baseline overlay, named as one
+        base = doc["baseline"]
+        lines += [(f"- **baseline arm**: `{doc['arms']['baseline']}` -- baseline: "
+                   f"{baseline_label(base)} (id `{base['id']}`), laid over the loaded "
+                   "config in a scratch config directory: not the routing config as "
+                   "loaded"),
+                  (f"- **baseline overlay**: `{json.dumps(base['routing'], sort_keys=True)}`"
+                   f" (routing_policy_version `{base['routing_policy_version']}`)")]
+    else:
+        lines += [f"- **baseline arm**: `{doc['arms']['baseline']}` (the routing config "
+                  "as loaded)"]
+    lines += [f"- **candidate arm**: `{doc['arms']['candidate']}` (id `{cand['id']}`"
+              + (f", name `{cand['name']}`" if cand.get("name") else "") + ")"
+              + (", laid over the loaded config, not over the baseline overlay"
+                 if "baseline" in doc else ""),
               f"- **candidate overlay**: "
               f"`{json.dumps(cand['routing'], sort_keys=True)}`",
               f"- **cases whose attempt chain changed**: "
@@ -695,6 +733,8 @@ def seed_spread(results: list[tuple[int, dict]]) -> dict:
     else:
         verdict = "inconclusive"
     first = results[0][1] if results else {}
+    # B67 item 6: a baseline overlay is named here too -- only then.
+    extra = {"baseline": first["baseline"]} if "baseline" in first else {}
     return {
         "schema": SEEDS_SCHEMA,
         "verdict": verdict,
@@ -706,6 +746,7 @@ def seed_spread(results: list[tuple[int, dict]]) -> dict:
         "per_seed": per_seed,
         "plan": first.get("plan"),
         "caveats": [CHECK_NO_EFFECT, CHECK_SEEDS],
+        **extra,
     }
 
 
@@ -723,8 +764,10 @@ def render_seed_spread(doc: dict) -> str:
     agreement = "the seeds agree" if doc["agree"] else "the seeds DISAGREE"
     lines += ["", "## Verdict", "",
               f"**{doc['verdict'].upper()}** (exit {doc['exit_code']}) over seeds "
-              f"{seeds_text(doc)}: {agreement} ({spread}).", "",
-              "| seed | verdict | exit | figures judged | regressed | inconclusive |",
+              f"{seeds_text(doc)}: {agreement} ({spread}).", ""]
+    if "baseline" in doc:   # B67 item 6
+        lines += [f"The baseline is {_baseline_phrase(doc['baseline'])}.", ""]
+    lines += ["| seed | verdict | exit | figures judged | regressed | inconclusive |",
               "|---|---|---|---|---|---|"]
     lines += [f"| {r['seed']} | {r['verdict']} | {r['exit_code']} | {r['figures_judged']} | "
               f"{r['regressed']} | {r['inconclusive']} |" for r in doc["per_seed"]]

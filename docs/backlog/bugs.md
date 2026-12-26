@@ -2884,6 +2884,18 @@ never a pass. (4) the figures-judged count beside every verdict, and `--check-ho
 `docs/guides/feasible-route-bench.md` §6.2-6.4 and `docs/reference/routing-outcomes.md`.
 - score-margin analysis from sp.scoring: deferred
 
+**Progress (2026-12-26, branch `feat/b67-items6-7`):** items 1-4, 6 and 7 **built**; item 5
+stays **OPEN** (an escalation-aware sweep doubles a live run's cost and needs its own
+design). (6) `--baseline-candidate FILE`: the check's baseline router arms run on the loaded
+config with a second candidate file laid over it in a scratch config directory that must
+pass the boot's config lint (refused by name otherwise) and is deleted after; the
+candidate is still laid over the loaded config, so the two files are compared with each
+other. `check.json`/`check.md`/`run.json`/`report.md` name the overlay; without the flag
+nothing changes. (7) the starter suite is 36 cases: every placement and protection group,
+by tag and compiled policy, has at least five (three postures: `enforced`, `passthrough`,
+`model_input=raw,client_output=redact`), held there by `tests/eval/test_starter_suite.py`.
+See `docs/guides/feasible-route-bench.md` §1 and §6.5.
+
 **Severity:** low (the group report and the router-version check work as designed; these
 are what they do not yet cover).
 **Found:** 2026-10-07, the P2 evaluation-metrics design

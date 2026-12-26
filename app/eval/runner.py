@@ -52,7 +52,8 @@ from app.compression.ccr import CCRStore
 from app.config.loader import load_settings
 from app.errors import BackendUnavailable, ContextWindowExceeded, NoEligibleCandidate
 from app.eval.candidate import ARM as CANDIDATE_ARM
-from app.eval.candidate import Candidate, candidate_settings, load_candidate
+from app.eval.baseline_overlay import baseline_overlay_settings
+from app.eval.candidate import Candidate, CandidateError, candidate_settings, load_candidate
 from app.eval.cases import Case, SuiteError, load_suite
 from app.eval import floor_fit
 from app.eval.endpoints import (
@@ -85,6 +86,7 @@ from app.eval.oracle import (
 from app.eval.simulated import SimulatedBackend
 from app.eval.version_check import (
     CheckPlan,
+    baseline_label,
     render_check,
     render_seed_spread,
     run_check,
@@ -177,6 +179,15 @@ BASE_RPV_NOTE = (
     "the harness overrides (emptied model_pool, endpoint-file prices, "
     "max_escalations 0, and any --variants weights); it identifies the base "
     "config, not the exact settings the sweep ran under.")
+
+# run.json `baseline` / check.json `baseline`, only with a baseline candidate
+# (B67 item 6).
+BASELINE_OVERLAY_NOTE = (
+    "The baseline router arms ran on the loaded config with this candidate laid over "
+    "it in a scratch config directory (boot-linted, then deleted), NOT on the routing "
+    "config as loaded. The candidate arms ran on the loaded config with the other "
+    "candidate laid over it. base_routing_policy_version is still the loaded "
+    "config's; this block's routing_policy_version is the overlay's.")
 
 # run.json `notes` / report.md, only when the `router_floor` arm runs (B80).
 FLOOR_ARM_NOTE = (
@@ -487,6 +498,7 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
                     min_group_size: int = DEFAULT_MIN_GROUP_SIZE,
                     candidate_path: str | None = None,
                     check_plan: CheckPlan | None = None,
+                    baseline_candidate_path: str | None = None,
                     floor_bounds_path: str | None = None,
                     floor_split: str | None = None,
                     split_seed: int | None = None,
@@ -509,6 +521,18 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
     `router_online:candidate` under `check_plan` (default `CheckPlan()`,
     whose `min_group_size` is replaced by this call's). The returned
     `exit_code` is then the check's: 0, 2, 3 or 4. Nothing is applied.
+
+    `baseline_candidate_path` (B67 item 6; needs `candidate_path`) names a
+    second candidate file, same format and validation. The BASELINE router
+    arms (`router_cold`, `router_online`, `router_warm_prior`, the breaker
+    control and every weight variant) then run on the loaded config with that
+    file laid over it in a scratch config directory that must pass the boot's
+    config lint (`candidate.baseline_overlay_settings`); the candidate is
+    still laid over the loaded config, so the check compares the two files
+    with each other. The sweep, the gate, the registry and the non-router
+    strategies stay on the loaded config. `check.json`, `check.md`,
+    `run.json` and `report.md` name the overlay. Without it no output
+    changes.
 
     `floor_bounds_path` names a `routeforge.floor-bounds/v1` file
     (`scripts/floor_fit.py`). It adds the `router_floor` arm
@@ -540,6 +564,8 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
         args.update(group_report=True, min_group_size=min_group_size)
     if candidate_path is not None:
         args.update(candidate=candidate_path, min_group_size=min_group_size)
+    if baseline_candidate_path is not None:   # only then: keeps an unflagged run's keys
+        args.update(baseline_candidate=baseline_candidate_path)
     if floor_bounds_path is not None:  # only then: keeps an unflagged run's keys
         args.update(floor_bounds=floor_bounds_path, floor_split=floor_split,
                     split_seed=split_seed, floor_allow_unsplit=floor_allow_unsplit)
@@ -557,6 +583,8 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
             raise BenchError(f"min_group_size must be an int >= 1; got {min_group_size!r}")
         if check_plan is not None and candidate_path is None:
             raise BenchError("a check plan was given without a candidate")
+        if baseline_candidate_path is not None and candidate_path is None:
+            raise BenchError("a baseline candidate was given without a candidate")
         seconds_per_case = check_seconds_per_case(seconds_per_case)
         cases, suite_hash = load_suite(suite_path)
         floor_plan = _load_floor_plan(cases, floor_bounds_path, floor_split, split_seed,
@@ -568,6 +596,19 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
         specs, endpoints_hash = load_endpoints(
             endpoints_path, live=live, tiers=base.routing.tiers)
         settings = harness_settings(base, specs)
+        # B67 item 6: the baseline router arms' settings -- the loaded config,
+        # or, with a baseline candidate, that file laid over it in a scratch
+        # config directory that passed the boot lint. Validated before any call.
+        baseline: tuple[Candidate, object] | None = None
+        baseline_settings = settings
+        if baseline_candidate_path is not None:
+            try:
+                baseline_cand = load_candidate(baseline_candidate_path)
+                overlay_base = baseline_overlay_settings(baseline_cand)
+            except CandidateError as exc:
+                raise BenchError(f"baseline candidate: {exc}") from exc
+            baseline = (baseline_cand, overlay_base)
+            baseline_settings = harness_settings(overlay_base, specs)
         # The deployment's failover cap, read from `base` -- the harness
         # settings zero it so each sweep call is single-shot (ruling C).
         max_attempts = attempt_cap(base)
@@ -590,7 +631,7 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
         variant_cfgs: dict[str, object] = {}
         for name, weights in variants.items():
             try:  # validate every variant before any call is made
-                variant_cfgs[name] = variant_settings(settings, weights)
+                variant_cfgs[name] = variant_settings(baseline_settings, weights)
             except Exception as exc:
                 raise BenchError(f"variant {name!r}: {exc}") from exc
         candidate: Candidate | None = None
@@ -628,7 +669,8 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
                 live=live, keep_text=keep_text, parity_tol=parity_tol, fixed=fixed,
                 group_report=group_report, min_group_size=min_group_size,
                 candidate=candidate, check_plan=check_plan, floor_plan=floor_plan,
-                efforts=efforts,
+                efforts=efforts, baseline_settings=baseline_settings,
+                baseline=baseline,
                 stamp={"suite_hash": suite_hash, "endpoints_hash": endpoints_hash,
                        "args": args, "started_at": started})
         except LeakageError as exc:
@@ -647,7 +689,8 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                       variant_cfgs, max_attempts, seconds_per_case,
                       out_dir, seed, live, keep_text, parity_tol, fixed,
                       group_report, min_group_size, candidate, check_plan,
-                      stamp, floor_plan=None, efforts: tuple[str, ...] = ()) -> RunResult:
+                      stamp, floor_plan=None, efforts: tuple[str, ...] = (),
+                      baseline_settings=None, baseline=None) -> RunResult:
     inner = make_backend(settings, registry) if live else SimulatedBackend(specs, seed)
     backend = _CountingBackend(inner)
     gate = Gate(settings, detector, registry=registry)
@@ -668,8 +711,12 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
 
     # Every router arm is built on the HARNESS `settings` (ruling C): its
     # emptied model_pool keeps stock models out of the candidate set. The
-    # attempt cap is the deployment's (`max_attempts`, from `base`).
-    scored_cfgs = {None: settings, **variant_cfgs}
+    # attempt cap is the deployment's (`max_attempts`, from `base`). With a
+    # baseline overlay (B67 item 6) the unvaried arms run on its harness
+    # settings instead; everything else stays on `settings`.
+    if baseline_settings is None:
+        baseline_settings = settings
+    scored_cfgs = {None: baseline_settings, **variant_cfgs}
 
     def arm_name(arm: str, variant: str | None) -> str:
         return arm if variant is None else f"{arm}:{variant}"
@@ -699,9 +746,9 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     # weight variant already has its own arm and its own breaker_off would
     # multiply the strategy count for no signal the base one doesn't already
     # give.
-    if settings.routing.breaker.enabled:
+    if baseline_settings.routing.breaker.enabled:
         online["router_online:breaker_off"] = OnlineArm(
-            settings, registry, max_attempts, seconds_per_case=seconds_per_case,
+            baseline_settings, registry, max_attempts, seconds_per_case=seconds_per_case,
             breaker=False)
     warm_prior_names = {arm_name("router_warm_prior", variant): cfg
                         for variant, cfg in scored_cfgs.items()}
@@ -960,6 +1007,14 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         "attempt_cap": max_attempts,
         "notes": {**ARM_NOTES, "base_routing_policy_version": BASE_RPV_NOTE},
     }
+    baseline_doc: dict | None = None
+    if baseline is not None:   # only then: an unflagged run's `run.json` keeps its keys
+        baseline_cand, overlay_base = baseline
+        baseline_doc = {"source": "candidate_overlay", "id": baseline_cand.id,
+                        "name": baseline_cand.name, "routing": baseline_cand.routing,
+                        "routing_policy_version": overlay_base.routing_policy_version,
+                        "note": BASELINE_OVERLAY_NOTE}
+        run_stamp["baseline"] = baseline_doc
     if floor_arm is not None:
         run_stamp["notes"][floor_fit.ARM] = FLOOR_ARM_NOTE
     groups_doc: dict | None = None
@@ -977,7 +1032,8 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             keys, chains, check_plan, arms=arms,
             candidate_doc={"id": candidate.id, "name": candidate.name,
                            "routing": candidate.routing},
-            run_exit_code=exit_code, mode=run_stamp["mode"], mismatches=mismatches)))
+            run_exit_code=exit_code, mode=run_stamp["mode"], mismatches=mismatches,
+            baseline_doc=baseline_doc)))
         (out / "check.json").write_text(_dump(check_doc), encoding="utf-8")
         (out / "check.md").write_text(render_check(check_doc), encoding="utf-8")
         # The process exit code. `metrics.json`'s `exit_code` stays the bench
@@ -1243,6 +1299,11 @@ def _report(metrics: dict, run: dict) -> str:
     lines.append(f"- **endpoints**: {', '.join(run['endpoints']) or 'n/a'}")
     lines.append(f"- **completion text kept (--keep-text)**: {_fmt(run['keep_text'])}")
     lines.append(f"- **exit code**: {metrics['exit_code']}")
+    if "baseline" in run:   # B67 item 6: only with a baseline candidate
+        b = run["baseline"]
+        lines.append(f"- **baseline**: {baseline_label(b)}, routing_policy_version "
+                     f"{b['routing_policy_version']}: the baseline router arms did not "
+                     "run on the routing config as loaded")
     lines += ["", "## How to read this", ""]
     lines.append("- **B45 (is the availability weight large enough?) is read from "
                  "`router_online:<variant>`** -- never from `router_warm_prior`, "

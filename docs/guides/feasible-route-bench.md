@@ -443,7 +443,8 @@ uv run python scripts/feasible_bench.py \
 echo $?    # 3: mean_chosen_cost regressed
 ```
 
-- The **baseline** is your routing config as the bench loads it. The **candidate** is that
+- The **baseline** is your routing config as the bench loads it (or, with
+  `--baseline-candidate`, another candidate laid over it: §6.5). The **candidate** is that
   config with your keys laid over it, in memory. A mapping (`weights`, `signals`, …) is
   merged one level over the base value; a scalar replaces.
 - Keys you may state: `weights`, `tier_quality`, `complexity_thresholds`, `risk_floors`,
@@ -560,6 +561,44 @@ and `seeds.md` in `<out>`: every seed's verdict, exit code, figures judged and t
 A check whose verdict changes with the draw has not shown a pass, so disagreement is never
 `0`. It is refused with `--seed` (the range names the seeds) and with `--live` (the seed
 only varies simulated draws). It runs one full sweep per seed.
+
+### 6.5 Comparing two candidates (`--baseline-candidate`)
+
+By default the check compares a candidate with the routing config as loaded. To compare
+two candidates with each other, name one as the baseline:
+
+```bash
+uv run python scripts/feasible_bench.py \
+    --suite eval/suites/starter.jsonl \
+    --endpoints eval/endpoints/healthcare-sim.yaml \
+    --seed 0 --candidate latency-only.yaml --baseline-candidate cost-heavy.yaml \
+    --tolerance pass_rate=0.02 --tolerance mean_chosen_cost=0.0001 \
+    --out results/check-ab
+```
+
+- The baseline file has the same format and the same validation as `--candidate` (§6.3).
+- It is laid over the loaded config (`config/` with `SP_CONFIG_OVERLAY_DIR` merged in, as
+  a boot merges it) in a **scratch config directory** under the system temp directory. That
+  directory is loaded like a deployment's config and must pass the **boot's config lint**
+  — every lint error, not only the ones the overlay adds. A violation is refused by name
+  (`feasible_bench: load error: baseline candidate: routing: config lint (scratch config
+  directory): RISK_FLOOR_TIER_UNKNOWN …`, exit 1) before any output is written. The
+  directory is deleted whether it loads or not. `config/` itself is only read.
+- The **baseline router arms** (`router_cold`, `router_online`, `router_warm_prior`, the
+  breaker control and every `--variants` arm) run on that overlay. The **candidate** is
+  still laid over the loaded config, not over the baseline, so each file states its change
+  from the same config. The sweep, the gate, the registry and the non-router strategies
+  (`cheapest`, `best_published_quality`, `fixed:`, `router_floor`) stay on the loaded
+  config, so the matrix is the one a run without the flag would make.
+- **Both sides are named, so an overlay is never read as production.** `check.json` and
+  `run.json` gain a `baseline` block (`source: candidate_overlay`, `id`, `name`,
+  `routing`, `routing_policy_version`, a note); `check.md`'s baseline line reads
+  "baseline: candidate `<name>` (overlay) … not the routing config as loaded", and
+  `report.md`'s Run block and stdout say the same. `base_routing_policy_version` is still the loaded
+  config's.
+- It works with `--check-seeds` (`seeds.json` and `seeds.md` name the baseline) and needs
+  `--candidate`. Without the flag every output is byte-identical to a run before it
+  existed.
 
 ## 7. Exit codes
 
