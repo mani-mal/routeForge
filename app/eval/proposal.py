@@ -23,11 +23,12 @@ from pydantic import ValidationError
 
 from app.config.lint import lint_settings
 from app.config.loader import load_settings
-from app.config.schema import QualityFloorsCfg, Settings
+from app.config.schema import QualityFloorsCfg, ReasoningEffortRoutingCfg, Settings
 from app.eval.scenario import ALL_APPS, SnapshotError, _app_policy_view, build_settings
 from app.policy.compile import (_OPERATOR_NAME, PolicyViolation, compile_policy,
                                 resolve_residency)
 from app.policy.enums import PROMPT_RETENTION_VALUES
+from app.routing.effort import effort_app_field_errors, effort_config_errors
 
 SCHEMA = "routeforge.policy-proposal/v1"
 _SCHEMA_PREFIX = "routeforge.policy-proposal/"
@@ -35,14 +36,23 @@ _SCHEMA_MAJOR = "v1"
 
 _TOP_KEYS = frozenset({"schema", "title", "apps", "providers", "endpoints", "prices",
                        "workload", "capacity", "routing"})
-#: B80: the one routing key a proposal may edit -- forecasting a quality-floor
-#: change is the point; scoring weights and tiers stay out of reach.
-_ROUTING_EDIT_KEYS = frozenset({"quality_floors"})
+#: B80: the routing keys a proposal may edit -- forecasting a quality-floor
+#: change is the point; scoring weights and tiers stay out of reach. B81 step
+#: 2a adds the reasoning-effort table, which never moves a route (it is chosen
+#: after selection), only the completion count replay prices.
+_ROUTING_EDIT_KEYS = frozenset({"quality_floors", "reasoning_effort_routing"})
 _QUALITY_FLOORS_KEYS = frozenset({"mode", "workloads"})
+_EFFORT_ROUTING_KEYS = frozenset(
+    {"mode", "levels", "default", "workloads", "escalate_effort_first"})
+_EFFORT_LEVELS_KEYS = frozenset({"min", "max"})
+#: B81 step 2a: the three per-app effort fields, checked by the admin API's own
+#: `effort_app_field_errors`.
+_APP_EFFORT_FIELDS = ("reasoning_effort_routing", "reasoning_effort_sample_rate",
+                      "reasoning_effort_workloads")
 _APP_EDIT_KEYS = frozenset({
     "residency", "allowed_regions", "require_no_retention", "allowed_tiers",
     "allowed_providers", "allowed_models", "max_cost_usd_per_request",
-    "escalate_residency_on_detection", "sensitivity_rules",
+    "escalate_residency_on_detection", "sensitivity_rules", *_APP_EFFORT_FIELDS,
 })
 # The subset of `_APP_EDIT_KEYS` that are actually `AppPolicyView` fields --
 # `sensitivity_rules` lives beside `policy` on an app entry, not inside it,
@@ -184,6 +194,13 @@ def _validate_keys(doc: dict) -> None:
     if "quality_floors" in routing:
         _check_keys(_opt_dict(routing, "quality_floors", "routing.quality_floors"),
                     _QUALITY_FLOORS_KEYS, "routing.quality_floors")
+    if "reasoning_effort_routing" in routing:
+        loc = "routing.reasoning_effort_routing"
+        effort = _opt_dict(routing, "reasoning_effort_routing", loc)
+        _check_keys(effort, _EFFORT_ROUTING_KEYS, loc)
+        if "levels" in effort:
+            _check_keys(_opt_dict(effort, "levels", f"{loc}.levels"),
+                        _EFFORT_LEVELS_KEYS, f"{loc}.levels")
 
 
 def load_proposal(path: str) -> tuple[dict, str]:
@@ -306,7 +323,8 @@ def _validate_rule(app_id: str, i: int, rule: dict, risk_classes: set[str],
 def _validate_app_edit(app_id: str, edit: dict, entry: dict, settings: Settings,
                        canonical_tiers: set[str], risk_classes: set[str],
                        sensitivity_levels: set[str], declared_providers: set[str],
-                       known_models: set[str]) -> None:
+                       known_models: set[str],
+                       effort_levels: tuple[str, str] | None = None) -> None:
     if "residency" in edit:
         _, parsed = resolve_residency(edit["residency"])
         if not parsed:
@@ -363,6 +381,18 @@ def _validate_app_edit(app_id: str, edit: dict, entry: dict, settings: Settings,
     for field in ("require_no_retention", "escalate_residency_on_detection"):
         if field in edit and edit[field] is not None and not isinstance(edit[field], bool):
             raise ProposalError(f"apps.{app_id}.{field}", "must be a bool or null")
+
+    # B81 step 2a: the admin write check, against the PROPOSED deployment
+    # range (a proposal may widen `levels` and use the new level at once). A
+    # null value is a reset to inherit, never an error, as on the admin path.
+    if any(field in edit for field in _APP_EFFORT_FIELDS):
+        lv = settings.routing.reasoning_effort_routing.levels
+        bad = effort_app_field_errors(
+            edit.get("reasoning_effort_routing"), edit.get("reasoning_effort_sample_rate"),
+            edit.get("reasoning_effort_workloads"),
+            levels=effort_levels if effort_levels is not None else (lv.min, lv.max))
+        if bad:
+            raise ProposalError(f"apps.{app_id}", "; ".join(bad))
 
     if "sensitivity_rules" in edit:
         rules = edit["sensitivity_rules"]
@@ -574,6 +604,28 @@ def apply_proposal(snapshot: dict, proposal: dict, *, base: Settings | None = No
                     | set(onboarded_by_slug)
                     | {e["slug"] for e in (proposal.get("endpoints") or {}).get("add") or []})
 
+    # -- routing.reasoning_effort_routing (B81 step 2a) --
+    # Validated first: the app edits below are checked against its range.
+    effort_edit = (proposal.get("routing") or {}).get("reasoning_effort_routing")
+    effort_out = None
+    current_levels = settings.routing.reasoning_effort_routing.levels
+    effort_levels = (current_levels.min, current_levels.max)
+    if effort_edit is not None:
+        loc = "routing.reasoning_effort_routing"
+        effort_out = settings.routing.reasoning_effort_routing.model_dump(mode="json")
+        edit_copy = copy.deepcopy(effort_edit)
+        effort_out["levels"] = {**effort_out["levels"], **(edit_copy.pop("levels", None) or {})}
+        effort_out.update(edit_copy)
+        try:
+            effort_cfg = ReasoningEffortRoutingCfg.model_validate(effort_out)
+        except ValidationError as exc:
+            raise ProposalError(loc, str(exc)) from exc
+        bad = effort_config_errors(effort_cfg)
+        if bad:
+            raise ProposalError(loc, "; ".join(bad))
+        effort_out = effort_cfg.model_dump(mode="json")
+        effort_levels = (effort_cfg.levels.min, effort_cfg.levels.max)
+
     # -- apps --
     app_edits = proposal.get("apps") or {}
     for app_id, edit in app_edits.items():
@@ -581,7 +633,7 @@ def apply_proposal(snapshot: dict, proposal: dict, *, base: Settings | None = No
             raise ProposalError(f"apps.{app_id}", "unknown application")
         _validate_app_edit(app_id, edit, apps_by_id[app_id], settings,
                           canonical_tiers, risk_classes, sensitivity_levels,
-                          declared_providers, known_models)
+                          declared_providers, known_models, effort_levels)
 
     # -- providers --
     provider_edits = proposal.get("providers") or {}
@@ -703,6 +755,8 @@ def apply_proposal(snapshot: dict, proposal: dict, *, base: Settings | None = No
 
     if floors_out is not None:
         out["settings"]["routing"]["quality_floors"] = floors_out
+    if effort_out is not None:
+        out["settings"]["routing"]["reasoning_effort_routing"] = effort_out
 
     apps_out = {a["application_id"]: a for a in out["apps"]}
     for app_id, edit in app_edits.items():

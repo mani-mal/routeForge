@@ -199,8 +199,11 @@ def router(settings: Settings, registry: "ModelRegistry",
     def _router(inp: StrategyInput) -> str | None:
         complexity = min(1.0, inp.tokens_after / 2000)
         try:
+            # B81 step 2a: a bench case sends no client output cap
+            # (`expected_output_tokens(settings, None)`), so it routes
+            # uncapped, as live. Only the effort reads it, never the pick.
             decision = rt.select(inp.ctx, inp.tokens_after, complexity,
-                                 output_tokens=inp.output_tokens)
+                                 output_tokens=inp.output_tokens, output_capped=False)
         except NoEligibleCandidate:
             return None
         return decision.chosen.name
@@ -234,7 +237,8 @@ def _router_chain(rt: Router, inp: StrategyInput, failed: Callable[[str], bool],
                                  exclude=frozenset(chain),
                                  output_tokens=inp.output_tokens,
                                  open_circuits=(open_circuits() if open_circuits
-                                               is not None else frozenset()))
+                                               is not None else frozenset()),
+                                 output_capped=False)   # no client cap (see `router`)
         except NoEligibleCandidate:
             break
         slug = decision.chosen.name

@@ -110,6 +110,10 @@ COLUMNS: list[tuple[str, str, str]] = [
     # 2026-12-24 B95 -- governance-hint opt-in. NULL = not opted in (a request
     # carrying x-routeforge-governance is refused); every existing app is NULL.
     ("governance_narrowings", "JSON", "JSON"),
+    # 2026-12-25 B81 step 2a -- NULL = inherit
+    ("reasoning_effort_routing", "VARCHAR(8)", "VARCHAR(8)"),
+    ("reasoning_effort_sample_rate", "DOUBLE PRECISION", "FLOAT"),
+    ("reasoning_effort_workloads", "JSON", "JSON"),
 ]
 
 # The endpoint-side half of the same feature: what an operator DECLARED about
@@ -239,6 +243,13 @@ OUTCOMES_COLUMNS: list[tuple[str, str, str]] = [
     # (logprob | default | none). NULL = not recorded (every existing row).
     ("answer_confidence", "DOUBLE PRECISION", "FLOAT"),
     ("answer_confidence_source", "VARCHAR(16)", "VARCHAR(16)"),
+    # 2026-12-25 B81 step 2a -- NULL = before the feature
+    ("reasoning_effort_sent", "VARCHAR(16)", "VARCHAR(16)"),
+    ("reasoning_effort_source", "VARCHAR(8)", "VARCHAR(8)"),
+    ("reasoning_effort_reason", "VARCHAR(24)", "VARCHAR(24)"),
+    ("reasoning_effort_shadow", "VARCHAR(16)", "VARCHAR(16)"),
+    ("reasoning_effort_arm", "VARCHAR(10)", "VARCHAR(10)"),
+
     # 2026-12-25 B150 -- the risk class the router's floor used and what
     # `risk_min_score` set aside ({TYPE: count}). NULL = not recorded.
     ("floor_risk_class", "VARCHAR(8)", "VARCHAR(8)"),

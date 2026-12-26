@@ -124,6 +124,23 @@ class ArmResult:
     # and the router re-selected, as the live gateway's failover does. Never
     # costed: a failed call bills nothing.
     failed: tuple[str, ...] = ()
+    # B81 step 2a: the reasoning effort the arm's served decision chose
+    # (`RoutingDecision.effort`): `effort_sent` is the level on the wire (a
+    # client's or the router's), None when nothing is sent; `effort_source`
+    # is `client | router | none`, None when the arm rejected the row.
+    # `effort_estimated`: the replayed level differs from the recorded one and
+    # the completion count is the observed p50 of (model, level) -- an
+    # estimate. `effort_unpriced`: it differs, but too few rows recorded that
+    # pair, so the recorded count stands. Never both.
+    effort_sent: str | None = None
+    effort_source: str | None = None
+    effort_estimated: bool = False
+    effort_unpriced: bool = False
+    # The decision's effort reason code (`EFFORT_REASONS`), None when the arm
+    # rejected the row or the ceiling is off; and whether the arm's level
+    # differs from `recorded_effort(row)` (False when the arm rejected).
+    effort_reason: str | None = None
+    effort_changed: bool = False
 
     @property
     def overflow_hops(self) -> int:
@@ -328,6 +345,48 @@ def observed_latencies(records: list[dict]) -> dict[str, float]:
     return {model: float(statistics.median(vals)) for model, vals in samples.items()}
 
 
+#: B81 step 2a: the fewest recorded rows of one (model, effort) pair whose p50
+#: completion count replay will price a changed effort at. Fewer, and the row
+#: keeps its recorded count and is counted `effort_unpriced` (plan ruling).
+EFFORT_MIN_SAMPLES = 20
+
+
+def recorded_effort(row: dict) -> str | None:
+    """The reasoning effort the row's served call was SENT (B81 step 2a). A
+    client's own value (`reasoning_effort`) is always what was sent -- it is
+    never changed, and a deployment with the ceiling off records it nowhere
+    else -- so it wins. Otherwise the router's `reasoning_effort_sent`. A row
+    from before step 2a has neither column and reads None: the model's
+    default, which is what such a request was sent."""
+    client = row.get("reasoning_effort")
+    if client is not None:
+        return client
+    sent = row.get("reasoning_effort_sent")
+    return sent if isinstance(sent, str) else None
+
+
+def observed_effort_tokens(records: list[dict], *, min_samples: int = EFFORT_MIN_SAMPLES
+                           ) -> dict[tuple[str, str | None], int]:
+    """The p50 (`median_low`, a recorded value) `completion_tokens` per
+    `(chosen, effort sent)`, over `ok` rows the model served on a single,
+    first attempt -- the only rows whose completion count is that one call's
+    (an escalated row sums two calls). The effort is `recorded_effort`; None
+    is the model's default. Only pairs with at least `min_samples` rows."""
+    samples: dict[tuple[str, str | None], list[int]] = {}
+    for row in records:
+        attempts = row.get("attempts") or []
+        if row.get("status") != "ok" or row.get("cache_hit"):
+            continue
+        if not _is_str_list(attempts) or len(attempts) != 1 or row.get("chosen") != attempts[0]:
+            continue
+        tokens = row.get("completion_tokens")
+        if not _is_number(tokens):
+            continue
+        samples.setdefault((attempts[0], recorded_effort(row)), []).append(int(tokens))
+    return {key: int(statistics.median_low(vals)) for key, vals in samples.items()
+            if len(vals) >= min_samples}
+
+
 def _rejected(eligible: tuple[str, ...], codes: tuple[str, ...], *,
               core: tuple[str, ...] = (), core_state: tuple[str, ...] = (),
               complexity_estimated: bool = False,
@@ -381,9 +440,15 @@ def recorded_failures(row: dict) -> frozenset[str]:
       Only a failure the row states is honoured; none is inferred."""
     errors = row.get("backend_errors")
     if isinstance(errors, list):
+        # B81 step 2a: an entry marked `effort_escalation` is the failed
+        # effort-first re-send to the model that had just served -- whose
+        # answer was kept. It is no failover, and that model did serve: never
+        # replayed as failing. Only the explicit marker counts; an unmarked
+        # entry (every row from before step 2a) is honoured as before.
         return frozenset(e["model"] for e in errors
                          if isinstance(e, dict) and isinstance(e.get("model"), str)
-                         and e["model"] and e.get("kind") != "context_overflow")
+                         and e["model"] and e.get("kind") != "context_overflow"
+                         and e.get("effort_escalation") is not True)
     if errors is None and row.get("status") == "backend_failed":
         attempts = row.get("attempts")
         return frozenset(attempts) if _is_str_list(attempts) else frozenset()
@@ -508,7 +573,9 @@ def recorded_floor_class(row: dict, rebuilt_class: str) -> str | None:
 
 def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
                  advisor_tier: str | None = None,
-                 extra_hint: GovernanceHint | None = None) -> ArmResult:
+                 extra_hint: GovernanceHint | None = None,
+                 effort_tokens: dict[tuple[str, str | None], int] | None = None
+                 ) -> ArmResult:
     """One row's routing decision under one scenario: the first decision,
     then -- only when the pick's declared context window is too small -- the
     same exclude-and-reselect the live gateway does (P3c-2 spec §5).
@@ -522,7 +589,16 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
     step 3 through `build_context`, as live -- in every arm of every mode, so a
     row narrowed on-prem or tier-capped live replays narrowed. `extra_hint` is
     the forecast scenario's hypothetical narrowing, merged raise-only on top
-    of it (`merge_hints`); None (every other caller) adds nothing."""
+    of it (`merge_hints`); None (every other caller) adds nothing.
+
+    B81 step 2a: the router's effort choice is replayed with the row's
+    recorded client cap as `output_capped` (no recorded cap replays uncapped,
+    clamped to `medium`, as live). It never moves the pick. When the served
+    decision's level differs from `recorded_effort(row)` on a row with
+    recorded tokens, the completion count is `effort_tokens[(model, level)]`
+    (`effort_estimated`) or, with no such entry, the recorded count
+    (`effort_unpriced`). `effort_tokens` None (callers that do not price
+    effort) prices every such row as `effort_unpriced`."""
     app = scn.apps[row["application_id"]]
     # Placeholder entities: only `.type` is read on the context path.
     entities = [Entity(type=t, start=0, end=0, value="")
@@ -604,7 +680,8 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
                                          complexity=complexity,
                                          output_tokens=output_tokens,
                                          exclude=frozenset(picks),
-                                         open_circuits=open_circuits)
+                                         open_circuits=open_circuits,
+                                         output_capped=bool(row.get("max_tokens")))
         except NoEligibleCandidate as exc:
             if picks:
                 # Every reachable candidate overflowed or failed. The live
@@ -654,6 +731,23 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
     # prompt alone.
     completion_tokens = (output_tokens if estimated_tokens
                          else int(row.get("completion_tokens") or 0))
+    # B81 step 2a: a different reasoning effort than the record's changes the
+    # completion count, not the route. Price it at the observed p50 for the
+    # pair when there is one; otherwise keep the recorded figure and say so.
+    # A row with no backend count is already an estimate at the output
+    # estimate above, and is left alone.
+    effort = getattr(decision, "effort", None)
+    effort_sent = effort.sent if effort is not None else None
+    effort_source = effort.source if effort is not None else None
+    effort_reason = effort.reason if effort is not None else None
+    effort_changed = effort_sent != recorded_effort(row)
+    effort_estimated = effort_unpriced = False
+    if not estimated_tokens and effort_changed:
+        observed_tokens = (effort_tokens or {}).get((pick.name, effort_sent))
+        if observed_tokens is not None:
+            completion_tokens, effort_estimated = observed_tokens, True
+        else:
+            effort_unpriced = True
     cost = price_call(scn.registry.price_for(pick.name),
                       prompt_tokens=prompt_tokens,
                       completion_tokens=completion_tokens,
@@ -680,7 +774,10 @@ def simulate_row(scn: Scenario, row: dict, observed: dict[str, float], *,
                      attempted=(*picks, pick.name),
                      quality_set_id=q.set_id,
                      prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-                     failed=tuple(failed))
+                     failed=tuple(failed),
+                     effort_sent=effort_sent, effort_source=effort_source,
+                     effort_estimated=effort_estimated, effort_unpriced=effort_unpriced,
+                     effort_reason=effort_reason, effort_changed=effort_changed)
 
 
 def arm_results(records: list[dict], scn: Scenario, *,
@@ -691,9 +788,12 @@ def arm_results(records: list[dict], scn: Scenario, *,
     against the same snapshot (P3c-2 spec §7). Rows that repeat a
     `request_id` (two overlapping exports concatenated) are the same
     recorded request, so they share one entry."""
-    observed = observed_latencies([r for r in records if not _before_since(r, since)])
+    window = [r for r in records if not _before_since(r, since)]
+    observed = observed_latencies(window)
+    effort_tokens = observed_effort_tokens(window)
     rows, _excluded = select_rows(records, set(scn.apps), since=since)
-    return {row["request_id"]: simulate_row(scn, row, observed) for row in rows}
+    return {row["request_id"]: simulate_row(scn, row, observed, effort_tokens=effort_tokens)
+            for row in rows}
 
 
 def run_rows(records: list[dict], current: Scenario, proposed: Scenario, *,
@@ -708,13 +808,16 @@ def run_rows(records: list[dict], current: Scenario, proposed: Scenario, *,
     export that never held those rows. `current_results` is an optional
     precomputed `current` arm (`arm_results(records, current, since=since)`);
     without it the arm is simulated here, row by row, as before."""
-    observed = observed_latencies([r for r in records if not _before_since(r, since)])
+    window = [r for r in records if not _before_since(r, since)]
+    observed = observed_latencies(window)
+    effort_tokens = observed_effort_tokens(window)
     app_ids = set(current.apps) & set(proposed.apps)
     rows, excluded = select_rows(records, app_ids, since=since)
     results = [RowResult(row,
                          (current_results[row["request_id"]] if current_results is not None
-                          else simulate_row(current, row, observed)),
-                         simulate_row(proposed, row, observed))
+                          else simulate_row(current, row, observed,
+                                            effort_tokens=effort_tokens)),
+                         simulate_row(proposed, row, observed, effort_tokens=effort_tokens))
                for row in rows]
     return results, excluded
 
@@ -744,9 +847,12 @@ async def baseline_check(records: list[dict], snapshot: dict, *, base: Settings,
     agreement (P3c-2 spec §6, `--min-agreement`)."""
     current = await build_scenario(snapshot, base=base)
     try:
-        observed = observed_latencies([r for r in records if not _before_since(r, since)])
+        window = [r for r in records if not _before_since(r, since)]
+        observed = observed_latencies(window)
+        effort_tokens = observed_effort_tokens(window)
         rows, _excluded = select_rows(records, set(current.apps), since=since)
-        arms = [simulate_row(current, row, observed) for row in rows]
+        arms = [simulate_row(current, row, observed, effort_tokens=effort_tokens)
+                for row in rows]
     finally:
         await close_scenario(current)
     return _round6(_baseline([RowResult(row, arm, arm) for row, arm in zip(rows, arms)]))
@@ -759,11 +865,16 @@ def gate_agreement(baseline: dict) -> float | None:
     record says was rejected (B60) -- and a replay is fit to use only if it
     reproduces both, so neither may hide behind the other. None when either
     is not computable: with no served row nothing vouches for the model
-    replay picks, however well the outcomes agree."""
+    replay picks, however well the outcomes agree. B81 step 2a: the effort
+    agreement, when the window has one, is a third term of the minimum."""
     agreement, outcome = baseline["agreement"], baseline["outcome_agreement"]
     if agreement is None or outcome is None:
         return None
-    return min(agreement, outcome)
+    # B81 step 2a: the effort agreement joins the minimum when it was
+    # computed (a window with effort records); a window with none is gated
+    # exactly as before.
+    effort = baseline.get("effort_agreement")
+    return min(agreement, outcome) if effort is None else min(agreement, outcome, effort)
 
 
 def agreement_ok(baseline: dict, minimum: float) -> bool:
@@ -1081,7 +1192,24 @@ def _baseline(results: list[RowResult]) -> dict:
         "recorded_routed_but_rejected": outcome["recorded_routed_but_rejected"],
         "outcome_by_app": {app_id: _outcome_stats(results_by_app[app_id])
                            for app_id in sorted(results_by_app)},
+        **_effort_agreement(compared),
     }
+
+
+def _effort_agreement(compared: list[RowResult]) -> dict:
+    """B81 step 2a: does the `current` arm's reasoning effort match the
+    level the record says was sent (`recorded_effort`)? Over the compared rows
+    that record an effort source (`reasoning_effort_source` not null -- a row
+    from step 2a on) AND whose model agrees (`_agrees`): on a model
+    disagreement the effort is a different question. `{}` when no row
+    qualifies, so a window from before step 2a serialises byte for byte as
+    before (the two keys are absent, and `gate_agreement` ignores them)."""
+    rows = [r for r in compared
+            if r.row.get("reasoning_effort_source") is not None and _agrees(r)]
+    if not rows:
+        return {}
+    agree = sum(1 for r in rows if r.current.effort_sent == recorded_effort(r.row))
+    return {"effort_agreement": agree / len(rows), "effort_rows_compared": len(rows)}
 
 
 def _moves(results: list[RowResult]) -> list[dict]:
@@ -1173,15 +1301,39 @@ def _assumptions_summary(results: list[RowResult], assumptions: dict | None) -> 
     return block
 
 
-def rows_block(rows: list[dict], excluded: dict[str, int]) -> dict:
+def rows_block(rows: list[dict], excluded: dict[str, int],
+               results: list[RowResult] | None = None) -> dict:
     """The `rows` block of `simulation.json`: how many rows were simulated,
     how many were excluded (per reason), and -- B60 -- how many of the
     simulated rows have no backend token count (rejected, failed before a
     response, or served with no reported usage) and so are sized and priced
     from RouteForge's own routing token count: an estimate. Shared by the
-    proposal run and the shadow-prices-only run (B63)."""
-    return {"simulated": len(rows), "excluded": dict(excluded),
-            "estimated_tokens": sum(1 for r in rows if replay_tokens(r)[2])}
+    proposal run and the shadow-prices-only run (B63).
+
+    B81 step 2a, with `results`: `effort_changed` counts each row ONCE whose
+    replayed reasoning effort differs from the record's (`recorded_effort`)
+    in either arm. `effort_estimated` and `effort_unpriced` are PER ARM
+    (`{"current": n, "proposed": n}`): the rows that arm priced at the
+    observed median completion count of (model, level), and the rows it
+    could not (too few recorded rows of the pair -- the recorded count
+    stands). A changed row with no backend token count is in neither: it is
+    already priced at the output estimate. All three are written only when
+    `effort_changed` is non-zero, so a window where no effort changed
+    serialises exactly as before."""
+    block = {"simulated": len(rows), "excluded": dict(excluded),
+             "estimated_tokens": sum(1 for r in rows if replay_tokens(r)[2])}
+    if results:
+        changed = sum(1 for r in results
+                      if r.current.effort_changed or r.proposed.effort_changed)
+        if changed:
+            block["effort_changed"] = changed
+            block["effort_estimated"] = {
+                arm: sum(1 for r in results if getattr(r, arm).effort_estimated)
+                for arm in ("current", "proposed")}
+            block["effort_unpriced"] = {
+                arm: sum(1 for r in results if getattr(r, arm).effort_unpriced)
+                for arm in ("current", "proposed")}
+    return block
 
 
 def summarize(results: list[RowResult], excluded: dict[str, int], *, inputs: dict,
@@ -1209,7 +1361,7 @@ def summarize(results: list[RowResult], excluded: dict[str, int], *, inputs: dic
         "inputs": full_inputs,
         "edits": edits,
         "assumptions": _assumptions_summary(results, assumptions),
-        "rows": rows_block([r.row for r in results], excluded),
+        "rows": rows_block([r.row for r in results], excluded, results),
         "baseline": _baseline(results),
         "totals": totals,
         "by_app": {app_id: _bucket_stats(rows_by_app[app_id]) for app_id in by_app_ids},
@@ -1341,10 +1493,15 @@ def _agreement_line(baseline: dict) -> str:
     """Both baseline agreements on one line (B60) -- printed on every
     report, not only when one of them is low: a replay nobody was told
     about is how B60 went unnoticed."""
-    return (f"Baseline agreement: model {_rate(baseline['agreement'])} over "
+    line = (f"Baseline agreement: model {_rate(baseline['agreement'])} over "
             f"{baseline['rows_compared']} compared rows; outcome "
             f"{_rate(baseline['outcome_agreement'])} over "
             f"{baseline['outcome_rows_compared']} simulated rows.")
+    if "effort_agreement" in baseline:
+        # B81 step 2a: only when the window recorded an effort source.
+        line += (f" Reasoning effort {_rate(baseline['effort_agreement'])} over "
+                 f"{baseline['effort_rows_compared']} rows that record one.")
+    return line
 
 
 def _usd(value: float) -> str:
@@ -1448,7 +1605,29 @@ def _fidelity_notes(baseline: dict, rows: dict) -> list[str]:
             "response, or served by a backend that reported no usage). Replay sizes and "
             "prices them from RouteForge's own routing token count and output-token "
             "estimate -- an estimate, not a bill.")
+    note = effort_note(rows)
+    if note:
+        notes.append(note)
     return notes
+
+
+def effort_note(rows: dict, arms: tuple[str, str] = ("current", "proposed")) -> str | None:
+    """B81 step 2a: the one line that says how many rows had their reasoning
+    effort changed by replay and how each arm priced them, or None when no
+    row's effort changed (`rows_block`). `arms` names the two arms as the
+    caller's report calls them."""
+    if "effort_changed" not in rows:
+        return None
+    est, unp = rows["effort_estimated"], rows["effort_unpriced"]
+    a, b = arms
+    return (
+        f"{rows['effort_changed']} row(s) had their reasoning effort changed by replay "
+        f"in at least one arm. Priced at the observed median completion tokens of that "
+        f"model at that level (an estimate, not a bill): {a} {est['current']}, "
+        f"{b} {est['proposed']}. Could not be priced (fewer than "
+        f"{EFFORT_MIN_SAMPLES} recorded rows of the pair), so their recorded tokens "
+        f"stand: {a} {unp['current']}, {b} {unp['proposed']}. The route never "
+        "changes with the effort; quality is not simulated.")
 
 
 def render_report(sim: dict) -> str:

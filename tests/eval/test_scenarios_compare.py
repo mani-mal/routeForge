@@ -158,9 +158,9 @@ def test_current_arm_is_simulated_once_per_row(monkeypatch):
     seen: dict[int, int] = {}
     real = sim_mod.simulate_row
 
-    def counting(scn, row, observed):
+    def counting(scn, row, observed, **kw):
         seen[id(scn)] = seen.get(id(scn), 0) + 1
-        return real(scn, row, observed)
+        return real(scn, row, observed, **kw)
     monkeypatch.setattr(sim_mod, "simulate_row", counting)
     _compare(_rows(), _snap(), _doc(*_TRIAD))
     # four scenarios were built (current + three proposed), each simulated 12 times

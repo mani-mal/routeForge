@@ -222,9 +222,9 @@ def test_r6_unsized_rows_are_excluded_and_counted_never_routed(status, monkeypat
     simulated: list[str] = []
     real = simulate_mod.simulate_row
 
-    def spy(scn, row, observed):
+    def spy(scn, row, observed, **kw):
         simulated.append(row["request_id"])
-        return real(scn, row, observed)
+        return real(scn, row, observed, **kw)
 
     monkeypatch.setattr(simulate_mod, "simulate_row", spy)
     unsized = _without_size(_rejected_row("old", status=status))
@@ -500,9 +500,9 @@ def test_an_at_capacity_row_is_excluded_like_cancelled_and_never_replayed(status
     simulated: list[str] = []
     real = simulate_mod.simulate_row
 
-    def spy(scn, row, observed):
+    def spy(scn, row, observed, **kw):
         simulated.append(row["request_id"])
-        return real(scn, row, observed)
+        return real(scn, row, observed, **kw)
 
     monkeypatch.setattr(simulate_mod, "simulate_row", spy)
     busy = _rejected_row("busy", status=status)

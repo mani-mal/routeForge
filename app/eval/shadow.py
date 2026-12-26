@@ -46,6 +46,8 @@ from app.eval.simulate import (
     _parse_ts,
     _route_changed,
     _window,
+    EFFORT_MIN_SAMPLES,
+    observed_effort_tokens,
     observed_latencies,
     recorded_floor_class,
     select_rows,
@@ -516,11 +518,26 @@ async def shadow_prices(records: list[dict], baseline_doc: dict, *, base: Settin
     Without a plan the block is exactly what it was. `notify` is told, once,
     before any relaxation is evaluated, what the bootstraps can cost at most
     (`uncertainty.cost_line`: only a binding relaxation is resampled)."""
-    observed = observed_latencies([r for r in records if not _before_since(r, since)])
+    window = [r for r in records if not _before_since(r, since)]
+    observed = observed_latencies(window)
+    # B81 step 2a: a replayed effort that differs from the record is priced
+    # from the window's observed (model, level) completion tokens. How many
+    # rows that touched is counted in the block's `effort` key and printed.
+    effort_tokens = observed_effort_tokens(window)
+    effort_counts = {"estimated": 0, "unpriced": 0}
+
+    def _count_effort(arm) -> None:
+        effort_counts["estimated"] += int(arm.effort_estimated)
+        effort_counts["unpriced"] += int(arm.effort_unpriced)
+
     baseline = await build_scenario(baseline_doc, base=base)
     try:
         rows, _excluded = select_rows(records, set(baseline.apps), since=since)
-        base_arm = {row["request_id"]: simulate_row(baseline, row, observed) for row in rows}
+        base_arm = {row["request_id"]: simulate_row(baseline, row, observed,
+                                                    effort_tokens=effort_tokens)
+                    for row in rows}
+        for arm in base_arm.values():
+            _count_effort(arm)
         # The export window spans every selected row, whichever app sent it
         # (spec §4); one value serves every relaxation's per-day figure.
         days = _window_days([RowResult(row, base_arm[row["request_id"]],
@@ -544,7 +561,8 @@ async def shadow_prices(records: list[dict], baseline_doc: dict, *, base: Settin
                 results: list[RowResult] = []
                 for row in scoped:
                     request_id = row["request_id"]
-                    ra = simulate_row(relaxed, row, observed)
+                    ra = simulate_row(relaxed, row, observed, effort_tokens=effort_tokens)
+                    _count_effort(ra)
                     _check_eligible_superset(rel, request_id, base_arm[request_id], ra)
                     results.append(RowResult(row, base_arm[request_id], ra))
             finally:
@@ -563,6 +581,8 @@ async def shadow_prices(records: list[dict], baseline_doc: dict, *, base: Settin
         block = {"baseline": baseline_label, "evaluated": len(rels),
                  "skipped_by_cap": skipped, "non_binding": non_binding,
                  "constraints": constraints}
+        if any(effort_counts.values()):   # only then: an unchanged block keeps its keys
+            block["effort"] = dict(effort_counts)
         if uncertainty is not None:
             # Looked up by identity AFTER the sort, so the two lists stay
             # parallel whatever the order is.
@@ -719,6 +739,17 @@ def render_shadow_section(block: dict) -> str:
 
     if block.get("uncertainty") is not None:
         lines += _range_lines(block["uncertainty"])
+
+    effort = block.get("effort")
+    if effort:
+        lines.append(
+            f"Reasoning effort: {effort['estimated']} replayed row(s) (baseline and every "
+            "relaxation, counted per replay) were sent a different level than recorded and "
+            "priced at the observed median completion tokens of that model at that level "
+            f"(an estimate, not a bill); {effort['unpriced']} could not be priced (fewer "
+            f"than {EFFORT_MIN_SAMPLES} recorded rows of the pair) and keep their recorded "
+            "tokens.")
+        lines.append("")
 
     lines.append(f"Non-binding: {block['non_binding']} · "
                 f"skipped by cap: {block['skipped_by_cap']}")

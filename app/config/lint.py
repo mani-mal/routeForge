@@ -330,6 +330,12 @@ def lint_settings(s: Settings) -> list[str]:
         if not (math.isfinite(floor) and 0.0 < floor <= 1.0):
             errs.append(f"QUALITY_FLOOR_OUT_OF_RANGE {wl} {floor}")
 
+    # B81 step 2a reasoning_effort_routing: closed mode set, SDK levels, a
+    # non-inverted range, every table level and `default` inside it, workload
+    # keys in the outcomes grammar. Checked whatever the mode, as B80 does.
+    from app.routing.effort import effort_config_errors  # lazy: avoid import cycle
+    errs.extend(effort_config_errors(s.routing.reasoning_effort_routing))
+
     # `availability` is the renamed scoring weight (was `capacity`); a
     # routing.yaml with neither key is a boot failure, not a silent 0 weight.
     if "availability" not in s.routing.weights:

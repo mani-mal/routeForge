@@ -302,7 +302,8 @@ class FloorArm:
         try:
             decision = self._probe.select(
                 inp.ctx, inp.tokens_after, min(1.0, inp.tokens_after / 2000),
-                output_tokens=inp.output_tokens)
+                output_tokens=inp.output_tokens,
+                output_capped=False)   # a bench case sends no client cap
         except NoEligibleCandidate:
             return None
         if decision.quality_floor is None:

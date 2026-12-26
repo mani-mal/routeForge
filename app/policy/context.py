@@ -24,6 +24,7 @@ from app.policy.feasible import (  # noqa: F401  (re-exported: app/pipeline.py i
 )
 from app.routing.quality_floor import resolve_floor
 from app.routing.adaptive import resolve_adaptive_routing
+from app.routing.effort import resolve_effort_policy
 
 if TYPE_CHECKING:  # avoid importing the apps layer at module load
     from app.apps.policy import AppPolicyView
@@ -292,6 +293,10 @@ def build_context(settings: Settings, request_id: str, tenant_id: str,
     # B108: read AFTER placement and eligibility are final, and fed into
     # neither -- a routing preference, never a policy axis (rule 2a).
     adaptive_routing, adaptive_rate = resolve_adaptive_routing(settings, app_policy)
+    # B81 step 2a: likewise read AFTER placement and eligibility are final and
+    # fed into neither (rule 2a). Only the router's effort choice, made after
+    # model selection, reads it; nothing above this line may.
+    effort_policy = resolve_effort_policy(settings, app_policy, workload)
 
     return ExecutionPolicyContext(
         request_id=request_id,
@@ -332,6 +337,7 @@ def build_context(settings: Settings, request_id: str, tenant_id: str,
         cost_estimate_stance=((app_policy.cost_estimate_stance or "conservative")
                               if app_policy is not None else "conservative"),
         adaptive_routing_sample_rate=adaptive_rate,
+        effort_policy=effort_policy,
         compression_override=(app_policy.compression_enabled
                               if app_policy is not None else None),
         # The COMPILED axis, never the raw nullable column: one authority

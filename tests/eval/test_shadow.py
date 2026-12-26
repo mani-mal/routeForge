@@ -145,8 +145,8 @@ def test_invariant_breach_raises(monkeypatch):
     real = shadow.simulate_row
     calls = {"n": 0}
 
-    def fake(scn, row, observed):
-        arm = real(scn, row, observed)
+    def fake(scn, row, observed, **kw):
+        arm = real(scn, row, observed, **kw)
         calls["n"] += 1
         if calls["n"] > 1:   # every relaxed-arm call reports a rejection
             return dataclasses.replace(arm, outcome="rejected", model=None, provider=None,
@@ -336,8 +336,8 @@ def _fake_relaxed_arm(monkeypatch, mutate):
     real = shadow.simulate_row
     calls = {"n": 0}
 
-    def fake(scn, row, observed):
-        arm = real(scn, row, observed)
+    def fake(scn, row, observed, **kw):
+        arm = real(scn, row, observed, **kw)
         calls["n"] += 1
         return mutate(arm) if calls["n"] > 1 else arm
     monkeypatch.setattr(shadow, "simulate_row", fake)

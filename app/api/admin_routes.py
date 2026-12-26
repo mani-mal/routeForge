@@ -50,6 +50,7 @@ from app.routing.calibration import COST_ESTIMATE_STANCES
 from app.routing.adaptive import (ADAPTIVE_ROUTING_MODES, parse_mode as parse_adaptive_mode,
                                   parse_sample_rate as parse_adaptive_rate,
                                   resolve_adaptive_routing)
+from app.routing.effort import effort_app_field_errors, resolve_effort_policy
 from app.policy.effective import PROTECTED_ENTITIES
 from app.policy.guard.adapters import GUARD_PROTOCOLS, OUTPUT_CAPABLE_PROTOCOLS
 from app.policy.guard.config import (GuardConfigError, parse_guard_config,
@@ -140,6 +141,9 @@ def _policy_dict(p) -> dict | None:
             "quality_floor_mode": p.quality_floor_mode,
             "adaptive_routing": p.adaptive_routing,
             "adaptive_routing_sample_rate": p.adaptive_routing_sample_rate,
+            "reasoning_effort_routing": p.reasoning_effort_routing,
+            "reasoning_effort_sample_rate": p.reasoning_effort_sample_rate,
+            "reasoning_effort_workloads": p.reasoning_effort_workloads,
             "content_guard": p.content_guard,
             "governance_narrowings": p.governance_narrowings}
 
@@ -250,6 +254,10 @@ def _effective_dict(app, settings) -> dict:
     # path can never disagree. `adaptive_routing` is min(deployment ceiling,
     # app setting): an `enforce` stored under a lower ceiling reads capped.
     adaptive_mode, adaptive_rate = resolve_adaptive_routing(settings, view)
+    # B81 step 2a: same reasoning -- the request path's own resolver. The
+    # mode is min(ceiling, app); a stored value the CURRENT `levels` range no
+    # longer accepts reads `off` here exactly as it resolves per request.
+    effort = resolve_effort_policy(settings, view, None)
     return {
         "model_input": eff.protection.model_input,
         "client_output": eff.protection.client_output,
@@ -271,6 +279,8 @@ def _effective_dict(app, settings) -> dict:
         "require_no_retention": eff.require_no_retention,
         "adaptive_routing": adaptive_mode,
         "adaptive_routing_sample_rate": adaptive_rate,
+        "reasoning_effort_routing": effort.mode,
+        "reasoning_effort_sample_rate": effort.sample_rate,
         # Content guard: the compiled mode and which layers are configured
         # (names only, never rule values or the judge policy). An unparseable
         # stored config compiles to a layerless enforce deny: no layers listed.
@@ -414,6 +424,17 @@ class PolicyIn(BaseModel):
     # under `effective.adaptive_routing`.
     adaptive_routing: Any = None
     adaptive_routing_sample_rate: Any = None
+    # B81 step 2a router-chosen reasoning effort: off | shadow | enforce, the
+    # share (0..1) of `enforce` requests treated, and the app's own
+    # {workload -> level} table (a whole-map replace, like model_aliases;
+    # overrides the deployment's table key by key -- not raise-only). None =
+    # inherit. Typed loosely so a bad value is our 422 naming the field;
+    # validated by `app/routing/effort.py::effort_app_field_errors`. The
+    # effective (capped) mode is returned under
+    # `effective.reasoning_effort_routing`.
+    reasoning_effort_routing: Any = None
+    reasoning_effort_sample_rate: Any = None
+    reasoning_effort_workloads: Any = None
     # Content guard config object (a whole-object replace, like model_aliases;
     # clear it with `reset`). Typed loosely so a bad shape is our 422 naming
     # the reason (`CONTENT_GUARD_INVALID: ...`), validated by the one compiler
@@ -1149,6 +1170,7 @@ async def set_policy(app_id: str, body: PolicyIn, request: Request,
                 body.governance_narrowings)
         _validate_adaptive_routing(body.adaptive_routing,
                                    body.adaptive_routing_sample_rate)
+        _validate_reasoning_effort(body, request.app.state.settings)
         if body.pii_exempt_patterns is not None:
             if len(body.pii_exempt_patterns) > MAX_EXEMPT_PATTERNS:
                 raise HTTPException(
@@ -1215,6 +1237,8 @@ async def set_policy(app_id: str, body: PolicyIn, request: Request,
         # `residency` alone falls back to the APPLICATION's default, which is
         # not a policy column: a null policy residency inherits
         # `app.default_residency`, exactly as `policy_view_from` resolves it.
+        # The three `reasoning_effort_*` fields are omitted, as `adaptive_routing`
+        # is: none is a compiled axis (validated by `effort_app_field_errors`).
         post_write = AppPolicyView(
             residency=_merged("residency") or app.default_residency,
             capture_io=_merged("capture_io"),
@@ -1716,6 +1740,18 @@ def _validate_adaptive_routing(mode, rate) -> None:
         raise HTTPException(
             422, f"adaptive_routing_sample_rate must be a number >= 0 and <= 1, "
             f"got {rate!r}. Name it in `reset` to inherit (1.0).")
+
+
+def _validate_reasoning_effort(body, settings) -> None:
+    """B81 step 2a: 422 on an unparseable per-app effort mode, sample rate or
+    workload map, judged against the deployment's CURRENT `levels` range.
+    `enforce` under a lower ceiling is accepted and shown capped, as B108."""
+    lv = settings.routing.reasoning_effort_routing.levels
+    errs = effort_app_field_errors(
+        body.reasoning_effort_routing, body.reasoning_effort_sample_rate,
+        body.reasoning_effort_workloads, levels=(lv.min, lv.max))
+    if errs:
+        raise HTTPException(422, "; ".join(errs))
 
 
 def _validate_governance_narrowings(value) -> list[str]:

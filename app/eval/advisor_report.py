@@ -35,8 +35,9 @@ from app.config.schema import Settings
 from app.eval.outcomes import UNTAGGED_WORKLOAD, _fmt, _round6
 from app.eval.scenario import build_scenario, close_scenario
 from app.eval.simulate import (
-    ArmResult, RowResult, _baseline, _excluded_lines, _rate, observed_latencies,
-    replay_state_lines, rows_block, select_rows, simulate_row, _before_since,
+    ArmResult, RowResult, _baseline, _excluded_lines, _rate, effort_note,
+    observed_effort_tokens, observed_latencies, replay_state_lines, rows_block, select_rows,
+    simulate_row, _before_since,
 )
 from app.eval.uncertainty import (
     UncertaintyPlan, draw_indices, draw_pool, leaf, level_text, plan_block,
@@ -231,14 +232,20 @@ async def advisor_report(records: list[dict], snapshot: dict, *, base: Settings,
     advised row once more with the advisor's tier, closes the scenario."""
     scn = await build_scenario(snapshot, base=base)
     try:
-        observed = observed_latencies([r for r in records if not _before_since(r, since)])
+        window = [r for r in records if not _before_since(r, since)]
+        observed = observed_latencies(window)
+        # B81 step 2a: a replayed effort that differs from the record is
+        # priced from the window's observed (model, level) completion tokens,
+        # and counted in `rows` (`rows_block`), never silently.
+        effort_tokens = observed_effort_tokens(window)
         rows, excluded = select_rows(records, set(scn.apps), since=since)
         items: list[tuple[dict, ArmResult, ArmResult | None]] = []
         for row in rows:
-            baseline = simulate_row(scn, row, observed)
+            baseline = simulate_row(scn, row, observed, effort_tokens=effort_tokens)
             tier = _proposal(row)
             items.append((row, baseline,
-                          simulate_row(scn, row, observed, advisor_tier=tier)
+                          simulate_row(scn, row, observed, advisor_tier=tier,
+                                       effort_tokens=effort_tokens)
                           if tier else None))
     finally:
         await close_scenario(scn)
@@ -256,7 +263,8 @@ async def advisor_report(records: list[dict], snapshot: dict, *, base: Settings,
         "report_id": hashlib.sha256(
             repr(sorted(full_inputs.items())).encode("utf-8")).hexdigest()[:16],
         "inputs": full_inputs,
-        "rows": rows_block(rows, excluded),
+        "rows": rows_block(rows, excluded,
+                           [RowResult(r, b, a if a is not None else b) for r, b, a in items]),
         "modes": dict(sorted(modes.items())),
         # Replay fidelity of the BASELINE arm against the record, over every
         # simulated row -- how far to trust the counterfactual's baseline.
@@ -341,6 +349,11 @@ def render_advisor_report(doc: dict) -> str:
     if base["warning"] or base["outcome_warning"]:
         lines += ["> **Warning:** the baseline replay disagrees with the record on more than "
                   "10% of rows. Treat the counterfactual cost as noisier than usual.", ""]
+    # B81 step 2a: printed only when some row's replayed effort changed. A row
+    # with no advice counts its baseline arm for both.
+    note = effort_note(doc["rows"], arms=("baseline", "advised"))
+    if note:
+        lines += [note, ""]
     unc = doc.get("uncertainty")
     if unc:
         lines += [f"Ranges: {level_text(unc['interval'])} percentile intervals from "

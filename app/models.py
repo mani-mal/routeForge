@@ -361,6 +361,29 @@ class Entity(BaseModel):
     contains_protected: bool = False
 
 
+class EffortPolicy(BaseModel, frozen=True):
+    """B81 step 2a: the request's reasoning-effort policy, resolved once by
+    `app/routing/effort.py::resolve_effort_policy` in `build_context` and
+    carried on the context. Content-free: closed enums and one number.
+
+    `ceiling` is the deployment `routing.yaml` mode; `mode` the EFFECTIVE mode
+    for this app (min(ceiling, app), an app with no setting capped at
+    `shadow`; any unparseable stored value denies to `off`). `level` is the
+    policy level for this request's workload (`level_source` says whether it
+    came from a workload table or the deployment `default`); `None` = no
+    level, so the router abstains. A routing preference only: placement,
+    eligibility and every protection value are decided without it
+    (CLAUDE.md rule 2a). The defaults are `off`, so a hand-built context
+    behaves exactly as before.
+    """
+    ceiling: str = "off"
+    mode: str = "off"
+    level: str | None = None
+    level_source: str | None = None   # "workload_table" | "default"
+    sample_rate: float = 1.0
+    levels_max: str = "high"
+
+
 class ExecutionPolicyContext(BaseModel):
     model_config = ConfigDict(frozen=True)
     request_id: str
@@ -422,6 +445,9 @@ class ExecutionPolicyContext(BaseModel):
     # Defaults (off, 1.0) keep a hand-built context exactly as before.
     adaptive_routing: str = "off"
     adaptive_routing_sample_rate: float = 1.0
+    # B81 step 2a: the reasoning-effort policy for this request (see
+    # `EffortPolicy`). The default is `off`: nothing is chosen.
+    effort_policy: EffortPolicy = EffortPolicy()
     # B64: how the router's per-request budget check sizes the prompt --
     # `conservative` (RouteForge's own count, as before) or `calibrated` (the
     # endpoint's measured backend/RouteForge ratio, app/routing/calibration.py).
@@ -604,6 +630,17 @@ class DecisionRecord(BaseModel):
     # client sent none) is dropped from the dump, so a record serializes
     # exactly as it did before; the trace stamps "unset" for it.
     reasoning_effort: str | None = None
+    # B81 step 2a: the router-chosen effort for THIS hop's candidate
+    # (`EffortChoice.record()`, app/routing/effort.py): the level on the wire,
+    # who set it (client | router | none), why, the level it would send
+    # (shadow / both enforce arms) and the enforce arm. Closed enums only --
+    # content-free. Each is dropped from the dump when None, so a record with
+    # the feature off at the ceiling serializes exactly as before.
+    reasoning_effort_sent: str | None = None
+    reasoning_effort_source: str | None = None
+    reasoning_effort_reason: str | None = None
+    reasoning_effort_shadow: str | None = None
+    reasoning_effort_arm: str | None = None
     # B67 item 1: on a step="router" hop, the confidence of THIS hop's answer
     # (`GenerationResult.confidence`, the figure the escalation rule read) and
     # where it came from: "logprob" | "default" | "none" (no figure: the
@@ -623,8 +660,11 @@ class DecisionRecord(BaseModel):
                 data.pop("backend_error", None)
             if not data.get("session_forwarded"):
                 data.pop("session_forwarded", None)
-            if data.get("reasoning_effort", ...) is None:
-                data.pop("reasoning_effort", None)
+            for key in ("reasoning_effort", "reasoning_effort_sent",
+                        "reasoning_effort_source", "reasoning_effort_reason",
+                        "reasoning_effort_shadow", "reasoning_effort_arm"):
+                if data.get(key, ...) is None:
+                    data.pop(key, None)
             if data.get("answer_confidence_source", ...) is None:
                 data.pop("answer_confidence", None)
                 data.pop("answer_confidence_source", None)

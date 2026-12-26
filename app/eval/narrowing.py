@@ -40,7 +40,7 @@ from app.eval.scenario import build_scenario, close_scenario
 from app.eval.simulate import (
     RowResult, _agreement_line, _bucket_stats, _excluded_lines, _fidelity_notes, _group_by_app,
     _move_lines, _new_rejection_lines, _metrics_table, observed_latencies, _before_since,
-    replay_state_lines, select_rows, simulate_row, summarize,
+    observed_effort_tokens, replay_state_lines, select_rows, simulate_row, summarize,
 )
 from app.policy.governance import GovernanceHint, GovernanceHintError, hint_from_record
 
@@ -185,14 +185,20 @@ async def forecast(records: list[dict], snapshot: dict, scn: NarrowingScenario, 
     exclusion counts and the `request_id`s that matched X."""
     scenario = await build_scenario(snapshot, base=base)
     try:
-        observed = observed_latencies([r for r in records if not _before_since(r, since)])
+        window = [r for r in records if not _before_since(r, since)]
+        observed = observed_latencies(window)
+        # B81 step 2a: a row whose replayed effort differs from the record is
+        # priced from the window's observed (model, level) completion tokens;
+        # the counts reach the report through `summarize` -> `rows_block`.
+        effort_tokens = observed_effort_tokens(window)
         rows, excluded = select_rows(records, set(scenario.apps), since=since)
         matched = {r["request_id"] for r in rows if matches(scn, r)}
         results = [RowResult(row,
-                             simulate_row(scenario, row, observed),
+                             simulate_row(scenario, row, observed,
+                                          effort_tokens=effort_tokens),
                              simulate_row(scenario, row, observed,
                                           extra_hint=scn.hint if row["request_id"] in matched
-                                          else None))
+                                          else None, effort_tokens=effort_tokens))
                    for row in rows]
     finally:
         await close_scenario(scenario)

@@ -1799,7 +1799,46 @@ proposal's "uncertainty-aware routing". Add to its scope:
   coverage and all-in cost together. Then shadow it on live traffic. A negative result
   is reported, not hidden.
 
-## B81 — FEATURE: reasoning effort as a routing choice  🟡 STEP 1 DONE, STEP 2 OPEN
+## B81 — FEATURE: reasoning effort as a routing choice  🟡 STEP 2a DONE, STEP 2b OPEN
+
+> **Step 2a done (2026-12-25, feat/b81-step2a-effort-routing)** -- the router chooses a
+> reasoning effort, after model selection, from an operator table (design option C). Ships
+> OFF: the `routing.yaml` `reasoning_effort_routing` block is commented out, so
+> `routing_policy_version` is unchanged and a non-opted app is byte-identical to step 1.
+> - When the client sent none, an `enforce` app's request can be sent a level from
+>   `reasoning_effort_routing.workloads` / `default`, rounded up within `levels`
+>   (`min(levels.max, medium)` uncapped), only to a declared on-prem `openai/<slug>` model.
+>   Ceiling x app matrix as B108; per-app `reasoning_effort_routing`,
+>   `reasoning_effort_sample_rate`, `reasoning_effort_workloads`; a bad stored value denies
+>   to `off`, the admin API 422s it. Hard abstain on high risk, `require_verification` and
+>   `min_tier` (owner decision 3).
+> - Recorded (`DecisionRecord`, `sp.reasoning_effort_*`, five `routing_outcomes` columns),
+>   stamped on the response only when the router sent it, cache keyed on planned/sent,
+>   replayed and estimated-priced by the simulator (and shadow prices, narrowing, advisor),
+>   randomised `treatment`/`control` arms with `scripts/effort_report.py` (per-signal
+>   verdicts, Holm), `scripts/feasible_bench.py --efforts`, and effort-first escalation
+>   behind `escalate_effort_first` (off; shares `max_escalations`).
+> - Design and plan: `docs/features/b81-reasoning-effort/design.md` and `plan.md` (main
+>   checkout, local). Code: `app/routing/effort.py`, `app/eval/effort_report.py`. Tests:
+>   `tests/routing/test_effort_choose.py`, `tests/routing/test_effort_policy.py`,
+>   `tests/test_effort_app_policy.py`, `tests/test_effort_routing_contract.py`,
+>   `tests/test_effort_records.py`, `tests/test_effort_cache_escalation.py`,
+>   `tests/eval/test_effort_replay.py`, `tests/eval/test_effort_report.py`,
+>   `tests/eval/test_effort_sweep.py`.
+> - Migration: 3 columns on `app_policies`, 5 on `routing_outcomes` (CHANGELOG), applied
+>   before the roll. Lab pilot (operations, after merge): a lab app other than
+>   DevFoundry's opencode, `shadow` first, then `enforce` at sample rate 0.8.
+>
+> **Still open (step 2b and the cloud):**
+> - (model, effort) as pairs: per-pair quality bounds from the `--efforts` sweep through
+>   `floor_fit` / calibration and the human gate, and a per-pair p90 cost.
+> - Cloud candidates: no effort is ever chosen for one (owner decision 1); revisit only
+>   with a per-provider mapping (Bedrock/Anthropic thinking budgets, vLLM/NIM
+>   chat-template flags).
+> - Lowering or overriding a client-sent level ("unless the app allows it"): not built; the
+>   client's value is still never changed.
+> - The hard abstain on high-risk, verified and escalation-floored requests stays absolute
+>   (owner decision 3); any relaxation is a new decision, not a 2b item.
 
 > **Step 1 done (2026-12-25, feat/b81-reasoning-effort-step1)** -- pass-through verified,
 > declared per model, recorded. The check found the client's `reasoning_effort` never
@@ -1817,8 +1856,9 @@ proposal's "uncertainty-aware routing". Add to its scope:
 > the DecisionRecord, `sp.reasoning_effort`, `routing_outcomes.reasoning_effort`; the
 > simulator replays it. Tests: `tests/test_reasoning_effort.py`.
 >
-> **Step 2 open: routing over (endpoint, model, effort).** RouteForge still never CHOOSES
-> an effort -- it only honours the client's. Open questions:
+> **Step 2 open: routing over (endpoint, model, effort)** (as written before step 2a;
+> step 2a settled the first two questions: one candidate with an effort chosen after the
+> model, and only when the client sent none). Open questions:
 > - Is a candidate (endpoint, model, effort) a separate pool entry, or one candidate with an
 >   effort dimension the router picks after the model? Scoring, the risk floor, replay and
 >   the conflicting core all key on candidate names today.

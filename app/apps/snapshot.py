@@ -71,6 +71,11 @@ def _policy_value(name: str, value):
     # Floors travel as the {workload: floor} map the admin API shows.
     if name == "quality_floors" and value is not None:
         return dict(value)
+    # B81: the effort table travels as the {workload: level} map too.
+    if name == "reasoning_effort_workloads" and value is not None:
+        from app.routing.effort import workload_map  # lazy: avoid import cycle
+        mapped = workload_map(value)
+        return mapped if isinstance(mapped, dict) else repr(mapped)
     return _jsonable(value)
 
 

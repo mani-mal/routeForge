@@ -377,6 +377,81 @@ def test_quality_floor_mode_yaml_bare_on_is_named():
     assert any(e.startswith("QUALITY_FLOOR_MODE_UNKNOWN on") for e in lint_settings(s))
 
 
+# --- B81 step 2a reasoning_effort_routing ----------------------------------
+
+def _effort_errs(**cfg):
+    from app.config.schema import ReasoningEffortRoutingCfg
+    s = copy.deepcopy(load_settings())
+    s.routing.reasoning_effort_routing = ReasoningEffortRoutingCfg(**cfg)
+    return lint_settings(s)
+
+
+def test_shipped_reasoning_effort_routing_is_off_and_clean():
+    s = load_settings()
+    assert s.routing.reasoning_effort_routing.mode == "off"
+    assert not any(e.startswith("REASONING_EFFORT_") for e in lint_settings(s))
+
+
+def test_reasoning_effort_mode_unknown_is_named():
+    assert any(e.startswith("REASONING_EFFORT_ROUTING_MODE_UNKNOWN on")
+               for e in _effort_errs(mode="on"))
+
+
+def test_reasoning_effort_mode_yaml_bools():
+    from app.config.schema import ReasoningEffortRoutingCfg
+    assert ReasoningEffortRoutingCfg(mode=False).mode == "off"
+    assert ReasoningEffortRoutingCfg(mode=True).mode == "on"
+
+
+def test_reasoning_effort_level_unknown_in_range_is_named():
+    errs = _effort_errs(levels={"min": "low", "max": "huge"})
+    assert any(e.startswith("REASONING_EFFORT_LEVEL_UNKNOWN") and "huge" in e for e in errs)
+    # Range checks are skipped once a level is unknown.
+    assert not any(e.startswith(("REASONING_EFFORT_RANGE_INVERTED",
+                                 "REASONING_EFFORT_OUT_OF_RANGE")) for e in errs)
+
+
+def test_reasoning_effort_level_unknown_in_table_is_named():
+    errs = _effort_errs(workloads={"extraction": "huge"})
+    assert any(e.startswith("REASONING_EFFORT_LEVEL_UNKNOWN") and "huge" in e for e in errs)
+    assert not any(e.startswith("REASONING_EFFORT_OUT_OF_RANGE") for e in errs)
+
+
+def test_reasoning_effort_range_inverted_is_named():
+    assert any(e.startswith("REASONING_EFFORT_RANGE_INVERTED")
+               for e in _effort_errs(levels={"min": "high", "max": "low"}))
+
+
+def test_reasoning_effort_table_level_out_of_range_is_named():
+    assert any(e.startswith("REASONING_EFFORT_OUT_OF_RANGE extraction xhigh")
+               for e in _effort_errs(workloads={"extraction": "xhigh"}))
+
+
+def test_reasoning_effort_default_out_of_range_is_named():
+    assert any(e.startswith("REASONING_EFFORT_OUT_OF_RANGE default minimal")
+               for e in _effort_errs(default="minimal"))
+
+
+def test_reasoning_effort_workload_invalid_is_named():
+    assert any(e.startswith("REASONING_EFFORT_WORKLOAD_INVALID Extraction!")
+               for e in _effort_errs(workloads={"Extraction!": "low"}))
+
+
+def test_reasoning_effort_valid_block_lints_clean():
+    errs = _effort_errs(mode="enforce", levels={"min": "none", "max": "xhigh"},
+                        default="medium",
+                        workloads={"extraction": "none", "claims": "xhigh"},
+                        escalate_effort_first=True)
+    assert not any(e.startswith("REASONING_EFFORT_") for e in errs)
+
+
+def test_block_is_owned_by_routing(tmp_path):
+    d = _config_copy(tmp_path, {"serving.yaml": lambda r: r.update(
+        reasoning_effort_routing={"mode": "shadow"})})
+    hit = [e for e in lint_settings(load_settings(d)) if "CONCERN_IN_WRONG_FILE" in e]
+    assert hit and "reasoning_effort_routing" in hit[0] and "routing.yaml" in hit[0]
+
+
 # --- B90: risk-class names ---------------------------------------------------
 
 def test_risk_floor_unknown_class_is_caught():

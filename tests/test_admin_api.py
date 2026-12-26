@@ -387,6 +387,8 @@ def test_admin_app_carries_the_effective_block(client):
                         "risk_min_score", "max_risk_min_score",
                         # B108: the effective (ceiling-capped) advisor mode.
                         "adaptive_routing", "adaptive_routing_sample_rate",
+                        # B81 step 2a: the effective (ceiling-capped) effort mode.
+                        "reasoning_effort_routing", "reasoning_effort_sample_rate",
                         "content_guard_mode", "content_guard_layers",
                         # B131/B133
                         "content_guard_source", "content_guard_preset",

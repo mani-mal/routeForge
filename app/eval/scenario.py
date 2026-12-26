@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, fields as dc_fields
 from pydantic import ValidationError
 
 from app.apps.db import Database
-from app.apps.policy import AppPolicyView, floor_pairs
+from app.apps.policy import AppPolicyView, effort_pairs, floor_pairs
 from app.apps.privacy import AppPrivacyProfile, SensitivityRuleView, effective_rules
 from app.apps.registry import ModelRegistry
 from app.apps.snapshot import SERVING_POLICY_FIELDS, SERVING_POLICY_REQUIRED
@@ -474,6 +474,8 @@ def _app_policy_view(policy: dict, app_id: str) -> AppPolicyView:
             converted[key] = frozenset(value)
         elif key == "quality_floors":
             converted[key] = floor_pairs(value)
+        elif key == "reasoning_effort_workloads":
+            converted[key] = effort_pairs(value)
         else:
             converted[key] = value
     return AppPolicyView(**converted)

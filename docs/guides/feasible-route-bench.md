@@ -194,6 +194,7 @@ the gateway is built to protect, so decide where `results/` lives before you kee
 | `--judge-compiled-groups` | with `--candidate`: also JUDGE the compiled-policy groups (§6.3); by default they are shown, not judged |
 | `--check-holm` | with `--candidate`: correct the regression calls for the number of figures judged (Holm's step-down, family-wise; §6.3) |
 | `--check-seeds A-B` | with `--candidate`: run the check at every **simulation** seed from A to B and report the spread of verdicts (§6.4). Not with `--seed` or `--live`. Not the same as `--check-seed`, the resampling seed |
+| `--efforts L1,L2,...` | B81: also sweep every `(case, endpoint)` once per reasoning-effort level, sent as the client's own `reasoning_effort` (§11). Writes `efforts.jsonl` and `efforts.json`; every other output is unchanged. An unknown level exits 2, naming it |
 
 A flag that needs another flag is a usage error (exit 1) when given alone: it would
 otherwise silently do nothing.
@@ -689,3 +690,99 @@ overlay (`--candidate`) cannot change `quality_floors`: it has no way to supply 
 bounds, so the key is refused with that explanation. A result where the floor arm does not
 beat the others is reported as it is.
 
+## 11. Reasoning effort (B81 step 2a)
+
+### Offline: the `--efforts` sweep
+
+```bash
+uv run python scripts/feasible_bench.py --suite eval/suites/starter.jsonl \
+    --endpoints eval/endpoints/healthcare-sim.yaml --efforts low,medium,high --out results/effort
+```
+
+After the ordinary sweep of a case, each eligible endpoint is called once more per level.
+The level is sent as the **client's** `reasoning_effort`: forwarded verbatim, never a
+router choice. The harness's single-shot settings hold (escalation 0, failover 0, caches
+off), so each effort row is one backend call; anything else is a `GenerateCountMismatch`
+error row, counted as `generate_mismatches` in `efforts.json`.
+
+The effort calls run on their **own** pipeline, gateway and call counter. Their rows are
+never in the matrix the strategies read, so `metrics.json`, `matrix.jsonl`,
+`choices.jsonl` and `report.md` are byte-identical to a run without `--efforts`. They go
+to:
+
+- `efforts.jsonl`: one line per `(case, endpoint, level)`, the `matrix.jsonl` fields plus
+  `effort` and `completion_tokens`;
+- `efforts.json`: per `(endpoint, level)`, the cases, errors, pass rate, mean graded
+  quality, mean completion tokens, mean cost and mean latency; and per endpoint
+  (`endpoints`) its declared levels, the levels swept and the levels skipped.
+
+**Declared levels.** An endpoint file entry may declare `reasoning_efforts: [low, medium]`
+(values from `none, minimal, low, medium, high, xhigh, max`; an unknown or repeated value
+is a load error, exit 1), as onboarding does. A declaring endpoint is swept only at the
+requested levels it declares, and the rest are listed under `skipped`. An endpoint that
+declares nothing (`declared: null`) is swept at every requested level, and `efforts.json`
+says so; a level it does not support then answers with an error row.
+
+A simulated run gives every level the same answer: the simulated backend has no effort
+model, so it checks the plumbing only (`efforts.json` says so in its `note`). Measure with
+`--live`; the call budget printed first counts the effort calls. Lab traffic follows the
+DevFoundry coordination rule. For step 2b, the same output feeds the per-(model, effort)
+quality bounds.
+
+### Production: the effort A/B report
+
+```bash
+uv run python scripts/effort_report.py --export outcomes.ndjson --out results/effort-ab
+```
+
+It reads the same export as §8 and compares the two randomised arms an app gets under
+`enforce` with `reasoning_effort_sample_rate` below 1.0: `treatment` (sent the chosen
+level) and `control` (sent nothing). Only rows with a `reasoning_effort_arm` are compared;
+the arm is the request's, so a treatment request that failed over to cloud, failed or was a
+cache hit is still compared in its arm. The rest (pre-2a rows, apps not on `enforce`,
+requests with a client level, a hard abstain or no level for the workload) are excluded and
+their count is printed. Arms are compared only within a group of
+**pre-treatment** properties, `(application_id, workload)`, both fixed before the arm is
+assigned. The served model is not a stratum: it is set after assignment, and a treatment
+row that escalated, went effort-first or failed over to another model would otherwise
+leave its group and take its loss with it. The router's first model choice does not
+depend on the feature and the arm is a hash of the request id, so the model mix is
+balanced across arms by construction. A per-served-model breakdown and the distribution
+of shadow levels are printed as descriptive outcomes ("outcome, not a stratum"), with no
+verdict.
+
+Per group and arm it reports mean `cost_usd`, `completion_tokens` and `reasoning_tokens`,
+and the p50/p95 `latency_ms`, over served rows. It then gives each quality signal its
+**own** verdict, never a blend:
+
+| metric | per row | worse when |
+|---|---|---|
+| `feedback` | mean numeric `quality` feedback score | lower |
+| `verify_passed` | step-9 pass, where verification ran | lower |
+| `escalation` | `route_reason = escalation` (served rows) | higher |
+| `length_rate` | `finish_reason = length` (served rows) | higher |
+| `empty_reply_rate` | no text and no tool call (served rows) | higher |
+
+Each arm is resampled on its own (`--resamples`, default 2000; `--seed`, default 0). The
+treatment's worsening against control, with tolerance 0, is judged by the B67 machinery in
+`app/eval/version_check.py`: the group's judged metrics are one family for Holm's
+step-down, at the one-sided level `(1 - interval) / 2` (`--interval`, default 0.95). The
+family is the five metrics within one group; there is no correction across groups, and the
+report states how many groups there are. A
+metric Holm keeps is `loss_detected`; one it does not is `no_loss_detected`, which means no
+loss was detected at this sample size, not that there is none. A metric with fewer than
+`--min-per-arm` rows (default 30) in either arm is `insufficient_data`, with its counts.
+A group below the minimum in either arm is warned about on stderr and in the report, every
+verdict is `insufficient_data`, and its saving is withheld.
+
+The **projected monthly saving** is an estimate and labelled as one:
+`(control mean cost - treatment mean cost) ×` the group's served (`ok`) requests per 30
+days over the group's **own** span (its first to last row). The projection is withheld,
+with the reason, when the group has fewer than two timestamps or spans under one day; the
+per-request difference is still shown. It is printed only directly above that group's
+quality verdicts. `answer_confidence` is shown as descriptive only: logprob-sourced rows
+alone, never a verdict, with the excluded `default`-sourced rows counted.
+
+It writes a deterministic `summary.json` and a `report.md`. Exit codes: `0` ok, `1` load
+or usage error. See also
+[`routing-outcomes.md`](../reference/routing-outcomes.md) §11.

@@ -162,6 +162,10 @@ def outcome_context(ctx, *, max_tokens: int | None = None,
         "max_tokens": max_tokens,
         # B81: the client's reasoning effort (None = not sent); a closed enum.
         "reasoning_effort": getattr(ctx, "reasoning_effort", None),
+        # B81 step 2a: the request's randomised effort arm (`request_arm`),
+        # known before any candidate is. Added only when the request has one,
+        # so a non-opted context is exactly what it was before.
+        **_request_arm(ctx),
         # B72: a hash and TYPES -- content-free.
         "trajectory_key": trajectory_key,
         "inherited_entity_types": sorted(set(getattr(ctx, "inherited_entities", ()) or ())),
@@ -176,6 +180,36 @@ def outcome_context(ctx, *, max_tokens: int | None = None,
             "governance_narrowing": list(ctx.governance_narrowing)}
            if getattr(ctx, "governance_state", None) is not None else {}),
     }
+
+
+def _request_arm(ctx) -> dict:
+    policy = getattr(ctx, "effort_policy", None)
+    if policy is None:
+        return {}
+    from app.routing.effort import request_arm  # lazy: effort imports this module
+    arm = request_arm(policy, ctx)
+    return {"reasoning_effort_arm": arm} if arm is not None else {}
+
+
+def _request_effort(row: dict, outcome_ctx: dict) -> dict:
+    """B81 step 2a: the effort columns that describe the REQUEST, applied last
+    by both builders over what the hop gave.
+
+    - `reasoning_effort_arm` is the request's arm (`outcome_context`), on
+      every row of the request -- served, failed over, failed, cache hit -- so
+      the A/B never loses a treatment failure as `no_arm`.
+    - `reasoning_effort_source` is `client` when the client sent a level, on
+      any ceiling (with `reasoning_effort_sent` that level, the value on the
+      wire); a hop that says `router` or `client` is kept as it is.
+    """
+    arm = outcome_ctx.get("reasoning_effort_arm")
+    if arm is not None:
+        row["reasoning_effort_arm"] = arm
+    client = outcome_ctx.get("reasoning_effort")
+    if client is not None and row.get("reasoning_effort_source") in (None, "none"):
+        row["reasoning_effort_source"] = "client"
+        row["reasoning_effort_sent"] = client
+    return row
 
 
 # --- trace parsing (build_ok_outcome helpers) --------------------------
@@ -271,6 +305,17 @@ def _router_hops(trace: list[dict]) -> list[dict]:
     return [e for e in trace if e.get("step") == "router"]
 
 
+def _is_effort_resend_failure(e: dict) -> bool:
+    """B81 step 2a: the failed effort-first RE-SEND -- a failed gateway hop at
+    the router's `escalated` level. It re-sent to the model that had just
+    served, and the gateway kept that answer (`_keep_served`), so it is no
+    failover: it is excluded from the failover count and from `route_reason`,
+    and stays on the trace and in `backend_errors`. Only the re-send carries
+    `escalated` (`escalate_effort`); a first attempt never does."""
+    return (e.get("step") == "gateway" and e.get("chosen") is None
+            and e.get("reasoning_effort_reason") == "escalated")
+
+
 def _is_failed_decision_hop(e: dict) -> bool:
     """A failed gateway hop: the router picked a candidate (its `scoring` is
     real) but the backend call failed, so nothing was served."""
@@ -319,16 +364,22 @@ def backend_errors(trace: list[dict]) -> list[dict] | None:
     hop order (the order of `attempts`), read from the `backend_error` the
     gateway put on each failed hop (a failed gateway hop, or a streamed
     request's router hop). Only the four whitelisted keys are copied, so
-    nothing else a hand-built trace carries can ride along. None when no
-    attempt failed."""
+    nothing else a hand-built trace carries can ride along -- plus, B81 step
+    2a, `effort_escalation: true` on the failed effort-first re-send
+    (`_is_effort_resend_failure`), absent otherwise. None when no attempt
+    failed."""
     found: list[tuple[int, dict]] = []
     for e in trace:
         be = e.get("backend_error")
         if not isinstance(be, dict):
             continue
         model = e.get("attempted") or e.get("chosen")
-        found.append((e.get("hop_index", 0),
-                      {"model": model, **{k: be.get(k) for k in _ERROR_KEYS}}))
+        entry = {"model": model, **{k: be.get(k) for k in _ERROR_KEYS}}
+        if _is_effort_resend_failure(e):
+            # B81 step 2a: the failed effort-first re-send, marked so a reader
+            # (the policy simulator) never has to infer it. A closed bool.
+            entry["effort_escalation"] = True
+        found.append((e.get("hop_index", 0), entry))
     found.sort(key=lambda pair: pair[0])
     return [entry for _, entry in found] or None
 
@@ -369,15 +420,22 @@ def response_evidence(trace: list[dict]) -> dict:
     `policy` block -- the step-9 verdict (`VERIFY_MODES`, via the same
     `_verify_mode` the outcome row's `verify_mode` uses), how many backend
     calls failed on this request, and each failure's closed `kind` in attempt
-    order (via the same `backend_errors` the row's column uses). Enums and an
+    order (via the same `backend_errors` the row's column uses). B81 step 2a:
+    a failed effort-first re-send is in the kinds but not in
+    `failover_attempts` -- the served answer was kept. Enums and an
     int only: never a reason string, class name, status or model text, so the
     block stays content-free and the row and response cannot disagree."""
     verify = next((e for e in trace if isinstance(e, dict)
                    and e.get("step") == "verify"), None)
     errors = backend_errors([e for e in trace if isinstance(e, dict)]) or []
+    # B81 step 2a: a failed effort-first re-send failed, but nothing failed
+    # OVER -- the served answer was kept. It stays in `backend_error_kinds`.
+    resends = sum(1 for e in trace if isinstance(e, dict)
+                  and isinstance(e.get("backend_error"), dict)
+                  and _is_effort_resend_failure(e))
     return {
         "verification_verdict": _verify_mode(verify),
-        "failover_attempts": len(errors),
+        "failover_attempts": len(errors) - resends,
         "backend_error_kinds": [e.get("kind") or "other" for e in errors],
     }
 
@@ -446,7 +504,7 @@ def build_ok_outcome(resp: dict, *, request_id: str, application_id: str,
     }
     row.update(trace_features(trace, outcome_ctx.get("complexity_tier"),
                                   applied_advisor_tier(outcome_ctx)))
-    return row
+    return _request_effort(row, outcome_ctx)
 
 
 # B104/B105: outcome-row column -> key of the advisor record the pipeline
@@ -580,7 +638,10 @@ def trace_features(trace: list[dict], complexity_tier: str | None = None,
         "eligible": eligible,
         "rejected": _rejected_rows(full_rejected),
         "route_reason": derive_route_reason(
-            cache_hit=cache_hit, attempts=attempts, chosen_tier=chosen_tier,
+            cache_hit=cache_hit,
+            # B81 step 2a: a failed effort-first re-send is not a failover.
+            attempts=_attempts([e for e in trace if not _is_effort_resend_failure(e)]),
+            chosen_tier=chosen_tier,
             tier_target=tier_target,
             # B108: an applied advisor tier is the soft target in place of
             # the length tier, so the reason is read against it.
@@ -610,7 +671,31 @@ def trace_features(trace: list[dict], complexity_tier: str | None = None,
         "answer_confidence": chosen_hops[0].get("answer_confidence") if chosen_hops else None,
         "answer_confidence_source": (chosen_hops[0].get("answer_confidence_source")
                                      if chosen_hops else None),
+        # B81 step 2a: the router-chosen effort, read off the FIRST served hop
+        # (the first decision hop when nothing served: a failed request).
+        # Closed enums, content-free. A hop without the field (ceiling off)
+        # reads source "none" and leaves the other four NULL. The builders
+        # then lay the REQUEST's arm and a client's value over it
+        # (`_request_effort`).
+        **_effort_columns(chosen_hops[0] if chosen_hops
+                          else (decision_hops[0] if decision_hops else None)),
     }
+
+
+_EFFORT_KEYS = ("reasoning_effort_sent", "reasoning_effort_source",
+                "reasoning_effort_reason", "reasoning_effort_shadow",
+                "reasoning_effort_arm")
+
+
+def _effort_columns(hop: dict | None) -> dict:
+    """The five effort columns from one hop. No hop -> all NULL; a hop with no
+    effort field (feature off at the ceiling) -> source `none`, rest NULL."""
+    if hop is None:
+        return {k: None for k in _EFFORT_KEYS}
+    out = {k: hop.get(k) for k in _EFFORT_KEYS}
+    if out["reasoning_effort_source"] is None:
+        out["reasoning_effort_source"] = "none"
+    return out
 
 
 def build_failure_outcome(*, status: str, request_id: str, application_id: str,
@@ -711,13 +796,14 @@ def build_failure_outcome(*, status: str, request_id: str, application_id: str,
         "backend_errors": None,
         "answer_confidence": None,
         "answer_confidence_source": None,
+        **{k: None for k in _EFFORT_KEYS},
     }
     if trace is None and routing_trace:
         f = trace_features(routing_trace, outcome_ctx.get("complexity_tier"),
                            applied_advisor_tier(outcome_ctx))
         row.update({k: f[k] for k in ("tier_target", "eligible", "rejected",
                                       "scoring", "circuit_bypass",
-                                      "backend_errors")})
+                                      "backend_errors", *_EFFORT_KEYS)})
         if not row["attempts"]:
             row["attempts"] = f["attempts"]
     if no_failover and trace is None:
@@ -731,4 +817,4 @@ def build_failure_outcome(*, status: str, request_id: str, application_id: str,
             "completion_tokens": completion_tokens,
             "prompt_tokens_bucket": prompt_bucket(prompt_tokens),
         })
-    return row
+    return _request_effort(row, outcome_ctx)

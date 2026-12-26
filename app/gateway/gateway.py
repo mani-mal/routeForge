@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import re
 import time
@@ -22,7 +23,9 @@ from app.models import DecisionRecord, ExecutionPolicyContext, GenerationResult,
 from app.obs import metrics
 from app.obs.redact import redact_value
 from app.routing.pricing import price_call
-from app.routing.router import Router, expected_output_tokens
+from app.routing.effort import attempt_params, escalate_effort
+from app.routing.router import (Router, RoutingDecision, client_output_cap,
+                                expected_output_tokens)
 from app.routing.signals import SignalStore
 
 if TYPE_CHECKING:
@@ -365,6 +368,28 @@ def _capacity_exhausted(at_capacity: set[str],
         routing_trace=decision_trace(records))
 
 
+def _effort_fields(ctx: ExecutionPolicyContext, decision) -> dict:
+    """B81 step 2a: the hop's `EffortChoice` as DecisionRecord fields. Empty
+    when the deployment ceiling is `off` -- the feature does not exist there,
+    so a record serializes byte-for-byte as before it was built (a client's
+    own value is still recorded in `reasoning_effort`, as since step 1) --
+    and when the router made no choice (a stubbed router in a test)."""
+    effort = getattr(decision, "effort", None)
+    if effort is None or ctx.effort_policy.ceiling == "off":
+        return {}
+    return effort.record()
+
+
+def _keep_served(records: list[DecisionRecord], model: str, why: str) -> None:
+    """B81 step 2a: an effort-first re-send the same model could not take.
+    The answer already served is kept, exactly as when a tier escalation
+    finds nothing eligible; never a lateral call at a freshly chosen level."""
+    records.append(DecisionRecord(
+        step="gateway", chosen=None,
+        reason=f"effort escalation skipped: {why} on {model}; kept the served answer",
+        latency_ms=0.0, hop_index=len(records)))
+
+
 def _label_capacity(decision, at_capacity: set[str]) -> None:
     """A capacity skip reaches the router through `exclude`, which labels it
     a prior failure; say what it was."""
@@ -496,45 +521,72 @@ class Gateway:
         failover_attempts = 0
         result: GenerationResult | None = None
         out_tokens = expected_output_tokens(self._s, params)
+        # B81 step 2a: the reasoning-effort upper bound depends on whether
+        # the CLIENT capped its output (D-10); read once, the router's one
+        # reading of the cap.
+        output_capped = client_output_cap(params) is not None
         # B82: endpoints found full on this request. Passed to the router
         # with the failed set through `exclude`, which only ever removes
         # candidates (the floor is computed from the policy-eligible set), so
         # capacity never relaxes eligibility. Not a failover attempt.
         at_capacity: set[str] = set()
 
+        # B81 step 2a (design §7, D-11): an effort-first escalation re-sends
+        # to the SAME candidate at the next declared level without a new
+        # `select`. `pending` carries that decision into the next iteration
+        # and is consumed before any select; at most once per request.
+        effort_first = self._s.routing.reasoning_effort_routing.escalate_effort_first
+        effort_escalated = False
+        pending: RoutingDecision | None = None
+
         while True:
-            try:
-                with metrics.time_routing():
-                    decision = self._router.select(
-                        ctx, tokens_after, complexity, min_tier,
-                        exclude=frozenset(failed_models | at_capacity),
-                        output_tokens=out_tokens,
-                        open_circuits=self._open_circuits(),
-                        advisor_tier=advisor_tier)
-            except NoEligibleCandidate as exc:
-                # A confidence escalation found nothing eligible at the higher
-                # tier (e.g. it is over the per-request budget the served answer
-                # fell back under). Keep the answer already served -- and its
-                # cost, which is metered from `records` -- and say why.
-                if result is not None and escalations > 0 and min_tier is not None:
-                    records.append(DecisionRecord(
-                        step="gateway", chosen=None,
-                        reason=f"escalation skipped: no eligible candidate at {min_tier} ({exc})",
-                        latency_ms=0.0, hop_index=len(records)))
-                    break
-                # Every reachable candidate has now been excluded by prior
-                # failures -> exhausted, not a genuine no-candidate reject.
-                if failed_models:
-                    raise _exhausted(
-                        last_error, overflow_errors, failover_attempts, attempted,
-                        records, no_candidate=exc) from exc
-                if at_capacity:
-                    raise _capacity_exhausted(at_capacity, records) from exc
-                raise
+            # True while THIS attempt is the effort-first re-send. It is never
+            # failed over or re-selected: if the same model cannot take it,
+            # the answer already served is kept (`_keep_served`).
+            resend = pending is not None
+            if pending is not None:
+                # The re-send skips `select`, so a circuit another request
+                # opened on this model in the meantime is not consulted.
+                # Acceptable: this request was just served by it.
+                decision, pending = pending, None
+            else:
+                try:
+                    with metrics.time_routing():
+                        decision = self._router.select(
+                            ctx, tokens_after, complexity, min_tier,
+                            exclude=frozenset(failed_models | at_capacity),
+                            output_tokens=out_tokens,
+                            open_circuits=self._open_circuits(),
+                            advisor_tier=advisor_tier,
+                            output_capped=output_capped)
+                except NoEligibleCandidate as exc:
+                    # A confidence escalation found nothing eligible at the higher
+                    # tier (e.g. it is over the per-request budget the served answer
+                    # fell back under). Keep the answer already served -- and its
+                    # cost, which is metered from `records` -- and say why.
+                    if (result is not None and escalations > 0
+                            and (min_tier is not None or effort_escalated)):
+                        records.append(DecisionRecord(
+                            step="gateway", chosen=None,
+                            reason=f"escalation skipped: no eligible candidate at {min_tier} ({exc})",
+                            latency_ms=0.0, hop_index=len(records)))
+                        break
+                    # Every reachable candidate has now been excluded by prior
+                    # failures -> exhausted, not a genuine no-candidate reject.
+                    if failed_models:
+                        raise _exhausted(
+                            last_error, overflow_errors, failover_attempts, attempted,
+                            records, no_candidate=exc) from exc
+                    if at_capacity:
+                        raise _capacity_exhausted(at_capacity, records) from exc
+                    raise
             _label_capacity(decision, at_capacity)
             cand = decision.chosen
             limited, slot = await self._acquire_slot(cand.name, ctx.request_id)
             if limited and slot is None:
+                if resend:
+                    _keep_served(records, cand.name, "endpoint at capacity")
+                    break
                 at_capacity.add(cand.name)
                 continue
             attempted.append(cand.name)
@@ -545,7 +597,9 @@ class Gateway:
             try:
                 result = await self._backend.generate(
                     cand.name, messages, price, cand.tier, hint,
-                    tools=tools, tool_choice=tool_choice, params=params)
+                    tools=tools, tool_choice=tool_choice,
+                    # B81 step 2a: per attempt, from THIS decision's choice.
+                    params=attempt_params(params, decision.effort))
             except BaseException as exc:
                 # B82: classify the call BEFORE the first await below: a
                 # cancel landing in the slot release must not lose it. A call
@@ -602,7 +656,13 @@ class Gateway:
                     # B117: the content-free error class (type/status/kind).
                     backend_error=backend_error,
                     session_forwarded=self._session_forwarded(cand, hint),
-                    reasoning_effort=ctx.reasoning_effort))
+                    reasoning_effort=ctx.reasoning_effort,
+                    **_effort_fields(ctx, decision)))
+                if resend:
+                    # `result` still holds the answer the first call served
+                    # (and paid for); the failed re-send is on the trace above.
+                    _keep_served(records, cand.name, "the re-send failed")
+                    break
                 failed_models.add(cand.name)
                 failover_attempts += 1
                 if failover_attempts > max_failover:
@@ -642,6 +702,7 @@ class Gateway:
                 circuit_bypass=decision.circuit_bypass,
                 tier_downgrade=decision.tier_downgrade,
                 reasoning_effort=ctx.reasoning_effort,
+                **_effort_fields(ctx, decision),
                 # B67 item 1: recorded only -- the escalation rule below
                 # reads `result.confidence` exactly as before.
                 answer_confidence=result.confidence,
@@ -651,6 +712,29 @@ class Gateway:
             # For onprem_only requests the router clamps an out-of-reach tier back
             # down, so an escalation may re-issue the same tier — bounded by
             # max_escalations, never reaching cloud.
+            if (result.confidence < threshold and escalations < max_esc
+                    and _NEXT[cand.tier] is not None):
+                # Effort-first (behind the flag; logprob only; once per
+                # request). It runs only where a tier escalation would run
+                # today and spends the same `max_escalations` budget, so a
+                # request never makes more calls than without it (owner
+                # decision 2). Same candidate, next declared level.
+                nxt = None
+                effort = getattr(decision, "effort", None)
+                if (effort_first and not effort_escalated
+                        and effort is not None
+                        and effort.source == "router"
+                        and effort.reason != "escalated"
+                        and answer_confidence_source(result) == "logprob"):
+                    nxt = escalate_effort(
+                        effort, cand.reasoning_efforts,
+                        ctx.effort_policy.levels_max, output_capped=output_capped)
+                if nxt is not None:
+                    escalations += 1
+                    effort_escalated = True
+                    pending = dataclasses.replace(decision, effort=nxt)
+                    hint = {k: v for k, v in hint.items() if k != "mock_confidence"}
+                    continue
             if (result.confidence < threshold and escalations < max_esc
                     and _NEXT[cand.tier] is not None):
                 escalations += 1
@@ -739,7 +823,8 @@ class Gateway:
                         exclude=frozenset(at_capacity),
                         output_tokens=expected_output_tokens(self._s, params),
                         open_circuits=self._open_circuits(),
-                        advisor_tier=advisor_tier)
+                        advisor_tier=advisor_tier,
+                        output_capped=client_output_cap(params) is not None)
             except NoEligibleCandidate as exc:
                 if at_capacity:
                     raise _capacity_exhausted(at_capacity, records_so_far) from exc
@@ -771,6 +856,7 @@ class Gateway:
             circuit_bypass=decision.circuit_bypass,
             tier_downgrade=decision.tier_downgrade,
             reasoning_effort=ctx.reasoning_effort,
+            **_effort_fields(ctx, decision),
             # B67 item 1: a streamed answer carries no logprobs, so it has
             # no confidence figure at all.
             answer_confidence=None, answer_confidence_source="none")
@@ -798,7 +884,8 @@ class Gateway:
             try:
                 async for chunk in self._backend.generate_stream(
                         cand.name, messages, price, cand.tier, hint,
-                        tools=tools, tool_choice=tool_choice, params=params):
+                        tools=tools, tool_choice=tool_choice,
+                        params=attempt_params(params, decision.effort)):
                     if ttft_ms is None and (chunk.delta is not None
                                             or chunk.tool_calls_delta is not None):
                         ttft_ms = (time.perf_counter() - t0) * 1000.0

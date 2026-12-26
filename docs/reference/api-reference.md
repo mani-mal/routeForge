@@ -161,9 +161,19 @@ Notes:
   the step-9 verdict (the same vocabulary as `routing_outcomes.verify_mode`), how many
   backend calls failed before the served one, and each failure's closed kind (`timeout`,
   `connect`, `http_429`, `http_4xx`, `http_5xx`, `context_overflow`, `local_error`,
-  `other`). They are on every response shape, the console record of a stream included, and
+  `other`). A failed effort-first re-send (B81 step 2a) is one of the kinds but not a
+  failover attempt: it re-sent to the model that had already served, and that answer was
+  kept. Its `routing_outcomes.backend_errors` entry carries `"effort_escalation": true`.
+  They are on every response shape, the console record of a stream included, and
   on the trace as `sp.verification_verdict` / `sp.failover_attempts` /
   `sp.backend_error_kinds`. A live SSE stream does not carry the `policy` block.
+- **Router-chosen reasoning effort (B81 step 2a).** `policy.reasoning_effort` (the level
+  sent) and `policy.reasoning_effort_source` (always `"router"`) are present **only when
+  the router sent a level** on the served hop — an opted-in app under `enforce`, in the
+  treatment arm, on an on-prem endpoint that declared that level. Both keys are absent for
+  a client's own `reasoning_effort` (never changed, and not echoed here), for shadow mode,
+  the control arm, every abstain (high risk, verification, an escalation floor, a cloud
+  candidate, an undeclared endpoint, …) and a cache hit, so those bodies are unchanged.
 - `session_id` echoes the sanitized `X-RouteForge-Session` request header (`null` if you
   didn't send one or it failed validation) — an opaque workflow-run correlation label, never
   a policy input. See [`agentic-app-guide.md`](../guides/agentic-app-guide.md).
@@ -197,6 +207,7 @@ trace, per hop:
 | `tokens_priced` / `tokens_out` | Post-compression prompt tokens the cost was computed on / completion tokens for this call |
 | `quality_score` / `quality_source` | Expected quality and where it came from (`customer` \| `calibrated` \| `published` \| `tier_default`) |
 | `reasoning_effort` | The client's requested `reasoning_effort` (B81). **Absent** when the request sent none. |
+| `reasoning_effort_sent` / `reasoning_effort_source` / `reasoning_effort_reason` / `reasoning_effort_shadow` / `reasoning_effort_arm` | B81 step 2a, on `router` and failed `gateway` hops: the level on the wire for THIS hop's candidate, who set it (`client` \| `router` \| `none`), why the router chose or abstained (a closed reason code), the level it would send (shadow / both enforce arms), and the enforce arm (`treatment` \| `control`). Closed enums only; each is **absent** when null, and all five are absent when the deployment ceiling is `off`. Chosen per attempt, so a failover to a cloud candidate drops the router's level. |
 
 **`VerificationRecord`** (`step:"verify"`) — `required, performed, passed,
 entities_found, escalated, escalations_used, reason, latency_ms`.
@@ -830,6 +841,28 @@ Quality-floor routing is off by default. Reference:
   Shape: [`routing-observability.md`](./routing-observability.md) §6.
 
 ---
+
+## Router-chosen reasoning effort on the admin API (B81 step 2a)
+
+Off by default at every level. Reference:
+[`per-app-config.md`](./per-app-config.md) `reasoning_effort_routing`.
+
+- **Per-app policy.** `PUT /admin/applications/{id}/policy` accepts
+  `reasoning_effort_routing` (`off | shadow | enforce`), `reasoning_effort_sample_rate`
+  (a number in `[0, 1]`) and `reasoning_effort_workloads` (a non-empty
+  `{workload: level}` map, each level inside the deployment's current `levels` range).
+  A stored `null` means inherit. A `null` or omitted value in the PUT body leaves the
+  stored value unchanged; to clear one, name it in `reset`. The policy read returns all
+  three as stored.
+- **`422`s, each naming the field:** a mode that is not one of the three values (case
+  matters); a sample rate that is not a finite number in `[0, 1]` (`true` and `"0.5"` are
+  refused); a workload map that is not a map, is empty, has a key outside the workload
+  grammar (`^[a-z0-9][a-z0-9._-]{0,63}$`), or has a value that is not a level or lies outside
+  `levels` (default `low..high`, so `xhigh` is refused). `enforce` under a lower deployment
+  ceiling is accepted and shown capped.
+- **`effective`.** The application read gains `effective.reasoning_effort_routing` (the
+  ceiling-capped mode; `off` when a stored value no longer parses) and
+  `effective.reasoning_effort_sample_rate`.
 
 ## `GET /metrics`
 
