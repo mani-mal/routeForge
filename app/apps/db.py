@@ -327,6 +327,20 @@ async def too_narrow_schema_columns(engine) -> list[str]:
         return await conn.run_sync(_too_narrow_sync)
 
 
+# Indexes added to a table after its first release -- the `(table, name)`
+# pairs of `scripts/migrate_app_policies.py`'s `INDEXES` list (mirrored, as
+# for WIDENED_COLUMNS; tests/test_schema_check.py fails if they drift).
+# `create_all` never adds an index to a table that already exists, so a
+# deployment that skipped the migration lacks them silently: correct, but a
+# query that needs one turns into a full scan.
+MIGRATED_INDEXES: tuple[tuple[str, str], ...] = (
+    ("routing_outcomes", "ix_routing_outcomes_session"),
+    ("routing_outcomes", "ix_routing_outcomes_trajectory_key"),
+    ("outcome_feedback", "ix_outcome_feedback_app_request"),
+    ("routing_outcomes", "ix_routing_outcomes_app_ts"),
+)
+
+
 def _missing_columns_sync(sync_conn) -> list[str]:
     from sqlalchemy import inspect
     insp = inspect(sync_conn)
@@ -338,11 +352,21 @@ def _missing_columns_sync(sync_conn) -> list[str]:
         live = {c["name"] for c in insp.get_columns(table.name)}
         missing.extend(f"{table.name}.{c.name}" for c in table.columns
                        if c.name not in live)
+    # Post-release indexes are reported as `table.index_name`, like a column.
+    live_idx: dict[str, set[str]] = {}
+    for table, name in MIGRATED_INDEXES:
+        if table not in existing_tables:
+            continue
+        if table not in live_idx:
+            live_idx[table] = {i["name"] for i in insp.get_indexes(table)}
+        if name not in live_idx[table]:
+            missing.append(f"{table}.{name}")
     return sorted(missing)
 
 
 async def missing_schema_columns(engine) -> list[str]:
-    """B62: every `table.column` the ORM declares that the live table lacks
+    """B62: every `table.column` the ORM declares that the live table lacks,
+    and every post-release index (`MIGRATED_INDEXES`) as `table.index_name`
     (tables that do not exist are skipped: create_all makes them). Names only,
     content-free. `create_all` never ALTERs, so a deploy that skipped the
     ALTER step shows up here instead of as swallowed per-request write errors."""

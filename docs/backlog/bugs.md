@@ -2671,7 +2671,19 @@ provenance note says so, but the numbers are not Artificial Analysis numbers.
 **Scope guard:** nothing here fetches from Artificial Analysis at runtime — deployments are
 often air-gapped, and routing on a live third-party leaderboard is already declined in the external-router feature analysis.
 
-## B72 — FEATURE: trajectory identity and a trajectory-scoped policy envelope (then task-level cost and switch-aware routing)  🟡 STEPS 1–3 BUILT
+## B72 — FEATURE: trajectory identity and a trajectory-scoped policy envelope (then task-level cost and switch-aware routing)  🟡 STEPS 1–5 BUILT
+
+*Built 2026-12-27 (feat/b72-trajectory-reporting): step 4 and pruning of expired rows.*
+`GET /admin/applications/{app_id}/trajectories[/{key}]` (admin, or a service credential for
+its own app) and a console Trajectories tab report per trajectory: calls, cost, latency,
+models, switches with cause, cached prompt tokens where reported, a re-sent-token estimate,
+placement tightenings and what the next call inherits. A query over `routing_outcomes` plus
+one additive index (`ix_routing_outcomes_app_ts`, in `scripts/migrate_app_policies.py`). Expired envelope rows are pruned in bounded batches one grace
+(`SP_TRAJECTORY_PRUNE_GRACE_HOURS`, default 1) after expiry; a property test shows pruning
+cannot change a live decision. Step 5 was delivered by B141 (`cached_prompt_tokens`). Still
+not built: client-unchoosable id binding, parent/child linkage, an explicit lowering
+operation, a console control for `trajectory_mode`, and step 6. See
+`docs/reference/routing-outcomes.md` §12.
 
 **Severity:** feature. **Filed:** 2026-10-09, from the owner's agentic-trajectory design
 note; problem statement and measurements in
@@ -2689,8 +2701,8 @@ which a per-call router prices as new.
 `tests/test_trajectory_envelope.py`. Live: compacted turn on-prem 3 of 3 with `header`,
 6 of 6 with `sticky` under a changed or dropped id. Not built: binding the id to something
 the client cannot choose (`sticky` is the fail-closed answer for now), parent/child
-linkage, an explicit lowering operation, pruning of expired rows, a console control,
-and steps 4–6.
+linkage, an explicit lowering operation, pruning of expired rows (built 2026-12-27, above),
+a console control, and steps 4–6 (4 built 2026-12-27; 5 by B141).
 
 **Build order** (each step usable alone):
 1. Trajectory id on the request (validated header; absent = today's behaviour) and on the

@@ -103,10 +103,17 @@ def _narrow_status_db(tmp_path) -> str:
     ddl = con.execute("SELECT sql FROM sqlite_master WHERE name='routing_outcomes'"
                       ).fetchone()[0]
     assert "status VARCHAR(32)" in ddl
+    # The rebuild drops the table's indexes with ro_old: re-create them, so
+    # only the narrow column differs from a migrated database.
+    idx_ddl = [r[0] for r in con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='routing_outcomes' "
+        "AND sql IS NOT NULL")]
     con.execute("ALTER TABLE routing_outcomes RENAME TO ro_old")
     con.execute(ddl.replace("status VARCHAR(32)", "status VARCHAR(20)"))
     con.execute(f"INSERT INTO routing_outcomes SELECT {', '.join(cols)} FROM ro_old")
     con.execute("DROP TABLE ro_old")
+    for stmt in idx_ddl:
+        con.execute(stmt)
     con.commit()
     con.close()
     return str(path)
@@ -179,3 +186,37 @@ def test_health_names_the_admission_ledger_charged_at_column_when_missing(tmp_pa
         finally:
             await db.dispose()
     assert "admission_leases.charged_at" in asyncio.run(go())
+
+
+def test_migrated_indexes_mirror_the_script():
+    """B72 step 4 fix round 1: the post-release index list is mirrored in
+    app/apps/db.py so /health can report one that a deploy never created."""
+    from app.apps.db import MIGRATED_INDEXES
+    script = _migration_script().INDEXES
+    assert {(t, n) for n, t, _c in script} == set(MIGRATED_INDEXES)
+
+
+def test_missing_post_release_index_is_reported(tmp_path):
+    """A routing_outcomes table created before `ix_routing_outcomes_app_ts`
+    (create_all never adds an index to an existing table) shows up in
+    `schema_missing` by name; a fresh database reports nothing."""
+    import asyncio
+    import sqlite3
+
+    from app.apps.db import Database, missing_schema_columns
+
+    async def check(path):
+        db = Database(url=f"sqlite+aiosqlite:///{path}")
+        await db.ensure_ready()
+        try:
+            return await missing_schema_columns(db.engine)
+        finally:
+            await db.dispose()
+
+    fresh = tmp_path / "fresh.db"
+    assert asyncio.run(check(fresh)) == []
+    con = sqlite3.connect(fresh)
+    con.execute("DROP INDEX ix_routing_outcomes_app_ts")
+    con.commit()
+    con.close()
+    assert asyncio.run(check(fresh)) == ["routing_outcomes.ix_routing_outcomes_app_ts"]

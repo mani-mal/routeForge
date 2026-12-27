@@ -1,5 +1,5 @@
 // Application page — the per-application "answer desk". Tabbed console for
-// ONE app: Overview/Cost/Privacy/Traffic sections, a Requests tab (list +
+// ONE app: Overview/Cost/Privacy/Traffic/Trajectories sections, a Requests tab (list +
 // drill-down), and a Settings tab (policy + tokens, reusing AppConfig).
 // Owns its own request feed, seeded from the per-app history endpoint and
 // kept live via the shared SSE stream filtered to this app's tenant_id.
@@ -11,13 +11,14 @@ import { CostSection } from "./sections/CostSection";
 import { MetricsSection } from "./sections/MetricsSection";
 import { PrivacySection } from "./sections/PrivacySection";
 import { TrafficSection } from "./sections/TrafficSection";
+import { TrajectoriesSection } from "./sections/TrajectoriesSection";
 import { addBlocked, rejectedFor } from "./streamEvents";
 import type { BlockedRow } from "./streamEvents";
 import { RequestDrilldown } from "./RequestDrilldown";
 import { RequestList } from "../components/RequestList";
 import { AppConfig } from "../admin/ApplicationsPanel";
 
-type Tab = "overview" | "cost" | "metrics" | "privacy" | "traffic" | "requests" | "settings";
+type Tab = "overview" | "cost" | "metrics" | "privacy" | "traffic" | "trajectories" | "requests" | "settings";
 
 const REQUEST_CAP = 500;
 
@@ -27,6 +28,7 @@ const TABS: { key: Tab; label: string }[] = [
   { key: "metrics", label: "Metrics" },
   { key: "privacy", label: "Privacy" },
   { key: "traffic", label: "Traffic" },
+  { key: "trajectories", label: "Trajectories" },
   { key: "requests", label: "Requests" },
   { key: "settings", label: "Settings" },
 ];
@@ -135,6 +137,7 @@ export function AppPage({ appId, onBack }: { appId: string; onBack: () => void }
         {tab === "metrics" && <MetricsSection appId={appId} />}
         {tab === "privacy" && <PrivacySection requests={requests} />}
         {tab === "traffic" && <TrafficSection requests={requests} />}
+        {tab === "trajectories" && <TrajectoriesSection appId={appId} />}
         {tab === "requests" && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
             <RequestList requests={requests} blocked={blocked} selectedId={selectedId} onSelect={setSelectedId} />

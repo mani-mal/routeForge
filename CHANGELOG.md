@@ -3,6 +3,44 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.55.0).
 
+## Unreleased - B72 step 4
+
+**Migration: one additive index.** Run `scripts/migrate_app_policies.py` before rolling: it
+creates `ix_routing_outcomes_app_ts` on `routing_outcomes (application_id, ts,
+trajectory_key)` (`CONCURRENTLY IF NOT EXISTS` on Postgres). Until it exists `/health`
+`schema_missing` names `routing_outcomes.ix_routing_outcomes_app_ts` (post-release indexes are
+now reported there as `table.index_name`), and the trajectory list is slower. No column, no
+table; pruning deletes only expired `trajectory_envelopes` rows. No routing, gate, placement
+or envelope-semantics change.
+
+### Added
+
+- **Task-level reporting per trajectory (B72 step 4).**
+  `GET /admin/applications/{app_id}/trajectories` lists an application's trajectories in a
+  window (default 7 days), most recently active first, paged (`limit` ≤ 200, `next_offset`);
+  `GET /admin/applications/{app_id}/trajectories/{trajectory_key}` returns the whole
+  trajectory's summary — calls by status, cost (and guard cost), latency, first/last seen,
+  models, model switches with cause (`policy` | `failover` | `score`), prompt and completion
+  tokens, cached prompt tokens where reported (null otherwise), an estimate of re-sent prompt
+  tokens and the uncached part of them, placement tightenings and inherited types — plus the
+  per-call timeline and the envelope: what a call made now would inherit (`next_call_inherits`,
+  read by the gate's own function; app-wide under `sticky`) and the key's own live types. The
+  list window is at most 31 days and picks its page from the new index; the detail takes
+  `since`/`until`/`offset` and pages from the newest calls. Admin session: any application; a service
+  credential only its own (`403` otherwise). Content-free. See
+  `docs/reference/routing-outcomes.md` §12.
+- **Trajectories tab** on the per-application console page: list with window select, Refresh
+  and Load more (no polling), and a detail drawer.
+
+### Changed
+
+- **Pruning of expired trajectory envelopes is bounded and delayed by a grace.** Rows go
+  only once `expires_at <= now - SP_TRAJECTORY_PRUNE_GRACE_HOURS` (default 1; a negative or
+  unparseable value falls back to it, and below 5 minutes it is raised to 5 minutes), at most 20 batches of 5000 per hourly run, each its own
+  transaction, logged as a count. It now runs in its own guarded step instead of inside the
+  observation-log prune's transaction, so a failure in one no longer rolls back the other.
+  A property test shows pruning cannot change any envelope read at or after the prune time.
+
 ## Unreleased - B15(c)
 
 No migration (no DB column; the `applications.langfuse_*` columns already exist). Admin API,

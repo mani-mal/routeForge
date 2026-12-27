@@ -808,3 +808,109 @@ printed only beside those verdicts. See
 [the FeasibleRouteBench guide](../guides/feasible-route-bench.md#production-the-effort-ab-report).
 FeasibleRouteBench (the offline sweep of every eligible endpoint) is the tool for
 counterfactual comparisons; exploration within the feasible set is P2b-3.
+
+## 12. Trajectory reports (B72 step 4)
+
+An agent's task is a sequence of calls, each with its own outcome row. When an application
+sets `trajectory_mode` to `header` or `sticky` ([per-app config](per-app-config.md#trajectory_mode--carrying-a-restriction-along-a-conversation)),
+each row carries `trajectory_key` — the app-scoped hash of the client's
+`x-routeforge-trajectory` id, or `-` for the anonymous `sticky` envelope that every id-less
+call of the application shares (it mixes unrelated calls and is reported with
+`anonymous: true`). A **trajectory** is the rows of one application with one key. Rows with
+no key belong to no trajectory and are not reported.
+
+The reports are **a query over `routing_outcomes`**. No table and no column, but **one index**:
+`ix_routing_outcomes_app_ts` on `(application_id, ts, trajectory_key)`, added after release.
+Run `scripts/migrate_app_policies.py` before rolling the image (it creates the index
+`CONCURRENTLY` on Postgres, `IF NOT EXISTS`); until then `/health` `schema_missing` names
+`routing_outcomes.ix_routing_outcomes_app_ts` and the list falls back to the `ts` index.
+Read-only and content-free: ids, counts, money, enums, entity **types** and timestamps.
+
+### 12.1 Endpoints
+
+Both accept an admin session (any application) or a service credential (`rf_svc_`, its own
+application only; any other application, existing or not, is `403` before anything is
+read). App tokens are `401`. A credential scoped to one workload (B143) still sees every
+workload's trajectories of its application, as with `/admin/outcomes/export`.
+
+**`GET /admin/applications/{app_id}/trajectories?since=&until=&limit=&offset=`** — the
+application's trajectories with at least one row in `[since, until]` (ISO-8601; default the
+last 7 days, like the export; at most 31 days wide, and `since` after `until` is `422`), most
+recently active first. `limit` 1–200 (default 50);
+`next_offset` is set when another page exists. Each item: `trajectory_key`, `anonymous`,
+`first_seen`, `last_seen`, `calls`, `served`, `cost_usd`, `latency_ms_total`,
+`prompt_tokens`, `completion_tokens`, `cached_prompt_tokens` (null when no row reported
+it), `models_used` (distinct endpoints that served a model call), `onprem_only_calls`,
+`placement_raised_calls`. **These figures cover the window only.** The response echoes the
+`since` and `until` it used; pass them back when paging so every page covers one window.
+
+Cost: two statements per page. The first picks the page of keys from
+`ix_routing_outcomes_app_ts` alone (an index-only scan of the window and an in-memory hash of
+its keys); the second aggregates only that page's keys. On a local Postgres 16 with 1.44 M
+rows for one application over 90 days (default `work_mem`), a 30-day page took about 0.3 s
+with nothing written to disk; the single-statement query it replaced took 0.7 s there and
+sorted 37 MB to disk.
+
+**`GET /admin/applications/{app_id}/trajectories/{trajectory_key}?since=&until=&offset=`** —
+the trajectory's rows in `[since, until]` (no `since`: from its first row; no `until`: now).
+One page is the **newest** 5000 rows of that window, summarised oldest first; `truncated:
+true` says older rows exist and `next_offset` pages back to them. The console passes the
+list's window, so a row and its drawer cover the same calls. `422` for a key that is not 32
+hex characters or `-`, or `since` after `until`; `404` for an unknown application, or a key
+with no row in the window. Returns `summary`, `calls` (the per-call timeline: request id,
+time, status, served endpoint, tier target, cost, latency, tokens, cache hit, on-prem,
+placement raised, inherited) and `envelope`, read-only:
+
+| `envelope` field | Meaning |
+|---|---|
+| `trajectory_mode` | The application's compiled mode now. |
+| `inherit_scope`, `next_call_inherits` | What a call of this trajectory made now would inherit, read by the same function the gate reads with (`app/policy/trajectory.py::inherited_types`): `none` under `off` (and for `-` under `header`), `key` (this envelope) under `header`, `application` under `sticky` — **the union of every live envelope of the application**, not only this key's. |
+| `live_entity_types`, `expires_at` | This key's own live observations and their latest expiry. |
+
+### 12.2 The summary
+
+| Field | Meaning |
+|---|---|
+| `calls`, `served`, `by_status`, `semantic_cache_hits` | Rows, `ok` rows, rows per `status`, `ok` rows that were semantic-cache hits. |
+| `cost_usd`, `guard_cost_usd` | Sum of row `cost_usd` (already includes guard spend); guard spend alone, null when no row recorded it. |
+| `latency_ms_total`, `_mean`, `_max` | Over row `latency_ms`. |
+| `first_seen`, `last_seen`, `duration_s` | First and last row time. |
+| `prompt_tokens`, `completion_tokens` | Sums. |
+| `cached_prompt_tokens`, `cache_reported_calls` | Sum of `cached_prompt_tokens` (B141) over the model calls that reported it, and how many did. Null when none did: *not reported* is not 0. |
+| `resent_prompt_tokens_estimate` | Σ over consecutive model calls of `min(previous prompt, this prompt)`: the tokens re-sent if each call extends the previous one ([research note §2.2](../research/trajectory-feasible-routing.md)). An estimate; content-free rows cannot prove the prefix. |
+| `uncached_resent_tokens` | The B82 cache report's `resent_tokens` (§3.6): of those, the part the endpoint did not report as cached, over calls that report cached counts. Null when none do. |
+| `models` | Per served endpoint: model calls and cost. |
+| `model_switches`, `switches`, `switches_by_cause` | Where consecutive model calls were served by different endpoints, with `cause`: `policy` (the previous endpoint was not eligible for this call), `failover` (it was eligible and failed on this call), `score` (it was eligible and did not fail; the router chose another). |
+| `onprem_only_calls` | Rows with `onprem_only`. |
+| `placement_raised_calls`, `placement_tightenings` | Rows where a sensitivity rule raised placement (`placement_raised_to`, `placement_raised_by` types, B71 item 7). |
+| `inherited_calls`, `inherited_entity_types` | Rows that inherited types from the envelope, and the union of those types. |
+
+"Model calls" are `ok` rows that are not semantic-cache hits and have a served endpoint;
+failed rows and cache hits are not in the switch or re-sent sequence.
+
+### 12.3 Console
+
+The per-application page has a **Trajectories** tab: a window select, a paged list (Refresh
+and Load more — there is no stream for trajectories, so nothing polls), and a detail drawer
+over the list's window (pinned when the first page loads, so Load more covers the same
+window) with the summary, models, switches, placement tightenings, what the next call
+inherits, this key's own envelope and the call timeline; it pages to older calls.
+
+### 12.4 Pruning expired envelopes
+
+`trajectory_envelopes` rows are deleted once `expires_at <= now - grace`
+(`app/policy/trajectory.py::prune_expired_envelopes`). It runs on the observation flusher's
+hourly beat (due at startup, so the first run is about `flush_interval_s` after boot), in its
+own guarded run: a failure is logged and never stops the observation or outcome prune. At
+most 20 batches of 5000 rows per run, each its own short transaction; the next run continues
+a larger backlog. The log line is `trajectory envelopes pruned rows=N` — counts only.
+
+- **Grace** `SP_TRAJECTORY_PRUNE_GRACE_HOURS` (default 1) absorbs clock skew between
+  replicas. A negative, non-finite or unparseable value falls back to the default; a value
+  below 5 minutes is raised to 5 minutes.
+- **It cannot change a decision.** The gate's envelope read and its write-skip check ignore
+  every row with `expires_at <= now`, and the grace is never negative, so a deleted row had
+  already stopped counting (`tests/test_trajectory_envelope_prune.py` checks it as a property).
+- **Multi-replica safe.** Every replica may run it: the delete is idempotent, and a row one
+  replica deleted is simply not found by another.
+- Outcome rows are not touched; they follow `outcomes.retention_days` (§8).
