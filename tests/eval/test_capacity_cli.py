@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
 from app.eval.capacity import NO_RANGE_NOTE, SCHEMA, caveat_lines, render_capacity_section
+from app.eval.shadow import LOAD_CAVEAT_ABOVE, LOAD_TABLE_NOTE
 from tests.eval.test_capacity import LIMITS, QUIET_THEN_BUSY, one_endpoint, traffic
 from tests.eval.test_capacity_report import unpaired_peaks
 from tests.eval.test_uncertainty_golden import (EXPECTED, MODES, ROOT, _dump, _export_lines,
@@ -48,6 +50,11 @@ def _strip(doc: dict) -> dict:
     doc = json.loads(json.dumps(doc))
     doc.pop("capacity", None)
     doc["inputs"].pop("capacity", None)
+    # B66 item 4: the load under each shadow-price relaxation.
+    shadow = doc.get("shadow_prices") or {}
+    shadow.pop("capacity", None)
+    for entry in shadow.get("constraints", []):
+        entry.pop("capacity", None)
     doc.pop("simulation_id", None)
     doc.pop("comparison_id", None)
     for row in doc.get("table", []):
@@ -107,6 +114,15 @@ def test_c1_a_capacity_file_adds_keys_and_changes_no_existing_value(mode, tmp_pa
     assert doc[_ID[mode]] != _expected(mode)[_ID[mode]]
 
 
+def _without_load(text: str) -> str:
+    """`text` without the shadow-prices "Load under each relaxation"
+    subsection (B66 item 4): it runs up to the footer."""
+    head, sep, tail = text.partition("### Load under each relaxation\n")
+    if not sep:
+        return text
+    return head + "Non-binding:" + tail.split("\nNon-binding:", 1)[1]
+
+
 @pytest.mark.parametrize("mode", ["proposal", "proposal_shadow"])
 def test_c1_the_report_is_the_old_report_plus_one_section(mode, tmp_path):             # C1
     out = tmp_path / "out"
@@ -114,16 +130,76 @@ def test_c1_the_report_is_the_old_report_plus_one_section(mode, tmp_path):      
     text = (out / "report.md").read_text()
     section = render_capacity_section(_doc(mode, out)["capacity"])
     assert text.count("## Capacity") == 1 and section in text
-    assert text.replace("\n" + section, "", 1) == (EXPECTED / mode / "report.md").read_text()
+    assert _without_load(text.replace("\n" + section, "", 1)) == (
+        EXPECTED / mode / "report.md").read_text()
     if mode == "proposal_shadow":
         assert text.index("## Capacity") < text.index("## Shadow prices")
+        # B66 item 4: the load table, which does not repeat the caveat.
+        load = text.split("### Load under each relaxation\n", 1)[1]
+        assert LOAD_CAVEAT_ABOVE in load and caveat_lines()[0] not in load
 
 
-def test_c1_shadow_only_output_is_untouched_and_takes_no_capacity(tmp_path, capsys):   # C1, C15
+def test_b66_item4_shadow_only_takes_a_capacity_file(tmp_path):                         # C1
+    """Shadow prices alone now take `--capacity` (design §3.3): the load under
+    each relaxation is added, and nothing that was there changes."""
     out = tmp_path / "out"
-    assert run_mode("shadow", out, "--capacity", _capacity_file(tmp_path)) == 2
-    assert "--capacity needs --proposal or --scenarios" in capsys.readouterr().err
-    assert not out.exists()
+    path = _capacity_file(tmp_path)
+    assert run_mode("shadow", out, "--capacity", path) == 0
+    doc = _doc("shadow", out)
+    assert doc["inputs"]["capacity"] == {
+        "file_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+        "bucket_seconds": 60, "min_buckets": 10}
+    assert _strip(doc) == _strip(_expected("shadow"))
+    assert set(doc["shadow_prices"]) - set(_expected("shadow")["shadow_prices"]) == {"capacity"}
+    text = (out / "report.md").read_text()
+    assert _without_load(text) == (EXPECTED / "shadow" / "report.md").read_text()
+    load = text.split("### Load under each relaxation\n", 1)[1]
+    assert caveat_lines()[0] in load and LOAD_TABLE_NOTE in load
+    assert unpaired_peaks(text) == []
+    for entry in doc["shadow_prices"]["constraints"]:
+        assert ("capacity" in entry) is (not entry["security"])
+
+
+def test_b66_item4_shadow_output_without_capacity_is_byte_identical(tmp_path):
+    """No capacity stated: shadow-prices output is what it was before item 4
+    (the golden files predate it)."""
+    for mode in ("shadow", "proposal_shadow"):
+        out = tmp_path / mode
+        assert run_mode(mode, out) == 0
+        for name in MODES[mode][1]:
+            assert (out / name).read_bytes() == (EXPECTED / mode / name).read_bytes(), name
+
+
+def test_b66_item4_a_declaring_snapshot_adds_the_load_to_shadow_only(tmp_path):
+    snap = _declaring_snapshot(max_concurrent=1)
+    export, snap_path = tmp_path / "e.ndjson", tmp_path / "s.json"
+    export.write_text(_export_lines(traffic(QUIET_THEN_BUSY)), encoding="utf-8")
+    snap_path.write_text(_dump(snap), encoding="utf-8")
+    out = tmp_path / "out"
+    code = load_cli().main(["--export", str(export), "--snapshot", str(snap_path),
+                            "--shadow-prices", "--out", str(out),
+                            "--config-dir", str(ROOT / "config")])
+    assert code == 0
+    block = json.loads((out / "simulation.json").read_text())["shadow_prices"]
+    assert block["capacity"]["limit_sources"] == {"local-cheap": "snapshot_declaration"}
+
+
+def test_b66_item4_shadow_over_a_proposal_uses_its_proposed_limits(tmp_path):
+    code, out = _own_run(tmp_path, {"capacity": {"local-cheap": {"max_concurrency": 4}}},
+                         "--shadow-prices", capacity={"local-cheap": {"max_concurrency": 2}})
+    assert code == 0
+    doc = json.loads((out / "simulation.json").read_text())
+    assert doc["capacity"]["limit_sources"] == {"local-cheap": "capacity_file"}
+    head = doc["shadow_prices"]["capacity"]
+    assert head["limit_sources"] == {"local-cheap": "proposal"}
+    # The baseline is the proposal's world: its proposed arm, limit 4.
+    assert head["baseline"] == {**doc["capacity"]["peak"]["proposed"]}
+
+
+def test_b66_item4_a_tuning_flag_alone_is_still_refused_with_shadow_prices(tmp_path, capsys):
+    out = tmp_path / "out"
+    _refused(capsys, run_mode("shadow", out, "--capacity-bucket", "30"), out,
+             "--capacity-bucket given with no capacity stated")
 
 
 # --- C13, C2: the plan is an input; the run is deterministic -----------------------
