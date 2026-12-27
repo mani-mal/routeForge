@@ -26,40 +26,8 @@ def test_encrypt_decrypt_round_trip(monkeypatch):
     assert lp.decrypt_secret(blob) == "sk-lf-supersecret"
 
 
-def test_provisioner_not_configured_returns_none(monkeypatch):
-    monkeypatch.delenv("LANGFUSE_ORG_PUBLIC_KEY", raising=False)
-    monkeypatch.delenv("LANGFUSE_ORG_SECRET_KEY", raising=False)
-    prov = lp.LangfuseProvisioner(host="http://lf", org_public=None, org_secret=None)
-    assert prov.is_configured() is False
-    assert asyncio.run(prov.provision("acme", "Acme")) is None
-
-
-def test_provisioner_creates_project_and_keys():
-    calls = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(request.url.path)
-        if request.url.path.endswith("/api/public/projects"):
-            return httpx.Response(200, json={"id": "proj-123"})
-        if request.url.path.endswith("/apiKeys"):
-            return httpx.Response(201, json={"publicKey": "pk-x", "secretKey": "sk-x"})
-        return httpx.Response(404)
-
-    async def go():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        try:
-            prov = lp.LangfuseProvisioner(
-                host="http://lf", org_public="opk", org_secret="osk", client=client)
-            return await prov.provision("acme", "Acme Corp")
-        finally:
-            await client.aclose()
-
-    result = asyncio.run(go())
-    assert result is not None
-    assert result.project_id == "proj-123"
-    assert result.public_key == "pk-x" and result.secret_key == "sk-x"
-    assert any(p.endswith("/api/public/projects") for p in calls)
-    assert any(p.endswith("/apiKeys") for p in calls)
+# The org-API request flow (create / reuse / failures / env-var names) is
+# covered in tests/test_langfuse_provisioner_b15c.py against a fake Langfuse.
 
 
 def test_app_trace_url_uses_app_project(monkeypatch):
