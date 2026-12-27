@@ -3047,6 +3047,10 @@ are what they do not yet cover).
 See also B46 (weak test oracles) and research §14.4 (what online exploration would need;
 "FeasibleRouteBench wired in as a pre-apply gate" there is this check, run by hand or in
 CI — still not wired into anything).
+Follow-ups (optional hardening from the branch 2 re-review; both fail closed): R2, an archive
+copy unpacked inside another git repo reads that repo's HEAD as `git_sha`, so accept the
+sha only when `--show-toplevel` is the routeForge root; R3, a dirty-tree probe that times
+out or errors is treated as clean, so treat it as `-dirty` (skip the guard) instead.
 
 ## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 3, 4, 7, 8, 9 and 10 built; item 6 disclosure only; 2 OPEN; 5 not wanted)
 
