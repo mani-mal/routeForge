@@ -1,9 +1,9 @@
 # Changelog
 
 Notable changes to RouteForge. Versions follow the serving-plane image tags
-(the lab was last deployed at 0.55.0).
+(the lab was last deployed at 0.56.0).
 
-## Unreleased - B72 step 4
+## 0.56.0 - B72 step 4
 
 **Migration: one additive index.** Run `scripts/migrate_app_policies.py` before rolling: it
 creates `ix_routing_outcomes_app_ts` on `routing_outcomes (application_id, ts,
@@ -41,7 +41,7 @@ or envelope-semantics change.
   observation-log prune's transaction, so a failure in one no longer rolls back the other.
   A property test shows pruning cannot change any envelope read at or after the prune time.
 
-## Unreleased - B15(c)
+## 0.56.0 - B15(c)
 
 No migration (no DB column; the `applications.langfuse_*` columns already exist). Admin API,
 config and console only; nothing in the serving path changes.
@@ -96,7 +96,7 @@ config and console only; nothing in the serving path changes.
 - Self-hosted Langfuse **Enterprise Edition** (`LANGFUSE_EE_LICENSE_KEY`) for the
   organization API; on OSS every call is 403 and the manual `PUT .../langfuse` path remains.
 
-## Unreleased - B66 item 2
+## 0.56.0 - B66 item 2
 
 No migration. Offline policy simulator only (`app/eval/capacity_ranges.py`,
 `app/eval/capacity_coverage.py`, `app/eval/capacity.py` report text,
@@ -157,7 +157,7 @@ path changes, no DB column, no new dependency.
   proposal's capacity section only." instead. Reports that pinned the old sentence change in
   that sentence only.
 
-## Unreleased - B66 item 6
+## 0.56.0 - B66 item 6
 
 No migration. Offline policy simulator only (`app/eval/capacity.py`, `app/eval/shadow.py`);
 nothing in the serving path changes, and no DB column.
@@ -201,7 +201,7 @@ nothing in the serving path changes, and no DB column.
   what that assumes; the shadow-prices `capacity` head gains `output_tokens_spread: true`
   when the limit is stated. Reference §11.5, §11.8, §11.9, §8.8.
 
-## Unreleased - B67 item 5 (branch 2)
+## 0.56.0 - B67 item 5 (branch 2)
 
 No migration. Offline evaluation bench only; nothing in the serving path changes
 (`app/gateway`, `app/api`, `app/policy` untouched).
@@ -254,7 +254,7 @@ No migration. Offline evaluation bench only; nothing in the serving path changes
   "it needs --escalation, on a live run or on a recorded one replayed with --from-run".
   `--escalation` is accepted with `--from-run` as well as `--live`.
 
-## Unreleased - B66 item 4
+## 0.56.0 - B66 item 4
 
 No migration. Offline policy simulator only (`app/eval/shadow.py`, `app/eval/capacity.py`,
 `scripts/policy_simulate.py`); nothing in the serving path changes, and no DB column.
@@ -285,7 +285,7 @@ No migration. Offline policy simulator only (`app/eval/shadow.py`, `app/eval/cap
   gains the load table, the rule proposal runs already follow. With no capacity stated
   anywhere, shadow-prices output is byte-identical (pinned against the golden files).
 
-## Unreleased - B67 item 5 (branch 1)
+## 0.56.0 - B67 item 5 (branch 1)
 
 No migration. Offline evaluation bench only; nothing in the serving path changes
 (`app/gateway`, `app/api`, `app/policy` untouched).
@@ -325,7 +325,7 @@ No migration. Offline evaluation bench only; nothing in the serving path changes
   --escalation on a live run" (since branch 2: "or on a recorded one replayed with
   --from-run").
 
-## Unreleased - B66 item 3
+## 0.56.0 - B66 item 3
 
 No migration. Offline policy simulator only (`app/eval/capacity.py`); nothing in the serving
 path changes.
