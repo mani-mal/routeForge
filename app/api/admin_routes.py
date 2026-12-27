@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, SecretStr, StrictFloat, StrictInt, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from app.apps import store
 from app.apps.admin_auth import SESSION_COOKIE, require_admin
@@ -29,9 +29,11 @@ from app.apps.calibration_sets import (
 )
 from app.apps.langfuse_provision import LangfuseProvisioner, encrypt_secret
 from app.apps.cache_miss import cache_report
+from app.apps.trajectory_report import is_valid_key, timeline, trajectory_summary
 from app.apps.credential_cap import valid_cap
 from app.apps.models import (AppToken, OutcomeFeedback, RoutingOutcome,
-                             ServiceCredential, USAGE_REASONS, UsageRecord)
+                             ServiceCredential, TrajectoryEnvelope, USAGE_REASONS,
+                             UsageRecord)
 from app.apps.outcomes import _WORKLOAD_RE, _validate_tag
 from app.apps.policy_lint import price_warnings
 from app.apps.probe import probe_endpoint
@@ -1353,8 +1355,9 @@ class _Caller(BaseModel):
 
 async def require_admin_or_service(request: Request) -> _Caller:
     """Admin session cookie, else a `Bearer rf_svc_…` service credential.
-    Used ONLY by the token create/revoke routes and the outcome export (where
-    the credential is forced to its own application); every other /admin/*
+    Used ONLY by the token create/revoke routes, the outcome export and the
+    trajectory reports (where the credential is forced to its own
+    application); every other /admin/*
     route keeps `require_admin`, so a service credential reaches nothing else."""
     try:
         return _Caller(admin_id=await require_admin(request))
@@ -1516,6 +1519,136 @@ async def cache_report_route(app_id: str, request: Request, key: str,
             "offset": offset, "rows": len(rows), "truncated": truncated,
             "next_offset": offset + len(rows) if truncated else None,
             **cache_report(rows, usage)}
+
+
+# --- trajectory reports (B72 step 4) ----------------------------------------
+#
+# Task-level reporting: the outcome rows of one application that share one
+# `trajectory_key`, added back up into the task (app/apps/trajectory_report.py).
+# A query over routing_outcomes -- no table of its own. Read-only and
+# content-free. Admin session: any application; a service credential only its
+# own (403 for any other, before anything is read).
+
+#: Outcome rows one trajectory detail covers (oldest first).
+TRAJECTORY_DETAIL_MAX_ROWS = 5000
+TRAJECTORY_LIST_MAX = 200
+
+
+def _trajectory_scope(caller: _Caller, app_id: str) -> None:
+    if caller.service_id is not None and caller.service_app_id != app_id:
+        raise HTTPException(403, "service credential is scoped to another application")
+
+
+@admin_router.get("/applications/{app_id}/trajectories")
+async def list_trajectories(
+        app_id: str, request: Request, since: str | None = None,
+        until: str | None = None,
+        limit: int = Query(50, ge=1, le=TRAJECTORY_LIST_MAX),
+        offset: int = Query(0, ge=0),
+        caller: _Caller = Depends(require_admin_or_service)) -> dict:
+    """B72 step 4: the application's trajectories seen in `[since, until]`
+    (default: the last 7 days), most recently active first. Figures cover the
+    window only; the detail route covers the whole trajectory."""
+    _trajectory_scope(caller, app_id)
+    until_dt = _parse_export_dt(until) or dt.datetime.now(dt.timezone.utc)
+    since_dt = _parse_export_dt(since) or (until_dt - dt.timedelta(days=7))
+    O = RoutingOutcome
+    served = O.status == "ok"
+    model_call = served & O.cache_hit.is_(False)
+    last_seen = func.max(O.ts)
+    q = (select(
+            O.trajectory_key,
+            func.count().label("calls"),
+            func.sum(case((served, 1), else_=0)).label("served"),
+            func.sum(O.cost_usd).label("cost_usd"),
+            func.sum(O.latency_ms).label("latency_ms_total"),
+            func.sum(O.prompt_tokens).label("prompt_tokens"),
+            func.sum(O.completion_tokens).label("completion_tokens"),
+            func.sum(O.cached_prompt_tokens).label("cached_prompt_tokens"),
+            func.count(func.distinct(case((model_call, O.chosen)))).label("models_used"),
+            func.sum(case((O.onprem_only.is_(True), 1), else_=0)).label("onprem_only_calls"),
+            func.sum(case((O.placement_raised_to.is_not(None), 1), else_=0))
+                .label("placement_raised_calls"),
+            func.min(O.ts).label("first_seen"),
+            last_seen.label("last_seen"))
+         .where(O.application_id == app_id, O.trajectory_key.is_not(None),
+                O.ts >= since_dt, O.ts <= until_dt)
+         .group_by(O.trajectory_key)
+         .order_by(last_seen.desc(), O.trajectory_key.asc())
+         .offset(offset).limit(limit + 1))
+    async with request.app.state.db.session() as session:
+        if await store.get_application(session, app_id) is None:
+            raise HTTPException(404, "application not found")
+        rows = (await session.execute(q)).all()
+    more = len(rows) > limit
+    items = []
+    for r in rows[:limit]:
+        items.append({
+            "trajectory_key": r.trajectory_key,
+            "anonymous": r.trajectory_key == "-",
+            "first_seen": _export_iso(r.first_seen), "last_seen": _export_iso(r.last_seen),
+            "calls": int(r.calls), "served": int(r.served or 0),
+            "cost_usd": float(r.cost_usd or 0.0),
+            "latency_ms_total": float(r.latency_ms_total or 0.0),
+            "prompt_tokens": int(r.prompt_tokens or 0),
+            "completion_tokens": int(r.completion_tokens or 0),
+            "cached_prompt_tokens": (None if r.cached_prompt_tokens is None
+                                     else int(r.cached_prompt_tokens)),
+            "models_used": int(r.models_used or 0),
+            "onprem_only_calls": int(r.onprem_only_calls or 0),
+            "placement_raised_calls": int(r.placement_raised_calls or 0),
+        })
+    return {"application_id": app_id, "since": _export_iso(since_dt),
+            "until": _export_iso(until_dt), "offset": offset, "trajectories": items,
+            "next_offset": offset + limit if more else None}
+
+
+#: Outcome columns the trajectory summary and timeline read. Content-free.
+_TRAJECTORY_COLUMNS = (
+    "request_id", "ts", "status", "cache_hit", "chosen", "tier_target", "cost_usd",
+    "guard_cost_usd", "latency_ms", "prompt_tokens", "completion_tokens",
+    "cached_prompt_tokens", "onprem_only", "placement_raised_to", "placement_raised_by",
+    "inherited_entity_types", "eligible", "attempts")
+
+
+@admin_router.get("/applications/{app_id}/trajectories/{trajectory_key}")
+async def trajectory_detail(
+        app_id: str, trajectory_key: str, request: Request,
+        caller: _Caller = Depends(require_admin_or_service)) -> dict:
+    """B72 step 4: one trajectory's task-level summary (calls, cost, latency,
+    models, switches, re-sent and cached prompt tokens, placement
+    tightenings), its per-call timeline, and what its live envelope holds
+    now. Oldest first, capped at `TRAJECTORY_DETAIL_MAX_ROWS` (`truncated`
+    says the summary covers only the first that many calls)."""
+    _trajectory_scope(caller, app_id)
+    if not is_valid_key(trajectory_key):
+        raise HTTPException(422, "trajectory_key must be 32 hex characters or '-'")
+    O = RoutingOutcome
+    limit = TRAJECTORY_DETAIL_MAX_ROWS
+    now = dt.datetime.now(dt.timezone.utc)
+    async with request.app.state.db.session() as session:
+        if await store.get_application(session, app_id) is None:
+            raise HTTPException(404, "application not found")
+        outs = (await session.execute(
+            select(O).where(O.application_id == app_id, O.trajectory_key == trajectory_key)
+            .order_by(O.ts.asc(), O.request_id.asc()).limit(limit + 1))).scalars().all()
+        # Read-only: the envelope's live rows, exactly what `read` would see.
+        env = (await session.execute(
+            select(TrajectoryEnvelope.entity_types, TrajectoryEnvelope.expires_at)
+            .where(TrajectoryEnvelope.application_id == app_id,
+                   TrajectoryEnvelope.trajectory_key == trajectory_key,
+                   TrajectoryEnvelope.expires_at > now))).all()
+    if not outs:
+        raise HTTPException(404, "trajectory not found")
+    truncated = len(outs) > limit
+    rows = [{c: getattr(o, c) for c in _TRAJECTORY_COLUMNS} for o in outs[:limit]]
+    live_types = sorted({t for types, _e in env for t in (types or [])})
+    expires = max((e for _t, e in env), default=None)
+    return {"application_id": app_id, "truncated": truncated,
+            "summary": trajectory_summary(trajectory_key, rows),
+            "calls": timeline(rows),
+            "envelope": {"live_entity_types": live_types,
+                         "expires_at": _export_iso(expires) if expires else None}}
 
 
 @admin_router.get("/pricing-warnings")
