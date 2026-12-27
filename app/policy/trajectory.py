@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import math
 import re
 from dataclasses import dataclass
 from typing import Protocol
@@ -157,14 +158,72 @@ class DbTrajectoryStore:
             await s.commit()
 
 
-async def prune_envelopes(session, now: dt.datetime | None = None) -> int:
-    """Delete expired observations (caller commits). Returns rows deleted."""
-    from sqlalchemy import delete
+#: Rows one prune batch deletes, and batches one run may take (B72).
+PRUNE_BATCH = 5000
+PRUNE_MAX_BATCHES = 20
+#: Default grace past `expires_at` before a row is deleted, absorbing clock
+#: skew between replicas. `SP_TRAJECTORY_PRUNE_GRACE_HOURS` overrides it.
+PRUNE_GRACE = dt.timedelta(hours=1)
+
+
+def prune_grace_from_env(raw: str | None) -> dt.timedelta:
+    """The grace from `SP_TRAJECTORY_PRUNE_GRACE_HOURS`. Unset, unparseable,
+    negative or non-finite falls back to the default: a negative grace would
+    delete envelopes that are still live."""
+    if raw is None or raw.strip() == "":
+        return PRUNE_GRACE
+    try:
+        hours = float(raw)
+    except ValueError:
+        return PRUNE_GRACE
+    if not math.isfinite(hours) or hours < 0:
+        return PRUNE_GRACE
+    return dt.timedelta(hours=hours)
+
+
+async def prune_envelopes(session, now: dt.datetime | None = None, *,
+                          grace: dt.timedelta = dt.timedelta(0),
+                          limit: int | None = None) -> int:
+    """Delete observations with `expires_at <= now - grace`, at most `limit`
+    of them (caller commits). Returns rows deleted.
+
+    Only rows that are already dead go: `read` and `add` ignore every row
+    with `expires_at <= now`, and `grace >= 0`, so a deleted row could not
+    have changed any decision. Idempotent, so every replica may run it."""
+    from sqlalchemy import delete, select
     from app.apps.models import TrajectoryEnvelope
+    if grace < dt.timedelta(0):
+        raise ValueError("prune grace must not be negative")
     now = now or dt.datetime.now(dt.timezone.utc)
-    result = await session.execute(
-        delete(TrajectoryEnvelope).where(TrajectoryEnvelope.expires_at <= now))
+    dead = TrajectoryEnvelope.expires_at <= now - grace
+    stmt = delete(TrajectoryEnvelope)
+    if limit is None:
+        stmt = stmt.where(dead)
+    else:
+        ids = (select(TrajectoryEnvelope.id).where(dead)
+               .order_by(TrajectoryEnvelope.id).limit(limit))
+        stmt = stmt.where(TrajectoryEnvelope.id.in_(ids))
+    result = await session.execute(stmt.execution_options(synchronize_session=False))
     return result.rowcount
+
+
+async def prune_expired_envelopes(db, *, now: dt.datetime | None = None,
+                                  grace: dt.timedelta = PRUNE_GRACE,
+                                  batch: int = PRUNE_BATCH,
+                                  max_batches: int = PRUNE_MAX_BATCHES) -> int:
+    """One prune run: bounded batches, each in its own short transaction, so
+    a large backlog never holds one long lock. Stops at a short batch or after
+    `max_batches` (the next run continues). Returns rows deleted."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    total = 0
+    for _ in range(max_batches):
+        async with db.session() as s:
+            n = await prune_envelopes(s, now, grace=grace, limit=batch)
+            await s.commit()
+        total += n
+        if n < batch:
+            break
+    return total
 
 
 def _aware(ts: dt.datetime) -> dt.datetime:

@@ -18,7 +18,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.api.admin_routes import admin_router
 from app.api.metrics_routes import metrics_router
 from app.api.external_metrics_routes import external_metrics_router
-from app.policy.trajectory import DbTrajectoryStore, prune_envelopes
+from app.policy.trajectory import (
+    DbTrajectoryStore, prune_expired_envelopes, prune_grace_from_env)
 from app.api.bus import DecisionBus
 from app.api.openai_errors import CODE_INVALID_REQUEST, error_payload
 from app.api.pg_bridge import PgDecisionBridge
@@ -149,14 +150,13 @@ async def _observation_loop(app: FastAPI) -> None:
                 async with app.state.db.session() as s:
                     n = await apps_store.prune_observations(
                         s, older_than_hours=cfg.seed_window_hours)
-                    # B72: expired trajectory-envelope observations.
-                    await prune_envelopes(s)
                     await s.commit()
                 logging.getLogger("serving.routing").info(
                     "observation log pruned rows=%d", n)
             except Exception:
                 logging.getLogger("serving.routing").warning(
                     "observation log prune failed", exc_info=True)
+            await prune_trajectory_envelopes(app)
             # P2b-2 Task 6: the same hourly beat also prunes routing_outcomes
             # (+ outcome_feedback), in its own guarded session -- a failure
             # here must never block the observation prune above (or vice
@@ -175,6 +175,23 @@ async def _observation_loop(app: FastAPI) -> None:
                 except Exception:
                     logging.getLogger("serving.routing").warning(
                         "routing outcomes prune failed", exc_info=True)
+
+
+async def prune_trajectory_envelopes(app: FastAPI) -> int:
+    """B72: delete trajectory-envelope rows past their TTL plus the grace
+    (`app/policy/trajectory.py::prune_expired_envelopes`). Its own guarded
+    run: a failure here never costs the observation or outcome prune, and is
+    only logged. Counts only -- no key, no type -- reach the log."""
+    log = logging.getLogger("serving.policy")
+    try:
+        n = await prune_expired_envelopes(
+            app.state.db, grace=prune_grace_from_env(
+                os.environ.get("SP_TRAJECTORY_PRUNE_GRACE_HOURS")))
+    except Exception:
+        log.warning("trajectory envelope prune failed", exc_info=True)
+        return 0
+    log.info("trajectory envelopes pruned rows=%d", n)
+    return n
 
 
 def _log_flusher_death(task: "asyncio.Task[None]") -> None:
