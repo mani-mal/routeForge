@@ -43,6 +43,10 @@ _TOP_KEYS = {"mode", "scan", "on_oversize", "deterministic", "classifier", "judg
 #: B131: the key an app's guard uses to reference a deployment preset. Never a
 #: parser key, so a preset body cannot itself name a preset (no nesting).
 PRESET_KEY = "preset"
+#: A category name an earlier release reported for a `sequence_classifier`'s
+#: generic top label. Stored configs may still name it; it is read as its
+#: readable replacement so such a config keeps matching (never a silent unblock).
+LEGACY_CATEGORIES = {"label_1": "malicious"}
 
 
 class GuardConfigError(ValueError):
@@ -212,6 +216,7 @@ def _parse_classifier(block: Any) -> ClassifierCfg:
         raise GuardConfigError("bad_min_score")
     if not 0.0 <= float(score) <= 1.0:
         raise GuardConfigError("bad_min_score")
+    cats = list(dict.fromkeys(LEGACY_CATEGORIES.get(c, c) for c in cats))
     return ClassifierCfg(model, tuple(cats), float(score))
 
 
@@ -254,8 +259,13 @@ def _parse_category_actions(v: Any) -> tuple[tuple[str, CategoryAction], ...]:
             raise GuardConfigError("bad_category_action")
         if action not in CATEGORY_ACTIONS:
             raise GuardConfigError("bad_category_action")
-        out.append((cat, action))
-    return tuple(sorted(out))
+        out.append((LEGACY_CATEGORIES.get(cat, cat), action))
+    # A legacy key and its replacement may both be present: keep the stricter action.
+    merged: dict[str, CategoryAction] = {}
+    for cat, action in out:
+        if cat not in merged or MODE_RANK[action] > MODE_RANK[merged[cat]]:
+            merged[cat] = action
+    return tuple(sorted(merged.items()))
 
 
 def resolve_guard_preset(raw: Any, presets: Any) -> tuple[Any, str | None]:

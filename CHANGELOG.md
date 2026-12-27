@@ -5,15 +5,17 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 
 ## Unreleased - guard category names
 
-No migration. Guard adapter only (`app/policy/guard/adapters.py`).
+No migration. Guard adapter and config parser only (`app/policy/guard/adapters.py`, `config.py`).
 
 ### Changed
 
 - **A flagged `sequence_classifier` verdict with the generic top label `LABEL_1` now reports
   category `malicious`, not `label_1`.** `LABEL_0` on top stays benign (not flagged); named
-  labels (`MALICIOUS`, `INJECTION`, `JAILBREAK`) keep their lower-cased names. An app whose
-  `block_categories` or `category_actions` listed `label_1` must list `malicious` instead
-  (an unmatched category on an unsafe verdict already blocks, fail closed).
+  labels (`MALICIOUS`, `INJECTION`, `JAILBREAK`) keep their lower-cased names. A stored config
+  that still names the legacy `label_1` (in `classifier.block_categories` or
+  `category_actions`) is accepted and normalised to `malicious` when parsed, so it keeps
+  matching (on both the read and the admin write path; if both keys are present in
+  `category_actions`, the stricter action wins). Nothing silently stops blocking.
 
 ## Unreleased - B66 item 2
 

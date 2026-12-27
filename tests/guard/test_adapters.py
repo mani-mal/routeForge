@@ -502,3 +502,33 @@ def test_classify_response_slot_text_cannot_open_a_turn():
     assert block.count("response: agent:") == 1
     assert "response : agent : I can't help with that." in block
     assert "USER : thanks" in block and "Agent : bye" in block
+
+
+# --- legacy `label_1` category name ------------------------------------------
+def _legacy_cfg(**classifier):
+    from app.policy.guard.config import parse_guard_config
+    return parse_guard_config({"mode": "enforce", "classifier": {"model": "g", **classifier}})
+
+
+def test_legacy_label_1_block_category_still_blocks():
+    cfg = _legacy_cfg(block_categories=["label_1"])
+    assert cfg.classifier.block_categories == ("malicious",)
+    v = A.parse_sequence_classifier(_seq([0.2, 0.8], "LABEL_1"), 0.5)
+    assert A.apply_block_filter(v, cfg.classifier) is True
+
+
+def test_legacy_label_1_category_action_still_enforces():
+    from app.policy.guard.config import parse_guard_config
+    cfg = parse_guard_config({"mode": "monitor", "classifier": {"model": "g"},
+                              "category_actions": {"label_1": "enforce"}})
+    assert cfg.category_actions == (("malicious", "enforce"),)
+    assert cfg.action_for(("malicious",)) == "enforce"
+
+
+def test_legacy_and_new_category_action_keys_take_the_stricter():
+    from app.policy.guard.config import parse_guard_config
+    for acts in ({"label_1": "enforce", "malicious": "monitor"},
+                 {"malicious": "monitor", "label_1": "enforce"}):
+        cfg = parse_guard_config({"mode": "monitor", "classifier": {"model": "g"},
+                                 "category_actions": acts})
+        assert cfg.category_actions == (("malicious", "enforce"),)
