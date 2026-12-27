@@ -28,7 +28,8 @@ Code: `app/apps/snapshot.py` (snapshot builder), `app/api/admin_routes.py`
 `app/eval/proposal.py` (proposal load/validate/apply), `app/eval/simulate.py` (replay +
 report), `app/eval/shadow.py` (shadow prices, P3c-1), `app/eval/uncertainty.py` (ranges,
 P3c-3), `app/eval/capacity.py` (capacity, P3c-4), `app/eval/advisor_report.py` (Switchyard advisor
-report, B105), `scripts/policy_simulate.py` (CLI).
+report, B105), `app/eval/switch_cost.py` (switch-cost replay, B72 step 6, §14),
+`scripts/policy_simulate.py` (CLI).
 
 ## 1. Three inputs
 
@@ -327,6 +328,7 @@ the three, the CLI exits `2` (an argparse usage error, since there is nothing to
 | `2` | an input failed to load, validate or apply — a bad export, an invalid proposal (unknown key, bad value, a container of the wrong type), a malformed snapshot (a missing or mistyped nested key, named by its dotted path), a snapshot that loads structurally but fails **deep** validation during `simulate()`/`shadow_prices()` (for example a provider the running deployment's own `config/` never declared), a `--config-dir` that cannot load (missing key, bad YAML, a failed config lint), neither `--proposal` nor `--shadow-prices` given, `--max-relaxations < 1`, or a shadow-prices eligible-superset invariant breach (`ShadowInvariantError`, printed as `error: internal invariant: ...` — spec §3; a relaxation narrowed some row's eligible set, which should never happen since every relaxation only widens eligibility, so it means a bug, not a reportable finding). A relaxation that newly **rejects** a baseline-routed row is *not* a breach — it is reported as `newly_rejected` (§8.4) and exits `0`. `--scenarios` combined with `--proposal` or `--shadow-prices` (an argparse usage error), neither `--proposal` nor `--shadow-prices` nor `--scenarios` given (also an argparse usage error), an invalid scenarios file (named `scenarios[<i>](<name>).proposal.<path>`), a `--since` that is not a timestamp, a `--min-agreement` outside `[0, 1]`, and a `--scenarios` comparison invariant breach (`ComparisonInvariantError`, printed as `error: internal invariant: ...` — two scenarios disagreed about the rows, excluded counts or baseline they share by construction, which means a bug, never a reportable result) are also exit `2`. So are an `--uncertainty` tuning flag given without `--uncertainty`, a tuning value out of range, and a `--quality-posteriors` file that does not load or does not match its own `set_id` (§10.3). So are a `--capacity` file that does not load or validate, a capacity flag out of range, a capacity tuning flag or a `workload.volume_scale` with no capacity stated anywhere, `--capacity` with none of `--proposal`, `--scenarios` and `--shadow-prices` (for example with `--switchyard-report`), an asserted endpoint latency above 24 hours when a capacity is stated (§11.4), and `--capacity-ranges` without `--uncertainty`, without a stated capacity or without `--proposal`, or `--capacity-block` without `--capacity-ranges` (§11.10) — each printed as `error: capacity: …`. Nothing is written; the offending location is on stderr — never a traceback. |
 | `3` | the proposal (or any scenario) introduces new rejections and `--fail-on-new-rejections` was passed |
 | `4` | the lower of model agreement and outcome agreement (§5) is below `--min-agreement`, or there is no comparable row. Nothing is written. The message names both rates and both outcome-disagreement counts |
+| `5` | `--switch-cost` (§14) found nothing evaluable: no sequence with two or more model calls and two or more eligible candidates on a later call. Prints `not evaluable` and the reason counts; nothing is written |
 
 The CLI is file-based only: no DB, no `app.api` import, no network
 (`tests/eval/test_isolation.py` pins that `app/eval` is never imported by serving code, and
@@ -2515,3 +2517,103 @@ counts and numbers. A state label is matched against and never printed.
   application and including the unmatched rows (§10.2).
 - `share` is a sample of the export's calls, not of a population: with few rows the matched
   count is only approximately the declared fraction.
+
+## 14. Switch cost over recorded sequences (B72 step 6, replay only)
+
+**This is a replay of recorded traffic. It says nothing about live routing.** The live
+router does not have a switch-cost term and this mode does not add one: no code under
+`app/routing`, `app/gateway`, `app/policy` or `app/api` changed, and no column was added.
+A live or shadow version is parked (owner decision, 2026-12-27).
+
+### 14.1 What it answers
+
+Research note [`trajectory-feasible-routing.md`](../research/trajectory-feasible-routing.md)
+§3 writes an agent task's cost as `Σ_t cost_t(e_t) + λ_S · switch_t(e_{t−1}, e_t)`: leaving
+an endpoint forfeits the prefix it had cached. Over the recorded sequences of an export, this
+mode reports how many endpoint switches today's per-call ranking made, how much prefix they
+forced the next endpoint to process again, and what a switch-aware pick **among the same
+recorded eligible candidates** would have done (experiments T-E2/T-E3, offline).
+
+### 14.2 Running it
+
+```bash
+uv run python scripts/policy_simulate.py --export outcomes.ndjson \
+  --snapshot snapshot.json --switch-cost [--switch-lambda 1.0] [--since TS] --out results/sw
+```
+
+`--switch-cost` is a mode of its own: combined with `--proposal`, `--scenarios`,
+`--shadow-prices`, `--switchyard-report`, a narrowing forecast, `--capacity`,
+`--uncertainty`, `--min-agreement` or `--fail-on-new-rejections` it is exit `2`.
+`--switch-lambda` (λ_S, default `1.0`, must be `>= 0`) without `--switch-cost` is exit `2`.
+`--config-dir` is not read. It writes `switch_cost.json` (`routeforge.switch-cost/v1`) and
+`switch_cost.md`. **Without `--switch-cost` every other mode's output is byte-identical to
+what it was before** (`tests/eval/test_switch_cost_cli.py` pins it against outputs written
+by the previous release).
+
+**Exit `5` — not evaluable.** When no sequence has two or more model calls with two or more
+eligible candidates on a later call, it prints `not evaluable` and the reason counts to
+stdout, writes nothing, and exits `5`. The counts: `no_sequence_key` (model calls with
+neither a trajectory key nor a session label), `anonymous_key`, `single_call_sequences`,
+`sequences_without_a_choice`, `one_eligible_candidate` and `no_cache_report` (model calls
+over the whole export).
+
+### 14.3 The method
+
+- **Sequences.** Keyed as B72 step 4 and B82 key a predecessor: the same application and
+  `trajectory_key`, else the same `session` label. Only served model calls count (status
+  `ok`, not a semantic-cache hit, `chosen` set), ordered by `(ts, request_id)`. The anonymous
+  key `-` mixes unrelated calls, so its rows are counted (`anonymous_key`) and not evaluated.
+- **The prefix of a pair** (from the recorded rows; both strategies use the same figure):
+  `measured` when the later call stayed on the earlier call's endpoint and that endpoint
+  reported `cached_prompt_tokens` (clamped to the earlier prompt); otherwise
+  `estimated_from_growth`, the earlier call's whole prompt when the prompt did not shrink
+  (research note §2.2's reading, an upper bound); otherwise `unknown`, which is not priced.
+- **The price of a switch** to endpoint `e`: `prefix × (input_e − cached_input_e) / 1e6`,
+  from the snapshot's `settings.pricing.models` and the onboarded rows' `price_input` /
+  `price_cached_input`. **When `e` declares no cached-input price** the fallback is the
+  pricing code's own rule (`app/routing/pricing.py::price_call`): cached tokens bill at the
+  full input rate, so the discount, and the switch's USD, is `0`. The switch is still
+  counted, its tokens still reported, and it is listed under `unpriced_switches.no_cached_price`.
+  No discount is invented.
+- **What may be picked** on a call: the recorded `eligible` names that the recorded `scoring`
+  record scored, minus any the row rejects with a code, any that failed on that call
+  (`backend_errors`, or the non-served attempts of a `failover` row), and any whose tier
+  (from the snapshot) is unknown or below the recorded floor (`scoring.tier_downgrade.to`
+  when present, else `tier_target`; CLAUDE.md rule 8). A call keeps its recorded `chosen`
+  under both strategies when it has one eligible candidate, no scoring record, no floor, is an
+  `escalation` row, or has nothing pickable; these are counted in `fixed_calls`.
+- **(a) per-call:** the highest recorded score among the pickable candidates (ties: lower
+  `est_usd`, then name) — today's ranking replayed. `per_call_agrees_with_record` says how
+  often that is the recorded `chosen`.
+- **(b) switch-aware:** along its own path, each candidate other than (b)'s previous pick
+  loses `w_cost × λ_S × switch_usd / max_est_usd` from its recorded score — the switch on the
+  cost term's own scale, so `λ_S = 1` weighs a dollar of re-processed prefix like a dollar of
+  the call's own estimated cost. `λ_S = 0` is (a).
+
+Invariants, each pinned in `tests/eval/test_switch_cost.py`: (b) only reorders inside the
+recorded eligible set; it never picks a candidate below the recorded floor, rejected with a
+code, or failed on that call; a call with one eligible candidate is never changed.
+
+### 14.4 Output
+
+`switch_cost.json`: `inputs` (export and snapshot hashes, `since`, `switch_lambda`), `rows`,
+`sequences` (`keyed`, `evaluated`, `by_kind`), `not_evaluable_reasons`, `fixed_calls`,
+`per_call_agrees_with_record`, `pair_sources` (`measured` / `estimated_from_growth` /
+`unknown` over every consecutive pair), `strategies.per_call` and `strategies.switch_aware`
+(each: `switches`, `switches_per_sequence`, `switch_tokens`, `switch_cost_usd`,
+`call_cost_est_usd` — the recorded router estimate of the picked candidates —,
+`switch_sources`, `unpriced_switches`), `decisions_changed` (count and the request ids, by
+sequence ordinal) and `per_sequence`. Content-free: application ids, request ids, ordinals,
+counts and USD. No trajectory key and no session label is written.
+
+### 14.5 Limits
+
+- (b) is greedy, one call ahead, not the optimal sequence (that is the feasible trajectory
+  oracle of research note §4 step 7, not built).
+- Recorded scores are taken as given; a different pick's quality, latency and failure are not
+  modelled, and nor is whether the endpoint's cache would still have been warm.
+- The prefix is the recorded client prompt size: tokenizers differ between endpoints, and
+  `estimated_from_growth` is an upper bound.
+- On the 2026-12-27 lab export (16,263 rows) the mode is `not evaluable`: no row has a
+  trajectory key or a session label, 98.7% of model calls had one eligible candidate, and no
+  row carries `cached_prompt_tokens`.
