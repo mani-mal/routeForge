@@ -5,12 +5,15 @@ capacity and shadow modules of origin/main 2d777a7 -- the tree BEFORE the
 spread (`GENERATED_FROM`) -- from the CASES below (`generate()`, run in an
 export of that tree). A file regenerated from the current tree would only
 say the tree agrees with itself, so never regenerate one to make this pass.
+(To regenerate, copy this file and `capacity_regression.py` into the export.)
 
 - No `output_tokens_per_minute` stated: the block is byte-identical.
-- One stated: by design, only the output-token figures change (the stated
-  limit's utilisation, the output-token demand, and a headline peak that is
-  on that limit), and four disclosure keys are added. Every other figure
-  -- concurrency, requests, `tokens_per_minute`, service time -- is
+- One stated: by design, only the output-token figures of an endpoint that
+  states it change (the stated limit's utilisation, its output-token demand
+  in both arms, and a headline peak on that limit), and the disclosure keys
+  are added (`capacity_regression.py` says exactly what is taken out). Every
+  other figure -- concurrency, requests, `tokens_per_minute`, service time,
+  and every figure of an endpoint that states no output limit -- is
   byte-identical.
 """
 from __future__ import annotations
@@ -25,6 +28,7 @@ from pathlib import Path
 from app.eval.capacity import CapacityPlan, capacity_block
 from app.eval.shadow import shadow_prices
 from app.eval.simulate import ArmResult, RowResult
+from tests.eval.capacity_regression import without_output_figures
 from tests.eval.sim_fixtures import BASE_SETTINGS, make_row
 from tests.eval.test_capacity import (
     _DROP_MID,
@@ -44,9 +48,6 @@ from tests.eval.test_shadow_capacity import world as shadow_world
 
 EXPECTED = Path(__file__).parent / "fixtures" / "capacity_pre_item6"
 BASE = "2d777a7"
-#: Keys item 6 adds beside a stated output-token limit.
-ADDED = ("output_tokens_moved_share", "output_tokens_after_window", "output_tokens_spread",
-         "output_tokens_after_window_share")
 OTPM = "output_tokens_per_minute"
 
 _NO_OTPM = {"local-cheap": {k: v for k, v in LIMITS["local-cheap"].items() if k != OTPM}}
@@ -143,21 +144,6 @@ def _expected(name: str) -> dict:
     return json.loads((EXPECTED / f"{name}.json").read_text(encoding="utf-8"))
 
 
-def _without_output_figures(node):
-    """Everything but what item 6 changes by design: any figure keyed
-    `output_tokens_per_minute` (a stated limit's utilisation, the demand),
-    a peak object on that limit, `output_tokens_spanning_share`'s
-    neighbours `ADDED`, and the shadow load cells of that limit."""
-    if isinstance(node, dict):
-        if node.get("limit") == OTPM:
-            return "peak on output_tokens_per_minute"
-        return {key: _without_output_figures(value) for key, value in node.items()
-                if key != OTPM and key not in ADDED}
-    if isinstance(node, list):
-        return [_without_output_figures(value) for value in node]
-    return node
-
-
 def test_without_an_output_limit_the_block_is_byte_identical():
     for name in ("one_endpoint_no_output_limit", "fitted_moved_no_output_limit",
                  "long_generations_no_output_limit", "shadow_no_output_limit"):
@@ -171,7 +157,7 @@ def test_with_an_output_limit_only_the_output_token_figures_change():
                  "fitted_moved_output_limit", "long_generations_output_limit",
                  "shadow_output_limit"):
         now, before = _block(name), _expected(name)
-        assert _without_output_figures(now) == _without_output_figures(before), name
+        assert without_output_figures(now) == without_output_figures(before), name
         if now != before:
             changed.append(name)
     # The long generations are the case the spread is for: its figures move.

@@ -36,8 +36,8 @@ from collections import Counter
 from app.config.schema import PolicyCfg, Settings
 from app.eval.capacity import (MATERIAL_REPLAY_SHARE, NO_RANGE_NOTE, NO_REMEDY_NOTE, VOLUME_NOTE,
                                CapacityPlan, LoadCache, _pct, after_window_shares, capacity_block,
-                               caveat_lines, demand_differs, headline_text, spreads_output,
-                               too_short_text, window_lines)
+                               caveat_lines, demand_differs, endpoint_spreads, headline_text,
+                               spreads_output, too_short_text, window_lines)
 from app.eval.outcomes import _fmt, _round6
 from app.eval.scenario import app_rules, build_scenario, close_scenario
 from app.eval.simulate import (
@@ -529,7 +529,7 @@ def _capacity_entry(block: dict, cache: LoadCache, plan: CapacityPlan) -> dict:
     for slug in sorted(plan.limits):
         if not plan.limits[slug] or not demand_differs(
                 cache.current.get(slug), cache.proposed.get(slug),
-                spread="output_tokens_per_minute" in plan.limits[slug]):
+                spread=endpoint_spreads(block, slug)):
             continue
         figures = block["endpoints"][slug]
         endpoints[slug] = {

@@ -381,3 +381,35 @@ def test_the_shadow_load_table_uses_the_spread_and_says_so():
                                       capacity=CapacityPlan(limits=SHADOW_LIMITS)))
     assert "output_tokens_spread" not in plain["capacity"]
     assert capacity.SPREAD_NOTE not in render_shadow_section(plain)
+
+
+# --- one basis for both arms (review I1) and the comparison note (M1) -------------
+
+def test_a_limit_stated_only_in_the_proposal_spreads_both_arms():
+    """A no-op routing proposal that states an output limit only for its
+    proposed arm: both arms' output-token demand is on the spread basis, so
+    the two demand rows are equal and nothing reads as a change."""
+    body = {"capacity": {"e": {"output_tokens_per_minute": 6000.0}}}
+    block = capacity_block(_burst(), _plan(e={"max_concurrency": 20.0}), body)
+    current, proposed = (block["endpoints"]["e"][arm] for arm in ("current", "proposed"))
+    assert current["demand"]["output_tokens_per_minute"] == \
+        proposed["demand"]["output_tokens_per_minute"]
+    assert current["demand"]["output_tokens_per_minute"]["peak"] == 6000.0
+    assert "output_tokens_per_minute" not in current["limits"]
+    assert current["output_tokens_moved_share"] == proposed["output_tokens_moved_share"] == 0.5
+    text = render_capacity_section(block)
+    assert "| output_tokens_per_minute | current | 6000 |" in text
+    assert "| output_tokens_per_minute | proposed | 6000 |" in text
+    assert text.count(capacity.SPREAD_NOTE) == 1
+    # Another endpoint that states nothing keeps the arrival basis.
+    assert capacity.endpoint_spreads(block, "e") and not capacity.endpoint_spreads(block, "f")
+
+
+def test_a_comparison_prints_the_spread_note_when_a_later_scenario_spreads():
+    from app.eval.capacity import intro_lines
+    plain = capacity_block(_burst(), _plan(e={"max_concurrency": 20.0}))
+    later = capacity_block(_burst(), _plan(e={"max_concurrency": 20.0}),
+                           {"capacity": {"e": {"output_tokens_per_minute": 6000.0}}})
+    assert capacity.SPREAD_NOTE not in intro_lines(plain, ranged=False)
+    assert capacity.SPREAD_NOTE in intro_lines(
+        plain, ranged=False, spread=any(map(capacity.spreads_output, (plain, later))))

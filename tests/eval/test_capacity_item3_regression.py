@@ -25,6 +25,7 @@ from pathlib import Path
 
 from app.eval.capacity import CapacityPlan, capacity_block
 from app.eval.simulate import RowResult
+from tests.eval.capacity_regression import without_output_figures
 from tests.eval.sim_fixtures import make_row
 from tests.eval.test_capacity import (
     _DROP_MID,
@@ -111,13 +112,12 @@ def test_without_an_output_limit_the_block_is_byte_identical():
 
 
 def test_with_an_output_limit_only_the_disclosure_and_the_output_figures_change():
-    from tests.eval.test_capacity_item6_regression import _without_output_figures
     for name in ("one_endpoint_all_limits", "replayed_three_endpoints",
                  "moved_rows_endpoint_mean"):
         block, found = _strip_disclosure(_block(name))
         assert found, name                       # beside every stated output limit
         assert "service_fits" not in block
-        assert _without_output_figures(block) == _without_output_figures(
+        assert without_output_figures(block) == without_output_figures(
             json.loads(_expected(name))), name
 
 

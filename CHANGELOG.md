@@ -15,7 +15,8 @@ nothing in the serving path changes, and no DB column.
   be counted in the bucket it arrived in, although the endpoint produces them over the
   whole service time; on the 2026-12-26 lab export 20.7% of `inkling-2-mini`'s output
   tokens came from requests that ran past their arrival bucket, past the design's 10%
-  trigger. For an endpoint that states the limit, each row's tokens are now spread evenly
+  trigger. For an endpoint that states the limit (in either arm: both arms then share the
+  spread basis), each row's tokens are now spread evenly
   over `[arrival, arrival + S)`, `S` its service time in that arm exactly as item 3 resolves
   it (recorded, fitted with its clamp, mean, replay, asserted), in whole tokens: each bucket
   gets the whole part of its share of the milliseconds and the leftover tokens go to the

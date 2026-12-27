@@ -1043,7 +1043,8 @@ def window_p95(values: list[float], window_buckets: int) -> float:
 
 def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
                volume: Callable[[str], float], *, window_buckets: int,
-               bucket_seconds: int, fitted: bool = False) -> dict:
+               bucket_seconds: int, fitted: bool = False,
+               spread: bool | None = None) -> dict:
     """One endpoint in one arm: demand per dimension, and utilisation of
     each STATED limit. Three figures per demand, never a peak alone:
 
@@ -1065,11 +1066,14 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
     `fitted` (B66 item 3): some endpoint of the block has a fit set, so the
     arm reports `endpoint_fit` among its sources and its clamped rows. Without
     one the keys are exactly what they were before the fit existed.
-    `output_tokens_spanning_share` (B66 item 6) is reported only beside a
-    stated `output_tokens_per_minute`."""
+    `spread` (B66 item 6): the output-token figures are the spread tokens,
+    and the spread's keys are reported. `capacity_block` decides it per
+    endpoint from BOTH arms' limits, so the two arms share one basis; by
+    default, whether this arm states `output_tokens_per_minute`."""
     load = load or EndpointLoad()
     no_service_time = "tier_default" in load.replay_sources
-    spread = "output_tokens_per_minute" in limits
+    if spread is None:
+        spread = "output_tokens_per_minute" in limits
     scaled = {index: _scaled(per_app, volume) for index, per_app in sorted(load.cells.items())}
     # Totals from exact per-application integers, scaled once.
     totals: dict[str, list[int]] = {}
@@ -1382,10 +1386,15 @@ def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict 
                               last_bucket=last, means=means, fits=fits)
     loads = {"current": cache.current, "proposed": cache.proposed}
     slugs = sorted({slug for arm in ARMS for slug in (*loads[arm], *limits[arm])})
+    # B66 item 6: one basis for both arms of an endpoint -- spread when either
+    # arm states `output_tokens_per_minute` (a proposal's `capacity` states
+    # limits for the proposed arm only).
+    spreads = {slug: any("output_tokens_per_minute" in limits[arm].get(slug, {})
+                         for arm in ARMS) for slug in slugs}
     block["endpoints"] = {
         slug: {arm: _arm_block(loads[arm].get(slug), limits[arm].get(slug, {}), volumes[arm],
                                window_buckets=window_buckets, bucket_seconds=bucket_seconds,
-                               fitted=bool(fits))
+                               fitted=bool(fits), spread=spreads[slug])
                for arm in ARMS}
         for slug in slugs}
     block["peak"] = {arm: _peak(block["endpoints"], arm, bucket_seconds=bucket_seconds,
@@ -1646,7 +1655,15 @@ def spreads_output(block: dict) -> bool:
         for entry in (block.get("endpoints") or {}).values() for figures in entry.values())
 
 
-def window_lines(block: dict) -> list[str]:
+def endpoint_spreads(block: dict, slug: str) -> bool:
+    """B66 item 6: True when `capacity_block` spread `slug`'s output tokens
+    (either arm states `output_tokens_per_minute`): the one basis both of
+    its arms, and the shadow load table's comparison, use."""
+    entry = (block.get("endpoints") or {}).get(slug) or {}
+    return any("output_tokens_moved_share" in figures for figures in entry.values())
+
+
+def window_lines(block: dict, *, spread: bool | None = None) -> list[str]:
     """What every scenario of one run shares: the buckets, the window and
     the rows that could not be counted."""
     window, rows = block["window"], block["rows"]
@@ -1681,7 +1698,7 @@ def window_lines(block: dict) -> list[str]:
                   "waited in the endpoint's own queue.", ""]
     if any(fit["used"] for fit in (block.get("service_fits") or {}).values()):
         lines += [FIT_ASSUMPTION_NOTE, ""]
-    if spreads_output(block):
+    if spreads_output(block) if spread is None else spread:
         lines += [SPREAD_NOTE, ""]
     if rows.get("request_started_at"):
         lines += [f"**Note:** {rows['request_started_at']} simulated row(s) record when the "
@@ -1866,13 +1883,15 @@ def scales_volume(block: dict) -> bool:
                for value in stated.values())
 
 
-def intro_lines(block: dict, *, ranged: bool, volume: bool | None = None) -> list[str]:
+def intro_lines(block: dict, *, ranged: bool, volume: bool | None = None,
+                spread: bool | None = None) -> list[str]:
     """The top of a capacity section: the caveat, the no-remedy sentence,
     the shared window, what a volume scale is when one is in use, and --
     with `--uncertainty` -- why there is no range. `volume` says whether any
-    block the section covers scales volume; by default, whether `block`
-    does (a comparison passes it for all its scenarios)."""
-    lines = [*caveat_lines(), "", NO_REMEDY_NOTE, "", *window_lines(block)]
+    block the section covers scales volume, `spread` whether any spreads
+    output tokens (B66 item 6); by default, whether `block` does (a
+    comparison passes both for all its scenarios)."""
+    lines = [*caveat_lines(), "", NO_REMEDY_NOTE, "", *window_lines(block, spread=spread)]
     if scales_volume(block) if volume is None else volume:
         lines += [VOLUME_NOTE, ""]
     if ranged:

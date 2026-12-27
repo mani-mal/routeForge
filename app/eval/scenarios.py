@@ -32,7 +32,8 @@ from datetime import datetime
 
 from app.config.schema import Settings
 from app.eval.capacity import (PEAK_COLUMN_NOTE, CapacityError, CapacityPlan, capacity_block,
-                               intro_lines, peak_text, scales_volume, scenario_lines)
+                               intro_lines, peak_text, scales_volume, scenario_lines,
+                               spreads_output)
 from app.eval.outcomes import _fmt, _round6
 from app.eval.proposal import (SCHEMA as PROPOSAL_SCHEMA, ProposalError, _validate_keys,
                                _validate_schema, apply_proposal, assumptions_block,
@@ -580,6 +581,8 @@ def render_comparison(doc: dict) -> str:
         lines += ["## Capacity", "",
                   *intro_lines(shared, ranged=bool(uncertainty),
                                volume=any(scales_volume(entry)
+                                          for entry in capacity["scenarios"]),
+                               spread=any(spreads_output(entry)
                                           for entry in capacity["scenarios"])),
                   f"Current arm peak load (the same for every scenario): "
                   f"{peak_text(shared, 'current')}.", ""]
