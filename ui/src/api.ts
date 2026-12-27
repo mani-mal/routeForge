@@ -716,6 +716,94 @@ export type PricingWarningsResponse = {
   warnings: PricingWarning[];
 };
 
+// B72 step 4: task-level reporting per trajectory
+// (GET /admin/applications/{id}/trajectories[/{key}]). Content-free by
+// contract: ids, counts, money, enums, entity TYPES and timestamps.
+export interface TrajectoryListItem {
+  trajectory_key: string;
+  anonymous: boolean;
+  first_seen: string;
+  last_seen: string;
+  calls: number;
+  served: number;
+  cost_usd: number;
+  latency_ms_total: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_prompt_tokens: number | null;
+  models_used: number;
+  onprem_only_calls: number;
+  placement_raised_calls: number;
+}
+
+export interface TrajectoryList {
+  application_id: string;
+  since: string;
+  until: string;
+  offset: number;
+  trajectories: TrajectoryListItem[];
+  next_offset: number | null;
+}
+
+export type SwitchCause = "policy" | "failover" | "score";
+
+export interface TrajectorySummary {
+  trajectory_key: string;
+  anonymous: boolean;
+  first_seen: string | null;
+  last_seen: string | null;
+  duration_s: number | null;
+  calls: number;
+  served: number;
+  semantic_cache_hits: number;
+  by_status: Record<string, number>;
+  cost_usd: number;
+  guard_cost_usd: number | null;
+  latency_ms_total: number;
+  latency_ms_mean: number | null;
+  latency_ms_max: number | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_prompt_tokens: number | null;
+  cache_reported_calls: number;
+  resent_prompt_tokens_estimate: number;
+  uncached_resent_tokens: number | null;
+  models: { model: string; calls: number; cost_usd: number }[];
+  model_switches: number;
+  switches_by_cause: Partial<Record<SwitchCause, number>>;
+  switches: { request_id: string; ts: string; from: string; to: string; cause: SwitchCause }[];
+  onprem_only_calls: number;
+  placement_raised_calls: number;
+  placement_tightenings: { request_id: string; ts: string; raised_to: string; raised_by: string[] }[];
+  inherited_calls: number;
+  inherited_entity_types: string[];
+}
+
+export interface TrajectoryCall {
+  request_id: string;
+  ts: string;
+  status: string;
+  chosen: string | null;
+  tier_target: string | null;
+  cost_usd: number;
+  latency_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_prompt_tokens: number | null;
+  cache_hit: boolean;
+  onprem_only: boolean | null;
+  placement_raised_to: string | null;
+  inherited: boolean;
+}
+
+export interface TrajectoryDetail {
+  application_id: string;
+  truncated: boolean;
+  summary: TrajectorySummary;
+  calls: TrajectoryCall[];
+  envelope: { live_entity_types: string[]; expires_at: string | null };
+}
+
 export const adminApi = {
   pricingWarnings: (hours?: number) =>
     fetch(hours ? `/admin/pricing-warnings?hours=${hours}` : `/admin/pricing-warnings`, { credentials: "same-origin" })
@@ -772,6 +860,21 @@ export const adminApi = {
     if (r.status === 404) return null;
     return j<RejectionsResponse>(r);
   },
+  // B72 step 4: an application's trajectories (paged, newest first) and one
+  // trajectory's task-level detail.
+  trajectories: async (appId: string, p: { since?: string; limit?: number; offset?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (p.since) q.set("since", p.since);
+    if (p.limit) q.set("limit", String(p.limit));
+    if (p.offset) q.set("offset", String(p.offset));
+    return fetch(`/admin/applications/${encodeURIComponent(appId)}/trajectories?${q.toString()}`, {
+      credentials: "same-origin",
+    }).then(j<TrajectoryList>);
+  },
+  trajectory: (appId: string, key: string) =>
+    fetch(`/admin/applications/${encodeURIComponent(appId)}/trajectories/${encodeURIComponent(key)}`, {
+      credentials: "same-origin",
+    }).then(j<TrajectoryDetail>),
   usageByApplication: (hours?: number) => {
     const q = new URLSearchParams();
     if (hours) q.set("hours", String(hours));
