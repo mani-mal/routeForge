@@ -261,3 +261,122 @@ def test_admin_me_reports_whether_provisioning_is_available(admin, monkeypatch):
     assert admin.get("/admin/me").json()["deployment"]["langfuse_provisioning"] is True
     _switch(admin, monkeypatch, enabled=False)
     assert admin.get("/admin/me").json()["deployment"]["langfuse_provisioning"] is False
+
+
+# --- fix round 1: the credential write is conditional (review I1/M1/M2/M5/M7) --
+
+def test_manual_put_committed_mid_provision_is_never_overwritten(
+        admin, fake, monkeypatch, caplog):
+    """A manual credential write that commits while Langfuse is minting the key
+    wins; the provision reports the abandoned key with a distinct 409."""
+    caplog.set_level(logging.DEBUG)
+    _switch(admin, monkeypatch)
+    _create(admin)
+
+    async def operator_saves_manual_creds():
+        async with admin.app.state.db.session() as s:
+            await store.update_application(
+                s, "b15c-app", langfuse_host="http://own-lf:3000",
+                langfuse_public_key="pk-lf-manual", langfuse_project_id="manual-proj",
+                langfuse_secret_key_enc=lp.encrypt_secret("sk-lf-manual-0123456789"))
+            await s.commit()
+    fake.on_key_mint = operator_saves_manual_creds
+
+    r = admin.post(URL.format("b15c-app"))
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail.startswith("credentials_changed_during_provision")
+    (pid,) = fake.projects
+    (key,) = fake.keys[pid]
+    assert key["id"] in detail and pid in detail
+    got = admin.get("/admin/applications/b15c-app/langfuse").json()
+    assert (got["host"], got["public_key"], got["project_id"]) == (
+        "http://own-lf:3000", "pk-lf-manual", "manual-proj")
+    assert key["id"] in caplog.text                       # orphan logged by id
+    assert key["secretKey"] not in caplog.text and key["secretKey"] not in r.text
+
+
+def test_two_provisions_racing_exactly_one_stores_its_key(admin, fake, monkeypatch):
+    """Two provisions for one app on different replicas (the in-process lock
+    cannot serialise them): the conditional write lets exactly one store its
+    key; the other gets the distinct 409 naming its abandoned key."""
+    _switch(admin, monkeypatch)
+    _create(admin)
+    other = {"secret": "sk-lf-other-replica-0123456789"}
+
+    async def other_replica_stores_first():
+        async with admin.app.state.db.session() as s:
+            ok = await store.set_langfuse_creds_if_empty(
+                s, "b15c-app", host="http://lf:3000", project_id="proj-other",
+                public_key="pk-lf-other", secret_key_enc=lp.encrypt_secret(other["secret"]))
+            await s.commit()
+        other["stored"] = ok
+    fake.on_key_mint = other_replica_stores_first
+
+    r = admin.post(URL.format("b15c-app"))
+    assert other["stored"] is True
+    assert r.status_code == 409
+    assert r.json()["detail"].startswith("credentials_changed_during_provision")
+    got = admin.get("/admin/applications/b15c-app/langfuse").json()
+    assert (got["project_id"], got["public_key"]) == ("proj-other", "pk-lf-other")
+
+
+def test_conditional_write_refuses_any_existing_column(admin):
+    _create(admin)
+
+    async def go():
+        async with admin.app.state.db.session() as s:
+            await store.update_application(s, "b15c-app", langfuse_host="http://h")
+            await s.commit()
+        async with admin.app.state.db.session() as s:
+            ok = await store.set_langfuse_creds_if_empty(
+                s, "b15c-app", host="x", project_id="p", public_key="k",
+                secret_key_enc=b"e")
+            await s.commit()
+            return ok
+    assert admin.portal.call(go) is False
+    got = admin.get("/admin/applications/b15c-app/langfuse").json()
+    assert got["project_id"] is None and got["host"] == "http://h"
+
+
+def test_concurrent_clicks_on_one_replica_create_one_project(admin, fake, monkeypatch):
+    """The per-app lock: two simultaneous calls on one process produce one
+    project and one key; the second sees the first's credentials (a no-op)."""
+    import threading
+    _switch(admin, monkeypatch)
+    _create(admin)
+    results = []
+
+    def click():
+        results.append(admin.post(URL.format("b15c-app")))
+    threads = [threading.Thread(target=click) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(r.status_code for r in results) == [200, 200]
+    assert sorted(r.json()["created"] for r in results) == [False, True]
+    assert len(fake.projects) == 1
+    assert sum(len(v) for v in fake.keys.values()) == 1
+
+
+def test_short_app_id_is_a_clear_422_without_a_call(admin, fake, monkeypatch):
+    _switch(admin, monkeypatch)
+    _create(admin, "ab")
+    r = admin.post(URL.format("ab"))
+    assert r.status_code == 422
+    assert "3-60" in r.json()["detail"]
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("bad", [b"[]", b'"ok"', b'{"projects": [{"name": "x", '
+                                                   b'"metadata": {"routeforge_app": "b15c-app"}}]}'])
+def test_malformed_langfuse_body_is_502(admin, fake, monkeypatch, bad):
+    import httpx
+    _switch(admin, monkeypatch)
+    _create(admin)
+    monkeypatch.setattr(lp, "provision_http_client", lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, content=bad))))
+    r = admin.post(URL.format("b15c-app"))
+    assert r.status_code == 502
+    assert "unexpected response" in r.json()["detail"]

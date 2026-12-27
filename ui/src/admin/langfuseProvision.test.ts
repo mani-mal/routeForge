@@ -15,6 +15,8 @@ const none: LangfuseSummary = {
 describe("canOfferProvision (B15(c) console button)", () => {
   it("is offered only when the deployment switch is on and the app has no credentials", () => {
     expect(canOfferProvision(dep(true), none)).toBe(true);
+    // the deployment host shown as a fallback is not a credential of the app's
+    expect(canOfferProvision(dep(true), { ...none, host: "http://lf:3000" })).toBe(true);
   });
   it("is hidden when the switch is off or absent (older server)", () => {
     expect(canOfferProvision(dep(false), none)).toBe(false);
@@ -28,6 +30,7 @@ describe("canOfferProvision (B15(c) console button)", () => {
     expect(canOfferProvision(dep(true), { ...none, secret_set: true })).toBe(false);
     expect(canOfferProvision(dep(true), { ...none, project_id: "p1" })).toBe(false);
     expect(canOfferProvision(dep(true), { ...none, public_key: "pk-lf-1" })).toBe(false);
+    expect(canOfferProvision(dep(true), { ...none, host: "http://own:3000", host_source: "app" })).toBe(false);
   });
 });
 

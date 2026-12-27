@@ -13,7 +13,10 @@ export function canOfferProvision(
   saved: LangfuseSummary | null | undefined,
 ): boolean {
   if (dep?.langfuse_provisioning !== true || !saved) return false;
-  return !saved.secret_set && !saved.public_key && !saved.project_id;
+  // Same condition as the server's "no credentials at all": an app-level host
+  // on its own (host_source "app") is a partial set the server refuses (409).
+  return !saved.secret_set && !saved.public_key && !saved.project_id
+    && saved.host_source !== "app";
 }
 
 // The one-line result shown after the button is pressed.

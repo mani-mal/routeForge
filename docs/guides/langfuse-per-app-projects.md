@@ -103,7 +103,11 @@ So, concretely:
    columns and encryption as manual credentials. The secret is never returned or logged.
 
 `{host}` is `observability.langfuse.host` (normally `${LANGFUSE_HOST}`). The action is
-idempotent and never overwrites credentials an app already has. From then on, that app's
+idempotent and never overwrites credentials an app already has — including ones saved
+while it was running (it then answers `409 credentials_changed_during_provision` and names
+the key it minted, so you can revoke it). Calls for one app are serialised per API
+process; across replicas, two simultaneous calls can leave a second, empty project, which
+you can delete by hand. From then on, that app's
 traces export to its own project, and its console deep-links point there
 (`app/obs/export.py`). It is **fail-safe**: if provisioning fails, nothing is stored and
 the app stays on the shared project (on create, the app is still created and the response

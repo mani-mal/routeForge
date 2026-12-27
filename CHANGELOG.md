@@ -23,8 +23,17 @@ config and console only; nothing in the serving path changes.
   reused id is refused. `409` switches off or partial credentials, `503` org-key env var
   unset (named), `502` Langfuse failure — nothing stored, the app stays on the shared
   project and `capture_io: full` stays refused (rule 2 unchanged). Outbound calls: 5 s
-  connect / 10 s per phase / 30 s total, no redirects, 4 MiB body cap. Never deletes a
-  Langfuse project or key; retiring one is a documented manual step.
+  connect / 10 s per phase / 30 s total, no redirects, 4 MiB body cap; a malformed 2xx body
+  is a `502`. Never deletes a Langfuse project or key; retiring one is a documented manual
+  step.
+- The credential write is one conditional `UPDATE` (all four `langfuse_*` columns still
+  empty, exactly one row changed): credentials saved while a provision runs (manual `PUT`,
+  or another replica) are kept, and the provision answers `409
+  credentials_changed_during_provision` naming the now-unused key id and project. Calls
+  for one app are serialised per API process (in-process lock); across replicas a second,
+  empty project can be left behind (Langfuse's name check is not a unique index). App ids
+  under 3 characters get a `422` (Langfuse names are 3–60). New
+  `store.set_langfuse_creds_if_empty`.
 - `GET /admin/me` → `deployment.langfuse_provisioning`; the console's Telemetry step shows
   **Create a project for this app** only when it is true and the app has no credentials. A
   create response carries `langfuse_provisioning: {status, detail?}` when

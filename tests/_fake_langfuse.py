@@ -31,6 +31,9 @@ class FakeLangfuse:
         self.keys: dict[str, list[dict]] = {}
         self.requests: list[httpx.Request] = []
         self._ids = itertools.count(1)
+        # Awaited after a successful key mint, before the response returns:
+        # lets a test commit a competing write "while Langfuse is answering".
+        self.on_key_mint = None
 
     # -- seeding -------------------------------------------------------------
     def add_project(self, name: str, metadata: dict | None = None) -> str:
@@ -42,7 +45,14 @@ class FakeLangfuse:
 
     # -- transport -----------------------------------------------------------
     def client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
+        return httpx.AsyncClient(transport=httpx.MockTransport(self.ahandle))
+
+    async def ahandle(self, req: httpx.Request) -> httpx.Response:
+        resp = self.handle(req)
+        if (self.on_key_mint is not None and req.url.path.endswith("/apiKeys")
+                and resp.status_code == 201):
+            await self.on_key_mint()
+        return resp
 
     def _authorised(self, req: httpx.Request) -> bool:
         auth = req.headers.get("authorization", "")

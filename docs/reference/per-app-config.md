@@ -2410,7 +2410,9 @@ returns 403 and the action reports it; use the manual `PUT .../langfuse` path in
 | `409` | the switches are off (`enabled` and `provision_projects`) — no Langfuse call; or the app has a *partial* credential set (complete or remove it first) |
 | `200`, `created: false` | the app already has its own complete credentials, operator-entered or earlier provisioned. They are never overwritten; no Langfuse call |
 | `503` | the named org-key env var(s) are unset (the detail names them) — no Langfuse call |
-| `502` | Langfuse refused or was unreachable; the detail is content-free (status code, project id). **Nothing is stored** |
+| `422` | the app id is shorter than 3 characters (Langfuse project names are 3–60) — no Langfuse call; attach a project by hand |
+| `502` | Langfuse refused, was unreachable, or returned a malformed body; the detail is content-free (status code, project id). **Nothing is stored** |
+| `409` `credentials_changed_during_provision: …` | credentials were stored for the app (a manual `PUT`, or a provision on another replica) while this provision was talking to Langfuse. **Those credentials are kept**; the detail names the key id and project of the key this call minted, which is now unused — revoke it in Langfuse |
 | `200`, `created: true` | project created (or, `reused_project: true`, found from an earlier half-finished attempt) and a fresh project key stored |
 
 The response is the app record plus `langfuse` (the same non-secret summary as
@@ -2426,7 +2428,14 @@ to the host the project was created on (`observability.langfuse.host`).
   earlier, deleted app whose id was reused; it is refused (`502`), never attached.
 - **Idempotent at Langfuse too:** a project tagged for *this* app (same id and creation
   time), left by an attempt that failed while minting the key, is reused instead of
-  duplicated. Older 3.x without the list endpoint fall back to Langfuse's unique-name check.
+  duplicated. Older 3.x without the list endpoint get no reuse.
+- **Concurrency.** The credential write is one conditional `UPDATE` that applies only while
+  all four credential columns are empty, so nothing that committed first is ever
+  overwritten (the loser gets the `409` above). Provision calls for one app are serialised
+  within one API process (an in-process lock), so a double-click creates one project.
+  Across replicas this is best-effort: two simultaneous calls on different replicas can
+  each create a project — Langfuse's name check is check-then-act, not a unique index — and
+  one is left unused. It holds no traces; delete it by hand.
 - **On create:** with `provision_on_create`, the create response carries
   `langfuse_provisioning: {status: created | existing | failed, detail?}`. A failure never
   fails the create.

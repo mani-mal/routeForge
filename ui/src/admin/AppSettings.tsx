@@ -658,6 +658,9 @@ function LangfuseCredsForm({ app, deployment, onSaved }: {
       // The server's detail is content-free and names the cause (licence,
       // unset org-key env var, unreachable host); show it verbatim.
       setErr(e instanceof Error ? e.message : "Could not create a project.");
+      // A 409 credentials_changed_during_provision means someone else's
+      // credentials were stored meanwhile; show what is stored now.
+      await load();
     } finally {
       setBusy(false);
     }

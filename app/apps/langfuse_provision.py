@@ -139,6 +139,7 @@ def load_app_langfuse(app) -> AppLangfuse | None:
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
 _TOTAL_TIMEOUT_S = 30.0
+PROJECT_NAME_MIN = 3     # Langfuse projectNameSchema: 3-60 characters
 _PROJECT_NAME_MAX = 60
 _META_APP = "routeforge_app"
 _META_CREATED = "routeforge_app_created_at"
@@ -185,6 +186,17 @@ def provision_http_client():
                              follow_redirects=False)
 
 
+def _unexpected(what: str) -> ProvisionError:
+    return ProvisionError(f"Langfuse returned an unexpected response ({what})")
+
+
+def _as_object(body, what: str) -> dict:
+    """A 2xx body must be a JSON object; anything else is Langfuse's fault."""
+    if not isinstance(body, dict):
+        raise _unexpected(what)
+    return body
+
+
 class LangfuseProvisioner:
     """Creates (or reuses) one Langfuse project per application and mints a
     project API key for it, with an organization-scoped key pair.
@@ -226,6 +238,9 @@ class LangfuseProvisioner:
         if not self.is_configured():
             raise ProvisionError("Langfuse project provisioning is not configured "
                                  "(host or organization key missing)")
+        if len(app_id) < PROJECT_NAME_MIN:
+            raise ProvisionError(f"application id {app_id!r} is too short to name a "
+                                 f"Langfuse project ({PROJECT_NAME_MIN}-60 characters)")
         import asyncio
         import httpx
         client = self._client
@@ -240,6 +255,11 @@ class LangfuseProvisioner:
         except (httpx.HTTPError, httpx.InvalidURL, OSError, TimeoutError):
             raise ProvisionError(f"Langfuse at {self._host} is not reachable from the "
                                  "RouteForge API process")
+        except Exception as exc:  # noqa: BLE001 -- a malformed 2xx body (list, string,
+            # entry without an id): report it as Langfuse's fault (502), not ours.
+            log.warning("Langfuse returned an unexpected response while provisioning "
+                        "app %r (%s)", app_id, type(exc).__name__)
+            raise ProvisionError("Langfuse returned an unexpected response")
         finally:
             if close:
                 await client.aclose()
@@ -255,16 +275,21 @@ class LangfuseProvisioner:
                       # Required by the API; 0 = no retention policy (non-zero
                       # needs Langfuse's data-retention entitlement).
                       "retention": 0})
-            project_id = str((body or {}).get("id") or "")
-            if not project_id:
-                raise ProvisionError("Langfuse created a project but returned no id")
+            project_id = _as_object(body, "create the project").get("id")
+            if not isinstance(project_id, str) or not project_id:
+                raise _unexpected("created project has no id")
         status, key = await self._call(
             client, "POST", f"/api/public/projects/{project_id}/apiKeys",
             f"mint an API key for project {project_id}",
+            # `note` is a deprecated alias of `name` on current Langfuse, but it
+            # is the field every 3.x accepts; `name` is unknown to older 3.x
+            # images a floating `:3` pull may still run. Switch when the pin is
+            # a fixed version that has `name`.
             json={"note": f"routeforge:{app_id}"})
-        pub, sec = (key or {}).get("publicKey"), (key or {}).get("secretKey")
-        if not (pub and sec):
-            raise ProvisionError(f"Langfuse returned no key pair for project {project_id}")
+        key = _as_object(key, "mint an API key")
+        pub, sec = key.get("publicKey"), key.get("secretKey")
+        if not (isinstance(pub, str) and isinstance(sec, str) and pub and sec):
+            raise _unexpected(f"no key pair for project {project_id}")
         log.info("Langfuse project %s %s for app %r (key id %s)", project_id,
                  "reused" if reused else "created", app_id, key.get("id"))
         return Provisioned(
@@ -279,16 +304,24 @@ class LangfuseProvisioner:
         status, body = await self._call(
             client, "GET", "/api/public/organizations/projects", "list projects",
             allow_missing=True)
-        if status == 404:          # older 3.x: no list endpoint; rely on unique names
+        if status == 404:
+            # Older 3.x: no list endpoint, so no reuse. Langfuse's own name check
+            # is check-then-act, not a unique index, so it does not reliably stop
+            # a duplicate; the per-app lock in the admin route does, per replica.
             return None
-        for proj in (body or {}).get("projects") or []:
+        projects = _as_object(body, "list projects").get("projects") or []
+        if not isinstance(projects, list):
+            raise _unexpected("list projects")
+        for proj in projects:
+            if not isinstance(proj, dict) or not isinstance(proj.get("id"), str):
+                raise _unexpected("project entry without an id")
             meta = proj.get("metadata") or {}
-            if meta.get(_META_APP) != app_id:
+            if not isinstance(meta, dict) or meta.get(_META_APP) != app_id:
                 continue
             if meta.get(_META_CREATED) == created:
-                return str(proj["id"])
+                return proj["id"]
             raise ProvisionError(
-                f"Langfuse project {str(proj.get('id'))[:64]} is tagged for an earlier "
+                f"Langfuse project {proj['id'][:64]} is tagged for an earlier "
                 f"application with id {app_id!r}; attach it by hand or rename it in "
                 "Langfuse first")
         return None

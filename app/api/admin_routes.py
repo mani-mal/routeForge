@@ -28,7 +28,7 @@ from app.apps.calibration_sets import (
     CalibrationError, validate_bounds, validate_recommendation,
 )
 from app.apps.langfuse_provision import (
-    LangfuseProvisioner, ProvisionError, created_at_tag, encrypt_secret,
+    PROJECT_NAME_MIN, LangfuseProvisioner, ProvisionError, created_at_tag, encrypt_secret,
 )
 from app.apps.cache_miss import cache_report
 from app.apps.credential_cap import valid_cap
@@ -1125,6 +1125,21 @@ def _langfuse_cred_state(app) -> str:
     return "none"
 
 
+CREDENTIALS_CHANGED = "credentials_changed_during_provision"
+
+
+def _provision_lock(request: Request, app_id: str) -> asyncio.Lock:
+    """One provision at a time per app, within this process (B15(c) review M1):
+    a console double-click must not create two Langfuse projects. Kept on
+    app.state so each app instance (and its event loop) has its own locks.
+    Best-effort across replicas -- the conditional credential write is what
+    keeps concurrent provisions from overwriting each other there."""
+    locks = getattr(request.app.state, "langfuse_provision_locks", None)
+    if locks is None:
+        locks = request.app.state.langfuse_provision_locks = {}
+    return locks.setdefault(app_id, asyncio.Lock())
+
+
 async def _provision_app_langfuse(request: Request, app_id: str) -> dict:
     """Give `app_id` its own Langfuse project, or report the one it has.
 
@@ -1134,12 +1149,18 @@ async def _provision_app_langfuse(request: Request, app_id: str) -> dict:
     provision succeeded, so a failure leaves the app on the shared project.
     No DB connection is held during the outbound calls."""
     settings = request.app.state.settings
-    lf = settings.serving.observability.langfuse
     if not _langfuse_provisioning_on(settings):
         raise HTTPException(
             409, "Langfuse project provisioning is disabled for this deployment "
                  "(observability.langfuse.enabled and provision_projects must both be "
                  "true in serving.yaml)")
+    async with _provision_lock(request, app_id):
+        return await _provision_app_langfuse_locked(request, app_id)
+
+
+async def _provision_app_langfuse_locked(request: Request, app_id: str) -> dict:
+    settings = request.app.state.settings
+    lf = settings.serving.observability.langfuse
     async with request.app.state.db.session() as session:
         app = await store.get_application(session, app_id)
         if app is None:
@@ -1152,6 +1173,11 @@ async def _provision_app_langfuse(request: Request, app_id: str) -> dict:
         raise HTTPException(
             409, "this application has partial Langfuse credentials; complete them "
                  "(PUT .../langfuse) or remove them (DELETE .../langfuse) first")
+    if len(app_id) < PROJECT_NAME_MIN:
+        raise HTTPException(
+            422, f"application id {app_id!r} is too short to name a Langfuse project "
+                 f"(Langfuse needs {PROJECT_NAME_MIN}-60 characters); attach a project by "
+                 "hand with PUT .../langfuse instead")
     prov = LangfuseProvisioner.from_settings(lf)
     if not prov.is_configured():
         missing = prov.missing_env() or ["observability.langfuse.host"]
@@ -1166,23 +1192,25 @@ async def _provision_app_langfuse(request: Request, app_id: str) -> dict:
                     "(app stays on the shared project)", app_id, exc)
         raise HTTPException(502, str(exc))
     async with request.app.state.db.session() as session:
-        cur = await store.get_application(session, app_id)
-        if cur is None or _langfuse_cred_state(cur) != "none":
-            # Deleted, or credentials were set while we were provisioning:
-            # theirs win. The key we minted is unused (ids only, never keys).
-            log.warning("Langfuse key %s in project %s minted for app %r is unused "
-                        "(credentials changed meanwhile); revoke it in Langfuse",
-                        result.key_id, result.creds.project_id, app_id)
-            if cur is None:
-                raise HTTPException(404, "application not found")
-            return {"created": False, "reused_project": False}
-        await store.update_application(
-            session, app_id,
-            langfuse_host=result.creds.host,
-            langfuse_project_id=result.creds.project_id,
-            langfuse_public_key=result.creds.public_key,
-            langfuse_secret_key_enc=encrypt_secret(result.creds.secret_key))
+        # Conditional UPDATE: applies only while all four credential columns
+        # are still empty, so a manual PUT (or another replica's provision)
+        # that committed while we were calling Langfuse always wins.
+        stored = await store.set_langfuse_creds_if_empty(
+            session, app_id, host=result.creds.host,
+            project_id=result.creds.project_id,
+            public_key=result.creds.public_key,
+            secret_key_enc=encrypt_secret(result.creds.secret_key))
         await session.commit()
+    if not stored:
+        # Ids only, never keys.
+        log.warning("Langfuse key %s in project %s minted for app %r is unused "
+                    "(credentials changed during provisioning); revoke it in Langfuse",
+                    result.key_id, result.creds.project_id, app_id)
+        raise HTTPException(
+            409, f"{CREDENTIALS_CHANGED}: this application's Langfuse credentials were "
+                 "set while provisioning ran and were kept. The key minted for it "
+                 f"(key id {result.key_id}, project {result.creds.project_id}) is unused: "
+                 "revoke it in Langfuse")
     return {"created": True, "reused_project": result.reused_project}
 
 
