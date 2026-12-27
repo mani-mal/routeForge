@@ -6,8 +6,11 @@ automatically when the app is onboarded. This isolates one tenant's traces from 
 and is the mechanism behind the raw-capture path in non-negotiable rule 2 (an app's raw
 I/O only ever goes to that app's *own* project).
 
-This is **opt-in via environment variables** — the code is always present, but it stays
-dormant until configured.
+This is **opt-in** (B15(c)): two switches in `config/serving.yaml` →
+`observability.langfuse` (`provision_projects`, `provision_on_create`, both `false`) plus an
+org-scoped key pair in the env vars those settings name. Setting the env vars alone does
+nothing. Full contract: `docs/reference/per-app-config.md` → *Per-app Langfuse project
+provisioning*.
 
 ## Which path should I use? (pick one)
 
@@ -19,7 +22,7 @@ Enterprise license.
 |---|---|---|---|
 | **Shared project** (default) | Every app's traces in one project, still redacted on egress; all privacy rules hold. | Nothing. | No |
 | **Manual per-app** | Each app's traces in **its own** project — full tenant isolation, and the only way to enable the raw-capture path (rule 2). | Per app, once: create a project in Langfuse, then paste its **project** keys into the app (Console → Applications → the app → **Settings** → *step 4 Telemetry*, where the credential fields sit directly above `capture_io`; or `PUT /admin/applications/{id}/langfuse`). | No |
-| **Auto-provision** | Same per-app isolation as manual, but the project is created **automatically** on onboard — no per-app step. | One-time: set an org-scoped key pair (`LANGFUSE_ORG_*`) once. | **Yes** — org keys / project creation are EE-only on self-hosted. |
+| **Auto-provision** | Same per-app isolation as manual, but RouteForge creates the project — from the console's **Create a project for this app** button / `POST /admin/applications/{id}/langfuse/provision`, or on onboard with `provision_on_create`. | One-time: turn on `provision_projects` and set an org-scoped key pair (`LANGFUSE_ORG_*`). | **Yes** — org keys / project creation are EE-only on self-hosted. |
 
 **How to choose:**
 
@@ -81,28 +84,40 @@ So, concretely:
 > instead — `PUT /admin/applications/{app_id}/langfuse` with that project's own keys.
 > The manual and auto paths are mutually exclusive per app.
 
-## What happens on onboard
+## What happens when an app is provisioned
 
-`POST /admin/applications` (create/onboard an app) calls
-`LangfuseProvisioner.provision()` (`app/apps/langfuse_provision.py`), which, when
-configured:
+`POST /admin/applications/{app_id}/langfuse/provision` (the console button), or
+`POST /admin/applications` when `provision_on_create` is on, runs
+`LangfuseProvisioner.provision()` (`app/apps/langfuse_provision.py`):
 
-1. `POST {LANGFUSE_HOST}/api/public/projects` (org-scoped auth) → creates a Langfuse
-   project named after the app, tagged `metadata.routeforge_app = <app_id>`.
-2. `POST {LANGFUSE_HOST}/api/public/projects/{id}/apiKeys` → mints a project-scoped key
-   pair for that app.
-3. Persists `langfuse_project_id`, `langfuse_public_key`, and (Fernet-encrypted)
-   `langfuse_secret_key_enc` on the `applications` row.
+1. `GET {host}/api/public/organizations/projects` → reuse a project an earlier,
+   half-finished attempt made for this app (metadata `routeforge_app` = the app id and
+   `routeforge_app_created_at` = its creation time). One tagged with the same id but another
+   creation time belongs to an earlier app whose id was reused, and is refused.
+2. `POST {host}/api/public/projects` (org-scoped auth, `retention: 0`) → a project named
+   after the app **id**, with that metadata.
+3. `POST {host}/api/public/projects/{id}/apiKeys` → a project key pair, note
+   `routeforge:<app_id>`.
+4. Persists `langfuse_host`, `langfuse_project_id`, `langfuse_public_key` and
+   (Fernet-encrypted) `langfuse_secret_key_enc` on the `applications` row — the same
+   columns and encryption as manual credentials. The secret is never returned or logged.
 
-From then on, that app's traces export to its own project, and its console deep-links
-point there (`app/obs/export.py`). It is **fail-safe**: if provisioning fails or is
-unconfigured, app creation still succeeds and the app falls back to the shared project
-(the provisioner logs a warning and returns `None`). It is also **fail-closed** for
-raw capture: an app requesting `capture_io=full` without a provisioned project is
+`{host}` is `observability.langfuse.host` (normally `${LANGFUSE_HOST}`). The action is
+idempotent and never overwrites credentials an app already has. From then on, that app's
+traces export to its own project, and its console deep-links point there
+(`app/obs/export.py`). It is **fail-safe**: if provisioning fails, nothing is stored and
+the app stays on the shared project (on create, the app is still created and the response
+says `langfuse_provisioning.status: failed`). It is also **fail-closed** for raw capture:
+`capture_io=full` stays refused without the app's own project, and a stale `full` is
 downgraded to `redacted` on export.
 
+**RouteForge never deletes a Langfuse project or key.** Removing an app's credentials
+(`DELETE /admin/applications/{app_id}/langfuse`) only forgets them locally. To retire the
+project, export what you need and then, in Langfuse, revoke the `routeforge:<app_id>` key and
+delete or archive the project by hand.
+
 A manual fallback exists for air-gapped operators who provision projects out of band:
-`PUT /admin/applications/{app_id}/langfuse` sets the same four columns directly.
+`PUT /admin/applications/{app_id}/langfuse` sets the same columns directly.
 
 ## Environment variables
 
@@ -115,7 +130,9 @@ A manual fallback exists for air-gapped operators who provision projects out of 
 
 All three of `LANGFUSE_HOST` + `LANGFUSE_ORG_PUBLIC_KEY` + `LANGFUSE_ORG_SECRET_KEY`
 must be present together (`LangfuseProvisioner.is_configured()`); any missing → the
-provisioner no-ops and apps share the default project.
+provisioner refuses (`503`, naming the unset variable) and apps share the default project.
+The variable **names** are configurable (`observability.langfuse.org_public_key_env` /
+`org_secret_key_env`); only the named variables are read.
 
 > **Org keys vs project keys — the #1 gotcha.** `LANGFUSE_PUBLIC_KEY` /
 > `LANGFUSE_SECRET_KEY` are *project*-scoped and drive the shared exporter. The `_ORG_`
@@ -142,9 +159,10 @@ provisioner no-ops and apps share the default project.
 
 ## Enabling auto-provision on the DGX deployment (requires Langfuse EE)
 
-The Langfuse provisioner is already baked into the running image; enabling it is an
-env-only change (no image rebuild, no DB migration — the `applications.langfuse_*`
-columns already exist).
+Since B15(c) this needs an image with the change and a config change as well as the env
+vars: set `observability.langfuse.provision_projects: true` (and, if wanted,
+`provision_on_create: true`) in the api's `serving.yaml` ConfigMap. No DB migration — the
+`applications.langfuse_*` columns already exist.
 
 1. Create an organization-scoped key pair in the Langfuse UI (Organization → Settings →
    API Keys) and add both to the existing secret:
@@ -168,19 +186,21 @@ columns already exist).
 
    (`ENCRYPTION_KEY` is already wired from `langfuse-demo-creds`.)
 
-3. Verify: onboard a throwaway app and confirm it got its own project.
+3. Verify: onboard a throwaway app and provision it (or use the console button).
 
    ```bash
    # via the API (admin-authed) or the console Infrastructure → Applications page
    curl -sX POST .../admin/applications -H 'cookie: <admin session>' \
      -d '{"id":"prov-smoke","name":"Provision Smoke"}'
+   curl -sX POST .../admin/applications/prov-smoke/langfuse/provision -H 'cookie: <admin session>'
    # then check the row picked up a project id:
    kubectl -n runai-routeforge exec deploy/langfuse-postgres -- psql -U postgres -d postgres \
      -tc "SELECT id, langfuse_project_id, langfuse_public_key FROM applications WHERE id='prov-smoke';"
    ```
 
    A non-null `langfuse_project_id` means provisioning worked; a new project also
-   appears in the Langfuse org. Revoke/delete the throwaway app afterward.
+   appears in the Langfuse org. Revoke/delete the throwaway app afterward, and delete its
+Langfuse project by hand (RouteForge never deletes one).
 
 The manifest comments in `deploy/dgx_lab/routeforge-app.yaml` carry the same wiring for
 `kubectl apply`-based deploys.
