@@ -81,7 +81,7 @@ CREATED_WHOLE = frozenset({
 # Indexes added to an existing table after its first release.
 LATER_INDEXES = {
     "ix_routing_outcomes_session", "ix_routing_outcomes_trajectory_key",
-    "ix_outcome_feedback_app_request",
+    "ix_outcome_feedback_app_request", "ix_routing_outcomes_app_ts",
 }
 
 

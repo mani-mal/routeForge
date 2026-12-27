@@ -166,10 +166,16 @@ PRUNE_MAX_BATCHES = 20
 PRUNE_GRACE = dt.timedelta(hours=1)
 
 
+#: The smallest grace the env var may set. Below it, a replica whose clock
+#: lags the pruner's could lose a type a little early -- a loosening.
+PRUNE_GRACE_MIN = dt.timedelta(minutes=5)
+
+
 def prune_grace_from_env(raw: str | None) -> dt.timedelta:
     """The grace from `SP_TRAJECTORY_PRUNE_GRACE_HOURS`. Unset, unparseable,
-    negative or non-finite falls back to the default: a negative grace would
-    delete envelopes that are still live."""
+    negative or non-finite falls back to the default (a negative grace would
+    delete envelopes that are still live); a value below `PRUNE_GRACE_MIN`
+    is raised to it."""
     if raw is None or raw.strip() == "":
         return PRUNE_GRACE
     try:
@@ -178,7 +184,7 @@ def prune_grace_from_env(raw: str | None) -> dt.timedelta:
         return PRUNE_GRACE
     if not math.isfinite(hours) or hours < 0:
         return PRUNE_GRACE
-    return dt.timedelta(hours=hours)
+    return max(dt.timedelta(hours=hours), PRUNE_GRACE_MIN)
 
 
 async def prune_envelopes(session, now: dt.datetime | None = None, *,
@@ -230,6 +236,36 @@ def _aware(ts: dt.datetime) -> dt.datetime:
     return ts if ts.tzinfo is not None else ts.replace(tzinfo=dt.timezone.utc)
 
 
+def inheritance_scope(mode: str, key: str | None) -> tuple[str, str | None]:
+    """Which envelope a call reads, from the app's compiled mode and the
+    stored key of the call's id (None = the call carries no usable id):
+
+    - `("none", None)`         nothing is inherited (`off`; `header`, no id);
+    - `("application", None)`  the union of ALL the app's live envelopes (`sticky`);
+    - `("key", key)`           that one envelope (`header` with an id).
+
+    The single source for both the gate's read (`Trajectory.inherited`) and
+    the admin report of what a call would inherit, so they cannot disagree."""
+    if mode == "off":
+        return "none", None
+    if mode == "sticky":
+        return "application", None
+    if key is None:                     # header mode, unlinked call
+        return "none", None
+    return "key", key
+
+
+async def inherited_types(store: TrajectoryStore, app_id: str, mode: str,
+                          key: str | None, now: dt.datetime | None = None) -> frozenset[str]:
+    """The entity types a call of `app_id` inherits at `now` (see
+    `inheritance_scope`)."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    scope, read_key = inheritance_scope(mode, key)
+    if scope == "none":
+        return frozenset()
+    return await store.read(app_id, read_key, now)
+
+
 @dataclass(frozen=True)
 class Trajectory:
     """One request's handle on its envelope: what the route parsed off the
@@ -255,14 +291,8 @@ class Trajectory:
         return self.key
 
     async def inherited(self, mode: str, now: dt.datetime | None = None) -> frozenset[str]:
-        now = now or dt.datetime.now(dt.timezone.utc)
-        if mode == "off":
-            return frozenset()
-        if mode == "sticky":
-            return await self.store.read(self.app_id, None, now)
-        if self.trajectory_id is None:          # header mode, unlinked call
-            return frozenset()
-        return await self.store.read(self.app_id, self.key, now)
+        key = self.key if self.trajectory_id is not None else None
+        return await inherited_types(self.store, self.app_id, mode, key, now)
 
     async def observe(self, mode: str, types, now: dt.datetime | None = None) -> None:
         """`types` are the entity types detected in THIS request's own text,

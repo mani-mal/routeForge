@@ -97,6 +97,15 @@ def test_list_pages_and_window(client):
                       params={"limit": 201}).status_code == 422
     assert client.get("/admin/applications/acme/trajectories",
                       params={"since": "yesterday"}).status_code == 422
+    # Fix round 1: at most 31 days wide (I1), and since <= until (M5).
+    too_wide = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=32)).isoformat()
+    assert client.get("/admin/applications/acme/trajectories",
+                      params={"since": too_wide}).status_code == 422
+    later = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)).isoformat()
+    assert client.get("/admin/applications/acme/trajectories",
+                      params={"since": later}).status_code == 422
+    assert client.get(f"/admin/applications/acme/trajectories/{K1}",
+                      params={"since": later}).status_code == 422
 
 
 def test_detail_summary_timeline_and_live_envelope(client):
@@ -115,6 +124,10 @@ def test_detail_summary_timeline_and_live_envelope(client):
     assert [c["request_id"] for c in body["calls"]] == ["a1", "a2", "a3"]
     assert body["envelope"]["live_entity_types"] == ["US_SSN"]
     assert body["envelope"]["expires_at"] is not None
+    # acme's trajectory_mode is off: nothing is inherited, whatever is stored.
+    assert body["envelope"]["trajectory_mode"] == "off"
+    assert body["envelope"]["inherit_scope"] == "none"
+    assert body["envelope"]["next_call_inherits"] == []
     assert body["truncated"] is False
 
 
@@ -133,7 +146,14 @@ def test_detail_truncates(client, monkeypatch):
     _setup(client)
     _login(client)
     body = client.get(f"/admin/applications/acme/trajectories/{K1}").json()
+    # Fix round 1 (I3): a page is the NEWEST rows, summarised oldest first.
     assert body["truncated"] is True and body["summary"]["calls"] == 2
+    assert [c["request_id"] for c in body["calls"]] == ["a2", "a3"]
+    assert body["next_offset"] == 2
+    older = client.get(f"/admin/applications/acme/trajectories/{K1}",
+                       params={"offset": 2}).json()
+    assert [c["request_id"] for c in older["calls"]] == ["a1"]
+    assert older["truncated"] is False and older["next_offset"] is None
 
 
 def test_anonymous_key_is_reachable(client):
@@ -186,3 +206,74 @@ def test_reporting_does_not_touch_envelopes(client):
         async with client.app.state.db.session() as s:
             return (await s.execute(select(func.count()).select_from(TrajectoryEnvelope))).scalar()
     assert asyncio.run(count()) == 1
+
+
+# --- fix round 1 ------------------------------------------------------------
+
+def _set_mode(client, app_id, mode):
+    r = client.put(f"/admin/applications/{app_id}/policy", json={"trajectory_mode": mode})
+    assert r.status_code == 200, r.text
+
+
+def test_detail_window_summarises_recent_calls(client):
+    """I3: the detail takes the list's window, so a click-through from
+    "last 24 hours" summarises those calls, not the trajectory's oldest."""
+    _seed(client.app, [("old1", "acme", ANONYMOUS_KEY, 60 * 24 * 5, {}),
+                       ("old2", "acme", ANONYMOUS_KEY, 60 * 24 * 4, {}),
+                       ("new1", "acme", ANONYMOUS_KEY, 30, {})])
+    _login(client)
+    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)).isoformat()
+    body = client.get(f"/admin/applications/acme/trajectories/{ANONYMOUS_KEY}",
+                      params={"since": since}).json()
+    assert [c["request_id"] for c in body["calls"]] == ["new1"]
+    assert body["summary"]["calls"] == 1 and body["since"] is not None
+    whole = client.get(f"/admin/applications/acme/trajectories/{ANONYMOUS_KEY}").json()
+    assert whole["summary"]["calls"] == 3
+
+
+def test_sticky_envelope_reports_the_app_wide_union(client):
+    """I2: under `sticky` a call inherits every live envelope of the app.
+    Trajectory B's drawer must say so even though B's own key saw nothing."""
+    _setup(client)
+    _envelope(client.app, "acme", K1, ["US_SSN"], 60)
+    _envelope(client.app, "hospital", K2, ["EMAIL_ADDRESS"], 60)  # other app: never
+    _login(client)
+    _set_mode(client, "acme", "sticky")
+    env = client.get(f"/admin/applications/acme/trajectories/{K2}").json()["envelope"]
+    assert env["trajectory_mode"] == "sticky" and env["inherit_scope"] == "application"
+    assert env["next_call_inherits"] == ["US_SSN"]
+    assert env["live_entity_types"] == []        # K2's own observations
+    _set_mode(client, "acme", "header")
+    env = client.get(f"/admin/applications/acme/trajectories/{K2}").json()["envelope"]
+    assert env["inherit_scope"] == "key" and env["next_call_inherits"] == []
+    env = client.get(f"/admin/applications/acme/trajectories/{K1}").json()["envelope"]
+    assert env["next_call_inherits"] == ["US_SSN"]
+
+
+def test_report_and_gate_read_the_same_envelope():
+    """I2, pinned against enforcement: for every mode and every kind of call
+    (an id whose key is stored, a fresh id, no id), what the report says a
+    call inherits equals what `Trajectory.inherited` -- the gate's read --
+    returns."""
+    from app.policy.trajectory import (InMemoryTrajectoryStore, Trajectory,
+                                       TRAJECTORY_MODES, inherited_types, trajectory_key)
+    t0 = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
+
+    async def go():
+        store = InMemoryTrajectoryStore()
+        await store.add("app", trajectory_key("app", "seen"), frozenset({"US_SSN"}), t0)
+        await store.add("app", ANONYMOUS_KEY, frozenset({"PERSON"}), t0)
+        await store.add("other", trajectory_key("other", "seen"), frozenset({"IBAN_CODE"}), t0)
+        out = []
+        for mode in TRAJECTORY_MODES:
+            for tid in ("seen", "fresh", None):
+                h = Trajectory(store, "app", tid, "client" if tid else "none")
+                gate = await h.inherited(mode, t0)
+                # The report sees the stored key; `-` stands for a call with no id.
+                stored = h.key
+                report = await inherited_types(
+                    store, "app", mode, None if stored == ANONYMOUS_KEY else stored, t0)
+                out.append((mode, tid, gate, report))
+        return out
+    for mode, tid, gate, report in asyncio.run(go()):
+        assert gate == report, (mode, tid)

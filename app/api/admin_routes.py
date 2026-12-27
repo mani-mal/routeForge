@@ -67,7 +67,8 @@ from app.policy.enums import (
     STREAM_MODES,
 )
 from app.policy.recognizers import PRESIDIO_BUILTINS, validate_recognizer
-from app.policy.trajectory import TRAJECTORY_MODES
+from app.policy.trajectory import (ANONYMOUS_KEY, TRAJECTORY_MODES, inheritance_scope,
+                                   inherited_types)
 
 admin_router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -1529,14 +1530,94 @@ async def cache_report_route(app_id: str, request: Request, key: str,
 # content-free. Admin session: any application; a service credential only its
 # own (403 for any other, before anything is read).
 
-#: Outcome rows one trajectory detail covers (oldest first).
+#: Outcome rows one trajectory detail page covers (the newest in its window).
 TRAJECTORY_DETAIL_MAX_ROWS = 5000
 TRAJECTORY_LIST_MAX = 200
+#: The widest window the list aggregates over (fix round 1, I1): it bounds
+#: the rows one page reads on the shared database.
+TRAJECTORY_LIST_MAX_WINDOW = dt.timedelta(days=31)
 
 
 def _trajectory_scope(caller: _Caller, app_id: str) -> None:
     if caller.service_id is not None and caller.service_app_id != app_id:
         raise HTTPException(403, "service credential is scoped to another application")
+
+
+def _trajectory_window(since: str | None, until: str | None,
+                       default: dt.timedelta | None) -> tuple[dt.datetime | None, dt.datetime]:
+    until_dt = _parse_export_dt(until) or dt.datetime.now(dt.timezone.utc)
+    since_dt = _parse_export_dt(since)
+    if since_dt is None and default is not None:
+        since_dt = until_dt - default
+    if since_dt is not None and since_dt > until_dt:
+        raise HTTPException(422, "since must not be after until")
+    return since_dt, until_dt
+
+
+def trajectory_page_query(app_id: str, since: dt.datetime, until: dt.datetime,
+                          limit: int, offset: int):
+    """Step 1 of the list: the page of keys, most recently active first. Reads
+    only `(application_id, ts, trajectory_key)`, so Postgres answers it by an
+    index-only scan of `ix_routing_outcomes_app_ts` and a small in-memory
+    hash of keys -- no table rows, no sort of the window."""
+    O = RoutingOutcome
+    last_seen = func.max(O.ts)
+    return (select(O.trajectory_key, last_seen.label("last_seen"))
+            .where(O.application_id == app_id, O.trajectory_key.is_not(None),
+                   O.ts >= since, O.ts <= until)
+            .group_by(O.trajectory_key)
+            .order_by(last_seen.desc(), O.trajectory_key.asc())
+            .offset(offset).limit(limit + 1))
+
+
+def trajectory_figures_query(app_id: str, keys: list[str], since: dt.datetime,
+                             until: dt.datetime):
+    """Step 2: the figures of one page's keys only (through
+    `ix_routing_outcomes_trajectory_key`). Two-level so that no aggregate is
+    DISTINCT (Postgres cannot hash-aggregate one): the inner level groups by
+    (key, served endpoint of a model call), the outer by key, and
+    `models_used` counts the inner groups whose endpoint is not null."""
+    O = RoutingOutcome
+    served = O.status == "ok"
+    model_call = served & O.cache_hit.is_(False)
+    endpoint = case((model_call, O.chosen))
+    inner = (select(
+            O.trajectory_key.label("k"),
+            endpoint.label("m"),
+            func.count().label("calls"),
+            func.sum(case((served, 1), else_=0)).label("served"),
+            func.sum(O.cost_usd).label("cost_usd"),
+            func.sum(O.latency_ms).label("latency_ms_total"),
+            func.sum(O.prompt_tokens).label("prompt_tokens"),
+            func.sum(O.completion_tokens).label("completion_tokens"),
+            func.sum(O.cached_prompt_tokens).label("cached_prompt_tokens"),
+            func.sum(case((O.onprem_only.is_(True), 1), else_=0)).label("onprem_only_calls"),
+            func.sum(case((O.placement_raised_to.is_not(None), 1), else_=0))
+                .label("placement_raised_calls"),
+            func.min(O.ts).label("first_seen"))
+        .where(O.application_id == app_id, O.trajectory_key.in_(keys),
+               O.ts >= since, O.ts <= until)
+        .group_by(O.trajectory_key, endpoint)
+        .subquery())
+    return (select(
+            inner.c.k.label("trajectory_key"),
+            func.sum(inner.c.calls).label("calls"),
+            func.sum(inner.c.served).label("served"),
+            func.sum(inner.c.cost_usd).label("cost_usd"),
+            func.sum(inner.c.latency_ms_total).label("latency_ms_total"),
+            func.sum(inner.c.prompt_tokens).label("prompt_tokens"),
+            func.sum(inner.c.completion_tokens).label("completion_tokens"),
+            func.sum(inner.c.cached_prompt_tokens).label("cached_prompt_tokens"),
+            func.count(inner.c.m).label("models_used"),
+            func.sum(inner.c.onprem_only_calls).label("onprem_only_calls"),
+            func.sum(inner.c.placement_raised_calls).label("placement_raised_calls"),
+            func.min(inner.c.first_seen).label("first_seen"))
+        .group_by(inner.c.k))
+
+
+def _as_dt(v) -> dt.datetime:
+    """A `min`/`max` over a subquery column comes back as a string on SQLite."""
+    return dt.datetime.fromisoformat(v) if isinstance(v, str) else v
 
 
 @admin_router.get("/applications/{app_id}/trajectories")
@@ -1547,46 +1628,33 @@ async def list_trajectories(
         offset: int = Query(0, ge=0),
         caller: _Caller = Depends(require_admin_or_service)) -> dict:
     """B72 step 4: the application's trajectories seen in `[since, until]`
-    (default: the last 7 days), most recently active first. Figures cover the
-    window only; the detail route covers the whole trajectory."""
+    (default: the last 7 days; at most 31 days wide), most recently active
+    first. Figures cover the window only; the detail route covers the whole
+    trajectory unless given the same window."""
     _trajectory_scope(caller, app_id)
-    until_dt = _parse_export_dt(until) or dt.datetime.now(dt.timezone.utc)
-    since_dt = _parse_export_dt(since) or (until_dt - dt.timedelta(days=7))
-    O = RoutingOutcome
-    served = O.status == "ok"
-    model_call = served & O.cache_hit.is_(False)
-    last_seen = func.max(O.ts)
-    q = (select(
-            O.trajectory_key,
-            func.count().label("calls"),
-            func.sum(case((served, 1), else_=0)).label("served"),
-            func.sum(O.cost_usd).label("cost_usd"),
-            func.sum(O.latency_ms).label("latency_ms_total"),
-            func.sum(O.prompt_tokens).label("prompt_tokens"),
-            func.sum(O.completion_tokens).label("completion_tokens"),
-            func.sum(O.cached_prompt_tokens).label("cached_prompt_tokens"),
-            func.count(func.distinct(case((model_call, O.chosen)))).label("models_used"),
-            func.sum(case((O.onprem_only.is_(True), 1), else_=0)).label("onprem_only_calls"),
-            func.sum(case((O.placement_raised_to.is_not(None), 1), else_=0))
-                .label("placement_raised_calls"),
-            func.min(O.ts).label("first_seen"),
-            last_seen.label("last_seen"))
-         .where(O.application_id == app_id, O.trajectory_key.is_not(None),
-                O.ts >= since_dt, O.ts <= until_dt)
-         .group_by(O.trajectory_key)
-         .order_by(last_seen.desc(), O.trajectory_key.asc())
-         .offset(offset).limit(limit + 1))
+    since_dt, until_dt = _trajectory_window(since, until, dt.timedelta(days=7))
+    if until_dt - since_dt > TRAJECTORY_LIST_MAX_WINDOW:
+        raise HTTPException(422, "the window may be at most 31 days wide")
     async with request.app.state.db.session() as session:
         if await store.get_application(session, app_id) is None:
             raise HTTPException(404, "application not found")
-        rows = (await session.execute(q)).all()
-    more = len(rows) > limit
+        page = (await session.execute(
+            trajectory_page_query(app_id, since_dt, until_dt, limit, offset))).all()
+        more = len(page) > limit
+        page = page[:limit]
+        keys = [p.trajectory_key for p in page]
+        figures = {r.trajectory_key: r for r in (await session.execute(
+            trajectory_figures_query(app_id, keys, since_dt, until_dt))).all()} if keys else {}
     items = []
-    for r in rows[:limit]:
+    for p in page:
+        r = figures.get(p.trajectory_key)
+        if r is None:   # its rows were pruned between the two statements
+            continue
         items.append({
-            "trajectory_key": r.trajectory_key,
-            "anonymous": r.trajectory_key == "-",
-            "first_seen": _export_iso(r.first_seen), "last_seen": _export_iso(r.last_seen),
+            "trajectory_key": p.trajectory_key,
+            "anonymous": p.trajectory_key == "-",
+            "first_seen": _export_iso(_as_dt(r.first_seen)),
+            "last_seen": _export_iso(_as_dt(p.last_seen)),
             "calls": int(r.calls), "served": int(r.served or 0),
             "cost_usd": float(r.cost_usd or 0.0),
             "latency_ms_total": float(r.latency_ms_total or 0.0),
@@ -1614,41 +1682,73 @@ _TRAJECTORY_COLUMNS = (
 @admin_router.get("/applications/{app_id}/trajectories/{trajectory_key}")
 async def trajectory_detail(
         app_id: str, trajectory_key: str, request: Request,
+        since: str | None = None, until: str | None = None,
+        offset: int = Query(0, ge=0),
         caller: _Caller = Depends(require_admin_or_service)) -> dict:
     """B72 step 4: one trajectory's task-level summary (calls, cost, latency,
     models, switches, re-sent and cached prompt tokens, placement
-    tightenings), its per-call timeline, and what its live envelope holds
-    now. Oldest first, capped at `TRAJECTORY_DETAIL_MAX_ROWS` (`truncated`
-    says the summary covers only the first that many calls)."""
+    tightenings), its per-call timeline, and its envelope.
+
+    Covers the trajectory's rows in `[since, until]` (no `since`: from its
+    first row; no `until`: now). One page is the NEWEST
+    `TRAJECTORY_DETAIL_MAX_ROWS` rows of the window, summarised oldest first;
+    `truncated` says older rows exist and `next_offset` pages back to them.
+
+    `envelope.next_call_inherits` is what a call of this trajectory made now
+    would inherit, read by the same function the gate uses
+    (`app/policy/trajectory.py::inherited_types`) under the app's compiled
+    `trajectory_mode`: under `sticky` that is the union of ALL the app's live
+    envelopes, not only this key's."""
     _trajectory_scope(caller, app_id)
     if not is_valid_key(trajectory_key):
         raise HTTPException(422, "trajectory_key must be 32 hex characters or '-'")
+    since_dt, until_dt = _trajectory_window(since, until, None)
     O = RoutingOutcome
     limit = TRAJECTORY_DETAIL_MAX_ROWS
     now = dt.datetime.now(dt.timezone.utc)
+    cols = [getattr(O, c) for c in _TRAJECTORY_COLUMNS]
+    q = select(*cols).where(O.application_id == app_id, O.trajectory_key == trajectory_key,
+                            O.ts <= until_dt)
+    if since_dt is not None:
+        q = q.where(O.ts >= since_dt)
     async with request.app.state.db.session() as session:
-        if await store.get_application(session, app_id) is None:
+        app = await store.get_application_with_policy(session, app_id)
+        if app is None:
             raise HTTPException(404, "application not found")
         outs = (await session.execute(
-            select(O).where(O.application_id == app_id, O.trajectory_key == trajectory_key)
-            .order_by(O.ts.asc(), O.request_id.asc()).limit(limit + 1))).scalars().all()
-        # Read-only: the envelope's live rows, exactly what `read` would see.
+            q.order_by(O.ts.desc(), O.request_id.desc())
+            .offset(offset).limit(limit + 1))).all()
+        # This key's own live observations (read-only).
         env = (await session.execute(
             select(TrajectoryEnvelope.entity_types, TrajectoryEnvelope.expires_at)
             .where(TrajectoryEnvelope.application_id == app_id,
                    TrajectoryEnvelope.trajectory_key == trajectory_key,
                    TrajectoryEnvelope.expires_at > now))).all()
-    if not outs:
+    if not outs and offset == 0:
         raise HTTPException(404, "trajectory not found")
+    mode = compile_policy(policy_view_from(app), request.app.state.settings).trajectory_mode
+    scope, _k = inheritance_scope(mode, None if trajectory_key == ANONYMOUS_KEY else trajectory_key)
+    inherits = await inherited_types(
+        request.app.state.trajectory_store, app_id, mode,
+        None if trajectory_key == ANONYMOUS_KEY else trajectory_key, now)
     truncated = len(outs) > limit
-    rows = [{c: getattr(o, c) for c in _TRAJECTORY_COLUMNS} for o in outs[:limit]]
-    live_types = sorted({t for types, _e in env for t in (types or [])})
-    expires = max((e for _t, e in env), default=None)
+    rows = [dict(r._mapping) for r in outs[:limit]]
+    own_types = sorted({t for types, _e in env for t in (types or [])})
+    expires = max((_aware_ts(e) for _t, e in env), default=None)
     return {"application_id": app_id, "truncated": truncated,
+            "since": _export_iso(since_dt) if since_dt else None,
+            "until": _export_iso(until_dt), "offset": offset,
+            "next_offset": offset + limit if truncated else None,
             "summary": trajectory_summary(trajectory_key, rows),
             "calls": timeline(rows),
-            "envelope": {"live_entity_types": live_types,
+            "envelope": {"trajectory_mode": mode, "inherit_scope": scope,
+                         "next_call_inherits": sorted(inherits),
+                         "live_entity_types": own_types,
                          "expires_at": _export_iso(expires) if expires else None}}
+
+
+def _aware_ts(ts: dt.datetime) -> dt.datetime:
+    return ts if ts.tzinfo is not None else ts.replace(tzinfo=dt.timezone.utc)
 
 
 @admin_router.get("/pricing-warnings")

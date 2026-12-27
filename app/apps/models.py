@@ -528,6 +528,13 @@ class RoutingOutcome(Base):
     upstream error text (spec §4.3). A NEW table -> create_all, no migration."""
 
     __tablename__ = "routing_outcomes"
+    __table_args__ = (
+        # B72 step 4 fix round 1: the per-app trajectory list picks its page
+        # of keys from one app's window by an index-only scan of this index
+        # (no table rows read, nothing sorted to disk). Added after release
+        # -> scripts/migrate_app_policies.py INDEXES.
+        Index("ix_routing_outcomes_app_ts", "application_id", "ts", "trajectory_key"),
+    )
 
     request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     application_id: Mapped[str] = mapped_column(

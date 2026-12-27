@@ -136,10 +136,17 @@ def test_negative_grace_is_refused(db):
 
 
 @pytest.mark.parametrize("raw,hours", [
-    (None, 1.0), ("", 1.0), ("2", 2.0), ("0", 0.0), ("0.5", 0.5),
+    (None, 1.0), ("", 1.0), ("2", 2.0), ("0.5", 0.5),
     ("-3", 1.0), ("nan", 1.0), ("bogus", 1.0), ("inf", 1.0)])
 def test_grace_from_env_never_goes_negative(raw, hours):
     assert prune_grace_from_env(raw) == dt.timedelta(hours=hours)
+
+
+@pytest.mark.parametrize("raw", ["0", "0.01"])
+def test_grace_from_env_has_a_floor(raw):
+    """Fix round 1 (M3): a grace too small to absorb replica clock skew is
+    raised to five minutes."""
+    assert prune_grace_from_env(raw) == dt.timedelta(minutes=5)
 
 
 class _App:

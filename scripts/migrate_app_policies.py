@@ -316,6 +316,9 @@ INDEXES: list[tuple[str, str, str]] = [
     ("ix_routing_outcomes_trajectory_key", "routing_outcomes", "trajectory_key"),
     ("ix_outcome_feedback_app_request", "outcome_feedback",
      "application_id, request_id"),
+    # B72 step 4 (fix round 1): the per-app trajectory list's window scan
+    # (index-only: the page of keys is chosen from this index alone).
+    ("ix_routing_outcomes_app_ts", "routing_outcomes", "application_id, ts, trajectory_key"),
 ]
 
 # B59 limiter ledger. The table is created by create_all; `charged_at` (when a
