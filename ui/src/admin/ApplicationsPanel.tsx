@@ -17,13 +17,21 @@ function CreateApp({ onCreated }: { onCreated: (token: string) => void }) {
   const [name, setName] = useState("");
   const [residency, setResidency] = useState("any");
   const [err, setErr] = useState<string | null>(null);
+  const [lfNote, setLfNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function create() {
     setBusy(true);
     setErr(null);
+    setLfNote(null);
     try {
       const r = await adminApi.createApp({ id, name, default_residency: residency });
+      // B15(c): present only when the deployment provisions on create. A
+      // failure never fails the create; the app is on the shared project.
+      const lp = r.langfuse_provisioning;
+      if (lp?.status === "failed") {
+        setLfNote(`App created on the shared Langfuse project — its own project could not be created: ${lp.detail ?? "unknown error"}`);
+      }
       onCreated(r.token);
       setId("");
       setName("");
@@ -58,6 +66,7 @@ function CreateApp({ onCreated }: { onCreated: (token: string) => void }) {
         {busy ? "creating…" : "Create application"}
       </button>
       {err && <span className="text-xs text-frontier">{err}</span>}
+      {lfNote && <span className="text-xs text-mid">{lfNote}</span>}
     </div>
   );
 }
