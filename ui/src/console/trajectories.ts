@@ -53,3 +53,22 @@ export function mergePage(prev: TrajectoryListItem[], page: TrajectoryListItem[]
   const seen = new Set(prev.map((t) => t.trajectory_key));
   return [...prev, ...page.filter((t) => !seen.has(t.trajectory_key))];
 }
+
+export interface ListWindow {
+  since: string;
+  until: string;
+}
+
+/** The window a list fetch uses: the pinned one when paging (so Load more
+ *  covers exactly the window of the first page), else a fresh one ending now. */
+export function listWindow(pinned: ListWindow | null, hours: number, now: number): ListWindow {
+  if (pinned) return pinned;
+  return { since: new Date(now - hours * 3600 * 1000).toISOString(), until: new Date(now).toISOString() };
+}
+
+/** One line on what the next call of this trajectory inherits, by scope. */
+export function inheritLine(scope: "none" | "key" | "application", types: string[]): string {
+  if (scope === "none") return "nothing (trajectory_mode inherits nothing for this call)";
+  const what = types.length === 0 ? "nothing" : types.join(", ");
+  return scope === "application" ? `${what} — sticky: every live envelope of this application` : what;
+}

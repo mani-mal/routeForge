@@ -799,9 +799,21 @@ export interface TrajectoryCall {
 export interface TrajectoryDetail {
   application_id: string;
   truncated: boolean;
+  since: string | null;
+  until: string;
+  offset: number;
+  next_offset: number | null;
   summary: TrajectorySummary;
   calls: TrajectoryCall[];
-  envelope: { live_entity_types: string[]; expires_at: string | null };
+  envelope: {
+    trajectory_mode: string;
+    // none: nothing inherited; key: this trajectory's envelope; application:
+    // the union of every live envelope of the app (`sticky`).
+    inherit_scope: "none" | "key" | "application";
+    next_call_inherits: string[];
+    live_entity_types: string[];
+    expires_at: string | null;
+  };
 }
 
 export const adminApi = {
@@ -862,19 +874,26 @@ export const adminApi = {
   },
   // B72 step 4: an application's trajectories (paged, newest first) and one
   // trajectory's task-level detail.
-  trajectories: async (appId: string, p: { since?: string; limit?: number; offset?: number } = {}) => {
+  trajectories: async (appId: string, p: { since?: string; until?: string; limit?: number; offset?: number } = {}) => {
     const q = new URLSearchParams();
     if (p.since) q.set("since", p.since);
+    if (p.until) q.set("until", p.until);
     if (p.limit) q.set("limit", String(p.limit));
     if (p.offset) q.set("offset", String(p.offset));
     return fetch(`/admin/applications/${encodeURIComponent(appId)}/trajectories?${q.toString()}`, {
       credentials: "same-origin",
     }).then(j<TrajectoryList>);
   },
-  trajectory: (appId: string, key: string) =>
-    fetch(`/admin/applications/${encodeURIComponent(appId)}/trajectories/${encodeURIComponent(key)}`, {
-      credentials: "same-origin",
-    }).then(j<TrajectoryDetail>),
+  trajectory: (appId: string, key: string, p: { since?: string; until?: string; offset?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (p.since) q.set("since", p.since);
+    if (p.until) q.set("until", p.until);
+    if (p.offset) q.set("offset", String(p.offset));
+    return fetch(
+      `/admin/applications/${encodeURIComponent(appId)}/trajectories/${encodeURIComponent(key)}?${q.toString()}`,
+      { credentials: "same-origin" },
+    ).then(j<TrajectoryDetail>);
+  },
   usageByApplication: (hours?: number) => {
     const q = new URLSearchParams();
     if (hours) q.set("hours", String(hours));

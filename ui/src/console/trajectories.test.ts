@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TrajectoryListItem } from "../api";
-import { cachedShare, duration, mergePage, shortKey, switchCauseLabel, switchesLine, tokens } from "./trajectories";
+import { cachedShare, duration, inheritLine, listWindow, mergePage, shortKey, switchCauseLabel, switchesLine, tokens } from "./trajectories";
 
 function item(key: string): TrajectoryListItem {
   return {
@@ -59,5 +59,26 @@ describe("mergePage", () => {
   it("appends without duplicating a key", () => {
     const merged = mergePage([item("a"), item("b")], [item("b"), item("c")]);
     expect(merged.map((t) => t.trajectory_key)).toEqual(["a", "b", "c"]);
+  });
+});
+
+describe("listWindow", () => {
+  it("keeps a pinned window when paging", () => {
+    const pinned = { since: "2026-12-01T00:00:00.000Z", until: "2026-12-02T00:00:00.000Z" };
+    expect(listWindow(pinned, 24, Date.parse("2026-12-27T00:00:00Z"))).toBe(pinned);
+  });
+  it("starts a fresh window ending now", () => {
+    expect(listWindow(null, 24, Date.parse("2026-12-27T00:00:00Z"))).toEqual({
+      since: "2026-12-26T00:00:00.000Z",
+      until: "2026-12-27T00:00:00.000Z",
+    });
+  });
+});
+
+describe("inheritLine", () => {
+  it("says whether the inheritance is app-wide", () => {
+    expect(inheritLine("application", ["US_SSN"])).toBe("US_SSN — sticky: every live envelope of this application");
+    expect(inheritLine("key", [])).toBe("nothing");
+    expect(inheritLine("none", ["US_SSN"])).toMatch(/^nothing/);
   });
 });

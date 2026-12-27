@@ -1,18 +1,20 @@
 // Trajectories section (B72 step 4) — an agent's task, added back up. Each
 // row is one trajectory: the outcome rows sharing one trajectory key (the
 // app-scoped hash of the client's `x-routeforge-trajectory` id). Click a row
-// for the detail drawer: cost, calls, model switches and why, re-sent and
-// cached prompt tokens, placement tightenings, and the per-call timeline.
+// for the detail drawer over the same window: cost, calls, model switches and
+// why, re-sent and cached prompt tokens, placement tightenings, what the next
+// call inherits, and the per-call timeline.
 // Content-free: entity TYPES only, never values. There is no stream for
 // trajectories, so the list loads on open and on an explicit Refresh — no
 // polling loop.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { adminApi } from "../../api";
 import type { TrajectoryDetail, TrajectoryListItem } from "../../api";
 import { Panel, formatMs, formatUsd } from "../../components/common";
 import { stamp } from "../../admin/models/format";
-import { cachedShare, duration, mergePage, shortKey, switchCauseLabel, switchesLine, tokens } from "../trajectories";
+import { cachedShare, duration, inheritLine, listWindow, mergePage, shortKey, switchCauseLabel, switchesLine, tokens } from "../trajectories";
+import type { ListWindow } from "../trajectories";
 
 const WINDOWS: { hours: number; label: string }[] = [
   { hours: 24, label: "Last 24 hours" },
@@ -36,22 +38,41 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-function Drawer({ appId, trajectoryKey, onClose }: { appId: string; trajectoryKey: string; onClose: () => void }) {
+function Drawer({
+  appId,
+  trajectoryKey,
+  window: win,
+  onClose,
+}: {
+  appId: string;
+  trajectoryKey: string;
+  window: ListWindow;
+  onClose: () => void;
+}) {
   const [detail, setDetail] = useState<TrajectoryDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [offset, setOffset] = useState(0);
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  // Move focus into the drawer when it opens (it is modal).
+  useEffect(() => {
+    closeRef.current?.focus();
+  }, [trajectoryKey]);
+  useEffect(() => setOffset(0), [trajectoryKey, win]);
 
   useEffect(() => {
     let cancelled = false;
     setDetail(null);
     setError(null);
+    // The list row's window, so the drawer summarises the same calls.
     adminApi
-      .trajectory(appId, trajectoryKey)
+      .trajectory(appId, trajectoryKey, { since: win.since, until: win.until, offset })
       .then((d) => !cancelled && setDetail(d))
       .catch((e) => !cancelled && setError(String(e?.message ?? e)));
     return () => {
       cancelled = true;
     };
-  }, [appId, trajectoryKey]);
+  }, [appId, trajectoryKey, win, offset]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -64,6 +85,7 @@ function Drawer({ appId, trajectoryKey, onClose }: { appId: string; trajectoryKe
   return (
     <aside
       role="dialog"
+      aria-modal="true"
       aria-label={`Trajectory ${shortKey(trajectoryKey)}`}
       className="fixed inset-y-0 right-0 z-40 w-full max-w-xl overflow-y-auto border-l border-edge bg-panel p-4 shadow-2xl"
     >
@@ -71,7 +93,7 @@ function Drawer({ appId, trajectoryKey, onClose }: { appId: string; trajectoryKe
         <h2 className="font-display text-sm font-semibold text-gray-50">
           Trajectory <span className="font-mono">{shortKey(trajectoryKey)}</span>
         </h2>
-        <button className={BTN} onClick={onClose}>
+        <button ref={closeRef} className={BTN} onClick={onClose}>
           Close
         </button>
       </div>
@@ -85,8 +107,26 @@ function Drawer({ appId, trajectoryKey, onClose }: { appId: string; trajectoryKe
               <span className="font-mono"> sticky</span>. Unrelated calls are mixed here.
             </p>
           )}
-          {detail.truncated && (
-            <p className="mb-3 text-xs text-amber-200">Only the first {s.calls} calls are summarised.</p>
+          <p className="mb-3 text-xs text-gray-400">
+            Calls from {stamp(detail.since ?? win.since)} to {stamp(detail.until)} — the list's window.
+          </p>
+          {(detail.truncated || detail.offset > 0) && (
+            <div className="mb-3 flex items-center gap-2 text-xs text-amber-200">
+              <span>
+                Summarising {s.calls} calls{detail.offset > 0 ? `, ${detail.offset} newer calls skipped` : " (the newest)"}
+                {detail.truncated ? "; older calls exist." : "."}
+              </span>
+              {detail.offset > 0 && (
+                <button className={BTN} onClick={() => setOffset(0)}>
+                  Newest
+                </button>
+              )}
+              {detail.next_offset !== null && (
+                <button className={BTN} onClick={() => setOffset(detail.next_offset ?? 0)}>
+                  Older calls
+                </button>
+              )}
+            </div>
           )}
           <dl className="grid grid-cols-2 gap-3">
             <Fact label="Calls">
@@ -121,7 +161,15 @@ function Drawer({ appId, trajectoryKey, onClose }: { appId: string; trajectoryKe
             </Fact>
             <Fact label="Model switches">{switchesLine(s)}</Fact>
             <Fact label="On-prem only calls">{s.onprem_only_calls}</Fact>
-            <Fact label="Live envelope">
+            <Fact label="Next call inherits">
+              <span className="font-mono">
+                {inheritLine(detail.envelope.inherit_scope, detail.envelope.next_call_inherits)}
+              </span>
+              <span className="block text-xs text-gray-400">
+                trajectory_mode <span className="font-mono">{detail.envelope.trajectory_mode}</span>
+              </span>
+            </Fact>
+            <Fact label="This trajectory's own envelope">
               {detail.envelope.live_entity_types.length === 0 ? (
                 "empty"
               ) : (
@@ -227,15 +275,19 @@ export function TrajectoriesSection({ appId }: { appId: string }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  // The first page's window, pinned so Load more and the drawer cover exactly
+  // the same calls; Refresh and a window change start a fresh one.
+  const [win, setWin] = useState<ListWindow | null>(null);
 
   const load = useCallback(
-    (offset: number) => {
+    (offset: number, pinned: ListWindow | null) => {
       setLoading(true);
       setError(null);
-      const since = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+      const w = listWindow(offset === 0 ? null : pinned, hours, Date.now());
       adminApi
-        .trajectories(appId, { since, limit: PAGE, offset })
+        .trajectories(appId, { since: w.since, until: w.until, limit: PAGE, offset })
         .then((page) => {
+          setWin({ since: page.since, until: page.until });
           setRows((prev) => (offset === 0 ? page.trajectories : mergePage(prev, page.trajectories)));
           setNextOffset(page.next_offset);
         })
@@ -247,7 +299,7 @@ export function TrajectoriesSection({ appId }: { appId: string }) {
 
   useEffect(() => {
     setSelected(null);
-    load(0);
+    load(0, null);
   }, [load]);
 
   const closeDrawer = useCallback(() => setSelected(null), []);
@@ -264,7 +316,7 @@ export function TrajectoriesSection({ appId }: { appId: string }) {
               </option>
             ))}
           </select>
-          <button className={BTN} onClick={() => load(0)} disabled={loading}>
+          <button className={BTN} onClick={() => load(0, null)} disabled={loading}>
             Refresh
           </button>
         </div>
@@ -309,13 +361,13 @@ export function TrajectoriesSection({ appId }: { appId: string }) {
             </button>
           ))}
           {nextOffset !== null && (
-            <button className={`${BTN} mt-2 self-start`} onClick={() => load(nextOffset)} disabled={loading}>
+            <button className={`${BTN} mt-2 self-start`} onClick={() => load(nextOffset, win)} disabled={loading}>
               Load more
             </button>
           )}
         </div>
       )}
-      {selected && <Drawer appId={appId} trajectoryKey={selected} onClose={closeDrawer} />}
+      {selected && win && <Drawer appId={appId} trajectoryKey={selected} window={win} onClose={closeDrawer} />}
     </Panel>
   );
 }
