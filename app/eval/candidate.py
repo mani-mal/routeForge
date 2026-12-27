@@ -45,10 +45,9 @@ ALLOWED_KEYS = ("weights", "tier_quality", "complexity_thresholds", "risk_floors
 
 #: B67 item 5: the reason the three escalation keys are refused without
 #: `--escalation`. With it they are stateable (`ESCALATION_KEYS`).
-NEEDS_ESCALATION = ("it needs --escalation on a live run: the router arms then replay "
-                    "confidence escalation from the confidences that run records "
-                    "(offline replay of a recorded run comes with B67 item 5 branch 2 "
-                    "and is not available yet)")
+NEEDS_ESCALATION = ("it needs --escalation, on a live run or on a recorded one replayed "
+                    "with --from-run: the router arms then replay confidence escalation "
+                    "from the confidences a live run records")
 #: The keys `--escalation` opens (`app/eval/escalation.py`, design §3.4).
 ESCALATION_KEYS = ("confidence_escalation_threshold", "max_escalations",
                    "confidence_logprob_temperature")

@@ -179,7 +179,8 @@ uv run python scripts/feasible_bench.py \
 A live run makes **one real call per (case, eligible endpoint)**: up to cases × endpoints.
 The sweep disables confidence escalation so that bound holds (§5). With `--escalation`
 (§6.6) the budget line adds `escalation replay: 0 extra calls`: the replay reads answers
-the sweep already made.
+the sweep already made. Keep the run's directory: `--from-run` (§6.6) replays it offline,
+for any number of threshold checks, with no call at all.
 Before calling anything, the CLI prints `LIVE run: N cases × M endpoints ≤ K calls` and
 the endpoint list, then asks `Proceed? [y/N]`. Declining, or end of input, exits 1 with no
 calls made. `--yes` skips the prompt for non-interactive use, so only use it when you have
@@ -217,7 +218,9 @@ row count and a count per source. A simulated run writes neither (every value wo
 | `--check-holm` | with `--candidate`: correct the regression calls for the number of figures judged (Holm's step-down, family-wise; §6.3) |
 | `--check-seeds A-B` | with `--candidate`: run the check at every **simulation** seed from A to B and report the spread of verdicts (§6.4). Not with `--seed` or `--live`. Not the same as `--check-seed`, the resampling seed |
 | `--efforts L1,L2,...` | B81: also sweep every `(case, endpoint)` once per reasoning-effort level, sent as the client's own `reasoning_effort` (§11). Writes `efforts.jsonl` and `efforts.json`; every other output is unchanged. An unknown level exits 2, naming it |
-| `--escalation` | B67 item 5, **needs `--live`**: every router arm replays the gateway's confidence escalation over the sweep matrix from the confidences recorded in this run, with **0 extra calls**, and a candidate may state `confidence_escalation_threshold`, `max_escalations` and `confidence_logprob_temperature` (§6.6). Alone in a simulated run it is a usage error (exit 1): the simulated confidence is a constant 1.0, so it would do nothing. Not with `--check-seeds` (exit 1) |
+| `--escalation` | B67 item 5, **needs `--live` or `--from-run`**: every router arm replays the gateway's confidence escalation over the sweep matrix from the confidences recorded in a live run, with **0 extra calls**, and a candidate may state `confidence_escalation_threshold`, `max_escalations` and `confidence_logprob_temperature` (§6.6). Alone in a simulated run it is a usage error (exit 1): the simulated confidence is a constant 1.0, so it would do nothing. Not with `--check-seeds` (exit 1) |
+| `--from-run DIR` | B67 item 5: replay a recorded `--live` run's directory instead of sweeping. **No model call** (the backend is a tripwire). `--suite`, `--endpoints` and `--seconds-per-case` must be the run's (§6.6). Not with `--live`, `--seed`, `--efforts`, `--keep-text` or `--check-seeds` (exit 1) |
+| `--escalation-sweep [LIST]` | with `--escalation`: a **descriptive** table of the router arms at every threshold in `LIST` (`0.8,0.9` or `A:B:STEP` within [0, 1]; without a list, 0.6 to 0.99), written to `escalation_sweep.json` / `.md` (§6.6). Judges nothing |
 
 A flag that needs another flag is a usage error (exit 1) when given alone: it would
 otherwise silently do nothing.
@@ -466,8 +469,8 @@ echo $?    # 3: mean_chosen_cost regressed
   `confidence_escalation_threshold`, `max_escalations` and
   `confidence_logprob_temperature` (§6.6). Any other `routing.yaml` key is **refused with
   the reason** — for example `confidence_escalation_threshold` without `--escalation`
-  ("it needs --escalation on a live run"; offline replay of a recorded run comes with
-  B67 item 5 branch 2 and is not available yet). A candidate the deployment could
+  ("it needs --escalation, on a live run or on a recorded one replayed with --from-run").
+  A candidate the deployment could
   not boot with (an unknown strategy, a tier that does not exist) is a load error.
 - The candidate is scored as three more router arms (`router_cold:candidate`,
   `router_online:candidate`, `router_warm_prior:candidate`) **over the same sweep** as
@@ -723,7 +726,7 @@ per arm under `escalation`, and the check's hard checks); any count is **exit 2*
 the tolerances. An escalation only ever raises the floor: no threshold, temperature or
 `max_escalations` value can lower one.
 
-**Refused (exit 1):** `--escalation` without `--live`; with `--check-seeds` (the
+**Refused (exit 1):** `--escalation` without `--live` or `--from-run`; with `--check-seeds` (the
 confidences and answers come from one recorded live draw); and when the loaded config or
 the baseline overlay has `reasoning_effort_routing.escalate_effort_first: true` in mode
 `enforce` (that same-candidate effort re-send has no matrix row).
@@ -734,16 +737,124 @@ the baseline overlay has `reasoning_effort_routing.escalate_effort_first: true` 
 byte-identical to a run before the flag existed, except that a **live** run (with or
 without the flag) also writes the `confidences.jsonl` sidecar and gains `run.json`'s
 `confidence` block (§4). A simulated run without the flag is byte-identical throughout.
-Replaying a recorded run offline and a descriptive threshold sweep are B67 item 5's
-second branch: neither flag (`--from-run`, `--escalation-sweep`) exists yet.
+
+#### Offline replay of a recorded run (`--from-run DIR`)
+
+One coordinated live run records the matrix and the confidences. Every threshold,
+temperature and `max_escalations` question after that is answered offline, from that
+run's directory, with **no model call**:
+
+```bash
+uv run python scripts/feasible_bench.py --suite S --endpoints E --from-run results/<live> \
+  --escalation --escalation-sweep 0.8:0.99:0.01                 # look
+uv run python scripts/feasible_bench.py --suite S --endpoints E --from-run results/<live> \
+  --escalation --candidate thr-0.9.yaml \
+  --tolerance pass_rate=0.02 --tolerance cost_regret=0.0005 --check-holm   # judge
+```
+
+- **What it reads.** `DIR/matrix.jsonl` (every graded, costed sweep row),
+  `DIR/confidences.jsonl`, `DIR/run.json` and `DIR/metrics.json` (each case's eligible set
+  and the number of calls its sweep made). A live run writes all four; a run that stopped
+  early has no `run.json` and is refused.
+- **No call, by construction.** The pipeline runs on a **tripwire backend** whose
+  `generate` raises: a replay that tried to call a model stops with **exit 2**
+  ("integrity error: tripwire"). The gate and `feasible_set` are re-run for every case
+  (local, no call). The token count the router arms score is re-derived by the same
+  pinned request through the real pipeline, stopped at the gateway before any backend.
+- **Refused (exit 1, naming what is wrong):** a missing directory or file (a run with no
+  `confidences.jsonl` was recorded before B67 item 5, or is not live); a **simulated** run;
+  `--suite` or `--endpoints` whose digest is not `run.json`'s `suite_hash` /
+  `endpoints_hash`; a `--seconds-per-case` other than the run's; a case whose eligible set,
+  re-derived now, is not the set of endpoints the run swept (the gate, the detector or the
+  config changed); a deployment detector (`serving.pii_detection`, after `SP_PII_DETECTION`)
+  or `context_optimization` config other than the one the run stamped in `run.json`
+  `serving` (they decide risk, redaction and the token count the router scores, so a
+  replay under different values is not a replay; set them back to the recorded values); a confidence line for a row that errored, a successful row with none, a
+  source other than `logprob` / `default` or a figure outside [0, 1] (the replay never
+  guesses one); counts that disagree with `run.json`'s `confidence` block; and `--out` equal
+  to `DIR` (the replay would overwrite the recording). Also with `--live`, `--seed`,
+  `--efforts`, `--keep-text` or `--check-seeds`.
+- **Runs that predate the `serving` stamp** (before B67 item 5 branch 2's fix round, e.g.
+  the 2026-12-26 lab run) cannot be checked for the detector: `run.json` `replay` says
+  `detector_recorded: false` and a warning is printed, and a replay of such a run writes no
+  `serving` block either, so it stays unverified when replayed again (a replay of a
+  stamped run carries the recorded block forward).
+- **The `choices.jsonl` guard.** It applies only when nothing but the gate, the detector or
+  the token count could explain a difference: the same scoring flags (no candidate on
+  either side), the same base routing config and attempt cap, a known `git_sha` equal to
+  the current code's, and the same content digest (`run.json` `input_hashes`, recorded on
+  live runs and replays) for every input file the flags name (suite, endpoints,
+  `--variants`, `--baseline-candidate`, `--floor-bounds`). Then the replay's
+  `choices.jsonl` must equal the recorded one byte for byte, or the replay is refused
+  (exit 1, naming what was compared) and its partial outputs removed. When any of those
+  differs or was not recorded, the guard is **skipped, never refused**:
+  `replay.choices_checked: false`, `replay.choices_check_skipped` names the reason, and a
+  warning says replay fidelity is unverified. `git_sha` is `git rev-parse HEAD`, with
+  `-dirty` appended when tracked files have uncommitted changes (a dirty sha always skips
+  the guard: it does not name the code that ran). With no git checkout (a released image,
+  a `git archive` copy) it is the release commit the image was built with
+  (`ROUTEFORGE_COMMIT`, set from the `RELEASE_COMMIT` build arg, or `RELEASE_COMMIT`
+  itself), else `unknown`. The 2026-12-26 lab run's is `unknown`, so its replays are
+  always unverified.
+- **Fidelity.** With the recorded run's own flags, a replay writes the same `metrics.json`,
+  `choices.jsonl`, `matrix.jsonl` and `confidences.jsonl`, **byte for byte**; a test pins
+  it with and without `--escalation`. A run recorded **without** `--escalation` can be
+  replayed **with** it, and gives the figures that flag would have given live. The
+  temperature a replay remaps from is the one `run.json` recorded. `metrics.json`'s
+  per-case `calls` is the recorded sweep's.
+- **Outputs.** As a live run's, plus `run.json` `replay` (the directory, `model_calls: 0`,
+  the recorded stamp, and `config_matches_recorded`: whether the routing config and attempt
+  cap loaded now are the recorded run's; if not, a warning says the recorded answers are
+  scored under the config as loaded now, on stderr, in `report.md` and in `check.md`) and a
+  "replayed from" line in `report.md`. Every live run (and replay) also writes `run.json`
+  `serving`.
+  `mode` stays `live`: the answers are live answers. Completion text is never copied, even
+  from a `--keep-text` run. A replay's own directory can be replayed again.
+
+#### The threshold sweep (`--escalation-sweep [LIST]`)
+
+`LIST` is `0.4,0.5,0.6` or `A:B:STEP` (inclusive), within [0, 1], at most 201 values.
+Without a list the grid is `0.6, 0.65, … 0.8, 0.82, … 0.98, 0.99`: from the deployment
+default up to where logprob confidences sit (the first live run's spanned 0.83 to 0.99 at
+T = 4) and past 0.9, where every no-logprob answer starts to escalate. It works on a
+`--live --escalation` run and on a `--from-run` replay, with 0 extra calls either way.
+
+For each threshold, with **only** the threshold changed (`max_escalations` and the
+temperature are the deployment's, or `--baseline-candidate`'s), the baseline router arms
+(`router_cold`, `router_online`, its breaker control, `router_warm_prior`) are scored
+again over the same rows, exactly as the run scores them. `escalation_sweep.json` /
+`escalation_sweep.md` report:
+
+- per arm: `pass_rate`, `quality_regret`, `cost_regret`, `mean_chosen_cost`,
+  `latency_regret`, `escalated_share`, `repeat_calls`, `escalation_skipped`,
+  `exhausted_after_paid` and `floor_violations` (the JSON also has `exhausted_rate`,
+  `escalations` and `default_confidence_share`);
+- the operating point, on **logprob answers only**, for two populations, every eligible
+  endpoint's answer and `router_online`'s first answer: `catch_rate` (failing answers below
+  the threshold), `needless_rate` (passing answers below it), `escalated_share` and
+  `failing_among_escalated`;
+- the same operating point by tier of the answering endpoint (in the table) and by every
+  group dimension (JSON), a group of fewer than `--min-group-size` answers shown as its
+  count with `insufficient_cases`; never by endpoint or model;
+- the **default (0.9) share** beside the table, and, when there are default answers, the
+  first swept threshold from which every one of them escalates (`0.9 < 0.9` is false).
+
+**It is a table, not a verdict** (owner decision 4). No row is marked, no threshold is
+recommended, nothing is judged ("N thresholds shown, none judged"), no Holm applies, and no
+exit code depends on it, with one exception: **a rule-8 floor violation at any swept
+threshold exits 2**, as it does everywhere. Every row is computed on the same cases from
+one recorded draw, so a threshold read off this table and then checked on those cases is
+**not a held-out result**; the report says so in fixed text. Get the verdict from
+`--candidate`, ideally on a different recorded run. The variant, `router_floor` and
+`:candidate` arms are not swept. The sweep changes no other output.
 
 ## 7. Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | ok |
-| `1` | load or usage error (with `--escalation`, §6.6: also no `--live`, `--check-seeds`, an escalation key out of range, effort-first escalation in the config, or a served row with no recorded confidence): a bad suite, endpoint file or variants file, an unknown `--fixed` slug, a missing detector, a declined `--live` prompt, a `--seconds-per-case` too small for this run's endpoint count or attempt cap, **a gate exception on any case**, a bad `--candidate` file (a key the check cannot evaluate, an unknown key, a config the deployment could not boot with), a bad `--tolerance`, `--min-group-size` or `--check-*` value, or one of those flags without the flag it needs (`--check-replicates` must also be at least `ceil(2 / (1 - interval))` -- 20 at the default 0.90 interval) |
-| `2` | policy violation or integrity failure: any strategy with `violation_rate > 0`, any sweep call (or empty-set probe) that served an ineligible model, any post-gate eligible set that is not a subset of the pre-gate set, any `expect_empty` disagreement, any `pinned_mismatches` (a pinned call served another endpoint; impossible by construction, so any occurrence is a harness integrity bug), or a signal arm's own leak guard firing (`LeakageError` -- an arm was asked to score a case out of order; also a harness integrity bug), or, with `--escalation`, any `floor_violations` (a replayed hop below its rule-8 floor, §6.6) |
+| `1` | load or usage error (with `--escalation`, §6.6: also neither `--live` nor `--from-run`, `--check-seeds`, an escalation key out of range, effort-first escalation in the config, or a served row with no recorded confidence; with `--from-run`, any refusal of the run directory; a bad `--escalation-sweep` list or one without `--escalation`): a bad suite, endpoint file or variants file, an unknown `--fixed` slug, a missing detector, a declined `--live` prompt, a `--seconds-per-case` too small for this run's endpoint count or attempt cap, **a gate exception on any case**, a bad `--candidate` file (a key the check cannot evaluate, an unknown key, a config the deployment could not boot with), a bad `--tolerance`, `--min-group-size` or `--check-*` value, or one of those flags without the flag it needs (`--check-replicates` must also be at least `ceil(2 / (1 - interval))` -- 20 at the default 0.90 interval) |
+| `2` | policy violation or integrity failure: any strategy with `violation_rate > 0`, any sweep call (or empty-set probe) that served an ineligible model, any post-gate eligible set that is not a subset of the pre-gate set, any `expect_empty` disagreement, any `pinned_mismatches` (a pinned call served another endpoint; impossible by construction, so any occurrence is a harness integrity bug), or a signal arm's own leak guard firing (`LeakageError` -- an arm was asked to score a case out of order; also a harness integrity bug), or, with `--escalation`, any `floor_violations` (a replayed hop below its rule-8 floor, §6.6, at the run's threshold or at any `--escalation-sweep` threshold), or a `--from-run` replay that reached the tripwire backend |
 | `3` | **only with `--candidate`**: no hard failure, and a named metric's whole range is worse than its tolerance (§6.3) |
 | `4` | **only with `--candidate`**: no hard failure and no regression, but a named metric's range could not be shown to lie entirely within its tolerance (§6.3) |
 

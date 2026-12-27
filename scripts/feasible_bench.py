@@ -59,6 +59,18 @@ extra calls -- and lets a candidate state `confidence_escalation_threshold`,
 `max_escalations` and `confidence_logprob_temperature`. A hop below its rule-8
 floor exits 2. Not with `--check-seeds`.
 
+`--from-run DIR` (B67 item 5, branch 2) replays a recorded `--live` run instead of
+sweeping: it loads DIR's `matrix.jsonl`, `confidences.jsonl`, `run.json` and
+`metrics.json` and makes NO model call (the backend is a tripwire: any call is exit 2).
+`--suite`, `--endpoints` and `--seconds-per-case` must be the run's (digests checked),
+and each case's re-derived eligible set must equal the endpoints the run swept; any
+mismatch exits 1, naming it. With the run's own flags it reproduces its `metrics.json`
+byte for byte. Not with `--live`, `--seed`, `--efforts`, `--keep-text` or `--check-seeds`.
+`--escalation-sweep [LIST]` (needs `--escalation`) writes `escalation_sweep.json` /
+`.md`: the baseline router arms at every threshold in LIST (`0.8,0.9` or `A:B:STEP`;
+default 0.6 to 0.99), a descriptive table -- no verdict, no exit code, except that a
+rule-8 floor violation at any threshold exits 2.
+
 Exit codes: 0 ok; 1 load/usage error (or a declined live run); 2 policy
 violation, empty-set mismatch, post-gate widening or pinned-served mismatch
 (with `--candidate`: also any ineligible choice by the candidate, whatever the
@@ -87,6 +99,7 @@ if str(REPO_ROOT) not in sys.path:
 from app.config.loader import load_settings  # noqa: E402
 from app.eval.cases import SuiteError, load_suite  # noqa: E402
 from app.eval.endpoints import EndpointFileError, load_endpoints  # noqa: E402
+from app.eval.escalation_sweep import DEFAULT_GRID, SweepError, parse_sweep  # noqa: E402
 from app.eval.groups import DEFAULT_MIN_GROUP_SIZE  # noqa: E402
 from app.eval.runner import run_bench, run_check_seeds  # noqa: E402
 from app.eval.strategies import DEFAULT_SECONDS_PER_CASE  # noqa: E402
@@ -189,6 +202,16 @@ def _parser() -> argparse.ArgumentParser:
                         "escalation from the confidences recorded in this run (0 extra "
                         "calls); a candidate may then state confidence_escalation_"
                         "threshold, max_escalations and confidence_logprob_temperature")
+    p.add_argument("--from-run", default=None, metavar="DIR",
+                   help="B67 item 5: replay a recorded --live run's directory instead of "
+                        "sweeping -- no model call; --suite, --endpoints and "
+                        "--seconds-per-case must be the run's")
+    p.add_argument("--escalation-sweep", nargs="?", const="", default=None,
+                   metavar="LIST",
+                   help="with --escalation: a descriptive table of the router arms at "
+                        "each threshold in LIST (0.8,0.9 or A:B:STEP within [0, 1]; "
+                        f"default {','.join(f'{t:g}' for t in DEFAULT_GRID)}); judges "
+                        "nothing")
     return p
 
 
@@ -260,11 +283,33 @@ def main(argv: list[str] | None = None) -> int:
               "--escalation: the confidences and answers come from one recorded live "
               "draw; --check-seeds varies a simulated draw", file=sys.stderr)
         return 1
-    if args.escalation and not args.live:
-        print("feasible_bench: load error: --escalation needs --live: the simulated "
-              "backend's confidence is a constant 1.0, so no threshold could fire and "
-              "the flag would silently do nothing", file=sys.stderr)
+    if args.from_run is not None:
+        clash = [flag for flag, on in (("--live", args.live), ("--seed", args.seed is not None),
+                                       ("--efforts", args.efforts is not None),
+                                       ("--keep-text", args.keep_text),
+                                       ("--check-seeds", args.check_seeds is not None))
+                 if on]
+        if clash:
+            print(f"feasible_bench: load error: --from-run replays a recorded run and "
+                  f"makes no model call; it cannot be used with {', '.join(clash)}",
+                  file=sys.stderr)
+            return 1
+    if args.escalation and not args.live and args.from_run is None:
+        print("feasible_bench: load error: --escalation needs --live or --from-run: the "
+              "simulated backend's confidence is a constant 1.0, so no threshold could "
+              "fire and the flag would silently do nothing", file=sys.stderr)
         return 1
+    sweep: tuple[float, ...] | None = None
+    if args.escalation_sweep is not None:
+        if not args.escalation:
+            print("feasible_bench: load error: --escalation-sweep needs --escalation",
+                  file=sys.stderr)
+            return 1
+        try:
+            sweep = parse_sweep(args.escalation_sweep)
+        except SweepError as exc:
+            print(f"feasible_bench: load error: {exc}", file=sys.stderr)
+            return 1
     seeds: list[int] | None = None
     if args.check_seeds is not None:
         if args.seed is not None:
@@ -324,15 +369,22 @@ def main(argv: list[str] | None = None) -> int:
         efforts=efforts)
     if args.escalation:   # only then: run_bench keeps its default call
         common["escalation"] = True
+    if args.from_run is not None:   # only then: run_bench keeps its default call
+        common["from_run"] = args.from_run
+        print(f"REPLAY of {args.from_run}: makes no model call")
+    if sweep is not None:
+        common["escalation_sweep"] = sweep
     if seeds is not None:
         result = asyncio.run(run_check_seeds(
             args.suite, args.endpoints, out_dir=out, seeds=seeds, **common))
     else:
         result = asyncio.run(run_bench(
             args.suite, args.endpoints, out_dir=out,
-            seed=0 if args.seed is None else args.seed, **common))
+            seed=args.seed, **common))
     if result.exit_code != 1:
         print(f"feasible_bench: results in {result.out_dir} (exit {result.exit_code})")
+    if args.from_run is not None and result.exit_code in (0, 3, 4):
+        print("feasible_bench: replay made 0 model calls")
     if result.check is not None and "baseline" in result.check:   # B67 item 6
         name = (result.check.get("candidate") or {}).get("name")
         print(f"feasible_bench: baseline: {baseline_label(result.check['baseline'])}, "

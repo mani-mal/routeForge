@@ -3,6 +3,59 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.55.0).
 
+## Unreleased - B67 item 5 (branch 2)
+
+No migration. Offline evaluation bench only; nothing in the serving path changes
+(`app/gateway`, `app/api`, `app/policy` untouched).
+
+### Added
+
+- **`--from-run DIR`: replay a recorded live bench run offline, with no model call (B67
+  item 5).** `scripts/feasible_bench.py --from-run results/<live>` loads the run's
+  `matrix.jsonl`, `confidences.jsonl`, `run.json` and `metrics.json` and scores every
+  strategy over them instead of sweeping. The pipeline runs on a tripwire backend whose
+  `generate` raises (a replay that reaches it exits 2); the gate and `feasible_set` are
+  re-run per case and each case's eligible set must equal the endpoints the run swept;
+  the post-compression token count the router arms score is re-derived by the real
+  pipeline stopped at the gateway. Refused, naming the reason (exit 1): a missing directory
+  or file, a simulated run, a suite or endpoint file whose digest is not the run's, a
+  different `--seconds-per-case`, an eligible-set mismatch, an inconsistent or unusable
+  confidence line, `--out` equal to the run directory, and `--live`, `--seed`,
+  `--efforts`, `--keep-text` or `--check-seeds`. With the run's own flags a replay
+  reproduces its `metrics.json`, `choices.jsonl`, `matrix.jsonl` and `confidences.jsonl`
+  byte for byte (pinned with and without `--escalation`; also checked on the one recorded
+  lab run). A run recorded without `--escalation` can be replayed with it. `run.json` gains
+  a `replay` block (`model_calls: 0`, the recorded stamp, `config_matches_recorded`,
+  `detector_recorded`, `choices_checked`). Every live run now stamps `run.json` `serving`
+  (the effective deployment detector and a digest of the pre-gateway serving keys, the
+  detector and `context_optimization`); a replay under different values is refused (exit
+  1, naming them). For a run that predates the stamp the replay warns and stays unverified
+  in its own `run.json`. Live runs and replays also record `input_hashes` (suite,
+  endpoints, variants, baseline-candidate, floor-bounds). When the flags, base config,
+  `git_sha` and every input digest all equal the recorded run's, a replay whose
+  `choices.jsonl` differs from the recorded one is refused. Otherwise the check is
+  skipped, `choices_check_skipped` names why, and a warning says fidelity is
+  unverified. A run's `git_sha` now carries `-dirty` for uncommitted tracked changes
+  (which skips the check) and, with no git checkout, falls back to the image's
+  `ROUTEFORGE_COMMIT` / `RELEASE_COMMIT` before `unknown`.
+- **`--escalation-sweep [LIST]`: a descriptive threshold table (needs `--escalation`, live
+  or replayed).** For every threshold in `LIST` (`0.8,0.9` or `A:B:STEP`; default 0.6 to
+  0.99), the baseline router arms are re-scored with only the threshold changed:
+  `escalation_sweep.json` / `.md` give each arm's pass rate, regrets, mean cost,
+  `escalated_share`, `repeat_calls`, `escalation_skipped`, `exhausted_after_paid` and
+  `floor_violations`, plus spec §9.2's operating point (`catch_rate`, `needless_rate`,
+  `escalated_share`, `failing_among_escalated`) on logprob answers for every eligible
+  endpoint and as routed, by tier and group, with the 0.9-default share beside it. No
+  verdict, no Holm, no row marked ("N thresholds shown, none judged"; not a held-out
+  result); a rule-8 floor violation at any swept threshold still exits 2. Guide:
+  `docs/guides/feasible-route-bench.md` §5, §6.6, §7.
+
+### Changed
+
+- The three escalation keys' refusal reason without `--escalation` now offers both ways:
+  "it needs --escalation, on a live run or on a recorded one replayed with --from-run".
+  `--escalation` is accepted with `--from-run` as well as `--live`.
+
 ## Unreleased - B66 item 4
 
 No migration. Offline policy simulator only (`app/eval/shadow.py`, `app/eval/capacity.py`,
@@ -71,8 +124,8 @@ No migration. Offline evaluation bench only; nothing in the serving path changes
 ### Changed
 
 - The three escalation keys' refusal reason without `--escalation` is now "it needs
-  --escalation on a live run". Offline replay of a recorded run (`--from-run`) comes with
-  branch 2 and is not available yet.
+  --escalation on a live run" (since branch 2: "or on a recorded one replayed with
+  --from-run").
 
 ## Unreleased - B66 item 3
 

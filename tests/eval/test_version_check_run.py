@@ -250,6 +250,10 @@ _MAY_IMPORT = {
     # B67 item 5: the escalation replay's helpers.
     "escalation.py": {"app.config.schema", "app.eval.candidate", "app.eval.strategies",
                       "app.models"},
+    # B67 item 5 branch 2: the run-directory loader reads files and writes none;
+    # the sweep table is pure.
+    "replay.py": {"app.eval.oracle"},
+    "escalation_sweep.py": set(),
 }
 _STDLIB = {"__future__", "copy", "dataclasses", "hashlib", "json", "math", "pathlib",
            "collections.abc"}

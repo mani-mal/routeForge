@@ -2987,6 +2987,22 @@ escalation. Still OPEN: branch 2 (`--from-run` offline replay, `--escalation-swe
 and the one coordinated live run (owner decision 1). See
 `docs/guides/feasible-route-bench.md` §6.6.
 
+**Progress (2026-12-26, branch `feat/b67-item5-branch2`):** item 5 **branch 2 built**; the
+one approved live run (owner decision 1) was made on 2026-12-26 (72 calls, all
+logprob-sourced, 0 escalations at the deployment's 0.6). `--from-run DIR` replays a
+recorded live run with **no model call** (a tripwire backend raises on `generate`; the
+gate and `feasible_set` are re-run and each case's eligible set must match the recorded
+rows), refusing, by name, a missing or inconsistent directory, a simulated run, a
+different suite or endpoint-file digest or `--seconds-per-case`. With the run's own flags
+it reproduces `metrics.json` and `choices.jsonl` byte for byte; on the recorded lab run it
+reproduces the escalation-replay table exactly. `--escalation-sweep [LIST]` writes a
+descriptive threshold table (no verdict, no Holm; a rule-8 violation at any point still
+exits 2). Fix round 1: live runs stamp the effective detector and a pre-gateway serving
+digest, and a replay under different values is refused; an unstamped run is guarded by
+comparing `choices.jsonl` when the flags and config match. Item 5 is complete apart from owner follow-ups: a larger suite near the
+boundary (decision 5), and a second recorded run to check a threshold picked from the
+sweep on held-out data.
+
 **Severity:** low (the group report and the router-version check work as designed; these
 are what they do not yet cover).
 **Found:** 2026-10-07, the P2 evaluation-metrics design
@@ -3031,6 +3047,10 @@ are what they do not yet cover).
 See also B46 (weak test oracles) and research §14.4 (what online exploration would need;
 "FeasibleRouteBench wired in as a pre-apply gate" there is this check, run by hand or in
 CI — still not wired into anything).
+Follow-ups (optional hardening from the branch 2 re-review; both fail closed): R2, an archive
+copy unpacked inside another git repo reads that repo's HEAD as `git_sha`, so accept the
+sha only when `--show-toplevel` is the routeForge root; R3, a dirty-tree probe that times
+out or errors is treated as clean, so treat it as `-dirty` (skip the guard) instead.
 
 ## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 3, 4, 7, 8, 9 and 10 built; item 6 disclosure only; 2 OPEN; 5 not wanted)
 
