@@ -68,6 +68,13 @@ from app.eval.escalation import (
     params_doc,
     params_from_routing,
 )
+from app.eval.escalation_sweep import (
+    Answer,
+    SweepError,
+    parse_sweep,
+    render_sweep,
+    sweep_doc,
+)
 from app.eval.endpoints import (
     EndpointFileError,
     build_registry,
@@ -78,6 +85,7 @@ from app.eval.graders import grade
 from app.eval.groups import (
     DEFAULT_MIN_GROUP_SIZE,
     case_keys,
+    dimensions_of,
     group_report as build_group_report,
     label_mismatches,
     protection_label,
@@ -95,6 +103,17 @@ from app.eval.oracle import (
     strategy_metrics,
     violations,
     worst_groups,
+)
+from app.eval.replay import (
+    TEXT_KEY,
+    CaptureGateway,
+    CaptureStop,
+    RecordedRun,
+    ReplayCallError,
+    ReplayError,
+    TripwireBackend,
+    load_recorded_run,
+    matrix_row,
 )
 from app.eval.simulated import SimulatedBackend
 from app.eval.version_check import (
@@ -229,6 +248,15 @@ ESCALATION_NOTE = (
     "same grade. The online arm applies a case's hops after the whole chain is "
     "chosen; the gateway observes each one before its next select. cheapest, "
     "best_published_quality and fixed:<slug> do not escalate.")
+
+# run.json `replay` / `notes`, report.md -- only with `--from-run` (B67 item 5,
+# branch 2).
+REPLAY_NOTE = (
+    "This run replayed a recorded live run (--from-run): no model was called. Every "
+    "matrix row, its grade, cost and latency, and every recorded confidence are that "
+    "run's; the gate and feasible_set were re-run per case and each case's eligible set "
+    "matched the endpoints the run swept. The scoring is this checkout's, under the "
+    "config as loaded now; metrics.json's per-case `calls` is the recorded sweep's.")
 
 DEFERRED_METRICS = (
     "calibration (the router emits no confidence)",
@@ -544,7 +572,9 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
                     split_seed: int | None = None,
                     floor_allow_unsplit: bool = False,
                     efforts: tuple[str, ...] = (),
-                    escalation: bool = False) -> RunResult:
+                    escalation: bool = False,
+                    from_run: str | None = None,
+                    escalation_sweep: tuple[float, ...] | None = None) -> RunResult:
     """Run the benchmark end to end. Load/usage errors print to stderr and
     return exit code 1 before `out_dir` is touched.
 
@@ -613,8 +643,30 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
     `metrics.json` an `escalation` section and `policy.floor_violations` (an
     independent rule-8 check: any count is exit 2), `run.json` an
     `escalation` block, and `check.json` an `escalation` block. Refused (exit
-    1) without `live`, and when the effective config turns on effort-first
-    escalation in enforce mode. Without it no output changes."""
+    1) without `live` or `from_run`, and when the effective config turns on
+    effort-first escalation in enforce mode. Without it no output changes.
+
+    `from_run` (B67 item 5, branch 2; design §3.5, §3.6) names a recorded
+    `--live` run's directory, replayed INSTEAD of sweeping: its
+    `matrix.jsonl`, `confidences.jsonl`, `run.json` and `metrics.json` are
+    loaded and cross-checked (`replay.load_recorded_run`) -- the suite's and
+    the endpoint file's digests and `seconds_per_case` must be the recorded
+    run's -- and every case's gate and `feasible_set` are re-run (no call,
+    local detector), its eligible set required to equal the endpoints the run
+    swept. The pipeline runs on a tripwire backend (`replay.TripwireBackend`):
+    any model call is an integrity error (exit 2). The post-compression token
+    count each case's router arms score is re-derived by the real pipeline,
+    stopped at the gateway (`replay.CaptureGateway`). Scoring is unchanged, so
+    a replay with the recorded run's flags reproduces its `metrics.json` and
+    `choices.jsonl` byte for byte. `metrics.json`'s per-case `calls` is the
+    recorded sweep's (the replay itself makes none). Refused with `live`,
+    `efforts`, `keep_text` or a `seed`, and into its own directory.
+
+    `escalation_sweep` (needs `escalation`; design §3.7) lists thresholds.
+    For each, the baseline router arms are re-scored over the same rows with
+    only the threshold changed, and `escalation_sweep.json` / `.md` get a
+    descriptive table: no verdict, no Holm, no exit code -- except that a
+    rule-8 floor violation at any threshold is exit 2, as everywhere."""
     args = {"suite": suite_path, "endpoints": endpoints_path, "seed": seed,
             "live": live, "keep_text": keep_text, "variants": variants_path,
             "parity_tol": parity_tol, "fixed": fixed,
@@ -633,13 +685,38 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
         args.update(efforts=list(efforts))
     if escalation:   # only then: keeps an unflagged run's keys
         args.update(escalation=True)
+    if from_run is not None:   # only then: keeps an unflagged run's keys
+        args.update(from_run=from_run)
+    if escalation_sweep is not None:   # only then: keeps an unflagged run's keys
+        args.update(escalation_sweep=list(escalation_sweep))
     started = _now()
+    replay: RecordedRun | None = None
     try:
-        if escalation and not live:
+        if escalation and not live and from_run is None:
             raise BenchError(
-                "--escalation needs --live: the simulated backend's confidence is a "
-                "constant 1.0, so no threshold could ever fire and the flag would "
-                "silently do nothing")
+                "--escalation needs --live or --from-run: the simulated backend's "
+                "confidence is a constant 1.0, so no threshold could ever fire and the "
+                "flag would silently do nothing")
+        if from_run is not None:
+            given = [flag for flag, on in (("--live", live), ("--efforts", bool(efforts)),
+                                           ("--keep-text", keep_text),
+                                           ("--seed", seed != 0)) if on]
+            if given:
+                raise BenchError(f"--from-run replays a recorded run and makes no model "
+                                 f"call; it cannot be used with {', '.join(given)}")
+            if Path(out_dir).resolve() == Path(from_run).resolve():
+                raise BenchError("--out must not be the --from-run directory: the replay "
+                                 "would overwrite the recorded run")
+        if escalation_sweep is not None:
+            if not escalation:
+                raise BenchError("--escalation-sweep needs --escalation")
+            if not escalation_sweep:
+                raise BenchError("--escalation-sweep: no threshold given")
+            try:   # the CLI's parser's checks, for a direct caller too
+                escalation_sweep = parse_sweep(",".join(repr(float(t))
+                                                        for t in escalation_sweep))
+            except (SweepError, TypeError, ValueError) as exc:
+                raise BenchError(str(exc)) from exc
         unknown = [e for e in efforts if e not in REASONING_EFFORTS]
         if unknown or len(set(efforts)) != len(efforts):
             raise BenchError(f"efforts must be distinct levels from "
@@ -653,6 +730,7 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
             raise BenchError("a baseline candidate was given without a candidate")
         seconds_per_case = check_seconds_per_case(seconds_per_case)
         cases, suite_hash = load_suite(suite_path)
+        suite_ids = [c.id for c in cases]
         floor_plan = _load_floor_plan(cases, floor_bounds_path, floor_split, split_seed,
                                       floor_allow_unsplit)
         if floor_plan is not None and floor_plan["heldout_ids"] is not None:
@@ -660,7 +738,12 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
             cases = [c for c in cases if c.id in held]
         base = load_settings()
         specs, endpoints_hash = load_endpoints(
-            endpoints_path, live=live, tiers=base.routing.tiers)
+            endpoints_path, live=live or from_run is not None, tiers=base.routing.tiers)
+        if from_run is not None:
+            replay = load_recorded_run(
+                from_run, suite_hash=suite_hash, endpoints_hash=endpoints_hash,
+                seconds_per_case=seconds_per_case, suite_ids=suite_ids,
+                case_ids=[c.id for c in cases])
         settings = harness_settings(base, specs)
         # B67 item 6: the baseline router arms' settings -- the loaded config,
         # or, with a baseline candidate, that file laid over it in a scratch
@@ -713,7 +796,9 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
             check_plan = replace(check_plan or CheckPlan(), min_group_size=min_group_size)
         esc_plan = None
         if escalation:
-            esc_plan = _escalation_plan(base, settings, baseline, candidate, variants)
+            esc_plan = _escalation_plan(
+                base, settings, baseline, candidate, variants,
+                run_temperature=replay.temperature if replay is not None else None)
             max_esc = max(p.max_escalations for p in
                           [*esc_plan["by_variant"].values(), esc_plan["floor"]])
             # An online arm may apply one sub-step per hop: up to
@@ -753,7 +838,8 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
                 group_report=group_report, min_group_size=min_group_size,
                 candidate=candidate, check_plan=check_plan, floor_plan=floor_plan,
                 efforts=efforts, baseline_settings=baseline_settings,
-                baseline=baseline, esc_plan=esc_plan,
+                baseline=baseline, esc_plan=esc_plan, replay=replay,
+                sweep=escalation_sweep,
                 stamp={"suite_hash": suite_hash, "endpoints_hash": endpoints_hash,
                        "args": args, "started_at": started})
         except LeakageError as exc:
@@ -769,11 +855,21 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
             # no usable recorded confidence. The replay never guesses one.
             print(f"feasible_bench: confidence error: {exc}", file=sys.stderr)
             return RunResult(exit_code=1, out_dir=out_dir, metrics={})
+        except ReplayError as exc:
+            print(f"feasible_bench: load error: {exc}", file=sys.stderr)
+            return RunResult(exit_code=1, out_dir=out_dir, metrics={})
+        except ReplayCallError as exc:
+            # B67 item 5 branch 2: a replay reached a backend. No model was
+            # called (the tripwire raised first), but a replay that tries is
+            # a harness integrity bug.
+            print(f"feasible_bench: integrity error: tripwire: {exc}", file=sys.stderr)
+            return RunResult(exit_code=2, out_dir=out_dir, metrics={})
     finally:
         await db.dispose()
 
 
-def _escalation_plan(base, settings, baseline, candidate, variants) -> dict:
+def _escalation_plan(base, settings, baseline, candidate, variants, *,
+                     run_temperature: float | None = None) -> dict:
     """B67 item 5: each router arm's `EscalationParams`, read from configs
     BEFORE `harness_settings` zeroes `max_escalations` for the sweep.
     `by_variant[None]` (the baseline arms, the breaker control and every
@@ -782,8 +878,11 @@ def _escalation_plan(base, settings, baseline, candidate, variants) -> dict:
     stated keys laid over it (the candidate is laid over the loaded config);
     `floor` (the router_floor arm, on the loaded config) is the loaded
     config's. The recorded temperature is the harness's, which never
-    overrides it. Refuses effort-first escalation (design §3.3)."""
-    run_t = settings.routing.confidence_logprob_temperature
+    overrides it -- or, replaying a recorded run (`run_temperature`), the one
+    that run's `run.json` says its confidences were recorded at. Refuses
+    effort-first escalation (design §3.3)."""
+    run_t = (settings.routing.confidence_logprob_temperature if run_temperature is None
+             else run_temperature)
     configs = [(base, "the loaded routing config")]
     if baseline is not None:
         configs.append((baseline[1], "the baseline candidate overlay"))
@@ -808,11 +907,24 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                       group_report, min_group_size, candidate, check_plan,
                       stamp, floor_plan=None, efforts: tuple[str, ...] = (),
                       baseline_settings=None, baseline=None,
-                      esc_plan: dict | None = None) -> RunResult:
-    inner = make_backend(settings, registry) if live else SimulatedBackend(specs, seed)
+                      esc_plan: dict | None = None, replay: RecordedRun | None = None,
+                      sweep: tuple[float, ...] | None = None) -> RunResult:
+    # B67 item 5 branch 2: a replay never builds a real or simulated backend.
+    # Its pipeline runs on a tripwire (any model call raises and is counted),
+    # behind a gateway that can stop a request once the post-compression
+    # token count is known.
+    tripwire = TripwireBackend() if replay is not None else None
+    if replay is not None:
+        inner = tripwire
+    else:
+        inner = make_backend(settings, registry) if live else SimulatedBackend(specs, seed)
     backend = _CountingBackend(inner)
     gate = Gate(settings, detector, registry=registry)
-    pipeline = _sweep_pipeline(settings, registry, detector, gate, backend)
+    capture: CaptureGateway | None = None
+    if replay is not None:
+        pipeline, capture = _replay_pipeline(settings, registry, detector, gate, backend)
+    else:
+        pipeline = _sweep_pipeline(settings, registry, detector, gate, backend)
     # B81 step 2a: the `--efforts` calls get their own pipeline (its own
     # signal store and breaker) and their own call counter, so they can
     # never change what the ordinary sweep -- and so any strategy -- sees.
@@ -917,11 +1029,31 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     case_index = {case.id: index for index, case in enumerate(cases)}
     output_tokens = expected_output_tokens(settings, None)
 
+    if replay is not None:
+        # Before the output directory is touched: every case's eligible set,
+        # re-derived by the real gate and `feasible_set` (no call), must be
+        # the set of endpoints the recorded run swept (design §3.5).
+        for case in cases:
+            try:
+                post = feasible_set(settings, registry,
+                                    _gate_context(pipeline, gate, case),
+                                    tenant_id=TENANT_ID)
+            except Exception as exc:
+                print(f"feasible_bench: gate failed for case {case.id!r}: "
+                      f"{type(exc).__name__}: {exc}", file=sys.stderr)
+                return RunResult(exit_code=1, out_dir=out_dir, metrics={})
+            names = sorted(c.name for c in post.eligible)
+            if names != replay.eligible(case.id):
+                raise ReplayError(
+                    f"--from-run {replay.path}: case {case.id!r} is eligible for {names} "
+                    f"now but the recorded run swept {replay.eligible(case.id)}; the gate, "
+                    "the detector or the config differs from the recorded run's")
+
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     for stale in ("metrics.json", "report.md", "run.json", "groups.json", "groups.md",
                   "check.json", "check.md", "efforts.jsonl", "efforts.json",
-                  "confidences.jsonl"):
+                  "confidences.jsonl", "escalation_sweep.json", "escalation_sweep.md"):
         (out / stale).unlink(missing_ok=True)
 
     case_infos: list[CaseInfo] = []
@@ -938,6 +1070,9 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     pinned_mismatches = 0
     generate_mismatches = 0
     widened = 0
+    # B67 item 5 branch 2: what `--escalation-sweep` re-scores, per case.
+    sweep_cases: list[dict] = []
+    records = live or replay is not None   # a run whose confidences are written
 
     # B67 item 5: a live run's confidences.jsonl is streamed and flushed row by
     # row like matrix.jsonl, so a run that stops after paid calls keeps both.
@@ -945,7 +1080,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     # with a threshold by a strict `<`, and rounding could flip a decision.
     with open(out / "matrix.jsonl", "w", encoding="utf-8") as matrix_f, \
             open(out / "choices.jsonl", "w", encoding="utf-8") as choices_f, \
-            (open(out / "confidences.jsonl", "w", encoding="utf-8") if live
+            (open(out / "confidences.jsonl", "w", encoding="utf-8") if records
              else contextlib.nullcontext()) as conf_f:
         for index, case in enumerate(cases):
             app_policy = case.policy_view()
@@ -991,7 +1126,10 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             tokens_seen: int | None = None
             rows_before_case = len(rows)   # rows[:rows_before_case] = cases < index
             conf_table = ConfidenceTable(case.id)
-            for endpoint in post_names:
+            if replay is not None and post_names != replay.eligible(case.id):
+                raise ReplayError(f"--from-run {replay.path}: case {case.id!r}: eligible "
+                                  f"set changed during the replay")
+            for endpoint in (post_names if replay is None else ()):
                 conf: dict | None = {} if live else None
                 row, line, served, tokens_after = await _sweep_one(
                     pipeline, backend, case, endpoint, app_policy, index,
@@ -1024,6 +1162,39 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                             and e_row.error.startswith(GENERATE_COUNT_MISMATCH)):
                         effort_mismatches += 1
 
+            # B67 item 5 branch 2: a replay reads each recorded row in the same
+            # (sorted) order the live sweep wrote it, and makes no call.
+            recorded = ({line["endpoint"]: line for line in replay.lines.get(case.id, ())}
+                        if replay is not None else {})
+            for endpoint in (post_names if replay is not None else ()):
+                line = {k: v for k, v in recorded[endpoint].items() if k != TEXT_KEY}
+                row = matrix_row(line)
+                rows.append(row)
+                if row.error is None:
+                    conf_value, conf_source = replay.confidences[(case.id, endpoint)]
+                    conf_line = {"answer_confidence": conf_value,
+                                 "answer_confidence_source": conf_source,
+                                 "case_id": case.id, "endpoint": endpoint}
+                    confidence_lines.append(conf_line)
+                    conf_f.write(json.dumps(conf_line, sort_keys=True) + "\n")
+                    conf_f.flush()
+                    conf_table.by_endpoint[endpoint] = (conf_value, conf_source)
+                matrix_f.write(json.dumps(line, sort_keys=True) + "\n")
+                matrix_f.flush()
+                served = line["served"]
+                if served is not None:
+                    sweep_served.append((case.id, served))
+                    if served != endpoint:
+                        pinned_mismatches += 1
+                if row.error is not None and row.error.startswith(GENERATE_COUNT_MISMATCH):
+                    generate_mismatches += 1
+                if tokens_seen is None and row.error is None:
+                    # The live sweep read this off the first successful pinned
+                    # call's compression record: the same pipeline, stopped at
+                    # the gateway.
+                    tokens_seen = await _replay_tokens(pipeline, capture, tripwire, backend,
+                                                       case, endpoint, app_policy, index)
+
             # An empty case is not swept, but the REAL pipeline must be seen
             # to refuse it: one unpinned probe. It must raise (fail closed,
             # CLAUDE.md rule 5) with no model call. If it is served instead,
@@ -1041,8 +1212,13 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                     probe_error = type(exc).__name__
                 else:
                     sweep_served.append((case.id, probe["model"]))
+                if tripwire is not None and tripwire.calls:
+                    raise ReplayCallError(f"case {case.id!r}: the empty-set probe reached "
+                                          "a backend")
 
-            calls = backend.calls.get(case.id, 0)
+            # A replay makes no call: `calls` is the recorded sweep's count.
+            calls = (backend.calls.get(case.id, 0) if replay is None
+                     else replay.calls[case.id])
             info = CaseInfo(
                 case_id=case.id, eligible=tuple(post_names),
                 expect_empty=case.expect_empty,
@@ -1116,6 +1292,10 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                     chains[name] = router_attempts(cfg, registry, prior_store,
                                                    max_attempts)(inp, failed)
             sources = {ep: src for ep, (_c, src) in conf_table.by_endpoint.items()}
+            if sweep is not None:
+                sweep_cases.append({"index": index, "case": case, "inp": inp,
+                                    "rows": rows_by_endpoint, "conf_table": conf_table,
+                                    "rows_before": rows_before_case, "sources": sources})
             for name, chain in esc_chains.items():
                 chains[name] = chain.attempts
                 arm_ctx = floor_inp.ctx if name == floor_fit.ARM else ctx
@@ -1213,7 +1393,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         "registry_version": registry.registry_version(),
         "seed": seed,
         "git_sha": _git_sha(),
-        "mode": "live" if live else "simulated",
+        "mode": "live" if records else "simulated",
         "keep_text": keep_text,
         "strategies": strategy_names,
         "endpoints": sorted(s.slug for s in specs),
@@ -1233,14 +1413,32 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         run_stamp["baseline"] = baseline_doc
     if floor_arm is not None:
         run_stamp["notes"][floor_fit.ARM] = FLOOR_ARM_NOTE
-    if live:   # B67 item 5: only on a live run (simulated keeps its keys)
+    if records:   # B67 item 5: only on a live run or its replay (simulated keeps its keys)
         counts: dict[str, int] = {}
         for line in confidence_lines:
             src = str(line.get("answer_confidence_source"))
             counts[src] = counts.get(src, 0) + 1
         run_stamp["confidence"] = {
-            "temperature": settings.routing.confidence_logprob_temperature,
+            "temperature": (settings.routing.confidence_logprob_temperature
+                            if replay is None else replay.temperature),
             "rows": len(confidence_lines), "sources": dict(sorted(counts.items()))}
+    if replay is not None:   # only then: a live run's `run.json` keeps its keys
+        rec = replay.run
+        run_stamp["replay"] = {
+            "from_run": replay.path, "model_calls": 0,
+            "recorded": {k: rec.get(k) for k in (
+                "started_at", "finished_at", "git_sha", "base_routing_policy_version",
+                "registry_version", "seed", "attempt_cap", "exit_code")},
+            "config_matches_recorded": (
+                rec.get("base_routing_policy_version") == settings.routing_policy_version
+                and rec.get("attempt_cap") == max_attempts),
+            "note": REPLAY_NOTE}
+        run_stamp["seed"] = rec.get("seed", seed)
+        run_stamp["notes"]["replay"] = REPLAY_NOTE
+        if not run_stamp["replay"]["config_matches_recorded"]:
+            print("feasible_bench: warning: the routing config or attempt cap differs "
+                  "from the recorded run's; the replay scores the recorded answers under "
+                  "the config as loaded now", file=sys.stderr)
     if esc:
         run_stamp["escalation"] = {
             "params": {name: params_doc(p) for name, p in esc_params.items()},
@@ -1251,6 +1449,21 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     keys = {case.id: case_keys(case.tags, case.app_policy, compiled=compiled.get(case.id))
             for case in cases}
     mismatches = label_mismatches({case.id: case.tags for case in cases}, compiled)
+    sweep_doc_: dict | None = None
+    if sweep is not None:
+        sweep_doc_ = json.loads(_dump(_escalation_sweep(
+            sweep, sweep_cases, params=esc_plan["by_variant"][None],
+            settings=settings, cfg=baseline_settings, registry=registry,
+            max_attempts=max_attempts, seconds_per_case=seconds_per_case,
+            case_infos=case_infos, rows=rows, case_index=case_index, keys=keys,
+            tier_of={s.slug: s.tier for s in specs}, min_group_size=min_group_size,
+            source="replay" if replay is not None else "live")))
+        (out / "escalation_sweep.json").write_text(_dump(sweep_doc_), encoding="utf-8")
+        (out / "escalation_sweep.md").write_text(render_sweep(sweep_doc_), encoding="utf-8")
+        run_stamp["escalation_sweep"] = {
+            "thresholds": list(sweep), "floor_violations": sweep_doc_["floor_violations"],
+            "note": "descriptive: no verdict, no exit code (rule-8 floor violations "
+                    "excepted); see escalation_sweep.md"}
     if candidate is not None:
         arms = (HEADLINE_ROUTER, f"{HEADLINE_ROUTER}:{CANDIDATE_ARM}")
         chains = tuple({c.case_id: c.attempts for c in choices if c.strategy == arm}
@@ -1274,6 +1487,9 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                                   "verdict": check_doc["verdict"]}
         run_stamp["exit_code"] = check_doc["exit_code"]
         exit_code = check_doc["exit_code"]
+    if sweep_doc_ is not None and sweep_doc_["floor_violations"] > 0:
+        # Rule 8 is a hard failure at every swept threshold too (exit 2).
+        run_stamp["exit_code"] = exit_code = 2
     if group_report:
         scores = {n: case_scores(case_infos, rows, choices, n) for n in strategy_names}
         groups_doc = json.loads(_dump(build_group_report(
@@ -1297,6 +1513,160 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     (out / "report.md").write_text(_report(metrics, run_stamp), encoding="utf-8")
     return RunResult(exit_code=exit_code, out_dir=str(out), metrics=metrics,
                      groups=groups_doc, check=check_doc, effort_rows=effort_rows)
+
+
+def _gate_context(pipeline: Pipeline, gate: Gate, case: Case):
+    """The post-gate `ExecutionPolicyContext` of `case`, composed exactly as
+    the run loop composes it (`Pipeline._gate_inputs`, then `Gate.evaluate`).
+    No call: the gate is local."""
+    app_policy = case.policy_view()
+    det, rules, eff = pipeline._gate_inputs(app_policy, PROFILE)
+    ctx, _reps, _eff = gate.evaluate(
+        f"{case.id}:gate", TENANT_ID,
+        ChatRequest(model="auto", messages=[Message.model_validate(m) for m in case.messages]),
+        app_policy=app_policy, detector=det, rules=rules, eff=eff)
+    return ctx
+
+
+def _replay_pipeline(settings, registry, detector, gate, backend
+                     ) -> tuple[Pipeline, CaptureGateway]:
+    """`_sweep_pipeline` for a replay (B67 item 5 branch 2): the same
+    pipeline, its gateway wrapped in a `CaptureGateway`, its backend the
+    tripwire. Returns the pipeline and the capture switch."""
+    signals = SignalStore(settings.routing.signals)
+    capture = CaptureGateway(Gateway(settings, backend,
+                                     Router(settings, registry=registry, signals=signals),
+                                     registry, signals=signals))
+    co_cfg = settings.serving.context_optimization
+    return Pipeline(settings, gate, detector, capture,
+                    co_cfg_provider=lambda: co_cfg,
+                    ccr=CCRStore(ttl_seconds=co_cfg.ccr.ttl_hours * 3600),
+                    registry=registry), capture
+
+
+async def _replay_tokens(pipeline: Pipeline, capture: CaptureGateway,
+                         tripwire: TripwireBackend, backend: _CountingBackend,
+                         case: Case, endpoint: str, app_policy, index: int) -> int:
+    """The post-compression token count the live sweep's pinned call to
+    `endpoint` handed the gateway: the same request through the same
+    pipeline, stopped at the gateway (`CaptureGateway`) before any backend.
+    A pipeline that never reaches the gateway for a row the recorded run
+    served is a `ReplayError`; one that reaches the tripwire is a
+    `ReplayCallError`."""
+    backend.set_case(case, index)
+    request = ChatRequest(model=endpoint,
+                          messages=[Message.model_validate(m) for m in case.messages])
+    capture.tokens_after = None
+    capture.capture = True
+    reached: BaseException | None = None
+    try:
+        await pipeline.run(f"{case.id}:{endpoint}:replay", TENANT_ID, request,
+                           app_policy=app_policy, profile=PROFILE)
+    except CaptureStop:
+        pass
+    except Exception as exc:   # noqa: BLE001 -- reported below, by name
+        reached = exc
+    finally:
+        capture.capture = False
+    if tripwire.calls:
+        raise ReplayCallError(f"case {case.id!r}, endpoint {endpoint!r}: the replayed "
+                              "request reached a backend")
+    if capture.tokens_after is None:
+        why = f" ({type(reached).__name__}: {reached})" if reached is not None else ""
+        raise ReplayError(f"case {case.id!r}, endpoint {endpoint!r}: the recorded call "
+                          f"succeeded but the replayed request never reached the "
+                          f"gateway{why}")
+    return int(capture.tokens_after)
+
+
+#: The `strategy_metrics` / `ArmStats` figures each swept arm reports.
+_SWEEP_METRICS = ("pass_rate", "quality_regret", "cost_regret", "mean_chosen_cost",
+                  "latency_regret", "exhausted_rate")
+_SWEEP_STATS = ("cases", "escalated_cases", "escalated_share", "escalations",
+                "repeat_calls", "escalation_skipped", "exhausted_after_paid",
+                "floor_violations", "default_confidence_share")
+
+
+def _escalation_sweep(thresholds: tuple[float, ...], cases: list[dict], *,
+                      params: EscalationParams, settings, cfg, registry,
+                      max_attempts: int, seconds_per_case: float,
+                      case_infos: list[CaseInfo], rows: list[MatrixRow],
+                      case_index: dict[str, int], keys: dict[str, dict[str, str]],
+                      tier_of: dict[str, str], min_group_size: int, source: str) -> dict:
+    """`escalation_sweep.json` (B67 item 5 branch 2, design §3.7). For every
+    threshold, the BASELINE router arms (`router_cold`, `router_online`, its
+    breaker control, `router_warm_prior`; on `cfg`, at `params` with only the
+    threshold changed) are scored again over the run's own rows and
+    confidences, exactly as the run loop scores them, each with fresh state.
+    No model call. The rule-8 check runs on every hop of every point."""
+    tiers = list(settings.routing.tiers)
+    eligible: list[Answer] = []
+    for d in cases:
+        for endpoint, row in d["rows"].items():
+            if row.error is None:
+                conf, src = d["conf_table"].conf_of(endpoint)
+                eligible.append(Answer(params.temperature_map(conf, src), src, row.passed,
+                                       tier_of[endpoint], keys[d["case"].id]))
+    points: list[dict] = []
+    for t in thresholds:
+        p = replace(params, threshold=float(t))
+        cold = router_escalation_attempts(cfg, registry, SignalStore(settings.routing.signals),
+                                          max_attempts, p)
+        online = {"router_online": OnlineArm(cfg, registry, max_attempts,
+                                             seconds_per_case=seconds_per_case,
+                                             max_escalations=p.max_escalations)}
+        if cfg.routing.breaker.enabled:
+            online["router_online:breaker_off"] = OnlineArm(
+                cfg, registry, max_attempts, seconds_per_case=seconds_per_case,
+                breaker=False, max_escalations=p.max_escalations)
+        names = ["router_cold", *online, "router_warm_prior"]
+        stats = {name: ArmStats() for name in names}
+        choices: list[Choice] = []
+        routed: list[Answer] = []
+        for d in cases:
+            inp, by_ep, conf_of = d["inp"], d["rows"], d["conf_table"].conf_of
+            chains = {"router_cold": cold(inp, by_ep.get, conf_of)}
+            for name, arm in online.items():
+                chains[name] = arm.choose_escalation(inp, by_ep.get, conf_of, p,
+                                                     case_index=d["index"])
+            prior = warm_prior_signals(settings, rows[:d["rows_before"]],
+                                       case_index=case_index, scoring_case=d["index"],
+                                       seconds_per_case=seconds_per_case)
+            chains["router_warm_prior"] = router_escalation_attempts(
+                cfg, registry, prior, max_attempts, p)(inp, by_ep.get, conf_of)
+            case_id = d["case"].id
+            for name in names:
+                chain = chains[name]
+                stats[name].add(case_id, chain, d["sources"], floor_violations(
+                    chain, inp.ctx, inp.eligible, cfg.routing.risk_floors, tiers))
+                choices.append(Choice(case_id=case_id, strategy=name, endpoint=chain.served,
+                                      attempts=chain.attempts,
+                                      hops=tuple((h.endpoint, h.outcome) for h in chain.hops)))
+            for name, arm in online.items():
+                chain = chains[name]
+                ok = all(slug in by_ep for slug in chain.attempts)
+                arm.observe_hops(d["index"], chain.hops if ok else (), by_ep)
+            first = next((h for h in chains["router_online"].hops
+                          if h.outcome != "failed" and h.endpoint in by_ep), None)
+            if first is not None:
+                conf, src = conf_of(first.endpoint)
+                routed.append(Answer(p.temperature_map(conf, src), src,
+                                     by_ep[first.endpoint].passed, tier_of[first.endpoint],
+                                     keys[case_id]))
+        arms = {}
+        for name in names:
+            m = strategy_metrics(case_infos, rows, choices, name)
+            doc = stats[name].doc()
+            arms[name] = {**{k: m[k] for k in _SWEEP_METRICS},
+                          **{k: doc[k] for k in _SWEEP_STATS}}
+        points.append({"arms": arms, "routed": routed})
+    return sweep_doc(
+        thresholds=thresholds, points=points, eligible=eligible,
+        params={"max_escalations": params.max_escalations,
+                "confidence_logprob_temperature": params.temperature,
+                "recorded_temperature": params.run_temperature},
+        deployment_threshold=params.threshold, dims=dimensions_of(keys),
+        min_group_size=min_group_size, source=source)
 
 
 def _sweep_pipeline(settings, registry, detector, gate, backend) -> Pipeline:
@@ -1542,6 +1912,13 @@ def _report(metrics: dict, run: dict) -> str:
     lines.append(f"- **endpoints**: {', '.join(run['endpoints']) or 'n/a'}")
     lines.append(f"- **completion text kept (--keep-text)**: {_fmt(run['keep_text'])}")
     lines.append(f"- **exit code**: {metrics['exit_code']}")
+    if "replay" in run:   # B67 item 5 branch 2: only with --from-run
+        rec = run["replay"]["recorded"]
+        lines.append(f"- **replayed from**: {run['replay']['from_run']} (recorded "
+                     f"{_fmt(rec.get('started_at'))}; model calls in this replay: 0)")
+    if "escalation_sweep" in run:   # only with --escalation-sweep
+        lines.append("- **escalation sweep**: escalation_sweep.md (descriptive, "
+                     f"{len(run['escalation_sweep']['thresholds'])} thresholds, none judged)")
     if "baseline" in run:   # B67 item 6: only with a baseline candidate
         b = run["baseline"]
         lines.append(f"- **baseline**: {baseline_label(b)}, routing_policy_version "

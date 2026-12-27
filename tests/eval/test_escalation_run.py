@@ -268,9 +268,10 @@ def test_the_three_keys_are_refused_without_escalation(tmp_path):
         with pytest.raises(CandidateError, match="needs --escalation"):
             load_candidate(path)
         assert load_candidate(path, escalation=True).routing == {key: value}
-    assert "needs --escalation on a live run" in NEEDS_ESCALATION
-    # M1: no flag that does not exist yet is offered as a way out.
-    assert "--from-run" not in NEEDS_ESCALATION and "not available yet" in NEEDS_ESCALATION
+    assert "needs --escalation, on a live run" in NEEDS_ESCALATION
+    # Branch 2: offline replay exists now, and the reason offers it (it used to
+    # say "not available yet", M1 of the branch-1 review).
+    assert "--from-run" in NEEDS_ESCALATION and "not available yet" not in NEEDS_ESCALATION
 
 
 @pytest.mark.parametrize("routing", [
