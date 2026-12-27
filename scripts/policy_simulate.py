@@ -55,6 +55,14 @@ average over the whole window. Nothing is measured and nothing is managed -- see
 `app/eval/capacity.py::CAPACITY_CAVEAT`. With no capacity stated anywhere
 every output is byte-identical to what it was before.
 
+With `--capacity-ranges` (B66 item 2; needs `--uncertainty`, a stated
+capacity and `--proposal`) the capacity figures also get a range: a
+percentile interval from resampling the window's time buckets in blocks
+(`app/eval/capacity_ranges.py`), under `capacity.uncertainty`. A peak never
+gets one. Without the flag every output is byte-identical to what it was
+before. Check the ranges' coverage at the export's own shape with
+`scripts/capacity_block_coverage.py` before quoting one.
+
 Exit codes: 0 output written; 2 an input file failed to load, validate or
 apply, or the flags do not combine; 3 the proposal (or any scenario)
 introduces new rejections and `--fail-on-new-rejections` is set (for
@@ -84,10 +92,11 @@ from app.config.loader import load_settings  # noqa: E402
 from app.eval.advisor_report import advisor_report, render_advisor_report  # noqa: E402
 from app.eval.capacity import (  # noqa: E402
     DEFAULT_BUCKET_SECONDS, DEFAULT_MIN_BUCKETS, MAX_BUCKET_SECONDS, CapacityError, CapacityPlan,
-    build_plan, capacity_block, declared_limits, load_capacity, render_capacity_section, sets_volume,
+    LoadCache, build_plan, capacity_block, declared_limits, load_capacity, render_capacity_section, sets_volume,
     shadow_plan, states_capacity,
 )
 from app.eval.capacity import plan_inputs as capacity_inputs  # noqa: E402
+from app.eval.capacity_ranges import ranges_block  # noqa: E402
 from app.eval.narrowing import (  # noqa: E402
     NarrowingScenarioError, forecast, forecast_doc, load_scenario, parse_scenario,
     render_forecast,
@@ -222,7 +231,34 @@ def _parser() -> argparse.ArgumentParser:
                    help="with fewer buckets in which a request arrived the capacity section says "
                         f"\"window too short\" instead of a utilisation (default: "
                         f"{DEFAULT_MIN_BUCKETS}). Needs a stated capacity")
+    p.add_argument("--capacity-ranges", action="store_true",
+                   help="add a range to the capacity figures (B66 item 2): a percentile "
+                        "interval from resampling the window's time buckets in blocks. Uses "
+                        "--bootstrap, --interval and --seed. Needs --uncertainty, a stated "
+                        "capacity and --proposal")
+    p.add_argument("--capacity-block", type=int, default=None, metavar="SECONDS",
+                   help="lengthen the capacity ranges' block to at least SECONDS (never "
+                        "shorter than its rule). Needs --capacity-ranges")
     return p
+
+
+def _capacity_ranges_refusal(args: argparse.Namespace, plan, capacity_plan) -> str | None:
+    """Why `--capacity-ranges` / `--capacity-block` cannot run, or None.
+    Nothing given that would silently do nothing (B66 item 2)."""
+    if args.capacity_block is not None and not args.capacity_ranges:
+        return "--capacity-block given without --capacity-ranges"
+    if not args.capacity_ranges:
+        return None
+    if args.capacity_block is not None and args.capacity_block < 1:
+        return "--capacity-block must be an integer >= 1"
+    if plan is None:
+        return "--capacity-ranges needs --uncertainty (it uses --bootstrap, --interval, --seed)"
+    if capacity_plan is None:
+        return "--capacity-ranges needs a stated capacity (--capacity, or a proposal's capacity key)"
+    if not args.proposal:
+        return ("--capacity-ranges needs --proposal: ranges are computed for a proposal's "
+                "capacity section only")
+    return None
 
 
 def _capacity_plan(args: argparse.Namespace, snapshot: dict,
@@ -558,6 +594,14 @@ def main(argv: list[str] | None = None) -> int:
     # document's id, are exactly what they were before P3c-4.
     capacity_in = ({} if capacity_plan is None
                    else {"capacity": capacity_inputs(capacity_plan)})
+    refusal = _capacity_ranges_refusal(args, plan, capacity_plan)
+    if refusal is not None:
+        print(f"error: capacity: {refusal}", file=sys.stderr)
+        return 2
+    if args.capacity_ranges:
+        # Only with the flag: without it `inputs`, and so the document's id,
+        # are exactly what they were before B66 item 2.
+        capacity_in["capacity"]["ranges"] = {"block_seconds": args.capacity_block}
 
     # The base config is an input too: a directory that fails the boot lint
     # (`ConfigLintError`, not a ValueError), has a missing key or bad YAML is
@@ -671,8 +715,14 @@ def main(argv: list[str] | None = None) -> int:
         # P3c-4: from the rows `summarize` just read; nothing is re-simulated.
         # Here a plan implies `--proposal` or `--shadow-prices` (`_capacity_plan`).
         if capacity_plan is not None and args.proposal:
+            cache = LoadCache() if args.capacity_ranges else None
             capacity_out = _round6(capacity_block(results, capacity_plan, proposal,
-                                                  excluded=excluded))
+                                                  excluded=excluded, reuse=cache))
+            if args.capacity_ranges:
+                # B66 item 2: from the loads the block was just computed from.
+                capacity_out["uncertainty"] = ranges_block(
+                    results, capacity_plan, proposal, capacity_out, cache, plan,
+                    requested_seconds=args.capacity_block, notify=_note)
 
         # P3c-3: after the gate, so a refused run never pays for a bootstrap.
         # `results` are the rows `summarize` just read; nothing is re-simulated.
@@ -747,7 +797,8 @@ def main(argv: list[str] | None = None) -> int:
             sim["shadow_prices"] = shadow_block
             # The `## Capacity` section above already opens with the caveat.
             report_text += "\n" + render_shadow_section(
-                shadow_block, capacity_caveat=capacity_out is None)
+                shadow_block, capacity_caveat=capacity_out is None,
+                capacity_ranges=args.capacity_ranges)
         newly_rejected = sim["totals"]["newly_rejected"]
         print(f"policy_simulate: {sim['rows']['simulated']} rows simulated "
               f"({len(warnings)} export warnings) -> {out}")

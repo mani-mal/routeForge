@@ -1450,7 +1450,8 @@ NO_REMEDY_NOTE = (
 NO_RANGE_NOTE = (
     "Capacity figures are points and carry no range. `--uncertainty` resamples rows as if "
     "their order did not matter; capacity depends on when requests arrive, so a resample of "
-    "rows says nothing about it. Resampling whole blocks of time is not built."
+    "rows says nothing about it. Ranges from resampling whole blocks of time are opt-in: "
+    "`--capacity-ranges`."
 )
 
 #: Printed under the comparison table when it has the peak-load column.
@@ -1619,24 +1620,40 @@ def peak_text(block: dict, arm: str) -> str:
     if block["window_too_short"]:
         return too_short_text(block)
     return headline_text(block["peak"][arm], not_computed=block["concurrency_not_computed"][arm],
-                         after_window=after_window_shares(block["endpoints"], arm))
+                         after_window=after_window_shares(block["endpoints"], arm),
+                         ranges=_ranges(block).get("peak", {}).get(arm))
+
+
+def _ranges(block: dict) -> dict:
+    """B66 item 2: the block's capacity ranges (`capacity_ranges`), or `{}`
+    when it has none -- every block without `--capacity-ranges`, and every
+    block whose window is too short for a range."""
+    ranges = block.get("uncertainty") or {}
+    return {} if ranges.get("insufficient", True) else ranges
 
 
 def headline_text(peak: dict | None, *, not_computed: list[str],
-                  after_window: dict[str, float]) -> str:
+                  after_window: dict[str, float], ranges: dict | None = None) -> str:
     """`peak_text` from its parts (B66 item 4, which keeps them per
     relaxation): an arm's `peak` object, the endpoints whose concurrency it
     was chosen without, and `after_window_shares` (only a material share is
-    named)."""
+    named). `ranges` (B66 item 2): the headline's capacity ranges, bracketed
+    after the average, the p95 and the share over -- never after the peak."""
     left_out = "".join(f"; concurrency not computed for {slug}" for slug in not_computed)
     if peak is None:
         return "n/a" + left_out if left_out else "not stated"
     cut_off = "".join(f"; {_pct(share)} of service time on {slug} falls after the window"
                       for slug, share in sorted(after_window.items())
                       if share >= MATERIAL_AFTER_WINDOW_SHARE)
-    return (f"peak {_pct(peak['utilisation'])} / avg {_pct(peak['mean_window'])} / "
-            f"p95 {_pct(peak['p95'])}, over 100% "
-            f"in {_pct(peak['buckets_over_share'])} of {peak['buckets']} buckets "
+    if ranges:
+        from app.eval.capacity_ranges import bracket, p95_bracket
+        avg, p95, over = (bracket(ranges["mean_window"]), p95_bracket(ranges),
+                          bracket(ranges["buckets_over_share"]))
+    else:
+        avg = p95 = over = ""
+    return (f"peak {_pct(peak['utilisation'])} / avg {_pct(peak['mean_window'])}{avg} / "
+            f"p95 {_pct(peak['p95'])}{p95}, over 100% "
+            f"in {_pct(peak['buckets_over_share'])}{over} of {peak['buckets']} buckets "
             f"({peak['endpoint']}, {peak['limit']}, {peak['bucket_seconds']} s buckets)"
             + cut_off + left_out)
 
@@ -1725,11 +1742,15 @@ def _no_service_time_text(slug: str, arm: str) -> str:
     return f"n/a (no service time: no recorded request or latency signal for {slug})"
 
 
-def _limit_rows(slug: str, entry: dict, window_buckets: int) -> list[str]:
+def _limit_rows(slug: str, entry: dict, window_buckets: int,
+                ranges: dict | None = None) -> list[str]:
+    """One table row per stated limit per arm. `ranges` (B66 item 2): the
+    endpoint's capacity ranges, bracketed after the figures that have one."""
     rows = []
     for limit in CAPACITY_LIMITS:
         for arm in ARMS:
             stated = entry[arm]["limits"].get(limit)
+            node = ((ranges or {}).get(arm) or {}).get(limit)
             if stated is None:
                 if limit in entry["current"]["limits"] or limit in entry["proposed"]["limits"]:
                     rows.append(f"| {limit} | {arm} | not stated | n/a | n/a | n/a | n/a | n/a "
@@ -1739,13 +1760,43 @@ def _limit_rows(slug: str, entry: dict, window_buckets: int) -> list[str]:
                 rows.append(f"| {limit} | {arm} | {_num(stated['limit'])} | "
                             f"{_no_service_time_text(slug, arm)} | n/a | n/a | n/a | n/a | n/a | n/a |")
                 continue
+            if node is not None:
+                from app.eval.capacity_ranges import bracket, p95_bracket
+                avg, p95 = bracket(node["mean_window"]), p95_bracket(node)
+                over = (f", {_pct(stated['buckets_over_share'])}"
+                        f"{bracket(node['buckets_over_share'])}")
+                requests = bracket(node["requests_over_share"])
+            else:
+                avg = p95 = over = requests = ""
             rows.append(
                 f"| {limit} | {arm} | {_num(stated['limit'])} | {_pct(stated['peak'])} | "
-                f"{_pct(stated['mean_window'])} | {_pct(stated['mean_active'])} | "
-                f"{stated['buckets_over']} of {window_buckets} | "
-                f"{_pct(stated['requests_over_share'])} | {stated['peak_bucket'] or 'n/a'} | "
-                f"{_pct(stated['p95'])} |")
+                f"{_pct(stated['mean_window'])}{avg} | {_pct(stated['mean_active'])} | "
+                f"{stated['buckets_over']} of {window_buckets}{over} | "
+                f"{_pct(stated['requests_over_share'])}{requests} | "
+                f"{stated['peak_bucket'] or 'n/a'} | {_pct(stated['p95'])}{p95} |")
     return rows
+
+
+def _delta_lines(ranges: dict | None) -> list[str]:
+    """B66 item 2: the paired proposed-minus-current change of each stated
+    limit's average and share over, with its range, in percentage points."""
+    lines = []
+    for limit, node in sorted(((ranges or {}).get("delta") or {}).items()):
+        lines.append(
+            f"Change, proposed minus current, on {limit}: avg (window) "
+            f"{_points(node['mean_window'])}; share of buckets over 100% "
+            f"{_points(node['buckets_over_share'])}.")
+    return lines + [""] if lines else []
+
+
+def _points(node: dict) -> str:
+    """A delta leaf in percentage points: `+1.2 pp [0.4, 2.0]`."""
+    def pp(value: float) -> str:
+        return f"{value * 100:+.1f}"
+    if node["lo"] is None:
+        return f"{pp(node['point'])} pp [n/a]"
+    mark = "*" if node.get("point_outside") else ""
+    return f"{pp(node['point'])} pp [{pp(node['lo'])}, {pp(node['hi'])}]{mark}"
 
 
 def _arm_notes(arm: str, figures: dict) -> list[str]:
@@ -1840,11 +1891,13 @@ def endpoint_lines(slug: str, entry: dict, block: dict, *, depth: int) -> list[s
              *fit_lines(slug, entry, block)]
     for arm in ARMS:
         lines += _arm_notes(arm, entry[arm])
-    limit_rows = _limit_rows(slug, entry, window_buckets)
+    ranges = (_ranges(block).get("endpoints") or {}).get(slug)
+    limit_rows = _limit_rows(slug, entry, window_buckets, ranges)
     if limit_rows:
         lines += ["| limit | arm | stated | peak | avg (window) | avg (active) | "
                   "buckets over 100% | requests arriving in those buckets | peak bucket | p95 |",
-                  "|---|---|---|---|---|---|---|---|---|---|", *limit_rows, ""]
+                  "|---|---|---|---|---|---|---|---|---|---|", *limit_rows, "",
+                  *_delta_lines(ranges)]
     else:
         lines += ["No limit is stated for this endpoint; demand only.", ""]
     lines += ["| demand | arm | peak | avg (window) | avg (active) |", "|---|---|---|---|---|"]
@@ -1894,7 +1947,12 @@ def intro_lines(block: dict, *, ranged: bool, volume: bool | None = None,
     lines = [*caveat_lines(), "", NO_REMEDY_NOTE, "", *window_lines(block, spread=spread)]
     if scales_volume(block) if volume is None else volume:
         lines += [VOLUME_NOTE, ""]
-    if ranged:
+    if ranged and "uncertainty" in block:
+        # B66 item 2 (`--capacity-ranges`): how the ranges were made and what
+        # they mean, or why there are none, in place of `NO_RANGE_NOTE`.
+        from app.eval.capacity_ranges import range_lines
+        lines += range_lines(block["uncertainty"])
+    elif ranged:
         lines += [NO_RANGE_NOTE, ""]
     return lines
 

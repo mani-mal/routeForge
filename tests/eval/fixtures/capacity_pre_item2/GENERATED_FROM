@@ -1,0 +1,15 @@
+Written by scripts/policy_simulate.py of origin/main 73adfb2 (before B66 item 2), run from
+a `git archive` of that commit by tests/eval/test_capacity_item2_regression.py (`generate`),
+over fixtures/uncertainty_golden/inputs and capacity.json here.
+Never regenerate from a tree with item 2 in it.
+sha256 of each file as written (verified by the test):
+4dfb8ec0fd6b39b3777cbd8afe73ad71510a5c02c7145db09a1b4aae07cea286  proposal_capacity/simulation.json
+79ea133778ca3394d1466f979ec5c844f66f915bb9927fb6e08085e2f5a872ab  proposal_capacity_uncertainty/simulation.json
+f6aedf6de743cc490a9a9c38d7c39e89d4413669283169203e5e8937be2930b0  proposal_shadow_capacity_uncertainty/simulation.json
+50b656516fea6f7fa6d29bb90230a3c78d807ab26b8989560503d009dcac9c16  scenarios_capacity_uncertainty/comparison.json
+f8221d0034e35be7cb06e9c671dc01f441981b476b221131f7944f910ae79868  shadow_capacity_uncertainty/simulation.json
+68354e51df94847cee41de2af7ce05751f2e4511ee64201578d5d48acb81e6c9  proposal_capacity/report.md
+304c2916bc4c0d7d6ce321838b3e73eb7fd317398a9df0f633c37dad34d8697e  proposal_capacity_uncertainty/report.md
+ea515f6ac1d2e60d9807392b9348ce570ed270f7d7dbca277b7c6a907ea90bee  proposal_shadow_capacity_uncertainty/report.md
+9e82713a3d365bed408a0fd271fec774eb1021924af4aecb7f9f4deeb2c07c82  scenarios_capacity_uncertainty/report.md
+ce82406bd366ee9e096d7c448cc698392551922fb58ba41334abb3460e9e5676  shadow_capacity_uncertainty/report.md

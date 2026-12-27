@@ -392,6 +392,10 @@ def test_c9_with_ranges_in_the_same_report_capacity_says_why_it_has_none():     
     assert ranged.replace(NO_RANGE_NOTE + "\n\n", "") == plain
     assert "[" not in ranged.replace("[lo, hi]", "")          # no bracketed range anywhere
     assert NO_RANGE_NOTE.startswith("Capacity figures are points and carry no range.")
+    # B66 item 2 fix round 1 (review I-2): no longer says block resampling
+    # "is not built"; it names the option that builds it.
+    assert NO_RANGE_NOTE.endswith(
+        "Ranges from resampling whole blocks of time are opt-in: `--capacity-ranges`.")
 
 
 def test_c10_no_sentence_ranks_recommends_or_prescribes():                             # C10

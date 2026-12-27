@@ -1,0 +1,12 @@
+{
+  "endpoints": {
+    "local-cheap": {
+      "tokens_per_minute": 50000
+    },
+    "local-mid": {
+      "max_concurrency": 2,
+      "requests_per_minute": 30
+    }
+  },
+  "schema": "routeforge.capacity-assumptions/v1"
+}

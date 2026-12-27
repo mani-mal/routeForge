@@ -3052,7 +3052,7 @@ copy unpacked inside another git repo reads that repo's HEAD as `git_sha`, so ac
 sha only when `--show-toplevel` is the routeForge root; R3, a dirty-tree probe that times
 out or errors is treated as clean, so treat it as `-dirty` (skip the guard) instead.
 
-## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 3, 4, 6, 7, 8, 9 and 10 built; 2 OPEN; 5 not wanted)
+## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 2, 3, 4, 6, 7, 8, 9 and 10 built; item 2's ranges not adequate on the first day-long export; 5 not wanted)
 
 **Severity:** low (the capacity section works from a hand-written file; these make it less
 manual and less coarse).
@@ -3108,6 +3108,25 @@ with none stated every figure is unchanged (pinned against 2d777a7). On the lab 
 of the tokens moved; the peak minute 33,789 → 26,781 output tokens a minute. The uniform
 decode rate (no prefill) is disclosed as an assumption. Reference §11.5, §11.9.
 
+**Status (Unreleased - B66 item 2): item 2 is built, opt-in (`--capacity-ranges`); on the
+first day-long export its ranges are NOT adequate and are not quoted.** A circular block
+bootstrap of the window's per-bucket demand (block length `max(ceil(N^(1/3)), S99 in buckets
++ 1, five minutes)`, `--capacity-block` lengthens; 20 blocks minimum, D5 unchanged), paired
+across arms, endpoints and limits, deterministic per seed; ranges on the window average, the
+shares over and `p95` (with 10 buckets above it), never on a peak. Without the flag every
+output is byte-identical (pinned against 73adfb2). Coverage harness built first
+(`app/eval/capacity_coverage.py`, `scripts/capacity_block_coverage.py`): steady 0.88–0.90,
+bursty 0.83–0.88 under the rule vs 0.57–0.79 i.i.d., daily over-covers. At the 2026-12-27
+export's own shape (36 h, `inkling-2-mini`, opencode only): rule `L = 13`, 166 blocks,
+coverage 0.63–0.67; `L = 108` (20 blocks) 0.79–0.83 — memory of hours, which 36 hours cannot
+resample. Ranges for that export: insufficient. Fix round 1 added the in-engine memory
+check (review C-1): above `R = sqrt(V(M)/V(L)) = 1.2` no range prints, and on that export
+`--capacity-ranges` now prints `insufficient` (`R` 1.34 / 1.28); it is a screen, not a
+guarantee (it stops 26% of 10-minute-MMPP streams, 67–81% of export-shaped ones). Still
+open: ranges are `--proposal` only — `--scenarios` and the shadow load table stay points
+(review M-1); sparse series get ranges (the minimum counts blocks, not traffic; review M-5,
+kept as owner decision). Reference §11.10.
+
 1. **Capacity declared on the onboarded endpoint** *(built — see status)*. Today the limits live in a
    `--capacity` file the operator writes by hand, keyed by slug. An optional declaration on
    `POST /admin/infra/models` (the four limits of `app/eval/proposal.py::CAPACITY_LIMITS`),
@@ -3116,7 +3135,8 @@ decode rate (no prefill) is disclosed as an assumption. Reference §11.5, §11.9
    field. **It stays a declaration**: RouteForge records it, enforces nothing with it and
    cannot verify it. It must not become admission control — that is B59, a different
    feature with a different owner (the gateway).
-2. **A time-block bootstrap.** Capacity figures carry no range because the P3c-3 row
+2. **A time-block bootstrap** *(built — see status; not adequate on the first day-long
+   export)*. Capacity figures carry no range because the P3c-3 row
    bootstrap destroys arrival order. Resampling whole time blocks keeps it. Needs a block
    length rule, enough blocks to resample (most exports today are too short), and a
    statement of what a range on a maximum means.
