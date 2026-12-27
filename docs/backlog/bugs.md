@@ -2954,7 +2954,7 @@ once.
 
 ## B67 — FEATURE: P2 evaluation-metric follow-ups — confidence on the record, policy-derived groups, a check over several seeds, a multiplicity correction, unevaluable candidate keys, a baseline overlay  ✅ RESOLVED (2026-12-27)
 
-**Closing status (2026-12-27):** all seven items are built. Items 1-4 shipped on `feat/b67-eval-followups`; items 6-7 on `feat/b67-items6-7`; item 5 in two branches (branch 1 PR #262, branch 2 PR #265), with one live run on 2026-12-26. Open follow-up (optional hardening R2/R3): see the last line of this entry.
+**Closing status (2026-12-27):** all seven items are built. Items 1-4 shipped on `feat/b67-eval-followups`; items 6-7 on `feat/b67-items6-7`; item 5 in two branches (branch 1 PR #262, branch 2 PR #265), with one live run on 2026-12-26. The optional hardening R2/R3 is done too (2026-12-27; see the last line of this entry).
 
 **Progress (2026-12-25, branch `feat/b67-eval-followups`):** items 1-4 **built**; items 5-7
 stay **OPEN**. (1) `answer_confidence` / `answer_confidence_source` (`logprob` | `default` |
