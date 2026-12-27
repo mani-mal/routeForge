@@ -2950,7 +2950,9 @@ once.
 - Fix B61 in the same change: helper text, refuse a key-shaped value in `api_key_env`, and
   report a 401/403 probe as "endpoint rejected the credentials", not "unreachable".
 
-## B67 — FEATURE: P2 evaluation-metric follow-ups — confidence on the record, policy-derived groups, a check over several seeds, a multiplicity correction, unevaluable candidate keys, a baseline overlay  🔴 OPEN
+## B67 — FEATURE: P2 evaluation-metric follow-ups — confidence on the record, policy-derived groups, a check over several seeds, a multiplicity correction, unevaluable candidate keys, a baseline overlay  ✅ RESOLVED (2026-12-27)
+
+**Closing status (2026-12-27):** all seven items are built. Items 1-4 shipped on `feat/b67-eval-followups`; items 6-7 on `feat/b67-items6-7`; item 5 in two branches (branch 1 PR #262, branch 2 PR #265), with one live run on 2026-12-26. Open follow-up (optional hardening R2/R3): see the last line of this entry.
 
 **Progress (2026-12-25, branch `feat/b67-eval-followups`):** items 1-4 **built**; items 5-7
 stay **OPEN**. (1) `answer_confidence` / `answer_confidence_source` (`logprob` | `default` |
@@ -3050,9 +3052,11 @@ CI — still not wired into anything).
 Follow-ups (optional hardening from the branch 2 re-review; both fail closed): R2, an archive
 copy unpacked inside another git repo reads that repo's HEAD as `git_sha`, so accept the
 sha only when `--show-toplevel` is the routeForge root; R3, a dirty-tree probe that times
-out or errors is treated as clean, so treat it as `-dirty` (skip the guard) instead.
+out or errors is treated as clean, so treat it as `-dirty` (skip the guard) instead. **Optional follow-up: open.**
 
-## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 2, 3, 4, 6, 7, 8, 9 and 10 built; item 2's ranges not adequate on the first day-long export; 5 not wanted)
+## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  ✅ RESOLVED (2026-12-27; every wanted item merged, 5 not wanted)
+
+**Closing status (2026-12-27):** items 1, 7, 8, 9, 10 shipped in the part-2 build; items 2, 3, 4, 6 merged in PRs #263, #264, #266, #267; item 5 is not wanted by the owner. Caveat that stays on record: item 2's ranges are opt-in and print `insufficient` on the first day-long export (see its status below); ranges are `--proposal` only.
 
 **Severity:** low (the capacity section works from a hand-written file; these make it less
 manual and less coarse).
