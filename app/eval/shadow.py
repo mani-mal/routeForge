@@ -36,8 +36,8 @@ from collections import Counter
 from app.config.schema import PolicyCfg, Settings
 from app.eval.capacity import (MATERIAL_REPLAY_SHARE, NO_RANGE_NOTE, NO_REMEDY_NOTE, VOLUME_NOTE,
                                CapacityPlan, LoadCache, _pct, after_window_shares, capacity_block,
-                               caveat_lines, demand_differs, headline_text, too_short_text,
-                               window_lines)
+                               caveat_lines, demand_differs, endpoint_spreads, headline_text,
+                               spreads_output, too_short_text, window_lines)
 from app.eval.outcomes import _fmt, _round6
 from app.eval.scenario import app_rules, build_scenario, close_scenario
 from app.eval.simulate import (
@@ -512,6 +512,10 @@ def _capacity_head(block: dict) -> dict:
         "baseline": after_window_shares(block["endpoints"], "current")}
     if "service_fits" in block:
         head["service_fits"] = block["service_fits"]
+    if spreads_output(block):
+        # B66 item 6: present only when an output-token limit is stated, so
+        # a head without one is what it was.
+        head["output_tokens_spread"] = True
     return head
 
 
@@ -523,8 +527,9 @@ def _capacity_entry(block: dict, cache: LoadCache, plan: CapacityPlan) -> dict:
     baseline's own headline is the section's (`_capacity_head`)."""
     endpoints = {}
     for slug in sorted(plan.limits):
-        if not plan.limits[slug] or not demand_differs(cache.current.get(slug),
-                                                       cache.proposed.get(slug)):
+        if not plan.limits[slug] or not demand_differs(
+                cache.current.get(slug), cache.proposed.get(slug),
+                spread=endpoint_spreads(block, slug)):
             continue
         figures = block["endpoints"][slug]
         endpoints[slug] = {

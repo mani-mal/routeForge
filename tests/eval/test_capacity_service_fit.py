@@ -528,7 +528,10 @@ def test_the_spanning_share_of_output_tokens(service_ms, low, high):
     assert low <= share <= high
 
 
-def test_the_spanning_share_is_only_beside_a_stated_output_limit_and_changes_nothing_else():
+def test_the_spanning_share_is_only_beside_a_stated_output_limit():
+    """Item 6 approach A (`test_capacity_token_spread.py`) spreads the
+    output tokens against a stated limit; only output-token figures and the
+    spread's own keys differ from a run without that limit."""
     rows = _generations(120_000)
     stated = capacity_block(rows, _plan(e={"max_concurrency": 4.0,
                                            "output_tokens_per_minute": 1000.0}))
@@ -538,12 +541,15 @@ def test_the_spanning_share_is_only_beside_a_stated_output_limit_and_changes_not
     for arm in ("current", "proposed"):
         figures = stated["endpoints"]["e"][arm]
         assert figures.pop("output_tokens_spanning_share") == 1.0
+        for key in ("output_tokens_moved_share", "output_tokens_after_window",
+                    "output_tokens_after_window_share"):
+            figures.pop(key)
         figures["limits"].pop("output_tokens_per_minute")
+        figures["demand"].pop("output_tokens_per_minute")
+        plain["endpoints"]["e"][arm]["demand"].pop("output_tokens_per_minute")
         assert figures == plain["endpoints"]["e"][arm]
     assert ("**Note:** 100.0% of this endpoint's output tokens in the current arm are from "
-            "requests that run past the bucket they arrived in. They are counted in their "
-            "arrival bucket, so a busy bucket's output-token rate is overstated and the "
-            "buckets after it understated.") in text
+            "requests that run past the bucket they arrived in; ") in text
 
 
 def test_the_spanning_share_under_a_tenth_prints_nothing():

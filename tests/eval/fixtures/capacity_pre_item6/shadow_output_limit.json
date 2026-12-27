@@ -1,0 +1,325 @@
+{
+ "baseline": "snapshot",
+ "evaluated": 8,
+ "skipped_by_cap": 0,
+ "non_binding": 5,
+ "constraints": [
+  {
+   "requirement": "allowed_tiers",
+   "scope": {
+    "app": "app-d"
+   },
+   "security": false,
+   "relaxed_to": "null",
+   "rows_in_scope": 24,
+   "route_changed": 24,
+   "rejections_avoided": 0,
+   "newly_rejected": 0,
+   "newly_rejected_reasons": {},
+   "cost_usd": {
+    "baseline": 0.0576,
+    "relaxed": 0.00264,
+    "delta": -0.05496
+   },
+   "cost_usd_both_routed": {
+    "baseline": 0.0576,
+    "relaxed": 0.00264,
+    "delta": -0.05496
+   },
+   "cost_saved_per_day": null,
+   "quality_mean_delta": -0.5,
+   "latency_p50_delta": -3000.0,
+   "onprem_share": {
+    "baseline": 1.0,
+    "relaxed": 1.0
+   },
+   "affected_apps": [
+    "app-d"
+   ],
+   "moves": [
+    {
+     "from": "local-big",
+     "to": "local-cheap",
+     "count": 24
+    }
+   ],
+   "capacity": {
+    "variant": {
+     "endpoint": "local-cheap",
+     "limit": "max_concurrency",
+     "utilisation": 0.2,
+     "bucket": "2026-09-20T12:00:00+00:00",
+     "p95": 0.2,
+     "mean_window": 0.2,
+     "buckets_over_share": 0.0,
+     "bucket_seconds": 60,
+     "buckets": 12,
+     "service_after_window_share": 0.0
+    },
+    "endpoints": {
+     "local-big": {
+      "tokens_per_minute": {
+       "baseline": {
+        "peak": 0.004,
+        "p95": 0.004,
+        "mean_window": 0.004,
+        "buckets_over_share": 0.0
+       },
+       "variant": {
+        "peak": 0.002,
+        "p95": 0.002,
+        "mean_window": 0.002,
+        "buckets_over_share": 0.0
+       }
+      }
+     },
+     "local-cheap": {
+      "max_concurrency": {
+       "baseline": {
+        "peak": 0.1,
+        "p95": 0.1,
+        "mean_window": 0.1,
+        "buckets_over_share": 0.0
+       },
+       "variant": {
+        "peak": 0.2,
+        "p95": 0.2,
+        "mean_window": 0.2,
+        "buckets_over_share": 0.0
+       }
+      },
+      "output_tokens_per_minute": {
+       "baseline": {
+        "peak": 0.1,
+        "p95": 0.1,
+        "mean_window": 0.1,
+        "buckets_over_share": 0.0
+       },
+       "variant": {
+        "peak": 0.2,
+        "p95": 0.2,
+        "mean_window": 0.2,
+        "buckets_over_share": 0.0
+       }
+      }
+     }
+    },
+    "concurrency_not_computed": {
+     "variant": []
+    },
+    "service_after_window_share": {
+     "variant": {
+      "local-cheap": 0.0
+     }
+    },
+    "replay_service_time": {
+     "variant": {}
+    }
+   }
+  },
+  {
+   "requirement": "risk_floor",
+   "scope": {
+    "app": "app-c"
+   },
+   "security": true,
+   "relaxed_to": "cheap",
+   "rows_in_scope": 24,
+   "route_changed": 24,
+   "rejections_avoided": 0,
+   "newly_rejected": 0,
+   "newly_rejected_reasons": {},
+   "cost_usd": {
+    "baseline": 0.0576,
+    "relaxed": 0.00264,
+    "delta": -0.05496
+   },
+   "cost_usd_both_routed": {
+    "baseline": 0.0576,
+    "relaxed": 0.00264,
+    "delta": -0.05496
+   },
+   "cost_saved_per_day": null,
+   "quality_mean_delta": -0.5,
+   "latency_p50_delta": -3000.0,
+   "onprem_share": {
+    "baseline": 1.0,
+    "relaxed": 1.0
+   },
+   "affected_apps": [
+    "app-c"
+   ],
+   "moves": [
+    {
+     "from": "local-big",
+     "to": "local-cheap",
+     "count": 24
+    }
+   ]
+  },
+  {
+   "requirement": "allowed_models",
+   "scope": {
+    "app": "app-a"
+   },
+   "security": false,
+   "relaxed_to": "null",
+   "rows_in_scope": 24,
+   "route_changed": 24,
+   "rejections_avoided": 0,
+   "newly_rejected": 0,
+   "newly_rejected_reasons": {},
+   "cost_usd": {
+    "baseline": 0.0132,
+    "relaxed": 0.00264,
+    "delta": -0.01056
+   },
+   "cost_usd_both_routed": {
+    "baseline": 0.0132,
+    "relaxed": 0.00264,
+    "delta": -0.01056
+   },
+   "cost_saved_per_day": null,
+   "quality_mean_delta": -0.25,
+   "latency_p50_delta": 4000.0,
+   "onprem_share": {
+    "baseline": 1.0,
+    "relaxed": 1.0
+   },
+   "affected_apps": [
+    "app-a"
+   ],
+   "moves": [
+    {
+     "from": "local-mid",
+     "to": "local-cheap",
+     "count": 24
+    }
+   ],
+   "capacity": {
+    "variant": {
+     "endpoint": "local-cheap",
+     "limit": "max_concurrency",
+     "utilisation": 0.2,
+     "bucket": "2026-09-20T12:00:00+00:00",
+     "p95": 0.2,
+     "mean_window": 0.2,
+     "buckets_over_share": 0.0,
+     "bucket_seconds": 60,
+     "buckets": 12,
+     "service_after_window_share": 0.0
+    },
+    "endpoints": {
+     "local-cheap": {
+      "max_concurrency": {
+       "baseline": {
+        "peak": 0.1,
+        "p95": 0.1,
+        "mean_window": 0.1,
+        "buckets_over_share": 0.0
+       },
+       "variant": {
+        "peak": 0.2,
+        "p95": 0.2,
+        "mean_window": 0.2,
+        "buckets_over_share": 0.0
+       }
+      },
+      "output_tokens_per_minute": {
+       "baseline": {
+        "peak": 0.1,
+        "p95": 0.1,
+        "mean_window": 0.1,
+        "buckets_over_share": 0.0
+       },
+       "variant": {
+        "peak": 0.2,
+        "p95": 0.2,
+        "mean_window": 0.2,
+        "buckets_over_share": 0.0
+       }
+      }
+     },
+     "local-mid": {
+      "requests_per_minute": {
+       "baseline": {
+        "peak": 0.2,
+        "p95": 0.2,
+        "mean_window": 0.2,
+        "buckets_over_share": 0.0
+       },
+       "variant": {
+        "peak": 0.0,
+        "p95": 0.0,
+        "mean_window": 0.0,
+        "buckets_over_share": 0.0
+       }
+      }
+     }
+    },
+    "concurrency_not_computed": {
+     "variant": []
+    },
+    "service_after_window_share": {
+     "variant": {
+      "local-cheap": 0.0
+     }
+    },
+    "replay_service_time": {
+     "variant": {}
+    }
+   }
+  }
+ ],
+ "capacity": {
+  "method": "spread_offered_load",
+  "bucket_seconds": 60,
+  "min_buckets": 10,
+  "window": {
+   "first_bucket": "2026-09-20T12:00:00+00:00",
+   "last_bucket": "2026-09-20T12:11:00+00:00",
+   "buckets": 12,
+   "arrival_buckets": 12
+  },
+  "window_too_short": false,
+  "rows": {
+   "simulated": 96,
+   "without_ts": 0,
+   "unusable_latency": 0,
+   "excluded_not_counted": 0
+  },
+  "limit_sources": {},
+  "not_modelled": [
+   "queueing",
+   "batching",
+   "autoscaling",
+   "engine_concurrency",
+   "external_load",
+   "sub_bucket_bursts",
+   "failover_load",
+   "moved_request_latency",
+   "overload_behaviour"
+  ],
+  "volume_scale": {},
+  "baseline": {
+   "endpoint": "local-mid",
+   "limit": "requests_per_minute",
+   "utilisation": 0.2,
+   "bucket": "2026-09-20T12:00:00+00:00",
+   "p95": 0.2,
+   "mean_window": 0.2,
+   "buckets_over_share": 0.0,
+   "bucket_seconds": 60,
+   "buckets": 12,
+   "service_after_window_share": 0.0
+  },
+  "concurrency_not_computed": {
+   "baseline": []
+  },
+  "service_after_window_share": {
+   "baseline": {
+    "local-cheap": 0.0
+   }
+  }
+ }
+}

@@ -3052,7 +3052,7 @@ copy unpacked inside another git repo reads that repo's HEAD as `git_sha`, so ac
 sha only when `--show-toplevel` is the routeForge root; R3, a dirty-tree probe that times
 out or errors is treated as clean, so treat it as `-dirty` (skip the guard) instead.
 
-## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 3, 4, 7, 8, 9 and 10 built; item 6 disclosure only; 2 OPEN; 5 not wanted)
+## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 3, 4, 6, 7, 8, 9 and 10 built; 2 OPEN; 5 not wanted)
 
 **Severity:** low (the capacity section works from a hand-written file; these make it less
 manual and less coarse).
@@ -3094,6 +3094,20 @@ capacity); security relaxations show no load (owner decision D4, fixed sentence)
 keys `shadow_prices.capacity` and `capacity` per non-security entry; without a stated
 capacity the output is byte-identical. Reference §8.8.
 
+**Status (Unreleased - B66 item 6): item 6 is built (approach A, the uniform spread);
+item 2 remains OPEN (parked under D5).** Owner decision 2026-12-26: the D6 trigger was
+crossed (20.7% of `inkling-2-mini`'s output tokens on the 2026-12-26 export span buckets).
+Against a stated `output_tokens_per_minute`, each row's completion tokens are spread evenly
+over `[arrival, arrival + S)` (`S` as item 3 resolves it), apportioned exactly in integers
+(largest remainder over millisecond overlaps), conserved per endpoint and independent of
+row order; `tokens_per_minute` and requests stay at arrival; in every arm and in item 4's
+shadow load table. New keys beside the limit: `output_tokens_moved_share`,
+`output_tokens_after_window` (+ share; tokens spread past the window's last bucket);
+`output_tokens_spanning_share` kept. Figures change by design where the limit is stated;
+with none stated every figure is unchanged (pinned against 2d777a7). On the lab export: 11.9%
+of the tokens moved; the peak minute 33,789 → 26,781 output tokens a minute. The uniform
+decode rate (no prefill) is disclosed as an assumption. Reference §11.5, §11.9.
+
 1. **Capacity declared on the onboarded endpoint** *(built — see status)*. Today the limits live in a
    `--capacity` file the operator writes by hand, keyed by slug. An optional declaration on
    `POST /admin/infra/models` (the four limits of `app/eval/proposal.py::CAPACITY_LIMITS`),
@@ -3121,8 +3135,8 @@ capacity the output is byte-identical. Reference §8.8.
    above the limit and what the gateway's failover then does to the next endpoint; replay
    follows neither. See the spec §9.2. Revisit only if failover is ever replayed, and then
    as an operator-stated assumption, labelled as one.
-6. **Tokens spread over the generation** *(disclosure only — see status; the spreading is
-   not built)*. Token demand is counted at arrival; a long
+6. **Tokens spread over the generation** *(built — see status: approach A, a uniform
+   spread against a stated `output_tokens_per_minute`)*. Token demand is counted at arrival; a long
    completion is produced over the whole service time. Matters only for a
    generation-throughput limit with responses longer than a bucket.
 7. **A p95-bucket figure beside the peak** *(built — see status)* (final review, 2026-10-07). The peak is a maximum

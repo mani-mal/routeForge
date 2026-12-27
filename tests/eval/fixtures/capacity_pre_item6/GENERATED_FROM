@@ -1,0 +1,14 @@
+Written by app/eval/capacity.py and app/eval/shadow.py of origin/main 2d777a7
+(before B66 item 6's token spread), from the CASES and SHADOW_CASES of
+tests/eval/test_capacity_item6_regression.py (`generate`).
+Never regenerate from a tree with item 6 in it.
+sha256 of each file as written (verified by the test):
+3beebcd931b1c1eeb760c98a91a8c5b2b4be53951cea834bda5a8e81dd925abf  fitted_moved_no_output_limit.json
+15c4c90ac7d0a6c6114fe9366bb61fc447830200a7e39de0113d5c580ab3373b  fitted_moved_output_limit.json
+8a57e9040943289426ceaf2cbb628c603caedee04028f86420051a13041ab697  long_generations_no_output_limit.json
+019a1e54e13924678cf42f84c8e1c4874e655330a0715b9cd52b2af19b8387bd  long_generations_output_limit.json
+b6ae7fbd28712c90efa4e52fa766f3875206319805ab645a958ac687b0fe6510  one_endpoint_all_limits.json
+c67fcac5c5aeb80439eb77ae4b234be3b016723784422948eb7771d4b01fdbc6  one_endpoint_no_output_limit.json
+728e4ed188da3c52bd67160469c7fb1c5cbff99bb5162f76551eae6412c77f97  replayed_three_endpoints.json
+4c7634e76ae23957a855dfc5044b09285bec9438e29d52adf00c5b282a94ed52  shadow_no_output_limit.json
+761809c276833ba5379e77daa0dc80a10846e17ad143fbcb2ae1d7b4c2ff3d1c  shadow_output_limit.json
