@@ -3,6 +3,37 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.55.0).
 
+## Unreleased - B66 item 4
+
+No migration. Offline policy simulator only (`app/eval/shadow.py`, `app/eval/capacity.py`,
+`scripts/policy_simulate.py`); nothing in the serving path changes, and no DB column.
+
+### Added
+
+- **The load under each shadow-price relaxation (B66 item 4).** With a stated capacity, the
+  shadow-prices section gains a table, "Load under each relaxation": per binding
+  **non-security** relaxation, the relaxed arm's most loaded stated limit in the existing
+  never-alone form (peak / avg / p95, share of buckets over 100%), the endpoints whose demand
+  differs from the baseline, replay's share of a moved endpoint's service time when it is a
+  tenth or more (with a fixed caution when it is the snapshot's latency signal), and the baseline's headline in brackets. The load is over every selected
+  row (out-of-scope rows keep their baseline arm in both), at the baseline world's limits and
+  volume in both arms (with `--proposal`, its proposed arm's). Its rows are the price
+  tables' rows in their order, and it **changes no price, no count and no order** (tested,
+  with and without capacity). A fixed sentence under it says so. **A security relaxation
+  shows no load** — `not shown (price of a protection)`, with one fixed sentence: a
+  protection is never presented as a capacity lever (spec §9.4). New keys:
+  `shadow_prices.capacity`, and `capacity` on each binding non-security entry. Points only
+  with `--uncertainty`. Reference §8.8.
+
+### Changed
+
+- **`--capacity` with `--shadow-prices` alone is accepted** (it was exit 2: "shadow prices
+  alone have no proposed arm to measure"). `--capacity` with none of `--proposal`,
+  `--scenarios` and `--shadow-prices` is still exit 2; every other refusal is unchanged.
+- **A shadow-only run against a snapshot that declares limits** on its onboarded rows now
+  gains the load table, the rule proposal runs already follow. With no capacity stated
+  anywhere, shadow-prices output is byte-identical (pinned against the golden files).
+
 ## Unreleased - B67 item 5 (branch 1)
 
 No migration. Offline evaluation bench only; nothing in the serving path changes

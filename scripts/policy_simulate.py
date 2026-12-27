@@ -48,8 +48,10 @@ With a stated capacity (P3c-4) -- a `--capacity` file, or a `capacity` key in
 the proposal or in any scenario -- the output also says how loaded each
 endpoint would be: replayed demand per time bucket against the limits the
 operator stated, under one new `capacity` key and a "Capacity" report
-section. Every peak is printed with its average over the whole window.
-Nothing is measured and nothing is managed -- see
+section. With `--shadow-prices` (B66 item 4) the shadow-prices section also
+gets the load each binding non-security relaxation would put on the
+endpoints; no price and no order changes. Every peak is printed with its
+average over the whole window. Nothing is measured and nothing is managed -- see
 `app/eval/capacity.py::CAPACITY_CAVEAT`. With no capacity stated anywhere
 every output is byte-identical to what it was before.
 
@@ -82,7 +84,8 @@ from app.config.loader import load_settings  # noqa: E402
 from app.eval.advisor_report import advisor_report, render_advisor_report  # noqa: E402
 from app.eval.capacity import (  # noqa: E402
     DEFAULT_BUCKET_SECONDS, DEFAULT_MIN_BUCKETS, MAX_BUCKET_SECONDS, CapacityError, CapacityPlan,
-    build_plan, capacity_block, declared_limits, load_capacity, render_capacity_section, sets_volume, states_capacity,
+    build_plan, capacity_block, declared_limits, load_capacity, render_capacity_section, sets_volume,
+    shadow_plan, states_capacity,
 )
 from app.eval.capacity import plan_inputs as capacity_inputs  # noqa: E402
 from app.eval.narrowing import (  # noqa: E402
@@ -209,8 +212,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--capacity", default=None, metavar="FILE",
                    help="routeforge.capacity-assumptions/v1 JSON file (P3c-4): the limits "
                         "the operator STATES for endpoints as they are today, and optionally "
-                        "a volume scale; both hold in both arms. Adds a capacity section. "
-                        "Needs --proposal or --scenarios")
+                        "a volume scale; both hold in both arms. Adds a capacity section "
+                        "(with --shadow-prices, the load under each relaxation). "
+                        "Needs --proposal, --scenarios or --shadow-prices")
     p.add_argument("--capacity-bucket", type=int, default=None, metavar="SECONDS",
                    help=f"time bucket for demand, 1..{MAX_BUCKET_SECONDS} "
                         f"(default: {DEFAULT_BUCKET_SECONDS}). Needs a stated capacity")
@@ -233,9 +237,10 @@ def _capacity_plan(args: argparse.Namespace, snapshot: dict,
                                        ("--capacity-min-buckets", args.capacity_min_buckets))
               if value is not None]
     # B66: limits the snapshot's onboarded rows declare count as stated, but
-    # only when there is a proposed arm to measure them against -- a run with
-    # no proposal never fails because a snapshot happens to declare one.
-    declared = bool(proposals) and bool(declared_limits(snapshot))
+    # only when there is a second arm to measure them against -- a proposal's,
+    # or (B66 item 4) each shadow-price relaxation's. Any other run never fails
+    # because a snapshot happens to declare one.
+    declared = (bool(proposals) or args.shadow_prices) and bool(declared_limits(snapshot))
     if args.capacity is None and not declared and not any(states_capacity(p) for p in proposals):
         if tuning:
             raise ValueError(f"{', '.join(tuning)} given with no capacity stated "
@@ -245,9 +250,9 @@ def _capacity_plan(args: argparse.Namespace, snapshot: dict,
                              "(--capacity, or a proposal's capacity key); it would change "
                              "nothing")
         return None
-    if not proposals:
-        raise ValueError("--capacity needs --proposal or --scenarios: shadow prices alone "
-                         "have no proposed arm to measure")
+    if not proposals and not args.shadow_prices:
+        raise ValueError("--capacity needs --proposal, --scenarios or --shadow-prices: "
+                         "there is no second arm to measure")
     doc, sha256 = load_capacity(args.capacity) if args.capacity is not None else (None, None)
     return build_plan(
         doc, sha256, snapshot,
@@ -664,8 +669,8 @@ def main(argv: list[str] | None = None) -> int:
             return _below_min_agreement(baseline, args.min_agreement)
 
         # P3c-4: from the rows `summarize` just read; nothing is re-simulated.
-        # A plan implies `--proposal` here (`_capacity_plan`).
-        if capacity_plan is not None:
+        # Here a plan implies `--proposal` or `--shadow-prices` (`_capacity_plan`).
+        if capacity_plan is not None and args.proposal:
             capacity_out = _round6(capacity_block(results, capacity_plan, proposal,
                                                   excluded=excluded))
 
@@ -694,10 +699,15 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_label = "snapshot"
             if not args.proposal:
                 shadow_rows = asyncio.run(_shadow_rows(records, snapshot, base, since))
+            # B66 item 4: with a stated capacity, the load each relaxation puts
+            # on the endpoints, at the BASELINE world's limits and volume in
+            # both arms -- with a proposal, its proposed arm's.
+            shadow_capacity = (None if capacity_plan is None
+                               else shadow_plan(capacity_plan, proposal))
             shadow_block = asyncio.run(shadow_prices(
                 records, baseline_doc, base=base, cap=args.max_relaxations,
                 baseline_label=baseline_label, since=since, uncertainty=plan,
-                notify=_note))
+                notify=_note, capacity=shadow_capacity))
     except CapacityError as exc:
         # P3c-4: something the proposal asserts cannot be placed (a latency
         # above 24 hours). Named, exit 2, nothing written.
@@ -735,7 +745,9 @@ def main(argv: list[str] | None = None) -> int:
             report_text += "\n" + render_uncertainty_section(uncertainty_block)
         if shadow_block is not None:
             sim["shadow_prices"] = shadow_block
-            report_text += "\n" + render_shadow_section(shadow_block)
+            # The `## Capacity` section above already opens with the caveat.
+            report_text += "\n" + render_shadow_section(
+                shadow_block, capacity_caveat=capacity_out is None)
         newly_rejected = sim["totals"]["newly_rejected"]
         print(f"policy_simulate: {sim['rows']['simulated']} rows simulated "
               f"({len(warnings)} export warnings) -> {out}")

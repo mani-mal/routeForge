@@ -3032,7 +3032,7 @@ See also B46 (weak test oracles) and research §14.4 (what online exploration wo
 "FeasibleRouteBench wired in as a pre-apply gate" there is this check, run by hand or in
 CI — still not wired into anything).
 
-## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 3, 7, 8, 9 and 10 built; item 6 disclosure only; 2 and 4 OPEN; 5 not wanted)
+## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  🟡 PARTIAL (items 1, 3, 4, 7, 8, 9 and 10 built; item 6 disclosure only; 2 OPEN; 5 not wanted)
 
 **Severity:** low (the capacity section works from a hand-written file; these make it less
 manual and less coarse).
@@ -3063,6 +3063,17 @@ beside a stated `output_tokens_per_minute`, and the caveat text). Item 6: `outpu
 beside a stated `output_tokens_per_minute`, with a sentence at 10% or more; nothing is
 spread. Design: `docs/features/b66-capacity-followups/design.md` (local).
 
+**Status (Unreleased - B66 item 4): item 4 is built; item 2 remains OPEN (by the build
+order: the 2026-12-26 export is long enough).** With a stated capacity (a `--capacity` file
+or snapshot declarations, now accepted with `--shadow-prices` alone), the shadow-prices
+section gains "Load under each relaxation": per binding non-security relaxation, the relaxed
+arm's headline beside the baseline's, over every selected row, at the baseline world's limits
+and volume in both arms, with the endpoints whose demand differs and replay's share of a
+moved endpoint's service time. Never a price, never an order (tested with and without
+capacity); security relaxations show no load (owner decision D4, fixed sentence). Additive
+keys `shadow_prices.capacity` and `capacity` per non-security entry; without a stated
+capacity the output is byte-identical. Reference §8.8.
+
 1. **Capacity declared on the onboarded endpoint** *(built — see status)*. Today the limits live in a
    `--capacity` file the operator writes by hand, keyed by slug. An optional declaration on
    `POST /admin/infra/models` (the four limits of `app/eval/proposal.py::CAPACITY_LIMITS`),
@@ -3082,8 +3093,9 @@ spread. Design: `docs/features/b66-capacity-followups/design.md` (local).
    it needs a model (latency against tokens, per endpoint) and its validation. Separately,
    a recorded latency is RouteForge's end-to-end time, not the backend's; splitting it needs
    a backend-time field on the outcome record (a serving change, with its own review).
-4. **Capacity for shadow prices.** A relaxation is still priced as if every endpoint had
-   unlimited room.
+4. **Capacity for shadow prices** *(built — see status)*. A relaxation is still priced as if
+   every endpoint had unlimited room; the load it would put on the endpoints is now shown
+   beside the price, in its own table.
 5. **An overflow or queueing assumption — not wanted as things stand.** Counting requests
    above a limit as rejected, or deriving a delay, needs to know what the endpoint does
    above the limit and what the gateway's failover then does to the next endpoint; replay
