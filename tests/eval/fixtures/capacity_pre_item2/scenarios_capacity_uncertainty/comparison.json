@@ -1,0 +1,3896 @@
+{
+  "baseline": {
+    "agreement": 0.135135,
+    "breaker_diverted": 0,
+    "breaker_diverted_by_app": {},
+    "breaker_diverted_reproduced": 0,
+    "by_app": {
+      "big": 0.0,
+      "few": 0.0,
+      "safe": 0.333333
+    },
+    "cost_by_app": {
+      "big": {
+        "recorded": 0.0,
+        "replayed": 0.018128
+      },
+      "few": {
+        "recorded": 0.0,
+        "replayed": 0.001691
+      },
+      "safe": {
+        "recorded": 0.0,
+        "replayed": 0.036945
+      }
+    },
+    "cost_usd": {
+      "recorded": 0.0,
+      "replayed": 0.056764
+    },
+    "outcome_agreement": 1.0,
+    "outcome_by_app": {
+      "big": {
+        "agreement": 1.0,
+        "recorded_rejected": 0,
+        "recorded_rejected_but_routed": 0,
+        "recorded_routed_but_rejected": 0,
+        "rows": 60
+      },
+      "few": {
+        "agreement": 1.0,
+        "recorded_rejected": 0,
+        "recorded_rejected_but_routed": 0,
+        "recorded_routed_but_rejected": 0,
+        "rows": 6
+      },
+      "safe": {
+        "agreement": 1.0,
+        "recorded_rejected": 0,
+        "recorded_rejected_but_routed": 0,
+        "recorded_routed_but_rejected": 0,
+        "rows": 45
+      }
+    },
+    "outcome_rows_compared": 111,
+    "outcome_warning": false,
+    "overflow_contradicted": 0,
+    "recorded_failure_rows": 0,
+    "recorded_rejected": 0,
+    "recorded_rejected_but_routed": 0,
+    "recorded_routed_but_rejected": 0,
+    "rows_compared": 111,
+    "top_disagreements": [
+      {
+        "count": 66,
+        "recorded": "local-cheap",
+        "simulated": "azure-gpt-mid"
+      },
+      {
+        "count": 30,
+        "recorded": "local-cheap",
+        "simulated": "local-mid"
+      }
+    ],
+    "warning": true
+  },
+  "capacity": {
+    "scenarios": [
+      {
+        "bucket_seconds": 60,
+        "concurrency_not_computed": {
+          "current": [
+            "local-mid"
+          ],
+          "proposed": [
+            "local-mid"
+          ]
+        },
+        "endpoints": {
+          "azure-gpt-mid": {
+            "current": {
+              "active_buckets": 60,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 110.0,
+                  "mean_window": 2.244898,
+                  "p95": 0.0,
+                  "peak": 200.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.1,
+                  "mean_window": 0.022449,
+                  "p95": 0.0,
+                  "peak": 2.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 1872.083333,
+                  "mean_window": 38.205782,
+                  "p95": 0.0,
+                  "peak": 6250.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {},
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 66.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 380.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 66
+              }
+            },
+            "proposed": {
+              "active_buckets": 60,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 110.0,
+                  "mean_window": 2.244898,
+                  "p95": 0.0,
+                  "peak": 200.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.1,
+                  "mean_window": 0.022449,
+                  "p95": 0.0,
+                  "peak": 2.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 1872.083333,
+                  "mean_window": 38.205782,
+                  "p95": 0.0,
+                  "peak": 6250.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {},
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 66.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 380.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 66
+              }
+            }
+          },
+          "local-cheap": {
+            "current": {
+              "active_buckets": 15,
+              "demand": {
+                "concurrency": {
+                  "mean_active": 0.002,
+                  "mean_window": 1e-05,
+                  "p95": 0.0,
+                  "peak": 0.002
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 0.510204,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.005102,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 405.0,
+                  "mean_window": 2.066327,
+                  "p95": 0.0,
+                  "peak": 510.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "tokens_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 50000.0,
+                  "mean_active": 0.0081,
+                  "mean_window": 4.1e-05,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.0102,
+                  "peak_bucket": "2026-09-20T12:41:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 0.0,
+              "replay_source": null,
+              "requests": 15.0,
+              "service_after_window_share": 0.0,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 120,
+                "mean": 120.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 15,
+                "replay": 0
+              }
+            },
+            "proposed": {
+              "active_buckets": 15,
+              "demand": {
+                "concurrency": {
+                  "mean_active": 0.002,
+                  "mean_window": 1e-05,
+                  "p95": 0.0,
+                  "peak": 0.002
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 0.510204,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.005102,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 405.0,
+                  "mean_window": 2.066327,
+                  "p95": 0.0,
+                  "peak": 510.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "tokens_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 50000.0,
+                  "mean_active": 0.0081,
+                  "mean_window": 4.1e-05,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.0102,
+                  "peak_bucket": "2026-09-20T12:41:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 0.0,
+              "replay_source": null,
+              "requests": 15.0,
+              "service_after_window_share": 0.0,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 120,
+                "mean": 120.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 15,
+                "replay": 0
+              }
+            }
+          },
+          "local-mid": {
+            "current": {
+              "active_buckets": 30,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 1.020408,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.010204,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 2312.5,
+                  "mean_window": 23.596939,
+                  "p95": 0.0,
+                  "peak": 3320.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "max_concurrency": {
+                  "buckets_over": null,
+                  "buckets_over_share": null,
+                  "limit": 2.0,
+                  "mean_active": null,
+                  "mean_window": null,
+                  "not_computed": "tier_default_service_time",
+                  "p95": null,
+                  "peak": null,
+                  "peak_bucket": null,
+                  "requests_over_share": null
+                },
+                "requests_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 30.0,
+                  "mean_active": 0.033333,
+                  "mean_window": 0.00034,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.033333,
+                  "peak_bucket": "2026-09-21T12:00:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 30.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 30
+              }
+            },
+            "proposed": {
+              "active_buckets": 30,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 1.020408,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.010204,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 2312.5,
+                  "mean_window": 23.596939,
+                  "p95": 0.0,
+                  "peak": 3320.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "max_concurrency": {
+                  "buckets_over": null,
+                  "buckets_over_share": null,
+                  "limit": 2.0,
+                  "mean_active": null,
+                  "mean_window": null,
+                  "not_computed": "tier_default_service_time",
+                  "p95": null,
+                  "peak": null,
+                  "peak_bucket": null,
+                  "requests_over_share": null
+                },
+                "requests_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 30.0,
+                  "mean_active": 0.033333,
+                  "mean_window": 0.00034,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.033333,
+                  "peak_bucket": "2026-09-21T12:00:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 30.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 30
+              }
+            }
+          }
+        },
+        "limit_sources": {
+          "local-cheap": "capacity_file",
+          "local-mid": "capacity_file"
+        },
+        "method": "spread_offered_load",
+        "min_buckets": 10,
+        "name": "no-change",
+        "not_modelled": [
+          "queueing",
+          "batching",
+          "autoscaling",
+          "engine_concurrency",
+          "external_load",
+          "sub_bucket_bursts",
+          "failover_load",
+          "moved_request_latency",
+          "overload_behaviour"
+        ],
+        "peak": {
+          "current": {
+            "bucket": "2026-09-21T12:00:00+00:00",
+            "bucket_seconds": 60,
+            "buckets": 2940,
+            "buckets_over_share": 0.0,
+            "endpoint": "local-mid",
+            "limit": "requests_per_minute",
+            "mean_window": 0.00034,
+            "p95": 0.0,
+            "service_after_window_share": null,
+            "utilisation": 0.033333
+          },
+          "proposed": {
+            "bucket": "2026-09-21T12:00:00+00:00",
+            "bucket_seconds": 60,
+            "buckets": 2940,
+            "buckets_over_share": 0.0,
+            "endpoint": "local-mid",
+            "limit": "requests_per_minute",
+            "mean_window": 0.00034,
+            "p95": 0.0,
+            "service_after_window_share": null,
+            "utilisation": 0.033333
+          }
+        },
+        "rows": {
+          "excluded_not_counted": 0,
+          "simulated": 111,
+          "unusable_latency": 0,
+          "without_ts": 0
+        },
+        "volume_scale": {
+          "base": {},
+          "proposal": {}
+        },
+        "window": {
+          "arrival_buckets": 60,
+          "buckets": 2940,
+          "first_bucket": "2026-09-20T11:59:00+00:00",
+          "last_bucket": "2026-09-22T12:58:00+00:00"
+        },
+        "window_too_short": false
+      },
+      {
+        "bucket_seconds": 60,
+        "concurrency_not_computed": {
+          "current": [
+            "local-mid"
+          ],
+          "proposed": []
+        },
+        "endpoints": {
+          "azure-gpt-mid": {
+            "current": {
+              "active_buckets": 60,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 110.0,
+                  "mean_window": 2.244898,
+                  "p95": 0.0,
+                  "peak": 200.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.1,
+                  "mean_window": 0.022449,
+                  "p95": 0.0,
+                  "peak": 2.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 1872.083333,
+                  "mean_window": 38.205782,
+                  "p95": 0.0,
+                  "peak": 6250.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {},
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 66.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 380.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 66
+              }
+            },
+            "proposed": {
+              "active_buckets": 60,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 110.0,
+                  "mean_window": 2.244898,
+                  "p95": 0.0,
+                  "peak": 200.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.1,
+                  "mean_window": 0.022449,
+                  "p95": 0.0,
+                  "peak": 2.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 1872.083333,
+                  "mean_window": 38.205782,
+                  "p95": 0.0,
+                  "peak": 6250.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {},
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 66.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 380.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 66
+              }
+            }
+          },
+          "local-cheap": {
+            "current": {
+              "active_buckets": 15,
+              "demand": {
+                "concurrency": {
+                  "mean_active": 0.002,
+                  "mean_window": 1e-05,
+                  "p95": 0.0,
+                  "peak": 0.002
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 0.510204,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.005102,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 405.0,
+                  "mean_window": 2.066327,
+                  "p95": 0.0,
+                  "peak": 510.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "tokens_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 50000.0,
+                  "mean_active": 0.0081,
+                  "mean_window": 4.1e-05,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.0102,
+                  "peak_bucket": "2026-09-20T12:41:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 0.0,
+              "replay_source": null,
+              "requests": 15.0,
+              "service_after_window_share": 0.0,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 120,
+                "mean": 120.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 15,
+                "replay": 0
+              }
+            },
+            "proposed": {
+              "active_buckets": 45,
+              "demand": {
+                "concurrency": {
+                  "mean_active": 0.002,
+                  "mean_window": 3.1e-05,
+                  "p95": 0.0,
+                  "peak": 0.002
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 1.530612,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.015306,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 1676.666667,
+                  "mean_window": 25.663265,
+                  "p95": 0.0,
+                  "peak": 3320.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "tokens_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 50000.0,
+                  "mean_active": 0.033533,
+                  "mean_window": 0.000513,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.0664,
+                  "peak_bucket": "2026-09-22T12:43:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 0.0,
+              "replay_source": null,
+              "requests": 45.0,
+              "service_after_window_share": 0.0,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 120,
+                "mean": 120.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 45,
+                "replay": 0
+              }
+            }
+          },
+          "local-mid": {
+            "current": {
+              "active_buckets": 30,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 1.020408,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.010204,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 2312.5,
+                  "mean_window": 23.596939,
+                  "p95": 0.0,
+                  "peak": 3320.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "max_concurrency": {
+                  "buckets_over": null,
+                  "buckets_over_share": null,
+                  "limit": 2.0,
+                  "mean_active": null,
+                  "mean_window": null,
+                  "not_computed": "tier_default_service_time",
+                  "p95": null,
+                  "peak": null,
+                  "peak_bucket": null,
+                  "requests_over_share": null
+                },
+                "requests_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 30.0,
+                  "mean_active": 0.033333,
+                  "mean_window": 0.00034,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.033333,
+                  "peak_bucket": "2026-09-21T12:00:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 30.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 30
+              }
+            },
+            "proposed": {
+              "active_buckets": 0,
+              "demand": {
+                "concurrency": {
+                  "mean_active": 0.0,
+                  "mean_window": 0.0,
+                  "p95": 0.0,
+                  "peak": 0.0
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 0.0,
+                  "mean_window": 0.0,
+                  "p95": 0.0,
+                  "peak": 0.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 0.0,
+                  "mean_window": 0.0,
+                  "p95": 0.0,
+                  "peak": 0.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 0.0,
+                  "mean_window": 0.0,
+                  "p95": 0.0,
+                  "peak": 0.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "max_concurrency": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 2.0,
+                  "mean_active": 0.0,
+                  "mean_window": 0.0,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.0,
+                  "peak_bucket": null,
+                  "requests_over_share": null
+                },
+                "requests_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 30.0,
+                  "mean_active": 0.0,
+                  "mean_window": 0.0,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.0,
+                  "peak_bucket": null,
+                  "requests_over_share": null
+                }
+              },
+              "replay_share": null,
+              "replay_source": null,
+              "requests": 0.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": null,
+                "mean": null
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 0
+              }
+            }
+          }
+        },
+        "limit_sources": {
+          "local-cheap": "capacity_file",
+          "local-mid": "capacity_file"
+        },
+        "method": "spread_offered_load",
+        "min_buckets": 10,
+        "name": "drop-mid",
+        "not_modelled": [
+          "queueing",
+          "batching",
+          "autoscaling",
+          "engine_concurrency",
+          "external_load",
+          "sub_bucket_bursts",
+          "failover_load",
+          "moved_request_latency",
+          "overload_behaviour"
+        ],
+        "peak": {
+          "current": {
+            "bucket": "2026-09-21T12:00:00+00:00",
+            "bucket_seconds": 60,
+            "buckets": 2940,
+            "buckets_over_share": 0.0,
+            "endpoint": "local-mid",
+            "limit": "requests_per_minute",
+            "mean_window": 0.00034,
+            "p95": 0.0,
+            "service_after_window_share": null,
+            "utilisation": 0.033333
+          },
+          "proposed": {
+            "bucket": "2026-09-22T12:43:00+00:00",
+            "bucket_seconds": 60,
+            "buckets": 2940,
+            "buckets_over_share": 0.0,
+            "endpoint": "local-cheap",
+            "limit": "tokens_per_minute",
+            "mean_window": 0.000513,
+            "p95": 0.0,
+            "service_after_window_share": 0.0,
+            "utilisation": 0.0664
+          }
+        },
+        "rows": {
+          "excluded_not_counted": 0,
+          "simulated": 111,
+          "unusable_latency": 0,
+          "without_ts": 0
+        },
+        "volume_scale": {
+          "base": {},
+          "proposal": {}
+        },
+        "window": {
+          "arrival_buckets": 60,
+          "buckets": 2940,
+          "first_bucket": "2026-09-20T11:59:00+00:00",
+          "last_bucket": "2026-09-22T12:58:00+00:00"
+        },
+        "window_too_short": false
+      },
+      {
+        "bucket_seconds": 60,
+        "concurrency_not_computed": {
+          "current": [
+            "local-mid"
+          ],
+          "proposed": [
+            "local-mid"
+          ]
+        },
+        "endpoints": {
+          "azure-gpt-mid": {
+            "current": {
+              "active_buckets": 60,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 110.0,
+                  "mean_window": 2.244898,
+                  "p95": 0.0,
+                  "peak": 200.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.1,
+                  "mean_window": 0.022449,
+                  "p95": 0.0,
+                  "peak": 2.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 1872.083333,
+                  "mean_window": 38.205782,
+                  "p95": 0.0,
+                  "peak": 6250.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {},
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 66.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 380.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 66
+              }
+            },
+            "proposed": {
+              "active_buckets": 60,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 110.0,
+                  "mean_window": 2.244898,
+                  "p95": 0.0,
+                  "peak": 200.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.1,
+                  "mean_window": 0.022449,
+                  "p95": 0.0,
+                  "peak": 2.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 991.033333,
+                  "mean_window": 20.22517,
+                  "p95": 0.0,
+                  "peak": 3224.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {},
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 66.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 380.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 66
+              }
+            }
+          },
+          "local-cheap": {
+            "current": {
+              "active_buckets": 15,
+              "demand": {
+                "concurrency": {
+                  "mean_active": 0.002,
+                  "mean_window": 1e-05,
+                  "p95": 0.0,
+                  "peak": 0.002
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 0.510204,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.005102,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 405.0,
+                  "mean_window": 2.066327,
+                  "p95": 0.0,
+                  "peak": 510.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "tokens_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 50000.0,
+                  "mean_active": 0.0081,
+                  "mean_window": 4.1e-05,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.0102,
+                  "peak_bucket": "2026-09-20T12:41:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 0.0,
+              "replay_source": null,
+              "requests": 15.0,
+              "service_after_window_share": 0.0,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 120,
+                "mean": 120.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 15,
+                "replay": 0
+              }
+            },
+            "proposed": {
+              "active_buckets": 30,
+              "demand": {
+                "concurrency": {
+                  "mean_active": 0.002,
+                  "mean_window": 2e-05,
+                  "p95": 0.0,
+                  "peak": 0.002
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 1.020408,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.010204,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 503.766667,
+                  "mean_window": 5.140476,
+                  "p95": 0.0,
+                  "peak": 808.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "tokens_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 50000.0,
+                  "mean_active": 0.010075,
+                  "mean_window": 0.000103,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.01616,
+                  "peak_bucket": "2026-09-21T12:42:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 0.0,
+              "replay_source": null,
+              "requests": 30.0,
+              "service_after_window_share": 0.0,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 120,
+                "mean": 120.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 30,
+                "replay": 0
+              }
+            }
+          },
+          "local-mid": {
+            "current": {
+              "active_buckets": 30,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 1.020408,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.010204,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 2312.5,
+                  "mean_window": 23.596939,
+                  "p95": 0.0,
+                  "peak": 3320.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "max_concurrency": {
+                  "buckets_over": null,
+                  "buckets_over_share": null,
+                  "limit": 2.0,
+                  "mean_active": null,
+                  "mean_window": null,
+                  "not_computed": "tier_default_service_time",
+                  "p95": null,
+                  "peak": null,
+                  "peak_bucket": null,
+                  "requests_over_share": null
+                },
+                "requests_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 30.0,
+                  "mean_active": 0.033333,
+                  "mean_window": 0.00034,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.033333,
+                  "peak_bucket": "2026-09-21T12:00:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 30.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 30
+              }
+            },
+            "proposed": {
+              "active_buckets": 15,
+              "demand": {
+                "concurrency": {
+                  "mean_active": null,
+                  "mean_window": null,
+                  "p95": null,
+                  "peak": null
+                },
+                "output_tokens_per_minute": {
+                  "mean_active": 100.0,
+                  "mean_window": 0.510204,
+                  "p95": 0.0,
+                  "peak": 100.0
+                },
+                "requests_per_minute": {
+                  "mean_active": 1.0,
+                  "mean_window": 0.005102,
+                  "p95": 0.0,
+                  "peak": 1.0
+                },
+                "tokens_per_minute": {
+                  "mean_active": 1657.466667,
+                  "mean_window": 8.456463,
+                  "p95": 0.0,
+                  "peak": 1710.0
+                }
+              },
+              "estimated_token_rows": 0,
+              "limits": {
+                "max_concurrency": {
+                  "buckets_over": null,
+                  "buckets_over_share": null,
+                  "limit": 2.0,
+                  "mean_active": null,
+                  "mean_window": null,
+                  "not_computed": "tier_default_service_time",
+                  "p95": null,
+                  "peak": null,
+                  "peak_bucket": null,
+                  "requests_over_share": null
+                },
+                "requests_per_minute": {
+                  "buckets_over": 0,
+                  "buckets_over_share": 0.0,
+                  "limit": 30.0,
+                  "mean_active": 0.033333,
+                  "mean_window": 0.00017,
+                  "not_computed": null,
+                  "p95": 0.0,
+                  "peak": 0.033333,
+                  "peak_bucket": "2026-09-22T12:01:00+00:00",
+                  "requests_over_share": 0.0
+                }
+              },
+              "replay_share": 1.0,
+              "replay_source": "tier_default",
+              "requests": 15.0,
+              "service_after_window_share": null,
+              "service_ms_after_window": 0.0,
+              "service_time_ms": {
+                "max": 500,
+                "mean": 500.0
+              },
+              "service_time_sources": {
+                "asserted": 0,
+                "endpoint_mean": 0,
+                "recorded": 0,
+                "replay": 15
+              }
+            }
+          }
+        },
+        "limit_sources": {
+          "local-cheap": "capacity_file",
+          "local-mid": "capacity_file"
+        },
+        "method": "spread_offered_load",
+        "min_buckets": 10,
+        "name": "half-tokens",
+        "not_modelled": [
+          "queueing",
+          "batching",
+          "autoscaling",
+          "engine_concurrency",
+          "external_load",
+          "sub_bucket_bursts",
+          "failover_load",
+          "moved_request_latency",
+          "overload_behaviour"
+        ],
+        "peak": {
+          "current": {
+            "bucket": "2026-09-21T12:00:00+00:00",
+            "bucket_seconds": 60,
+            "buckets": 2940,
+            "buckets_over_share": 0.0,
+            "endpoint": "local-mid",
+            "limit": "requests_per_minute",
+            "mean_window": 0.00034,
+            "p95": 0.0,
+            "service_after_window_share": null,
+            "utilisation": 0.033333
+          },
+          "proposed": {
+            "bucket": "2026-09-22T12:01:00+00:00",
+            "bucket_seconds": 60,
+            "buckets": 2940,
+            "buckets_over_share": 0.0,
+            "endpoint": "local-mid",
+            "limit": "requests_per_minute",
+            "mean_window": 0.00017,
+            "p95": 0.0,
+            "service_after_window_share": null,
+            "utilisation": 0.033333
+          }
+        },
+        "rows": {
+          "excluded_not_counted": 0,
+          "simulated": 111,
+          "unusable_latency": 0,
+          "without_ts": 0
+        },
+        "volume_scale": {
+          "base": {},
+          "proposal": {}
+        },
+        "window": {
+          "arrival_buckets": 60,
+          "buckets": 2940,
+          "first_bucket": "2026-09-20T11:59:00+00:00",
+          "last_bucket": "2026-09-22T12:58:00+00:00"
+        },
+        "window_too_short": false
+      }
+    ]
+  },
+  "comparison_id": "65dde8a3f15f3eff",
+  "inputs": {
+    "capacity": {
+      "bucket_seconds": 60,
+      "file_sha256": "cde598a3114007ccd5f77aec21eae257361fdc154dd3d994f1ecb818874a590e",
+      "min_buckets": 10
+    },
+    "export_sha256": "e3ad325f0524506c14358611c568a10e5a42eda6d9af336fd9fb8ae160e37a52",
+    "registry_version": "test",
+    "routing_policy_version": "6e6fe2027862",
+    "scenarios_sha256": "9303b1200552c34e92cec38437e5ce1b58053103bd344b16f8927dfd797f957b",
+    "serving_policy": {
+      "allow_app_passthrough": true,
+      "allow_app_pii_downgrade": true,
+      "default_policy_mode": "enforced",
+      "pii_detection": "presidio"
+    },
+    "since": null,
+    "snapshot_generated_at": "2026-09-24T00:00:00Z",
+    "snapshot_sha256": "5d6cc6e09051a338ad1070ed0789a6e859a34c44f17c112f5c0e92973a8ceadc",
+    "title": "Golden options",
+    "uncertainty": {
+      "interval": 0.9,
+      "min_rows": 30,
+      "quality_posteriors_sha256": [],
+      "replicates": 40,
+      "seed": 0
+    },
+    "window": {
+      "end": "2026-09-22T12:59:00+00:00",
+      "start": "2026-09-20T12:00:00+00:00"
+    }
+  },
+  "rows": {
+    "estimated_tokens": 0,
+    "excluded": {
+      "before_since": 0,
+      "cache_hit": 0,
+      "missing_features": 0,
+      "missing_routing_tokens": 0,
+      "unknown_app": 0,
+      "unknown_status": 0
+    },
+    "simulated": 111
+  },
+  "scenarios": [
+    {
+      "assumptions": {
+        "cached_share": {},
+        "latency_ms": {},
+        "saturated_complexity_estimated": 0,
+        "token_scale": {}
+      },
+      "edits": {},
+      "name": "no-change",
+      "summary": {
+        "affected_apps": [],
+        "by_app": {
+          "big": {
+            "cost_usd": {
+              "current": 0.018128,
+              "delta": 0.0,
+              "proposed": 0.018128
+            },
+            "cost_usd_both_routed": {
+              "current": 0.018128,
+              "delta": 0.0,
+              "proposed": 0.018128
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 0.0,
+              "proposed": 0.0
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.75,
+              "delta": 0.0,
+              "proposed": 0.75
+            },
+            "requests": 60,
+            "route_changed": 0
+          },
+          "few": {
+            "cost_usd": {
+              "current": 0.001691,
+              "delta": 0.0,
+              "proposed": 0.001691
+            },
+            "cost_usd_both_routed": {
+              "current": 0.001691,
+              "delta": 0.0,
+              "proposed": 0.001691
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 0.0,
+              "proposed": 0.0
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.75,
+              "delta": 0.0,
+              "proposed": 0.75
+            },
+            "requests": 6,
+            "route_changed": 0
+          },
+          "safe": {
+            "cost_usd": {
+              "current": 0.036945,
+              "delta": 0.0,
+              "proposed": 0.036945
+            },
+            "cost_usd_both_routed": {
+              "current": 0.036945,
+              "delta": 0.0,
+              "proposed": 0.036945
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 1.0,
+              "proposed": 1.0
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.666667,
+              "delta": 0.0,
+              "proposed": 0.666667
+            },
+            "requests": 45,
+            "route_changed": 0
+          }
+        },
+        "by_workload": {
+          "(untagged)": {
+            "cost_usd": {
+              "current": 0.056764,
+              "delta": 0.0,
+              "proposed": 0.056764
+            },
+            "cost_usd_both_routed": {
+              "current": 0.056764,
+              "delta": 0.0,
+              "proposed": 0.056764
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 0.405405,
+              "proposed": 0.405405
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.716216,
+              "delta": 0.0,
+              "proposed": 0.716216
+            },
+            "requests": 111,
+            "route_changed": 0
+          }
+        },
+        "moves": [],
+        "new_rejections": {
+          "by_app": {},
+          "by_code": {},
+          "by_core": {}
+        },
+        "per_day": {
+          "cost_usd": {
+            "current": 0.027812,
+            "delta": 0.0,
+            "proposed": 0.027812
+          }
+        },
+        "sources": {
+          "current": {
+            "latency": {
+              "observed": 15,
+              "tier_default": 96
+            },
+            "quality": {
+              "tier_default": 111
+            }
+          },
+          "proposed": {
+            "latency": {
+              "observed": 15,
+              "tier_default": 96
+            },
+            "quality": {
+              "tier_default": 111
+            }
+          }
+        },
+        "totals": {
+          "cost_usd": {
+            "current": 0.056764,
+            "delta": 0.0,
+            "proposed": 0.056764
+          },
+          "cost_usd_both_routed": {
+            "current": 0.056764,
+            "delta": 0.0,
+            "proposed": 0.056764
+          },
+          "latency_ms": {
+            "p50": {
+              "current": 500.0,
+              "delta": 0.0,
+              "proposed": 500.0
+            },
+            "p95": {
+              "current": 500.0,
+              "delta": 0.0,
+              "proposed": 500.0
+            }
+          },
+          "newly_rejected": 0,
+          "newly_served": 0,
+          "onprem_share": {
+            "current": 0.405405,
+            "proposed": 0.405405
+          },
+          "overflow_hops": {
+            "current": 0,
+            "proposed": 0
+          },
+          "quality_mean": {
+            "current": 0.716216,
+            "delta": 0.0,
+            "proposed": 0.716216
+          },
+          "requests": 111,
+          "route_changed": 0
+        }
+      }
+    },
+    {
+      "assumptions": {
+        "cached_share": {},
+        "latency_ms": {},
+        "saturated_complexity_estimated": 0,
+        "token_scale": {}
+      },
+      "edits": {
+        "endpoints": {
+          "remove": [
+            "local-mid"
+          ]
+        }
+      },
+      "name": "drop-mid",
+      "summary": {
+        "affected_apps": [
+          "safe"
+        ],
+        "by_app": {
+          "big": {
+            "cost_usd": {
+              "current": 0.018128,
+              "delta": 0.0,
+              "proposed": 0.018128
+            },
+            "cost_usd_both_routed": {
+              "current": 0.018128,
+              "delta": 0.0,
+              "proposed": 0.018128
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 0.0,
+              "proposed": 0.0
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.75,
+              "delta": 0.0,
+              "proposed": 0.75
+            },
+            "requests": 60,
+            "route_changed": 0
+          },
+          "few": {
+            "cost_usd": {
+              "current": 0.001691,
+              "delta": 0.0,
+              "proposed": 0.001691
+            },
+            "cost_usd_both_routed": {
+              "current": 0.001691,
+              "delta": 0.0,
+              "proposed": 0.001691
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 0.0,
+              "proposed": 0.0
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.75,
+              "delta": 0.0,
+              "proposed": 0.75
+            },
+            "requests": 6,
+            "route_changed": 0
+          },
+          "safe": {
+            "cost_usd": {
+              "current": 0.036945,
+              "delta": -0.02895,
+              "proposed": 0.007995
+            },
+            "cost_usd_both_routed": {
+              "current": 0.036945,
+              "delta": -0.02895,
+              "proposed": 0.007995
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": -380.0,
+                "proposed": 120.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": -380.0,
+                "proposed": 120.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 1.0,
+              "proposed": 1.0
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.666667,
+              "delta": -0.166667,
+              "proposed": 0.5
+            },
+            "requests": 45,
+            "route_changed": 30
+          }
+        },
+        "by_workload": {
+          "(untagged)": {
+            "cost_usd": {
+              "current": 0.056764,
+              "delta": -0.02895,
+              "proposed": 0.027814
+            },
+            "cost_usd_both_routed": {
+              "current": 0.056764,
+              "delta": -0.02895,
+              "proposed": 0.027814
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 0.405405,
+              "proposed": 0.405405
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.716216,
+              "delta": -0.067568,
+              "proposed": 0.648649
+            },
+            "requests": 111,
+            "route_changed": 30
+          }
+        },
+        "moves": [
+          {
+            "count": 30,
+            "from": "local-mid",
+            "to": "local-cheap"
+          }
+        ],
+        "new_rejections": {
+          "by_app": {},
+          "by_code": {},
+          "by_core": {}
+        },
+        "per_day": {
+          "cost_usd": {
+            "current": 0.027812,
+            "delta": -0.014184,
+            "proposed": 0.013628
+          }
+        },
+        "sources": {
+          "current": {
+            "latency": {
+              "observed": 15,
+              "tier_default": 96
+            },
+            "quality": {
+              "tier_default": 111
+            }
+          },
+          "proposed": {
+            "latency": {
+              "observed": 45,
+              "tier_default": 66
+            },
+            "quality": {
+              "tier_default": 111
+            }
+          }
+        },
+        "totals": {
+          "cost_usd": {
+            "current": 0.056764,
+            "delta": -0.02895,
+            "proposed": 0.027814
+          },
+          "cost_usd_both_routed": {
+            "current": 0.056764,
+            "delta": -0.02895,
+            "proposed": 0.027814
+          },
+          "latency_ms": {
+            "p50": {
+              "current": 500.0,
+              "delta": 0.0,
+              "proposed": 500.0
+            },
+            "p95": {
+              "current": 500.0,
+              "delta": 0.0,
+              "proposed": 500.0
+            }
+          },
+          "newly_rejected": 0,
+          "newly_served": 0,
+          "onprem_share": {
+            "current": 0.405405,
+            "proposed": 0.405405
+          },
+          "overflow_hops": {
+            "current": 0,
+            "proposed": 0
+          },
+          "quality_mean": {
+            "current": 0.716216,
+            "delta": -0.067568,
+            "proposed": 0.648649
+          },
+          "requests": 111,
+          "route_changed": 30
+        }
+      }
+    },
+    {
+      "assumptions": {
+        "cached_share": {},
+        "latency_ms": {},
+        "saturated_complexity_estimated": 37,
+        "token_scale": {
+          "*": 0.5
+        }
+      },
+      "edits": {
+        "workload": {
+          "token_scale": 0.5
+        }
+      },
+      "name": "half-tokens",
+      "summary": {
+        "affected_apps": [
+          "safe"
+        ],
+        "by_app": {
+          "big": {
+            "cost_usd": {
+              "current": 0.018128,
+              "delta": -0.007264,
+              "proposed": 0.010864
+            },
+            "cost_usd_both_routed": {
+              "current": 0.018128,
+              "delta": -0.007264,
+              "proposed": 0.010864
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 0.0,
+              "proposed": 0.0
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.75,
+              "delta": 0.0,
+              "proposed": 0.75
+            },
+            "requests": 60,
+            "route_changed": 0
+          },
+          "few": {
+            "cost_usd": {
+              "current": 0.001691,
+              "delta": -0.000666,
+              "proposed": 0.001026
+            },
+            "cost_usd_both_routed": {
+              "current": 0.001691,
+              "delta": -0.000666,
+              "proposed": 0.001026
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 0.0,
+              "proposed": 0.0
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.75,
+              "delta": 0.0,
+              "proposed": 0.75
+            },
+            "requests": 6,
+            "route_changed": 0
+          },
+          "safe": {
+            "cost_usd": {
+              "current": 0.036945,
+              "delta": -0.021953,
+              "proposed": 0.014992
+            },
+            "cost_usd_both_routed": {
+              "current": 0.036945,
+              "delta": -0.021953,
+              "proposed": 0.014992
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": -380.0,
+                "proposed": 120.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 1.0,
+              "proposed": 1.0
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.666667,
+              "delta": -0.083333,
+              "proposed": 0.583333
+            },
+            "requests": 45,
+            "route_changed": 15
+          }
+        },
+        "by_workload": {
+          "(untagged)": {
+            "cost_usd": {
+              "current": 0.056764,
+              "delta": -0.029882,
+              "proposed": 0.026882
+            },
+            "cost_usd_both_routed": {
+              "current": 0.056764,
+              "delta": -0.029882,
+              "proposed": 0.026882
+            },
+            "latency_ms": {
+              "p50": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              },
+              "p95": {
+                "current": 500.0,
+                "delta": 0.0,
+                "proposed": 500.0
+              }
+            },
+            "newly_rejected": 0,
+            "newly_served": 0,
+            "onprem_share": {
+              "current": 0.405405,
+              "proposed": 0.405405
+            },
+            "overflow_hops": {
+              "current": 0,
+              "proposed": 0
+            },
+            "quality_mean": {
+              "current": 0.716216,
+              "delta": -0.033784,
+              "proposed": 0.682432
+            },
+            "requests": 111,
+            "route_changed": 15
+          }
+        },
+        "moves": [
+          {
+            "count": 15,
+            "from": "local-mid",
+            "to": "local-cheap"
+          }
+        ],
+        "new_rejections": {
+          "by_app": {},
+          "by_code": {},
+          "by_core": {}
+        },
+        "per_day": {
+          "cost_usd": {
+            "current": 0.027812,
+            "delta": -0.014641,
+            "proposed": 0.013171
+          }
+        },
+        "sources": {
+          "current": {
+            "latency": {
+              "observed": 15,
+              "tier_default": 96
+            },
+            "quality": {
+              "tier_default": 111
+            }
+          },
+          "proposed": {
+            "latency": {
+              "observed": 30,
+              "tier_default": 81
+            },
+            "quality": {
+              "tier_default": 111
+            }
+          }
+        },
+        "totals": {
+          "cost_usd": {
+            "current": 0.056764,
+            "delta": -0.029882,
+            "proposed": 0.026882
+          },
+          "cost_usd_both_routed": {
+            "current": 0.056764,
+            "delta": -0.029882,
+            "proposed": 0.026882
+          },
+          "latency_ms": {
+            "p50": {
+              "current": 500.0,
+              "delta": 0.0,
+              "proposed": 500.0
+            },
+            "p95": {
+              "current": 500.0,
+              "delta": 0.0,
+              "proposed": 500.0
+            }
+          },
+          "newly_rejected": 0,
+          "newly_served": 0,
+          "onprem_share": {
+            "current": 0.405405,
+            "proposed": 0.405405
+          },
+          "overflow_hops": {
+            "current": 0,
+            "proposed": 0
+          },
+          "quality_mean": {
+            "current": 0.716216,
+            "delta": -0.033784,
+            "proposed": 0.682432
+          },
+          "requests": 111,
+          "route_changed": 15
+        }
+      }
+    }
+  ],
+  "schema": "routeforge.scenario-comparison/v1",
+  "table": [
+    {
+      "affected_apps": [],
+      "cost_delta_usd": 0.0,
+      "cost_per_day_delta_usd": 0.0,
+      "latency_p50_delta_ms": 0.0,
+      "latency_p95_delta_ms": 0.0,
+      "name": "no-change",
+      "newly_rejected": 0,
+      "newly_served": 0,
+      "onprem_share_current": 0.405405,
+      "onprem_share_proposed": 0.405405,
+      "overflow_hops": 0,
+      "peak_buckets_over_share": 0.0,
+      "peak_concurrency_not_computed": [
+        "local-mid"
+      ],
+      "peak_endpoint": "local-mid",
+      "peak_limit": "requests_per_minute",
+      "peak_mean_window": 0.00034,
+      "peak_utilisation": 0.033333,
+      "quality_mean_delta": 0.0,
+      "route_changed": 0
+    },
+    {
+      "affected_apps": [
+        "safe"
+      ],
+      "cost_delta_usd": -0.02895,
+      "cost_per_day_delta_usd": -0.014184,
+      "latency_p50_delta_ms": 0.0,
+      "latency_p95_delta_ms": 0.0,
+      "name": "drop-mid",
+      "newly_rejected": 0,
+      "newly_served": 0,
+      "onprem_share_current": 0.405405,
+      "onprem_share_proposed": 0.405405,
+      "overflow_hops": 0,
+      "peak_buckets_over_share": 0.0,
+      "peak_concurrency_not_computed": [],
+      "peak_endpoint": "local-cheap",
+      "peak_limit": "tokens_per_minute",
+      "peak_mean_window": 0.000513,
+      "peak_utilisation": 0.0664,
+      "quality_mean_delta": -0.067568,
+      "route_changed": 30
+    },
+    {
+      "affected_apps": [
+        "safe"
+      ],
+      "cost_delta_usd": -0.029882,
+      "cost_per_day_delta_usd": -0.014641,
+      "latency_p50_delta_ms": 0.0,
+      "latency_p95_delta_ms": 0.0,
+      "name": "half-tokens",
+      "newly_rejected": 0,
+      "newly_served": 0,
+      "onprem_share_current": 0.405405,
+      "onprem_share_proposed": 0.405405,
+      "overflow_hops": 0,
+      "peak_buckets_over_share": 0.0,
+      "peak_concurrency_not_computed": [
+        "local-mid"
+      ],
+      "peak_endpoint": "local-mid",
+      "peak_limit": "requests_per_minute",
+      "peak_mean_window": 0.00017,
+      "peak_utilisation": 0.033333,
+      "quality_mean_delta": -0.033784,
+      "route_changed": 15
+    }
+  ],
+  "uncertainty": {
+    "interval": 0.9,
+    "interval_is_min_max": false,
+    "method": "stratified_paired_row_bootstrap",
+    "min_rows": 30,
+    "not_covered": [
+      "replay_model_error",
+      "admission_estimate_error",
+      "unrecorded_inputs",
+      "traffic_shift",
+      "per_request_latency"
+    ],
+    "quality_posterior_sets": [],
+    "replicates": 40,
+    "scenarios": [
+      {
+        "by_app": {
+          "big": {
+            "cost_usd": {
+              "current": {
+                "hi": 0.020075,
+                "lo": 0.016001,
+                "point": 0.018128
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 0.020075,
+                "lo": 0.016001,
+                "point": 0.018128
+              }
+            },
+            "cost_usd_both_routed": {
+              "current": {
+                "hi": 0.020075,
+                "lo": 0.016001,
+                "point": 0.018128
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 0.020075,
+                "lo": 0.016001,
+                "point": 0.018128
+              }
+            },
+            "estimated_token_rows": 0,
+            "latency_ms": {
+              "p50": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": 0.0,
+                  "lo": 0.0,
+                  "point": 0.0
+                },
+                "proposed": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                }
+              },
+              "p95": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": 0.0,
+                  "lo": 0.0,
+                  "point": 0.0
+                },
+                "proposed": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                }
+              }
+            },
+            "n": 60,
+            "newly_rejected": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_rejected_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.037649
+            },
+            "newly_served": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_served_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.037649
+            },
+            "onprem_share": {
+              "current": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0,
+                "zero_bound": 0.037649
+              },
+              "proposed": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0,
+                "zero_bound": 0.037649
+              }
+            },
+            "quality_mean": {
+              "current": {
+                "hi": 0.75,
+                "lo": 0.75,
+                "point": 0.75
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 0.75,
+                "lo": 0.75,
+                "point": 0.75
+              }
+            },
+            "route_changed": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "route_changed_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.037649
+            },
+            "routed": {
+              "current": 60,
+              "proposed": 60
+            }
+          },
+          "few": {
+            "insufficient_data": true,
+            "n": 6
+          },
+          "safe": {
+            "cost_usd": {
+              "current": {
+                "hi": 0.044657,
+                "lo": 0.030079,
+                "point": 0.036945
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 0.044657,
+                "lo": 0.030079,
+                "point": 0.036945
+              }
+            },
+            "cost_usd_both_routed": {
+              "current": {
+                "hi": 0.044657,
+                "lo": 0.030079,
+                "point": 0.036945
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 0.044657,
+                "lo": 0.030079,
+                "point": 0.036945
+              }
+            },
+            "estimated_token_rows": 0,
+            "latency_ms": {
+              "p50": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": 0.0,
+                  "lo": 0.0,
+                  "point": 0.0
+                },
+                "proposed": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                }
+              },
+              "p95": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": 0.0,
+                  "lo": 0.0,
+                  "point": 0.0
+                },
+                "proposed": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                }
+              }
+            },
+            "n": 45,
+            "newly_rejected": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_rejected_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.049881
+            },
+            "newly_served": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_served_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.049881
+            },
+            "onprem_share": {
+              "current": {
+                "hi": 1.0,
+                "lo": 1.0,
+                "one_bound": 0.950119,
+                "point": 1.0
+              },
+              "proposed": {
+                "hi": 1.0,
+                "lo": 1.0,
+                "one_bound": 0.950119,
+                "point": 1.0
+              }
+            },
+            "quality_mean": {
+              "current": {
+                "hi": 0.683333,
+                "lo": 0.638889,
+                "point": 0.666667
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 0.683333,
+                "lo": 0.638889,
+                "point": 0.666667
+              }
+            },
+            "route_changed": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "route_changed_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.049881
+            },
+            "routed": {
+              "current": 45,
+              "proposed": 45
+            }
+          }
+        },
+        "name": "no-change",
+        "per_day": {
+          "cost_usd": {
+            "current": {
+              "hi": 0.030784,
+              "lo": 0.024532,
+              "point": 0.027812
+            },
+            "delta": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0
+            },
+            "proposed": {
+              "hi": 0.030784,
+              "lo": 0.024532,
+              "point": 0.027812
+            }
+          },
+          "cost_usd_both_routed": {
+            "delta": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0
+            }
+          }
+        },
+        "points_outside_interval": 0,
+        "quality_posterior": {
+          "current": {
+            "calibrated": 0,
+            "posterior": 0,
+            "routed": 111
+          },
+          "proposed": {
+            "calibrated": 0,
+            "posterior": 0,
+            "routed": 111
+          }
+        },
+        "table": {
+          "cost_delta_usd": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0
+          },
+          "cost_per_day_delta_usd": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0
+          },
+          "latency_p50_delta_ms": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0
+          },
+          "latency_p95_delta_ms": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0
+          },
+          "newly_rejected": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "newly_served": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "onprem_share_current": {
+            "hi": 0.405405,
+            "lo": 0.405405,
+            "point": 0.405405
+          },
+          "onprem_share_proposed": {
+            "hi": 0.405405,
+            "lo": 0.405405,
+            "point": 0.405405
+          },
+          "quality_mean_delta": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0
+          },
+          "route_changed": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          }
+        },
+        "totals": {
+          "cost_usd": {
+            "current": {
+              "hi": 0.062829,
+              "lo": 0.050069,
+              "point": 0.056764
+            },
+            "delta": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0
+            },
+            "proposed": {
+              "hi": 0.062829,
+              "lo": 0.050069,
+              "point": 0.056764
+            }
+          },
+          "cost_usd_both_routed": {
+            "current": {
+              "hi": 0.062829,
+              "lo": 0.050069,
+              "point": 0.056764
+            },
+            "delta": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0
+            },
+            "proposed": {
+              "hi": 0.062829,
+              "lo": 0.050069,
+              "point": 0.056764
+            }
+          },
+          "estimated_token_rows": 0,
+          "latency_ms": {
+            "p50": {
+              "current": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              }
+            },
+            "p95": {
+              "current": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              }
+            }
+          },
+          "n": 111,
+          "newly_rejected": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "newly_rejected_share": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0,
+            "zero_bound": 0.02053
+          },
+          "newly_served": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "newly_served_share": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0,
+            "zero_bound": 0.02053
+          },
+          "onprem_share": {
+            "current": {
+              "hi": 0.405405,
+              "lo": 0.405405,
+              "point": 0.405405
+            },
+            "proposed": {
+              "hi": 0.405405,
+              "lo": 0.405405,
+              "point": 0.405405
+            }
+          },
+          "quality_mean": {
+            "current": {
+              "hi": 0.722973,
+              "lo": 0.704955,
+              "point": 0.716216
+            },
+            "delta": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0
+            },
+            "proposed": {
+              "hi": 0.722973,
+              "lo": 0.704955,
+              "point": 0.716216
+            }
+          },
+          "route_changed": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "route_changed_share": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0,
+            "zero_bound": 0.02053
+          },
+          "routed": {
+            "current": 111,
+            "proposed": 111
+          }
+        },
+        "totals_strata": {
+          "own": 2,
+          "pooled_apps": 1,
+          "pooled_rows": 6,
+          "smallest": 6,
+          "variance_factor": 0.972973
+        }
+      },
+      {
+        "by_app": {
+          "big": {
+            "cost_usd": {
+              "current": {
+                "hi": 0.020075,
+                "lo": 0.016001,
+                "point": 0.018128
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 0.020075,
+                "lo": 0.016001,
+                "point": 0.018128
+              }
+            },
+            "cost_usd_both_routed": {
+              "current": {
+                "hi": 0.020075,
+                "lo": 0.016001,
+                "point": 0.018128
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 0.020075,
+                "lo": 0.016001,
+                "point": 0.018128
+              }
+            },
+            "estimated_token_rows": 0,
+            "latency_ms": {
+              "p50": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": 0.0,
+                  "lo": 0.0,
+                  "point": 0.0
+                },
+                "proposed": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                }
+              },
+              "p95": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": 0.0,
+                  "lo": 0.0,
+                  "point": 0.0
+                },
+                "proposed": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                }
+              }
+            },
+            "n": 60,
+            "newly_rejected": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_rejected_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.037649
+            },
+            "newly_served": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_served_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.037649
+            },
+            "onprem_share": {
+              "current": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0,
+                "zero_bound": 0.037649
+              },
+              "proposed": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0,
+                "zero_bound": 0.037649
+              }
+            },
+            "quality_mean": {
+              "current": {
+                "hi": 0.75,
+                "lo": 0.75,
+                "point": 0.75
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 0.75,
+                "lo": 0.75,
+                "point": 0.75
+              }
+            },
+            "route_changed": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "route_changed_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.037649
+            },
+            "routed": {
+              "current": 60,
+              "proposed": 60
+            }
+          },
+          "few": {
+            "insufficient_data": true,
+            "n": 6
+          },
+          "safe": {
+            "cost_usd": {
+              "current": {
+                "hi": 0.044657,
+                "lo": 0.030079,
+                "point": 0.036945
+              },
+              "delta": {
+                "hi": -0.02335,
+                "lo": -0.035224,
+                "point": -0.02895
+              },
+              "proposed": {
+                "hi": 0.009392,
+                "lo": 0.006758,
+                "point": 0.007995
+              }
+            },
+            "cost_usd_both_routed": {
+              "current": {
+                "hi": 0.044657,
+                "lo": 0.030079,
+                "point": 0.036945
+              },
+              "delta": {
+                "hi": -0.02335,
+                "lo": -0.035224,
+                "point": -0.02895
+              },
+              "proposed": {
+                "hi": 0.009392,
+                "lo": 0.006758,
+                "point": 0.007995
+              }
+            },
+            "estimated_token_rows": 0,
+            "latency_ms": {
+              "p50": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": -380.0,
+                  "lo": -380.0,
+                  "point": -380.0
+                },
+                "proposed": {
+                  "hi": 120.0,
+                  "lo": 120.0,
+                  "point": 120.0
+                }
+              },
+              "p95": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": -380.0,
+                  "lo": -380.0,
+                  "point": -380.0
+                },
+                "proposed": {
+                  "hi": 120.0,
+                  "lo": 120.0,
+                  "point": 120.0
+                }
+              }
+            },
+            "n": 45,
+            "newly_rejected": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_rejected_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.049881
+            },
+            "newly_served": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_served_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.049881
+            },
+            "onprem_share": {
+              "current": {
+                "hi": 1.0,
+                "lo": 1.0,
+                "one_bound": 0.950119,
+                "point": 1.0
+              },
+              "proposed": {
+                "hi": 1.0,
+                "lo": 1.0,
+                "one_bound": 0.950119,
+                "point": 1.0
+              }
+            },
+            "quality_mean": {
+              "current": {
+                "hi": 0.683333,
+                "lo": 0.638889,
+                "point": 0.666667
+              },
+              "delta": {
+                "hi": -0.138889,
+                "lo": -0.183333,
+                "point": -0.166667
+              },
+              "proposed": {
+                "hi": 0.5,
+                "lo": 0.5,
+                "point": 0.5
+              }
+            },
+            "route_changed": {
+              "hi": 33,
+              "lo": 25,
+              "point": 30
+            },
+            "route_changed_share": {
+              "hi": 0.733333,
+              "lo": 0.555556,
+              "point": 0.666667
+            },
+            "routed": {
+              "current": 45,
+              "proposed": 45
+            }
+          }
+        },
+        "name": "drop-mid",
+        "per_day": {
+          "cost_usd": {
+            "current": {
+              "hi": 0.030784,
+              "lo": 0.024532,
+              "point": 0.027812
+            },
+            "delta": {
+              "hi": -0.011441,
+              "lo": -0.017258,
+              "point": -0.014184
+            },
+            "proposed": {
+              "hi": 0.014791,
+              "lo": 0.012579,
+              "point": 0.013628
+            }
+          },
+          "cost_usd_both_routed": {
+            "delta": {
+              "hi": -0.011441,
+              "lo": -0.017258,
+              "point": -0.014184
+            }
+          }
+        },
+        "points_outside_interval": 0,
+        "quality_posterior": {
+          "current": {
+            "calibrated": 0,
+            "posterior": 0,
+            "routed": 111
+          },
+          "proposed": {
+            "calibrated": 0,
+            "posterior": 0,
+            "routed": 111
+          }
+        },
+        "table": {
+          "cost_delta_usd": {
+            "hi": -0.02335,
+            "lo": -0.035224,
+            "point": -0.02895
+          },
+          "cost_per_day_delta_usd": {
+            "hi": -0.011441,
+            "lo": -0.017258,
+            "point": -0.014184
+          },
+          "latency_p50_delta_ms": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0
+          },
+          "latency_p95_delta_ms": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0
+          },
+          "newly_rejected": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "newly_served": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "onprem_share_current": {
+            "hi": 0.405405,
+            "lo": 0.405405,
+            "point": 0.405405
+          },
+          "onprem_share_proposed": {
+            "hi": 0.405405,
+            "lo": 0.405405,
+            "point": 0.405405
+          },
+          "quality_mean_delta": {
+            "hi": -0.056306,
+            "lo": -0.074324,
+            "point": -0.067568
+          },
+          "route_changed": {
+            "hi": 33,
+            "lo": 25,
+            "point": 30
+          }
+        },
+        "totals": {
+          "cost_usd": {
+            "current": {
+              "hi": 0.062829,
+              "lo": 0.050069,
+              "point": 0.056764
+            },
+            "delta": {
+              "hi": -0.02335,
+              "lo": -0.035224,
+              "point": -0.02895
+            },
+            "proposed": {
+              "hi": 0.030187,
+              "lo": 0.025673,
+              "point": 0.027814
+            }
+          },
+          "cost_usd_both_routed": {
+            "current": {
+              "hi": 0.062829,
+              "lo": 0.050069,
+              "point": 0.056764
+            },
+            "delta": {
+              "hi": -0.02335,
+              "lo": -0.035224,
+              "point": -0.02895
+            },
+            "proposed": {
+              "hi": 0.030187,
+              "lo": 0.025673,
+              "point": 0.027814
+            }
+          },
+          "estimated_token_rows": 0,
+          "latency_ms": {
+            "p50": {
+              "current": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              }
+            },
+            "p95": {
+              "current": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              }
+            }
+          },
+          "n": 111,
+          "newly_rejected": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "newly_rejected_share": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0,
+            "zero_bound": 0.02053
+          },
+          "newly_served": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "newly_served_share": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0,
+            "zero_bound": 0.02053
+          },
+          "onprem_share": {
+            "current": {
+              "hi": 0.405405,
+              "lo": 0.405405,
+              "point": 0.405405
+            },
+            "proposed": {
+              "hi": 0.405405,
+              "lo": 0.405405,
+              "point": 0.405405
+            }
+          },
+          "quality_mean": {
+            "current": {
+              "hi": 0.722973,
+              "lo": 0.704955,
+              "point": 0.716216
+            },
+            "delta": {
+              "hi": -0.056306,
+              "lo": -0.074324,
+              "point": -0.067568
+            },
+            "proposed": {
+              "hi": 0.648649,
+              "lo": 0.648649,
+              "point": 0.648649
+            }
+          },
+          "route_changed": {
+            "hi": 33,
+            "lo": 25,
+            "point": 30
+          },
+          "route_changed_share": {
+            "hi": 0.297297,
+            "lo": 0.225225,
+            "point": 0.27027
+          },
+          "routed": {
+            "current": 111,
+            "proposed": 111
+          }
+        },
+        "totals_strata": {
+          "own": 2,
+          "pooled_apps": 1,
+          "pooled_rows": 6,
+          "smallest": 6,
+          "variance_factor": 0.972973
+        }
+      },
+      {
+        "by_app": {
+          "big": {
+            "cost_usd": {
+              "current": {
+                "hi": 0.020075,
+                "lo": 0.016001,
+                "point": 0.018128
+              },
+              "delta": {
+                "hi": -0.006201,
+                "lo": -0.008238,
+                "point": -0.007264
+              },
+              "proposed": {
+                "hi": 0.011838,
+                "lo": 0.009801,
+                "point": 0.010864
+              }
+            },
+            "cost_usd_both_routed": {
+              "current": {
+                "hi": 0.020075,
+                "lo": 0.016001,
+                "point": 0.018128
+              },
+              "delta": {
+                "hi": -0.006201,
+                "lo": -0.008238,
+                "point": -0.007264
+              },
+              "proposed": {
+                "hi": 0.011838,
+                "lo": 0.009801,
+                "point": 0.010864
+              }
+            },
+            "estimated_token_rows": 0,
+            "latency_ms": {
+              "p50": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": 0.0,
+                  "lo": 0.0,
+                  "point": 0.0
+                },
+                "proposed": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                }
+              },
+              "p95": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": 0.0,
+                  "lo": 0.0,
+                  "point": 0.0
+                },
+                "proposed": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                }
+              }
+            },
+            "n": 60,
+            "newly_rejected": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_rejected_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.037649
+            },
+            "newly_served": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_served_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.037649
+            },
+            "onprem_share": {
+              "current": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0,
+                "zero_bound": 0.037649
+              },
+              "proposed": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0,
+                "zero_bound": 0.037649
+              }
+            },
+            "quality_mean": {
+              "current": {
+                "hi": 0.75,
+                "lo": 0.75,
+                "point": 0.75
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 0.75,
+                "lo": 0.75,
+                "point": 0.75
+              }
+            },
+            "route_changed": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "route_changed_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.037649
+            },
+            "routed": {
+              "current": 60,
+              "proposed": 60
+            }
+          },
+          "few": {
+            "insufficient_data": true,
+            "n": 6
+          },
+          "safe": {
+            "cost_usd": {
+              "current": {
+                "hi": 0.044657,
+                "lo": 0.030079,
+                "point": 0.036945
+              },
+              "delta": {
+                "hi": -0.018611,
+                "lo": -0.024805,
+                "point": -0.021953
+              },
+              "proposed": {
+                "hi": 0.019248,
+                "lo": 0.010985,
+                "point": 0.014992
+              }
+            },
+            "cost_usd_both_routed": {
+              "current": {
+                "hi": 0.044657,
+                "lo": 0.030079,
+                "point": 0.036945
+              },
+              "delta": {
+                "hi": -0.018611,
+                "lo": -0.024805,
+                "point": -0.021953
+              },
+              "proposed": {
+                "hi": 0.019248,
+                "lo": 0.010985,
+                "point": 0.014992
+              }
+            },
+            "estimated_token_rows": 0,
+            "latency_ms": {
+              "p50": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": -380.0,
+                  "lo": -380.0,
+                  "point": -380.0
+                },
+                "proposed": {
+                  "hi": 120.0,
+                  "lo": 120.0,
+                  "point": 120.0
+                }
+              },
+              "p95": {
+                "current": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                },
+                "delta": {
+                  "hi": 0.0,
+                  "lo": 0.0,
+                  "point": 0.0
+                },
+                "proposed": {
+                  "hi": 500.0,
+                  "lo": 500.0,
+                  "point": 500.0
+                }
+              }
+            },
+            "n": 45,
+            "newly_rejected": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_rejected_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.049881
+            },
+            "newly_served": {
+              "hi": 0,
+              "lo": 0,
+              "point": 0
+            },
+            "newly_served_share": {
+              "hi": 0.0,
+              "lo": 0.0,
+              "point": 0.0,
+              "zero_bound": 0.049881
+            },
+            "onprem_share": {
+              "current": {
+                "hi": 1.0,
+                "lo": 1.0,
+                "one_bound": 0.950119,
+                "point": 1.0
+              },
+              "proposed": {
+                "hi": 1.0,
+                "lo": 1.0,
+                "one_bound": 0.950119,
+                "point": 1.0
+              }
+            },
+            "quality_mean": {
+              "current": {
+                "hi": 0.683333,
+                "lo": 0.638889,
+                "point": 0.666667
+              },
+              "delta": {
+                "hi": -0.055556,
+                "lo": -0.111111,
+                "point": -0.083333
+              },
+              "proposed": {
+                "hi": 0.611111,
+                "lo": 0.555556,
+                "point": 0.583333
+              }
+            },
+            "route_changed": {
+              "hi": 20,
+              "lo": 10,
+              "point": 15
+            },
+            "route_changed_share": {
+              "hi": 0.444444,
+              "lo": 0.222222,
+              "point": 0.333333
+            },
+            "routed": {
+              "current": 45,
+              "proposed": 45
+            }
+          }
+        },
+        "name": "half-tokens",
+        "per_day": {
+          "cost_usd": {
+            "current": {
+              "hi": 0.030784,
+              "lo": 0.024532,
+              "point": 0.027812
+            },
+            "delta": {
+              "hi": -0.013074,
+              "lo": -0.016012,
+              "point": -0.014641
+            },
+            "proposed": {
+              "hi": 0.015046,
+              "lo": 0.011175,
+              "point": 0.013171
+            }
+          },
+          "cost_usd_both_routed": {
+            "delta": {
+              "hi": -0.013075,
+              "lo": -0.016011,
+              "point": -0.014641
+            }
+          }
+        },
+        "points_outside_interval": 0,
+        "quality_posterior": {
+          "current": {
+            "calibrated": 0,
+            "posterior": 0,
+            "routed": 111
+          },
+          "proposed": {
+            "calibrated": 0,
+            "posterior": 0,
+            "routed": 111
+          }
+        },
+        "table": {
+          "cost_delta_usd": {
+            "hi": -0.026685,
+            "lo": -0.032679,
+            "point": -0.029882
+          },
+          "cost_per_day_delta_usd": {
+            "hi": -0.013075,
+            "lo": -0.016011,
+            "point": -0.014641
+          },
+          "latency_p50_delta_ms": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0
+          },
+          "latency_p95_delta_ms": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0
+          },
+          "newly_rejected": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "newly_served": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "onprem_share_current": {
+            "hi": 0.405405,
+            "lo": 0.405405,
+            "point": 0.405405
+          },
+          "onprem_share_proposed": {
+            "hi": 0.405405,
+            "lo": 0.405405,
+            "point": 0.405405
+          },
+          "quality_mean_delta": {
+            "hi": -0.022523,
+            "lo": -0.045045,
+            "point": -0.033784
+          },
+          "route_changed": {
+            "hi": 20,
+            "lo": 10,
+            "point": 15
+          }
+        },
+        "totals": {
+          "cost_usd": {
+            "current": {
+              "hi": 0.062829,
+              "lo": 0.050069,
+              "point": 0.056764
+            },
+            "delta": {
+              "hi": -0.026685,
+              "lo": -0.032679,
+              "point": -0.029882
+            },
+            "proposed": {
+              "hi": 0.030708,
+              "lo": 0.022808,
+              "point": 0.026882
+            }
+          },
+          "cost_usd_both_routed": {
+            "current": {
+              "hi": 0.062829,
+              "lo": 0.050069,
+              "point": 0.056764
+            },
+            "delta": {
+              "hi": -0.026685,
+              "lo": -0.032679,
+              "point": -0.029882
+            },
+            "proposed": {
+              "hi": 0.030708,
+              "lo": 0.022808,
+              "point": 0.026882
+            }
+          },
+          "estimated_token_rows": 0,
+          "latency_ms": {
+            "p50": {
+              "current": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              }
+            },
+            "p95": {
+              "current": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              },
+              "delta": {
+                "hi": 0.0,
+                "lo": 0.0,
+                "point": 0.0
+              },
+              "proposed": {
+                "hi": 500.0,
+                "lo": 500.0,
+                "point": 500.0
+              }
+            }
+          },
+          "n": 111,
+          "newly_rejected": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "newly_rejected_share": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0,
+            "zero_bound": 0.02053
+          },
+          "newly_served": {
+            "hi": 0,
+            "lo": 0,
+            "point": 0
+          },
+          "newly_served_share": {
+            "hi": 0.0,
+            "lo": 0.0,
+            "point": 0.0,
+            "zero_bound": 0.02053
+          },
+          "onprem_share": {
+            "current": {
+              "hi": 0.405405,
+              "lo": 0.405405,
+              "point": 0.405405
+            },
+            "proposed": {
+              "hi": 0.405405,
+              "lo": 0.405405,
+              "point": 0.405405
+            }
+          },
+          "quality_mean": {
+            "current": {
+              "hi": 0.722973,
+              "lo": 0.704955,
+              "point": 0.716216
+            },
+            "delta": {
+              "hi": -0.022523,
+              "lo": -0.045045,
+              "point": -0.033784
+            },
+            "proposed": {
+              "hi": 0.693694,
+              "lo": 0.671171,
+              "point": 0.682432
+            }
+          },
+          "route_changed": {
+            "hi": 20,
+            "lo": 10,
+            "point": 15
+          },
+          "route_changed_share": {
+            "hi": 0.18018,
+            "lo": 0.09009,
+            "point": 0.135135
+          },
+          "routed": {
+            "current": 111,
+            "proposed": 111
+          }
+        },
+        "totals_strata": {
+          "own": 2,
+          "pooled_apps": 1,
+          "pooled_rows": 6,
+          "smallest": 6,
+          "variance_factor": 0.972973
+        }
+      }
+    ],
+    "seed": 0,
+    "strata": "application_id"
+  }
+}
