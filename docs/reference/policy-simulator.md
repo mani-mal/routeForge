@@ -292,7 +292,8 @@ uv run python scripts/policy_simulate.py \
   [--config-dir config] [--fail-on-new-rejections] \
   [--uncertainty [--bootstrap N] [--interval P] [--seed S] [--min-rows K]
                  [--quality-posteriors FILE ...]] \
-  [--capacity FILE [--capacity-bucket SECONDS] [--capacity-min-buckets K]]
+  [--capacity FILE [--capacity-bucket SECONDS] [--capacity-min-buckets K]
+                  [--capacity-ranges [--capacity-block SECONDS]]]
 ```
 
 | Flag | Default | Meaning |
@@ -312,6 +313,8 @@ uv run python scripts/policy_simulate.py \
 | `--bootstrap`, `--interval`, `--seed`, `--min-rows`, `--quality-posteriors` | `1000`, `0.90`, `0`, `30`, none | tuning for `--uncertainty` (§10.3); each is exit `2` without it |
 | `--capacity` | off | a `routeforge.capacity-assumptions/v1` file: the limits the operator states for endpoints as they are, for both arms (P3c-4, §11). Needs `--proposal`, `--scenarios` or `--shadow-prices` (with shadow prices it adds the load under each relaxation, §8.8) |
 | `--capacity-bucket`, `--capacity-min-buckets` | `60`, `10` | tuning for the capacity section (§11.4); each is exit `2` when no capacity is stated |
+| `--capacity-ranges` | off | B66 item 2: a range on the capacity figures from a time-block bootstrap of the window's buckets (§11.10). Uses `--bootstrap`, `--interval` and `--seed`. Needs `--uncertainty`, a stated capacity and `--proposal` (exit `2` otherwise) |
+| `--capacity-block` | the rule | lengthen the block of `--capacity-ranges` to at least `SECONDS`; never shorter than the rule (§11.10). Exit `2` without `--capacity-ranges` or below 1 |
 
 `--proposal` is required unless `--shadow-prices` or `--scenarios` is given — with none of
 the three, the CLI exits `2` (an argparse usage error, since there is nothing to simulate).
@@ -321,7 +324,7 @@ the three, the CLI exits `2` (an argparse usage error, since there is nothing to
 | Code | Meaning |
 |---|---|
 | `0` | `simulation.json` and `report.md` written (`--proposal`, or `--shadow-prices` alone); `comparison.json` and `report.md` written (`--scenarios`, §9.4) |
-| `2` | an input failed to load, validate or apply — a bad export, an invalid proposal (unknown key, bad value, a container of the wrong type), a malformed snapshot (a missing or mistyped nested key, named by its dotted path), a snapshot that loads structurally but fails **deep** validation during `simulate()`/`shadow_prices()` (for example a provider the running deployment's own `config/` never declared), a `--config-dir` that cannot load (missing key, bad YAML, a failed config lint), neither `--proposal` nor `--shadow-prices` given, `--max-relaxations < 1`, or a shadow-prices eligible-superset invariant breach (`ShadowInvariantError`, printed as `error: internal invariant: ...` — spec §3; a relaxation narrowed some row's eligible set, which should never happen since every relaxation only widens eligibility, so it means a bug, not a reportable finding). A relaxation that newly **rejects** a baseline-routed row is *not* a breach — it is reported as `newly_rejected` (§8.4) and exits `0`. `--scenarios` combined with `--proposal` or `--shadow-prices` (an argparse usage error), neither `--proposal` nor `--shadow-prices` nor `--scenarios` given (also an argparse usage error), an invalid scenarios file (named `scenarios[<i>](<name>).proposal.<path>`), a `--since` that is not a timestamp, a `--min-agreement` outside `[0, 1]`, and a `--scenarios` comparison invariant breach (`ComparisonInvariantError`, printed as `error: internal invariant: ...` — two scenarios disagreed about the rows, excluded counts or baseline they share by construction, which means a bug, never a reportable result) are also exit `2`. So are an `--uncertainty` tuning flag given without `--uncertainty`, a tuning value out of range, and a `--quality-posteriors` file that does not load or does not match its own `set_id` (§10.3). So are a `--capacity` file that does not load or validate, a capacity flag out of range, a capacity tuning flag or a `workload.volume_scale` with no capacity stated anywhere, `--capacity` with none of `--proposal`, `--scenarios` and `--shadow-prices` (for example with `--switchyard-report`), and an asserted endpoint latency above 24 hours when a capacity is stated (§11.4) — each printed as `error: capacity: …`. Nothing is written; the offending location is on stderr — never a traceback. |
+| `2` | an input failed to load, validate or apply — a bad export, an invalid proposal (unknown key, bad value, a container of the wrong type), a malformed snapshot (a missing or mistyped nested key, named by its dotted path), a snapshot that loads structurally but fails **deep** validation during `simulate()`/`shadow_prices()` (for example a provider the running deployment's own `config/` never declared), a `--config-dir` that cannot load (missing key, bad YAML, a failed config lint), neither `--proposal` nor `--shadow-prices` given, `--max-relaxations < 1`, or a shadow-prices eligible-superset invariant breach (`ShadowInvariantError`, printed as `error: internal invariant: ...` — spec §3; a relaxation narrowed some row's eligible set, which should never happen since every relaxation only widens eligibility, so it means a bug, not a reportable finding). A relaxation that newly **rejects** a baseline-routed row is *not* a breach — it is reported as `newly_rejected` (§8.4) and exits `0`. `--scenarios` combined with `--proposal` or `--shadow-prices` (an argparse usage error), neither `--proposal` nor `--shadow-prices` nor `--scenarios` given (also an argparse usage error), an invalid scenarios file (named `scenarios[<i>](<name>).proposal.<path>`), a `--since` that is not a timestamp, a `--min-agreement` outside `[0, 1]`, and a `--scenarios` comparison invariant breach (`ComparisonInvariantError`, printed as `error: internal invariant: ...` — two scenarios disagreed about the rows, excluded counts or baseline they share by construction, which means a bug, never a reportable result) are also exit `2`. So are an `--uncertainty` tuning flag given without `--uncertainty`, a tuning value out of range, and a `--quality-posteriors` file that does not load or does not match its own `set_id` (§10.3). So are a `--capacity` file that does not load or validate, a capacity flag out of range, a capacity tuning flag or a `workload.volume_scale` with no capacity stated anywhere, `--capacity` with none of `--proposal`, `--scenarios` and `--shadow-prices` (for example with `--switchyard-report`), an asserted endpoint latency above 24 hours when a capacity is stated (§11.4), and `--capacity-ranges` without `--uncertainty`, without a stated capacity or without `--proposal`, or `--capacity-block` without `--capacity-ranges` (§11.10) — each printed as `error: capacity: …`. Nothing is written; the offending location is on stderr — never a traceback. |
 | `3` | the proposal (or any scenario) introduces new rejections and `--fail-on-new-rejections` was passed |
 | `4` | the lower of model agreement and outcome agreement (§5) is below `--min-agreement`, or there is no comparable row. Nothing is written. The message names both rates and both outcome-disagreement counts |
 
@@ -1495,7 +1498,8 @@ per pass on this machine; nothing has been timed on a real export (**TO MEASURE*
   streams are not guaranteed identical across versions.
 - Every measurement quoted in this section is synthetic. Coverage of the ranges on recorded
   traffic is **TO MEASURE**.
-- Capacity figures (§11) carry no range; §11.7 says why.
+- Capacity figures (§11) carry no range from this bootstrap; §11.7 says why. With
+  `--capacity-ranges` they get one from a time-block bootstrap instead (§11.10).
 
 ## 11. Capacity: stated limits against replayed demand (P3c-4)
 
@@ -1625,6 +1629,8 @@ The same flags work with `--proposal`, and with `--shadow-prices` alone (B66 ite
 | `--capacity` | none | a capacity-assumptions file | §11.2 |
 | `--capacity-bucket` | `60` | integer, 1 to 86400 | bucket length in seconds |
 | `--capacity-min-buckets` | `10` | integer ≥ 1 | with fewer buckets in which a request **arrived**: "window too short" (§11.5) |
+| `--capacity-ranges` | off | needs `--uncertainty`, a stated capacity, `--proposal` | ranges from a time-block bootstrap (§11.10) |
+| `--capacity-block` | the rule | integer ≥ 1, seconds; needs `--capacity-ranges` | lengthens the block, never shortens it (§11.10) |
 
 Exit `2`, nothing written, the reason on stderr as `error: capacity: …`: a file that does
 not load or validate; a flag out of range; a tuning flag, or a `workload.volume_scale`, with
@@ -1945,10 +1951,14 @@ endpoint's mean — not a time of its own. A fit is still a model, so the id sta
 - **No predicted rejection.** `newly_rejected` stays a policy figure. Nothing in the capacity
   block counts a request as lost: live, a refused request fails over to the next candidate,
   which replay does not model.
-- **No range.** With `--uncertainty` the capacity figures stay points and the section says
-  why: the bootstrap resamples rows as if their order did not matter, and capacity depends on
-  when requests arrive. The capacity block is identical with and without `--uncertainty`, and
-  the `uncertainty` block is identical with and without capacity.
+- **No range from the row bootstrap.** With `--uncertainty` the capacity figures stay points
+  and the section says why: the bootstrap resamples rows as if their order did not matter,
+  and capacity depends on when requests arrive. The capacity block is identical with and
+  without `--uncertainty`, and the `uncertainty` block is identical with and without
+  capacity. `--capacity-ranges` (B66 item 2, §11.10) is the separate, opt-in time-block
+  bootstrap; without it the section and its `NO_RANGE_NOTE` are byte-identical to before
+  item 2 (the note's last sentence, "Resampling whole blocks of time is not built.", is kept
+  for that reason; read it as "not used in this run").
 - **Never a recommendation.** The section names no remedy — not more capacity, and not a
   change to any policy or protection. The comparison table stays in file order; a lower peak
   load does not make a scenario the one to choose.
@@ -2116,6 +2126,132 @@ arrival pattern, run through `capacity_block` — and the method for each is in 
 - A shadow-price relaxation's load is shown beside its price, never in it (§8.8), and
   never for a security relaxation.
 - Nothing has been run on recorded traffic: research §21.5.4.
+
+### 11.10 Ranges: a time-block bootstrap (B66 item 2)
+
+`--capacity-ranges` (with `--uncertainty`, a stated capacity and `--proposal`) puts a
+percentile interval beside the capacity figures. Module `app/eval/capacity_ranges.py`;
+coverage harness `app/eval/capacity_coverage.py` and `scripts/capacity_block_coverage.py`.
+Without the flag nothing changes, byte for byte (pinned against origin/main 73adfb2's output
+in `tests/eval/test_capacity_item2_regression.py`). Shadow prices' load table and the
+`--scenarios` peak column stay points (`--capacity-ranges` with `--scenarios` or with
+`--shadow-prices` alone is exit `2`).
+
+**Method: a circular block bootstrap of the per-bucket series** (Politis and Romano, 1992).
+The window's `N` buckets are a circle. A replicate draws `ceil(N / L)` block starts uniformly
+from `range(N)` with `random.Random(f"{seed}:{replicate}:capacity-blocks:{N}:{L}")`, takes `L`
+consecutive buckets from each (wrapping), truncates to `N`, and recomputes each figure from
+the resampled buckets with `_arm_block`'s own per-bucket demand (spread output tokens and
+volume scale included). The draw depends only on its arguments, so both arms, every endpoint
+and every stated limit see the same buckets (a delta's range is the paired difference), and
+the result is deterministic for a seed; the seed is recorded in the block. A series' values
+are integers over one common denominator, so a replicate's mean and shares are exact prefix
+sums (O(blocks)); only a `p95` that qualifies is built bucket by bucket. The capacity block's
+own figures are computed exactly as before (C2, C3 unchanged): the ranges read the same loads
+(`LoadCache`).
+
+**Block length** `L`, in buckets of `T` seconds, every term printed:
+
+```
+L = max( ceil(N ** (1/3)),            the usual order for a block bootstrap of a mean
+         ceil(S99 / (1000·T)) + 1,    S99 = nearest-rank 99th percentile of the service
+                                      times placed in either arm, every endpoint
+         ceil(300 / T),               at least five minutes
+         ceil(B / T) )                B = --capacity-block, if given (never shortens)
+```
+
+**Minimum.** `floor(N / L) ≥ 20` whole blocks. Below it (or with the window too short) the
+block is `{"insufficient": true, "buckets", "block_buckets", "blocks", "blocks_needed": 20,
+…}` and the section prints "Capacity figures are points: the window holds `b` blocks of `L`
+buckets, and a range needs 20." in place of `NO_RANGE_NOTE`. With 60 s buckets that needs
+`N ≥ 100` buckets plus the block rule's growth.
+
+**Which figures get a range,** per endpoint, per arm, per stated limit with a figure, and on
+each arm's headline:
+
+| Figure | Range |
+|---|---|
+| `mean_window` | yes |
+| `buckets_over_share`, `requests_over_share` | yes |
+| `p95` | only with at least 10 window buckets above its rank (`N − ceil(0.95N) ≥ 10`, so `N ≥ 200`); else `p95_range: "too_few_buckets_above"` |
+| `peak`, `peak_bucket` | never |
+| `mean_active` | no (its denominator moves with the resample) |
+| proposed − current of `mean_window` and `buckets_over_share` | yes, paired (`delta`) |
+
+**A peak carries no range**, and the section says so verbatim: "A peak carries no range:
+every resample is built from the window's own buckets, so none can exceed the busiest of
+them; a range would only ever point downward." (tested: no replicate's maximum exceeds the
+observed peak).
+
+**What a range means** (printed once, after the method line): "Each capacity range is a
+percentile interval from resampling the window in blocks of `L` consecutive buckets (`L·T`
+seconds). It is the variability of these figures if the window's traffic were one stretch of
+a steady process with memory no longer than a block. It does not include traffic at other
+times of day or week than the window covers, the service-time fit or mean, future traffic
+shift, or anything in the capacity caveat. A window with a daily pattern gets a wider range
+than a steady one, because the pattern is treated as chance." `not_covered`:
+`other_periods`, `service_time_model`, `traffic_shift`, `non_stationarity`.
+
+**Output.** `capacity.uncertainty`: `method` (`circular_block_bootstrap`), `replicates`,
+`interval`, `seed`, `interval_is_min_max`, `bucket_seconds`, `buckets`, `block_buckets`,
+`block_rule` (`buckets`, `seconds`, `terms: {cube_root, service_span, five_minutes,
+requested}`, `service_p99_ms`), `blocks`, `blocks_needed`, `insufficient`, `not_covered`;
+when not insufficient also `endpoints.<slug>.<arm>.<limit>.{mean_window, buckets_over_share,
+requests_over_share, p95 | p95_range}` (each a `{point, lo, hi}` leaf as in §10.7, with
+`point_outside` and `undefined_replicates` as there; no `zero_bound`: buckets are not
+independent draws), `endpoints.<slug>.delta.<limit>.{mean_window, buckets_over_share}`,
+`peak.<arm>` (`endpoint`, `limit` and the headline's three leaves) and
+`points_outside_interval`. `inputs.capacity.ranges = {"block_seconds": B or null}` (so the
+document id changes only with the flag).
+
+**Report.** In the `## Capacity` section the method line (level, resamples, seed, `L`, each
+term, blocks), the meaning, the peak sentence, `ZERO_RANGE_NOTE` when a share is 0 in every
+resample, and the outside footnote when needed replace `NO_RANGE_NOTE`. The headline reads
+`peak X% / avg Y% [lo, hi] / p95 Z% [lo, hi], over 100% in W% [lo, hi] of N buckets (…)`; the
+utilisation table brackets avg (window), the share of buckets over, the requests arriving in
+them and p95; one line per limit gives the paired change in percentage points. The peak is
+never bracketed. A cost line goes to stderr before the resampling.
+
+**Coverage harness — run it at an export's own shape before quoting any range.**
+`scripts/capacity_block_coverage.py --export … --exclude-app … --endpoint … --limit
+NAME=VALUE … [--reference]` profiles the export (arrival times, the served calls' backend
+time and completion tokens; nothing else), generates independent synthetic streams of that
+shape (a minute-level on/off chain × an hour-level chain over the export's own hourly
+multipliers, service times drawn from its own calls), runs the engine and the bootstrap on
+each, and reports how often each figure's nominal 90% interval covers the median across
+streams. Adequate is 82–96% (design §4.4). Synthetic reference results (one-day streams,
+60 s buckets, `L = 12`, 120 blocks, 200 resamples):
+
+| Process | Coverage of `mean_window` / `buckets_over_share` / `p95` (concurrency) | Streams |
+|---|---|---|
+| steady Poisson | 0.880 / 0.895 / 0.900 | 200 |
+| bursty MMPP, 10-minute sojourns, the rule | 0.830 / 0.835 / 0.877 | 400 |
+| the same, `L = 1` (i.i.d. buckets) | 0.565 / 0.705 / 0.785 | 200 |
+| daily sinusoid | 0.985 / 0.965 / 0.915 (over-covers, as stated) | 200 |
+
+The bursty process sits near the bottom of the band under the rule (0.81–0.85 with another
+seed at 200 streams); the i.i.d. version under-covers clearly. A count quantile
+(the `p95` of `requests_per_minute`, a few integer values) over-covers (0.98–1.0) because its
+interval ends land on the truth.
+
+**On the day-long lab export (2026-12-27, opencode rows only, 2,166 one-minute buckets) the
+harness says the ranges are not adequate:** the rule picks `L = 13` (166 blocks) and covers
+0.63–0.67 at the export's shape (stated limits for the check: `max_concurrency 8`,
+`output_tokens_per_minute 20000` on `inkling-2-mini`); the longest block that keeps 20
+blocks, `L = 108`, still covers only 0.79–0.83. The export's own arrivals show why: the
+variance of a mean over `m` minutes, relative to independent minutes, keeps rising past the
+block (2.6 at 13 minutes, 3.5 at 60, 4.9 at 240), and on the export itself the 90% range of
+the output-token average widens from 3.8 to 5.4 points as the block grows from 13 to 108
+minutes. Its traffic has memory of hours, which a 36-hour window cannot resample in 20 blocks.
+So capacity ranges for this export are **insufficient** and are not quoted; the engine still
+prints them when asked (its rule and minimum are met), and the meaning sentence above states
+the assumption they rest on.
+
+**Limits.** The ranges are about resampling the window, not about other days; a daily or
+weekly pattern is treated as chance (wider, over-covering ranges); memory longer than a
+block makes them too narrow and nothing in the engine detects it — only the harness at the
+export's shape does. Cuts a request that spans a block edge (blocks are at least five minutes
+and longer than 99% of service times). Points only for shadow prices and scenarios.
 
 ## 12. Switchyard advisor report (B105)
 

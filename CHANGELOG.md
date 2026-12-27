@@ -3,6 +3,43 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.55.0).
 
+## Unreleased - B66 item 2
+
+No migration. Offline policy simulator only (`app/eval/capacity_ranges.py`,
+`app/eval/capacity_coverage.py`, `app/eval/capacity.py` report text,
+`scripts/policy_simulate.py`, `scripts/capacity_block_coverage.py`); nothing in the serving
+path changes, no DB column, no new dependency.
+
+### Added
+
+- **`--capacity-ranges`: a range on the capacity figures from a time-block bootstrap (B66
+  item 2).** Opt-in, with `--uncertainty` (it uses `--bootstrap`, `--interval`, `--seed`), a
+  stated capacity and `--proposal`. A circular block bootstrap of the window's per-bucket
+  demand: each replicate draws `ceil(N / L)` blocks of `L` consecutive buckets (wrapping),
+  seeded by `(seed, replicate, N, L)` only, so both arms, every endpoint and every limit share
+  the draw and deltas are paired; deterministic, seed recorded. Block length `L = max(ceil(N^(1/3)),
+  ceil(S99 / bucket) + 1, five minutes)`, every term printed; `--capacity-block SECONDS`
+  lengthens it, never shortens it. Fewer than 20 whole blocks (design D5, unchanged) and the
+  section says "Capacity figures are points: the window holds `b` blocks of `L` buckets, and
+  a range needs 20." Ranges on `mean_window`, `buckets_over_share`, `requests_over_share`,
+  `p95` (only with 10 buckets above its rank) and the paired proposed-minus-current change of
+  the first two; **never on a peak** (pinned sentence: a resample cannot exceed the busiest
+  bucket). New keys under `capacity.uncertainty` and `inputs.capacity.ranges` only with the
+  flag. **Without it every output is byte-identical** (pinned against origin/main 73adfb2's
+  CLI output, including capacity + `--uncertainty`, whose section still prints the old
+  no-range note). Points of the capacity block are unchanged (conservation and row-order
+  independence hold).
+- **A coverage harness** (`app/eval/capacity_coverage.py`, `scripts/capacity_block_coverage.py`):
+  independent synthetic streams with known truth (steady, bursty two-state, daily, and an
+  export's own profiled shape) through the engine and the bootstrap. Steady 0.88–0.90,
+  bursty 0.83–0.88 under the rule against 0.57–0.79 for an i.i.d. bucket bootstrap, daily
+  over-covers (0.92–0.99), as stated.
+- **On the 2026-12-27 day-long lab export the harness says the ranges are not adequate**
+  (0.63–0.67 under the rule's 13-minute blocks; 0.79–0.83 at the longest block that keeps 20
+  blocks): its traffic has memory of hours. Ranges for it are reported as insufficient and
+  not quoted. The engine does not detect this itself; run the harness at an export's shape
+  before quoting a range (reference §11.10).
+
 ## Unreleased - B66 item 6
 
 No migration. Offline policy simulator only (`app/eval/capacity.py`, `app/eval/shadow.py`);
