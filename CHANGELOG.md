@@ -3,6 +3,49 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.55.0).
 
+## Unreleased - B66 item 6
+
+No migration. Offline policy simulator only (`app/eval/capacity.py`, `app/eval/shadow.py`);
+nothing in the serving path changes, and no DB column.
+
+### Changed
+
+- **Output tokens are spread over the generation against a stated
+  `output_tokens_per_minute` (B66 item 6, approach A).** A row's completion tokens used to
+  be counted in the bucket it arrived in, although the endpoint produces them over the
+  whole service time; on the 2026-12-26 lab export 20.7% of `inkling-2-mini`'s output
+  tokens came from requests that ran past their arrival bucket, past the design's 10%
+  trigger. For an endpoint that states the limit, each row's tokens are now spread evenly
+  over `[arrival, arrival + S)`, `S` its service time in that arm exactly as item 3 resolves
+  it (recorded, fitted with its clamp, mean, replay, asserted), in whole tokens: each bucket
+  gets the whole part of its share of the milliseconds and the leftover tokens go to the
+  largest remainders, earlier bucket first on a tie, so an endpoint's output tokens are
+  **conserved exactly** and do not depend on row order. A row with no service time, or a
+  tier default, is not spread. **`tokens_per_minute` (an admission quota) and request counts
+  stay in the arrival bucket.** It applies in both arms, every scenario, and item 4's shadow
+  load table (same engine). **Figures change by design wherever an
+  `output_tokens_per_minute` is stated, on every export, old ones included:** that limit's
+  utilisation (peak, p95, both averages, buckets over and the requests arriving in them),
+  `demand.output_tokens_per_minute`, and a headline peak on that limit; on the lab export
+  the peak minute fell from 169% to 134% of a stated 20,000 a minute, with the window
+  average unchanged. With no `output_tokens_per_minute` stated, every figure is unchanged
+  (pinned against blocks written by the code before this change). The spread assumes a
+  constant decode rate with no time to the first token: the report says it is an
+  assumption, not a measurement.
+- **The capacity caveat names the spread** (one clause; the caveat is now 26 lines), and the
+  spanning-share note now reads "... run past the bucket they arrived in; `m%` were spread
+  out of the bucket they arrived in into the buckets after it."
+
+### Added
+
+- Beside a stated `output_tokens_per_minute`, per endpoint per arm:
+  `output_tokens_moved_share` (the tokens the spread put outside their arrival bucket),
+  `output_tokens_after_window` and `output_tokens_after_window_share` (tokens spread past
+  the window's last bucket: in no bucket, counted so conservation holds, with a note when
+  any). `output_tokens_spanning_share` stays. A note says once how tokens are spread and
+  what that assumes; the shadow-prices `capacity` head gains `output_tokens_spread: true`
+  when the limit is stated. Reference §11.5, §11.8, §11.9, §8.8.
+
 ## Unreleased - B67 item 5 (branch 2)
 
 No migration. Offline evaluation bench only; nothing in the serving path changes
