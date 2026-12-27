@@ -797,7 +797,8 @@ def main(argv: list[str] | None = None) -> int:
             sim["shadow_prices"] = shadow_block
             # The `## Capacity` section above already opens with the caveat.
             report_text += "\n" + render_shadow_section(
-                shadow_block, capacity_caveat=capacity_out is None)
+                shadow_block, capacity_caveat=capacity_out is None,
+                capacity_ranges=args.capacity_ranges)
         newly_rejected = sim["totals"]["newly_rejected"]
         print(f"policy_simulate: {sim['rows']['simulated']} rows simulated "
               f"({len(warnings)} export warnings) -> {out}")

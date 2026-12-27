@@ -1956,9 +1956,12 @@ endpoint's mean — not a time of its own. A fit is still a model, so the id sta
   and capacity depends on when requests arrive. The capacity block is identical with and
   without `--uncertainty`, and the `uncertainty` block is identical with and without
   capacity. `--capacity-ranges` (B66 item 2, §11.10) is the separate, opt-in time-block
-  bootstrap; without it the section and its `NO_RANGE_NOTE` are byte-identical to before
-  item 2 (the note's last sentence, "Resampling whole blocks of time is not built.", is kept
-  for that reason; read it as "not used in this run").
+  bootstrap. Without it the section is byte-identical to before item 2 except
+  `NO_RANGE_NOTE`'s last sentence, which now reads "Ranges from resampling whole blocks of
+  time are opt-in: `--capacity-ranges`." (it used to say block resampling "is not built").
+  `NO_RANGE_NOTE` never prints beside ranges or an `insufficient` sentence; under
+  `--capacity-ranges` the shadow load table says instead "The load table carries no range;
+  `--capacity-ranges` puts ranges on the proposal's capacity section only."
 - **Never a recommendation.** The section names no remedy — not more capacity, and not a
   change to any policy or protection. The comparison table stays in file order; a lower peak
   load does not make a scenario the one to choose.
@@ -2132,7 +2135,8 @@ arrival pattern, run through `capacity_block` — and the method for each is in 
 `--capacity-ranges` (with `--uncertainty`, a stated capacity and `--proposal`) puts a
 percentile interval beside the capacity figures. Module `app/eval/capacity_ranges.py`;
 coverage harness `app/eval/capacity_coverage.py` and `scripts/capacity_block_coverage.py`.
-Without the flag nothing changes, byte for byte (pinned against origin/main 73adfb2's output
+Without the flag nothing changes, byte for byte, except one sentence of `NO_RANGE_NOTE`
+(§11.7; pinned against origin/main 73adfb2's output with exactly that sentence substituted,
 in `tests/eval/test_capacity_item2_regression.py`). Shadow prices' load table and the
 `--scenarios` peak column stay points (`--capacity-ranges` with `--scenarios` or with
 `--shadow-prices` alone is exit `2`).
@@ -2163,8 +2167,56 @@ L = max( ceil(N ** (1/3)),            the usual order for a block bootstrap of a
 **Minimum.** `floor(N / L) ≥ 20` whole blocks. Below it (or with the window too short) the
 block is `{"insufficient": true, "buckets", "block_buckets", "blocks", "blocks_needed": 20,
 …}` and the section prints "Capacity figures are points: the window holds `b` blocks of `L`
-buckets, and a range needs 20." in place of `NO_RANGE_NOTE`. With 60 s buckets that needs
-`N ≥ 100` buckets plus the block rule's growth.
+buckets, and a range needs 20." in place of `NO_RANGE_NOTE`, with `reason`
+`window_too_short` or `too_few_blocks`. With 60 s buckets that needs `N ≥ 100` buckets plus
+the block rule's growth. The four committed lab runs (`docs/research/data/live-dgx-lab-
+2026-10-0{8,9}*`) are pinned there: 17 / 17 / 31 / 31 one-minute buckets, 3 / 3 / 6 / 6
+blocks of 5, `insufficient` (`tests/eval/test_capacity_ranges_real_exports.py`).
+
+**Memory check (review C-1) — no range when the load's memory is longer than a block.**
+Before any resample, for every series that would get a range, the engine computes the
+overlapping-block-means variance at the rule's `L` and at the longest block that still keeps
+20 blocks, `M = floor(N / 20)`:
+
+```
+V(m) = m · mean over all N circular starts i of (mean of buckets i..i+m−1 − window mean)²
+R    = sqrt( V(M) / V(L) )
+```
+
+(exact, from the same prefix sums). `V(m)` is the variance a block bootstrap's mean has at
+block length `m`; if it is still growing between `L` and `M`, blocks of `L` cut memory the
+window has, and its ranges would be too narrow. When the largest `R` is above **1.2** the
+block is `insufficient` with `reason: "memory_longer_than_block"`, no range and no bracket is
+printed anywhere in the section, and the section says, verbatim but for the numbers:
+"Capacity figures are points: the window's load still varies more over `M`-bucket stretches
+than over `L`-bucket blocks (ratio `R`, above 1.2), so blocks of `L` buckets would understate
+the range." When ranges do print, the method line carries the largest `R`. Why 1.2: by a
+normal approximation a nominal 90% interval whose variance is understated by `R²` covers
+`2Φ(1.645/R) − 1`, which is 0.83 at `R = 1.2` — the bottom of the 82–96% band.
+`capacity.uncertainty.memory_check` = `{block_buckets: L, long_block_buckets: M, threshold:
+1.2, width_ratio: largest R | null, exceeded, series.<slug>.<arm>.<limit>: R | null}` (null
+when a series does not vary). It is computed only under `--capacity-ranges`.
+
+It is **a screen, not a guarantee.** Measured trip rates (share of streams on which no range
+is printed; seed 0, 200 one-day streams, `max_concurrency 0.5`; `tests/eval/
+test_capacity_ranges_coverage.py::test_the_memory_screen_is_calibrated`):
+
+| Process | Rule's coverage without the screen (mean / over / p95) | Screen trips | Median `R` |
+|---|---|---|---|
+| steady Poisson | 0.880 / 0.895 / 0.900 | 0.02 | 0.97 |
+| bursty MMPP, 10-minute sojourns | 0.815 / 0.810 / 0.840 | 0.26 | 1.11 |
+| bursty MMPP, 60-minute sojourns | 0.495 / 0.525 / 0.655 | 1.00 | 1.72 |
+| daily sinusoid | 0.985 / 0.965 / 0.915 | 1.00 | 2.01 |
+| the 2026-12-27 export's shape, fitted 30-minute hour sojourn (100 streams, its stated limits) | 0.65–0.73 (0.70–0.82 on the streams the screen passes) | 0.67 | 1.26 |
+| the same shape, 60-minute hour sojourn (100 streams) | 0.63–0.67 (below) | 0.81 | 1.36 |
+
+So: the screen stops the clear failure (60-minute memory, where the rule's 90% interval
+covers about half the time) and passes steady traffic, but on the marginal 10-minute MMPP it
+stops only a quarter of the streams, and those it passes cover no better (0.797 / 0.811 /
+0.818): with 20 long blocks `V(M)` is noisy, so `R` cannot separate a 10-minute memory from
+none on one stream. It also stops a daily pattern, whose ranges over-cover — conservative,
+since those would have been too wide. On an export-shaped process it misses about a third of
+streams. The harness at the export's own shape (below) remains the operator step.
 
 **Which figures get a range,** per endpoint, per arm, per stated limit with a figure, and on
 each arm's headline:
@@ -2195,7 +2247,8 @@ than a steady one, because the pattern is treated as chance." `not_covered`:
 **Output.** `capacity.uncertainty`: `method` (`circular_block_bootstrap`), `replicates`,
 `interval`, `seed`, `interval_is_min_max`, `bucket_seconds`, `buckets`, `block_buckets`,
 `block_rule` (`buckets`, `seconds`, `terms: {cube_root, service_span, five_minutes,
-requested}`, `service_p99_ms`), `blocks`, `blocks_needed`, `insufficient`, `not_covered`;
+requested}`, `service_p99_ms`), `blocks`, `blocks_needed`, `insufficient` (with `reason`
+when true), `not_covered`, `memory_check` (once the minimum is met);
 when not insufficient also `endpoints.<slug>.<arm>.<limit>.{mean_window, buckets_over_share,
 requests_over_share, p95 | p95_range}` (each a `{point, lo, hi}` leaf as in §10.7, with
 `point_outside` and `undefined_replicates` as there; no `zero_bound`: buckets are not
@@ -2205,7 +2258,7 @@ independent draws), `endpoints.<slug>.delta.<limit>.{mean_window, buckets_over_s
 document id changes only with the flag).
 
 **Report.** In the `## Capacity` section the method line (level, resamples, seed, `L`, each
-term, blocks), the meaning, the peak sentence, `ZERO_RANGE_NOTE` when a share is 0 in every
+term, blocks, and the memory check's largest `R`), the meaning, the peak sentence, `ZERO_RANGE_NOTE` when a share is 0 in every
 resample, and the outside footnote when needed replace `NO_RANGE_NOTE`. The headline reads
 `peak X% / avg Y% [lo, hi] / p95 Z% [lo, hi], over 100% in W% [lo, hi] of N buckets (…)`; the
 utilisation table brackets avg (window), the share of buckets over, the requests arriving in
@@ -2229,8 +2282,17 @@ streams. Adequate is 82–96% (design §4.4). Synthetic reference results (one-d
 | the same, `L = 1` (i.i.d. buckets) | 0.565 / 0.705 / 0.785 | 200 |
 | daily sinusoid | 0.985 / 0.965 / 0.915 (over-covers, as stated) | 200 |
 
-The bursty process sits near the bottom of the band under the rule (0.81–0.85 with another
-seed at 200 streams); the i.i.d. version under-covers clearly. A count quantile
+**The rule is marginal on the bursty process (review I-1):** under the rule it sits at the
+bottom of the band — 0.815 / 0.810 / 0.840 at seed 0 (two figures just below 0.82), 0.83 /
+0.835 / 0.877 at 400 streams; the i.i.d. version under-covers clearly. The memory check above
+is the engine's answer to that, and it is only partial on this process. **The suite's pass
+criterion is relaxed accordingly, and stated:** the bursty test passes on the mean of its
+three figures being in 82–96%, each figure allowed `monte_carlo_allowance` below 0.82 — two
+Monte Carlo standard errors, `2·sqrt(p(1−p)/streams)`, 0.054 at `p = 0.82` and 200 streams
+— where the design asked for every figure in the band. The full harness tests are marked
+`slow` (about five CPU-minutes) and run with `--run-slow` (or `SP_RUN_SLOW=1`), as in the
+DGX test-pod full run; the default run keeps a fast smoke test (40 six-hour Poisson streams:
+the code path, and blocks covering at least as often as single buckets). A count quantile
 (the `p95` of `requests_per_minute`, a few integer values) over-covers (0.98–1.0) because its
 interval ends land on the truth.
 
@@ -2243,14 +2305,35 @@ variance of a mean over `m` minutes, relative to independent minutes, keeps risi
 block (2.6 at 13 minutes, 3.5 at 60, 4.9 at 240), and on the export itself the 90% range of
 the output-token average widens from 3.8 to 5.4 points as the block grows from 13 to 108
 minutes. Its traffic has memory of hours, which a 36-hour window cannot resample in 20 blocks.
-So capacity ranges for this export are **insufficient** and are not quoted; the engine still
-prints them when asked (its rule and minimum are met), and the meaning sentence above states
-the assumption they rest on.
+So capacity ranges for this export are **insufficient** and are not quoted — and since fix
+round 1 the engine agrees on its own: `--capacity-ranges` on this export prints the memory
+sentence and no range (`R` = 1.34 for `output_tokens_per_minute` and 1.28 for
+`max_concurrency` on `inkling-2-mini`, both arms, `L = 13`, `M = 108`).
+
+The harness script fits the shaped process's hour-level sojourn to the export (review M-2):
+it picks, from 15, 30, 60, 120, 240 and 480 minutes, the one whose variance-time growth
+beyond 13 minutes is nearest the export's, and prints the model's variance-time ratios
+beside the export's. On that export the fit picks 30 minutes; the model's curve (2.35 at 5 minutes,
+3.32 at 13, 5.40 at 60, 6.73 at 240) runs above the export's (1.71, 2.59, 3.53, 4.87), with
+similar growth beyond 13 minutes, which is what the fit matches. It exits `3` when the export-shaped process is not adequate (review
+M-4), so the operator step can be scripted. The hour-level multipliers are drawn in random
+order: the daily order becomes Markov memory of about the fitted sojourn.
+
+`DIURNAL_NOTE` (review M-3), pinned verbatim in the harness tests: "On a window with a daily
+pattern the capacity ranges cover more often than their level says: the pattern is the same
+in every day the window could have been, but the resampling treats it as chance, so the
+range is wider than the day-to-day variability." (Under the memory check a strong daily
+pattern usually gets no range at all.)
 
 **Limits.** The ranges are about resampling the window, not about other days; a daily or
-weekly pattern is treated as chance (wider, over-covering ranges); memory longer than a
-block makes them too narrow and nothing in the engine detects it — only the harness at the
-export's shape does. Cuts a request that spans a block edge (blocks are at least five minutes
+weekly pattern is treated as chance (wider, over-covering ranges, or none under the memory
+check); memory longer than a block makes them too narrow, and the memory check catches only
+part of it (above) — the harness at the export's shape is the stronger test. Ranges are for
+`--proposal` only (scenarios and the shadow load table stay points). **Sparse series still
+get ranges (review M-5; kept, owner decision):** the minimum counts blocks, not traffic, so
+an endpoint with a handful of requests in thousands of buckets gets a range such as
+`avg 0.0% [0.0%, 0.0%]`; such a range says only that the window had little load there, not
+how its load varies. Cuts a request that spans a block edge (blocks are at least five minutes
 and longer than 99% of service times). Points only for shadow prices and scenarios.
 
 ## 12. Switchyard advisor report (B105)

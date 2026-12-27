@@ -16,6 +16,11 @@ and agent loops create between neighbouring buckets is kept.
   `--capacity-block` may lengthen it, never shorten it.
 - **A minimum.** Fewer than `MIN_BLOCKS` whole blocks in the window and no
   range is computed: the block says `insufficient` and the report says so.
+- **A memory check** (review C-1, `memory_check`). If any ranged series'
+  overlapping-block-means variance at `M = N // MIN_BLOCKS` is more than
+  `MEMORY_RATIO_LIMIT ** 2` times that at `L`, the load has memory longer
+  than a block and no range is computed either (`reason:
+  "memory_longer_than_block"`). A screen, not a guarantee.
 - **Paired and deterministic.** The draw for `(seed, replicate, N, L)`
   depends on nothing else, so both arms, every endpoint and every limit see
   the same resampled buckets, and a delta's range is the range of the paired
@@ -34,6 +39,7 @@ test_isolation.py`).
 from __future__ import annotations
 
 import heapq
+import math
 import random
 from dataclasses import dataclass
 from fractions import Fraction
@@ -56,6 +62,18 @@ MIN_BLOCK_SECONDS = 300
 P95_MIN_ABOVE = 10
 #: Why a `p95` carries no range (`limits.<limit>.p95_range`).
 P95_TOO_FEW_ABOVE = "too_few_buckets_above"
+#: B66 item 2, fix round 1: the memory screen. With the longest block that
+#: keeps `MIN_BLOCKS` blocks, `M = N // MIN_BLOCKS`, the width ratio
+#: `R = sqrt(V(M) / V(L))` of the overlapping-block-means variance (`Series.
+#: obm`) above this withholds every range: the window's load still varies more
+#: over `M`-bucket stretches than over the rule's blocks, so blocks of `L`
+#: would understate the range. By a normal approximation a 90% interval whose
+#: variance is understated by `R**2` covers `2 Phi(1.645 / R) - 1`: 0.83 at
+#: 1.2, the bottom of the harness's 82-96% band. A screen with little power
+#: at 20 long blocks, not a guarantee (reference §11.10).
+MEMORY_RATIO_LIMIT = Fraction(6, 5)
+#: Why a ranges block is `insufficient` (`reason`).
+INSUFFICIENT_REASONS = ("window_too_short", "too_few_blocks", "memory_longer_than_block")
 #: What a capacity range leaves out, as stable ids.
 NOT_COVERED = ("other_periods", "service_time_model", "traffic_shift", "non_stationarity")
 #: The figures of one stated limit that carry a range. `peak`, `peak_bucket`
@@ -169,9 +187,9 @@ class Series:
         self.over = [1 if value > cap * (1 + capacity._OVER) else 0 for value in values]
         self.block = block
         self._denominator = _common_denominator(values)
+        self._exact = [int(Fraction(v) * self._denominator) for v in values]
         self._request_denominator = _common_denominator(requests)
-        self._value_sums = _circular_prefix(
-            [int(Fraction(v) * self._denominator) for v in values], block)
+        self._value_sums = _circular_prefix(self._exact, block)
         self._over_sums = _circular_prefix(self.over, block)
         exact_requests = [int(Fraction(v) * self._request_denominator) for v in requests]
         self._request_sums = _circular_prefix(exact_requests, block)
@@ -179,6 +197,27 @@ class Series:
             [q * o for q, o in zip(exact_requests, self.over)], block)
         self._ring = values + values[:block]
         self.zero = not any(values)
+
+    def obm(self, m: int) -> Fraction:
+        """The overlapping-block-means long-run variance at block length
+        `m`, over all `n` circular starts, in the series' exact integer
+        units: `V(m) = m * mean_i (S_i / m - T / n) ** 2` with `S_i` the sum
+        of the `m` buckets from `i` and `T` the total -- the variance the
+        circular block bootstrap's mean has at that block length, in closed
+        form. Exact (`Fraction`), O(n)."""
+        n = self.n
+        sums = _circular_prefix(self._exact, m)
+        total = sums[n]
+        squares = sum((n * (sums[i + m] - sums[i]) - m * total) ** 2 for i in range(n))
+        return Fraction(squares, m * n ** 3)
+
+    def width_ratio_squared(self, long_block: int) -> Fraction | None:
+        """`R ** 2 = V(long_block) / V(block)`, or None when the series does
+        not vary over blocks (`V(block) == 0`): nothing to understate."""
+        short = self.obm(self.block)
+        if short == 0:
+            return None
+        return self.obm(long_block) / short
 
     def _total(self, sums: list[int], starts: list[int]) -> int:
         """The total of one replicate's resampled series: whole blocks from
@@ -273,6 +312,7 @@ def ranges_block(results: list[RowResult], plan: CapacityPlan, proposal: dict | 
                  block: dict, cache: LoadCache, uplan: UncertaintyPlan, *,
                  requested_seconds: int | None = None,
                  block_buckets: int | None = None,
+                 screen: bool = True,
                  notify=None) -> dict:
     """The `capacity.uncertainty` block for a capacity block computed with
     `reuse=cache` over the same `results`, `plan` and `proposal`.
@@ -280,8 +320,10 @@ def ranges_block(results: list[RowResult], plan: CapacityPlan, proposal: dict | 
     `requested_seconds` is `--capacity-block`. `block_buckets` FORCES the
     block length, bypassing the rule and its minimum: for the coverage
     harness and the tests (`L = 1` is the i.i.d. bucket bootstrap). The CLI
-    never passes it. `notify`, if given, is called once with `cost_line`
-    before the resampling starts."""
+    never passes it. `screen=False` computes the memory check (`memory_check`)
+    but does not withhold the ranges on it: for the coverage harness, which
+    measures the ranges' coverage with and without the screen. `notify`, if
+    given, is called once with `cost_line` before the resampling starts."""
     bucket_seconds = plan.bucket_seconds
     window = block["window"]["buckets"]
     means, fits = cache.means or {}, cache.fits or {}
@@ -298,9 +340,11 @@ def ranges_block(results: list[RowResult], plan: CapacityPlan, proposal: dict | 
             "not_covered": list(NOT_COVERED)}
     if block_buckets is not None:
         head["block_forced"] = True
-    insufficient = block["window_too_short"] or (block_buckets is None and blocks < MIN_BLOCKS)
-    head["insufficient"] = bool(insufficient)
-    if insufficient:
+    reason = ("window_too_short" if block["window_too_short"] else
+              "too_few_blocks" if block_buckets is None and blocks < MIN_BLOCKS else None)
+    head["insufficient"] = reason is not None
+    if reason is not None:
+        head["reason"] = reason
         return head
 
     first = min(index for index in (arrival_bucket(r.row, bucket_seconds) for r in results)
@@ -327,6 +371,11 @@ def ranges_block(results: list[RowResult], plan: CapacityPlan, proposal: dict | 
                           for i in range(window)]
                 series[(slug, arm, limit)] = Series(values, reqs, entry["limit"], length)
 
+    head["memory_check"] = memory_check(series, window, length)
+    if screen and head["memory_check"]["exceeded"]:
+        head["insufficient"] = True
+        head["reason"] = "memory_longer_than_block"
+        return head
     if notify is not None:
         notify(cost_line(uplan, len(series), window, length))
     samples: dict[tuple[str, str, str], dict[str, list]] = {
@@ -362,6 +411,28 @@ def ranges_block(results: list[RowResult], plan: CapacityPlan, proposal: dict | 
         (block["peak"][arm] or {}).get("endpoint"), {}).get(arm, {})) for arm in ARMS}
     head["points_outside_interval"] = _count_outside(endpoints)
     return head
+
+
+def memory_check(series: dict[tuple[str, str, str], Series], window: int,
+                 block: int) -> dict:
+    """The memory screen over every ranged series: each series' width ratio
+    `R = sqrt(V(M) / V(L))`, `M = window // MIN_BLOCKS` (at least `L`), the
+    largest, and whether it is above `MEMORY_RATIO_LIMIT` (decided on the
+    exact `R ** 2`, never a float). Series that do not vary carry null."""
+    long_block = max(window // MIN_BLOCKS, block)
+    ratios: dict = {}
+    largest: Fraction | None = None
+    for (slug, arm, limit), one in sorted(series.items()):
+        squared = one.width_ratio_squared(long_block)
+        ratios.setdefault(slug, {}).setdefault(arm, {})[limit] = (
+            None if squared is None else round(math.sqrt(squared), 6))
+        if squared is not None and (largest is None or squared > largest):
+            largest = squared
+    return {"block_buckets": block, "long_block_buckets": long_block,
+            "threshold": float(MEMORY_RATIO_LIMIT),
+            "width_ratio": None if largest is None else round(math.sqrt(largest), 6),
+            "exceeded": largest is not None and largest > MEMORY_RATIO_LIMIT ** 2,
+            "series": ratios}
 
 
 def _peak_ranges(peak: dict | None, by_limit: dict) -> dict | None:
@@ -440,9 +511,33 @@ def range_meaning(block_buckets: int, bucket_seconds: int) -> str:
 
 
 def insufficient_text(head: dict) -> str:
-    """The sentence that replaces `NO_RANGE_NOTE` below the minimum."""
+    """The sentence that replaces `NO_RANGE_NOTE` when no range is computed:
+    below the minimum, or (fix round 1) when the memory screen trips."""
+    if head.get("reason") == "memory_longer_than_block":
+        return memory_text(head["memory_check"])
     return (f"Capacity figures are points: the window holds {head['blocks']} blocks of "
             f"{head['block_buckets']} buckets, and a range needs {head['blocks_needed']}.")
+
+
+def memory_text(check: dict) -> str:
+    """The pinned sentence printed instead of any range when the memory
+    screen trips."""
+    return (f"Capacity figures are points: the window's load still varies more over "
+            f"{check['long_block_buckets']}-bucket stretches than over "
+            f"{check['block_buckets']}-bucket blocks (ratio {check['width_ratio']:.2f}, above "
+            f"{check['threshold']:g}), so blocks of {check['block_buckets']} buckets would "
+            "understate the range.")
+
+
+def memory_line(check: dict) -> str:
+    """The memory screen's result, on the method line whenever ranges print."""
+    ratio = check["width_ratio"]
+    shown = "n/a (no figure varies)" if ratio is None else f"{ratio:.2f}"
+    return (f"Memory check: the largest ratio of the spread over "
+            f"{check['long_block_buckets']}-bucket stretches to that over "
+            f"{check['block_buckets']}-bucket blocks is {shown}; above "
+            f"{check['threshold']:g} no range is printed. It is a screen, not a guarantee: "
+            "with 20 long blocks it misses some traffic whose memory is longer than a block.")
 
 
 def method_text(head: dict) -> str:
@@ -458,7 +553,8 @@ def method_text(head: dict) -> str:
             f"99th-percentile service time ({head['block_rule']['service_p99_ms']} ms) in "
             f"buckets plus one, {terms['service_span']}; five minutes, "
             f"{terms['five_minutes']}{requested}. Both arms, every endpoint and every limit "
-            "use the same resampled buckets.")
+            "use the same resampled buckets."
+            + (" " + memory_line(head["memory_check"]) if "memory_check" in head else ""))
 
 
 def range_lines(head: dict) -> list[str]:

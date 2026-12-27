@@ -25,20 +25,44 @@ path changes, no DB column, no new dependency.
   `p95` (only with 10 buckets above its rank) and the paired proposed-minus-current change of
   the first two; **never on a peak** (pinned sentence: a resample cannot exceed the busiest
   bucket). New keys under `capacity.uncertainty` and `inputs.capacity.ranges` only with the
-  flag. **Without it every output is byte-identical** (pinned against origin/main 73adfb2's
-  CLI output, including capacity + `--uncertainty`, whose section still prints the old
-  no-range note). Points of the capacity block are unchanged (conservation and row-order
-  independence hold).
+  flag. **Without it every output is byte-identical but for one sentence** (pinned against
+  origin/main 73adfb2's CLI output, including capacity + `--uncertainty`, with exactly that
+  sentence substituted; see Changed). Points of the capacity block are unchanged
+  (conservation and row-order independence hold).
+- **A memory check before any capacity range (review C-1).** For each ranged series the
+  ratio `R = sqrt(V(M) / V(L))` of the overlapping-block-means variance at the longest block
+  that keeps 20 blocks (`M = floor(N / 20)`) to that at the rule's block. Above 1.2 no range
+  is printed (`insufficient`, `reason: "memory_longer_than_block"`, one pinned sentence, no
+  brackets); otherwise the method line carries the largest `R`. New key
+  `capacity.uncertainty.memory_check`, only under `--capacity-ranges`. Calibrated trip rates:
+  Poisson 0.02, 10-minute MMPP 0.26, 60-minute MMPP 1.00, export-shaped 0.67–0.81 — a
+  screen, not a guarantee (reference §11.10).
 - **A coverage harness** (`app/eval/capacity_coverage.py`, `scripts/capacity_block_coverage.py`):
   independent synthetic streams with known truth (steady, bursty two-state, daily, and an
   export's own profiled shape) through the engine and the bootstrap. Steady 0.88–0.90,
   bursty 0.83–0.88 under the rule against 0.57–0.79 for an i.i.d. bucket bootstrap, daily
-  over-covers (0.92–0.99), as stated.
-- **On the 2026-12-27 day-long lab export the harness says the ranges are not adequate**
-  (0.63–0.67 under the rule's 13-minute blocks; 0.79–0.83 at the longest block that keeps 20
-  blocks): its traffic has memory of hours. Ranges for it are reported as insufficient and
-  not quoted. The engine does not detect this itself; run the harness at an export's shape
-  before quoting a range (reference §11.10).
+  over-covers (0.92–0.99), as stated. The bursty pass criterion is relaxed and stated (each
+  figure within two Monte Carlo standard errors below 82%); the full harness tests are
+  marked `slow` (`--run-slow` or `SP_RUN_SLOW=1`; marker registered in `pyproject.toml`),
+  with a fast smoke test in the default run. The script fits the hour-level sojourn to the
+  export's variance-time curve, prints the model's curve beside the export's, and exits `3`
+  when the export-shaped process is not adequate.
+- **On the 2026-12-27 day-long lab export the ranges are not adequate** (harness: 0.63–0.67
+  under the rule's 13-minute blocks; 0.79–0.83 at the longest block that keeps 20 blocks):
+  its traffic has memory of hours. The memory check now says so in the engine:
+  `--capacity-ranges` prints `insufficient` (`R` 1.34 output tokens, 1.28 concurrency).
+- **The four committed lab runs** (`docs/research/data/live-dgx-lab-2026-10-0{8,9}*`) are
+  pinned `insufficient`: 17 / 17 / 31 / 31 buckets, 3 / 3 / 6 / 6 blocks.
+
+### Changed
+
+- **`NO_RANGE_NOTE`'s last sentence** (capacity with `--uncertainty`, without
+  `--capacity-ranges`) now reads "Ranges from resampling whole blocks of time are opt-in:
+  `--capacity-ranges`." instead of "Resampling whole blocks of time is not built." It never
+  prints beside ranges or an `insufficient` sentence. Under `--capacity-ranges` the shadow
+  load table prints "The load table carries no range; `--capacity-ranges` puts ranges on the
+  proposal's capacity section only." instead. Reports that pinned the old sentence change in
+  that sentence only.
 
 ## Unreleased - B66 item 6
 

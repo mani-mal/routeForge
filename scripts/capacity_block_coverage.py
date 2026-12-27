@@ -34,12 +34,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.eval.capacity_coverage import (  # noqa: E402
-    COVERAGE_HIGH, COVERAGE_LOW, Process, adequate, coverage, profile_export, shaped_process,
+    COVERAGE_HIGH, COVERAGE_LOW, Process, adequate, coverage, fit_hour_sojourn, profile_export,
+    shaped_process,
 )
 from app.eval.outcomes import load_export  # noqa: E402
 
-HEADER = ("| process | limit | figure | truth (median) | coverage | mean width | block "
-          "buckets | blocks |\n|---|---|---|---|---|---|---|---|")
+HEADER = ("| process | limit | figure | truth (median) | coverage | coverage where the screen "
+          "passes | mean width | block buckets | blocks | screen trips |\n"
+          "|---|---|---|---|---|---|---|---|---|---|")
+#: Exit code when the export-shaped process is not adequate (review M-4), so
+#: the reference §11.10 operator step can be scripted.
+NOT_ADEQUATE = 3
 
 
 def _limits(pairs: list[str]) -> dict[str, float]:
@@ -84,10 +89,17 @@ def main(argv: list[str] | None = None) -> int:
               f"{len(profile['calls'])} served calls drawn from.")
         print("Arrival autocorrelation by lag (minutes): "
               + ", ".join(f"{lag}: {value:.3f}" for lag, value in profile["acf"].items()))
-        processes.append(("shaped", shaped_process(profile), args.block_buckets))
+        sojourn, model = fit_hour_sojourn(profile, seed=args.seed)
+        print(f"Hour-level sojourn fitted to the export's variance-time curve: {sojourn:g} min.")
+        print("Variance-time (m minutes: export / model): " + ", ".join(
+            f"{m}: {profile['variance_time'][m]:.2f} / {model.get(m, 0.0):.2f}"
+            for m in sorted(profile["variance_time"])))
+        processes.append(("shaped", shaped_process(profile, hour_sojourn_minutes=sojourn),
+                          args.block_buckets))
     if args.reference:
         processes += [("poisson", Process(kind="poisson"), None),
                       ("mmpp", Process(kind="mmpp"), None),
+                      ("mmpp 60-min", Process(kind="mmpp", sojourn_minutes=60.0), None),
                       ("mmpp L=1", Process(kind="mmpp"), 1),
                       ("diurnal", Process(kind="diurnal"), None)]
     print(f"Limits: {limits}; {args.streams} streams x {args.replicates} resamples, seed "
@@ -95,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
           f"{COVERAGE_LOW:.0%}-{COVERAGE_HIGH:.0%} of streams.\n")
     print(HEADER)
     verdicts = []
+    shaped_ok = True
     with Pool(args.jobs) if args.jobs > 1 else _NoPool() as pool:
         for label, process, forced in processes:
             started = time.time()
@@ -104,10 +117,12 @@ def main(argv: list[str] | None = None) -> int:
                               map_fn=pool.map)
             result.process = label
             print("\n".join(result.rows()), flush=True)
+            if label == "shaped":
+                shaped_ok = adequate(result)
             verdicts.append(f"{label}: {'adequate' if adequate(result) else 'NOT adequate'} "
                             f"({time.time() - started:.0f} s)")
     print("\n" + "\n".join(verdicts))
-    return 0
+    return 0 if shaped_ok else NOT_ADEQUATE
 
 
 class _NoPool:

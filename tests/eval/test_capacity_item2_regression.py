@@ -64,14 +64,35 @@ def _sums() -> dict[str, str]:
             and len(line.split()) == 2 and len(line.split()[0]) == 64}
 
 
+#: Fix round 1 (review I-2): the one sentence that changed on purpose. The
+#: old one said block resampling "is not built", false once it is.
+OLD_SENTENCE = b"Resampling whole blocks of time is not built."
+NEW_SENTENCE = b"Ranges from resampling whole blocks of time are opt-in: `--capacity-ranges`."
+
+
+def _expected(case: str, name: str) -> bytes:
+    """73adfb2's bytes (checksum asserted) with exactly `OLD_SENTENCE`
+    replaced -- every other byte must match."""
+    raw = (HERE / case / name).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == _sums()[f"{case}/{name}"]
+    return raw.replace(OLD_SENTENCE, NEW_SENTENCE)
+
+
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_without_the_option_every_output_is_unchanged(case, tmp_path):
+    """Byte-identical to 73adfb2 except `OLD_SENTENCE` -> `NEW_SENTENCE`
+    (the sentence itself may wrap across a line in `report.md`; it does not
+    here, which the count below pins)."""
     out = tmp_path / "out"
     assert load_cli().main(_argv(case, out, ROOT / "config")) == 0
-    sums = _sums()
     for name in (CASES[case][2], "report.md"):
-        expected = (HERE / case / name).read_bytes()
-        assert hashlib.sha256(expected).hexdigest() == sums[f"{case}/{name}"]
+        raw = (HERE / case / name).read_bytes()
+        expected = _expected(case, name)
+        if name == "report.md":
+            assert raw.count(OLD_SENTENCE) == (case.count("uncertainty")
+                                               + case.startswith("proposal_shadow"))
+        else:
+            assert OLD_SENTENCE not in raw
         assert (out / name).read_bytes() == expected, f"{case}/{name}"
 
 
@@ -90,11 +111,28 @@ def test_the_option_only_adds(tmp_path):
     assert doc == before
     assert ranges["seed"] == 0 and ranges["replicates"] == 40
     text = (out / "report.md").read_text()
-    old = (HERE / case / "report.md").read_text()
+    old = _expected(case, "report.md").decode()
     head, _sep, _rest = old.partition("## Capacity")
     assert text.startswith(head)
     tail = old[old.index("## Uncertainty ranges"):]
     assert text.endswith(tail)
+    assert "is not built" not in text
+    assert NEW_SENTENCE.decode() not in text     # replaced by the ranges' own lines
+
+
+def test_with_ranges_the_shadow_load_table_says_where_ranges_are(tmp_path):
+    """Review I-2/M-1: under `--capacity-ranges` the shadow load table still
+    has no range; its note says ranges are on the proposal's capacity
+    section only, and the old note is not printed anywhere."""
+    from app.eval.capacity import NO_RANGE_NOTE
+    from app.eval.shadow import LOAD_TABLE_RANGES_NOTE
+    case = "proposal_shadow_capacity_uncertainty"
+    out = tmp_path / "out"
+    assert load_cli().main([*_argv(case, out, ROOT / "config"), "--capacity-ranges"]) == 0
+    text = (out / "report.md").read_text()
+    assert text.count(LOAD_TABLE_RANGES_NOTE) == 1
+    assert NO_RANGE_NOTE not in text and "is not built" not in text
+    assert text.index("## Capacity") < text.index(LOAD_TABLE_RANGES_NOTE)
 
 
 def _without(argv: list[str], *flags: str) -> list[str]:

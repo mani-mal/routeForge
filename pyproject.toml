@@ -102,6 +102,12 @@ switchyard = ["nemo-switchyard==0.4.0a1"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# `slow`: long statistical harness runs (B66 item 2's coverage harness).
+# Skipped unless `--run-slow` (or SP_RUN_SLOW=1) is given -- the DGX test-pod
+# full run passes it; the default run keeps a fast smoke version.
+markers = [
+  "slow: long statistical harness run; skipped unless --run-slow or SP_RUN_SLOW=1",
+]
 # Narrowly silence a known third-party deprecation we don't own — do NOT
 # blanket-ignore DeprecationWarning, that would hide our own future warnings.
 filterwarnings = [

@@ -873,7 +873,16 @@ def _load_cell(entry: dict, head: dict) -> str:
     return f"{variant}; {changed}{replayed} (baseline: {baseline})"
 
 
-def _load_lines(block: dict, *, capacity_caveat: bool) -> list[str]:
+#: B66 item 2 (fix round 1): under `--capacity-ranges` the load table still
+#: carries no range; this replaces `NO_RANGE_NOTE` there.
+LOAD_TABLE_RANGES_NOTE = (
+    "The load table carries no range; `--capacity-ranges` puts ranges on the proposal's "
+    "capacity section only."
+)
+
+
+def _load_lines(block: dict, *, capacity_caveat: bool,
+                capacity_ranges: bool = False) -> list[str]:
     """B66 item 4: the "Load under each relaxation" subsection. Its rows
     are the two price tables' rows, in their order (operational, then
     protection)."""
@@ -906,11 +915,12 @@ def _load_lines(block: dict, *, capacity_caveat: bool) -> list[str]:
     if any(c["security"] for c in ordered):
         lines += [PROTECTION_LOAD_NOTE, ""]
     if block.get("uncertainty") is not None:
-        lines += [NO_RANGE_NOTE, ""]
+        lines += [LOAD_TABLE_RANGES_NOTE if capacity_ranges else NO_RANGE_NOTE, ""]
     return lines
 
 
-def render_shadow_section(block: dict, *, capacity_caveat: bool = True) -> str:
+def render_shadow_section(block: dict, *, capacity_caveat: bool = True,
+                          capacity_ranges: bool = False) -> str:
     """The `report.md` "Shadow prices" section (spec §5): the caveat, then
     the operational-constraints table, then the cost-of-protection table
     (every row labelled, never a recommendation), then the newly-rejected
@@ -944,7 +954,8 @@ def render_shadow_section(block: dict, *, capacity_caveat: bool = True) -> str:
         lines += _range_lines(block["uncertainty"])
 
     if block.get("capacity") is not None:
-        lines += _load_lines(block, capacity_caveat=capacity_caveat)
+        lines += _load_lines(block, capacity_caveat=capacity_caveat,
+                             capacity_ranges=capacity_ranges)
 
     effort = block.get("effort")
     if effort:

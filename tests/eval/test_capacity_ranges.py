@@ -143,7 +143,8 @@ def test_the_window_itself_reproduces_every_point(monkeypatch, volume):
     spread output tokens and a volume scale included."""
     _identity(monkeypatch)
     plan = CapacityPlan(min_buckets=1, limits={ENDPOINT: dict(LIMITS)}, volume=volume)
-    _block, head = _run(_rows(hours=24), plan=plan, uplan=UncertaintyPlan(replicates=3))
+    _block, head = _run(_rows(hours=24), plan=plan, uplan=UncertaintyPlan(replicates=3),
+                        screen=False)
     assert not head["insufficient"]
     for limit, node in head["endpoints"][ENDPOINT]["current"].items():
         for name in ("mean_window", "buckets_over_share", "requests_over_share", "p95"):
@@ -157,7 +158,7 @@ def test_block_length_one_is_the_iid_bucket_bootstrap():
     implementation of that, on the same draw, gives the same leaves."""
     rows = _rows(hours=4)
     uplan = UncertaintyPlan(replicates=40, seed=2)
-    block, head = _run(rows, uplan=uplan, block_buckets=1)
+    block, head = _run(rows, uplan=uplan, block_buckets=1, screen=False)
     plan = CapacityPlan(min_buckets=1, limits={ENDPOINT: dict(LIMITS)})
     cache = LoadCache()
     capacity_block(rows, plan, None, reuse=cache)

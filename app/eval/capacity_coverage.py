@@ -167,7 +167,7 @@ def run_stream(rows: list[RowResult], limits: dict[str, float], uplan: Uncertain
     block = _round6(capacity_block(rows, plan, None, reuse=cache))
     return {"block": block,
             "ranges": ranges_block(rows, plan, None, block, cache, uplan,
-                                   block_buckets=block_buckets)}
+                                   block_buckets=block_buckets, screen=False)}
 
 
 @dataclass
@@ -182,13 +182,20 @@ class Coverage:
     blocks: int
     buckets: int
     figures: dict[tuple[str, str], dict[str, float]]
+    #: Fix round 1: the share of streams whose memory screen trips (the
+    #: engine would print no range for them), and the coverage over the
+    #: streams it lets through (None when it trips on every stream).
+    tripped: float = 0.0
+    ratios: tuple[float, ...] = ()
 
     def rows(self) -> list[str]:
         return [f"| {self.process} | {limit} | {figure} | {cell['truth']:.6g} | "
                 + ("n/a (the same in every stream)" if cell["coverage"] is None
                    else f"{cell['coverage']:.3f}")
+                + " | " + ("n/a" if cell.get("coverage_passed") is None
+                           else f"{cell['coverage_passed']:.3f}")
                 + f" | {cell['width']:.6g} | {self.block_buckets} | "
-                f"{self.blocks} |"
+                f"{self.blocks} | {self.tripped:.3f} |"
                 for (limit, figure), cell in sorted(self.figures.items())]
 
 
@@ -217,8 +224,10 @@ def one_stream(index: int, *, process: Process, limits: dict[str, float],
             if figure in node[limit] and node[limit][figure]["lo"] is not None:
                 leaf = node[limit][figure]
                 cells[(limit, figure)] = (leaf["point"], leaf["lo"], leaf["hi"])
+    check = ranges["memory_check"]
     return {"block_buckets": ranges["block_buckets"], "blocks": ranges["blocks"],
-            "buckets": ranges["buckets"], "cells": cells}
+            "buckets": ranges["buckets"], "cells": cells,
+            "width_ratio": check["width_ratio"], "tripped": check["exceeded"]}
 
 
 def coverage(process: Process, limits: dict[str, float], *, streams: int = 200,
@@ -235,7 +244,11 @@ def coverage(process: Process, limits: dict[str, float], *, streams: int = 200,
     work = partial(one_stream, process=process, limits=limits, uplan=uplan,
                    bucket_seconds=bucket_seconds, block_buckets=block_buckets)
     head = None
+    tripped: list[bool] = []
+    ratios: list[float] = []
     for head in map_fn(work, range(streams)):
+        tripped.append(head["tripped"])
+        ratios.append(head["width_ratio"] or 0.0)
         for key, (point, lo, hi) in head["cells"].items():
             points.setdefault(key, []).append(point)
             bounds.setdefault(key, []).append((lo, hi))
@@ -247,13 +260,35 @@ def coverage(process: Process, limits: dict[str, float], *, streams: int = 200,
         # share of 0 when nothing ever goes over) covers trivially: no
         # coverage is claimed for it.
         degenerate = all(lo == hi == truth for lo, hi in pairs)
+        passed = [pair for pair, trip in zip(pairs, tripped) if not trip]
         figures[key] = {"truth": truth,
                         "coverage": (None if degenerate else
                                      sum(1 for lo, hi in pairs if lo <= truth <= hi)
                                      / len(pairs)),
+                        "coverage_passed": (None if degenerate or not passed else
+                                            sum(1 for lo, hi in passed if lo <= truth <= hi)
+                                            / len(passed)),
                         "width": sum(hi - lo for lo, hi in pairs) / len(pairs)}
     return Coverage(process.kind, streams, head["block_buckets"], head["blocks"], head["buckets"],
-                    figures)
+                    figures, tripped=sum(tripped) / len(tripped), ratios=tuple(ratios))
+
+
+def trip_share(process: Process, limits: dict[str, float], *, streams: int = 200,
+               seed: int = 0, bucket_seconds: int = 60, map_fn=map) -> float:
+    """The share of `streams` streams of `process` on which the memory
+    screen withholds the ranges. One resample each: the screen runs before
+    any resampling and does not depend on it."""
+    return coverage(process, limits, streams=streams, replicates=1, seed=seed,
+                    bucket_seconds=bucket_seconds, map_fn=map_fn).tripped
+
+
+def monte_carlo_allowance(coverage_level: float, streams: int, *, k: float = 2.0) -> float:
+    """Review I-4: `k` Monte Carlo standard errors of a coverage share
+    measured on `streams` streams, `k * sqrt(p (1 - p) / streams)`. The
+    bursty-process test allows each figure this far below `COVERAGE_LOW`
+    (0.054 at p = 0.82, 200 streams): a stated relaxation of the design's
+    per-figure criterion, which the mean of the figures still meets."""
+    return k * math.sqrt(coverage_level * (1 - coverage_level) / streams)
 
 
 def adequate(result: Coverage, figures: tuple[str, ...] = FIGURES) -> bool:
@@ -300,6 +335,7 @@ def profile_export(outcomes: list[dict], *, exclude_apps: tuple[str, ...] = (),
                      for i in range(minutes - lag)) / minutes / variance if variance else 0.0)
            for lag in (1, 2, 5, 10, 20, 30, 60, 120)}
     return {"rows": len(rows), "minutes": minutes, "mean_per_minute": mean,
+            "variance_time": variance_time(counts),
             "zero_minute_share": off_minutes / minutes,
             "on_rate": sum(counts) / on_minutes if on_minutes else 0.0,
             "p_on_off": on_to_off / max(on_minutes, 1),
@@ -308,12 +344,90 @@ def profile_export(outcomes: list[dict], *, exclude_apps: tuple[str, ...] = (),
             "acf": acf, "calls": calls}
 
 
-def shaped_process(profile: dict, *, hours: float | None = None) -> Process:
+#: The stretches (minutes) the variance-time curve is read at.
+VT_MINUTES = (1, 5, 13, 30, 60, 120, 240)
+#: The hour-level sojourns `fit_hour_sojourn` chooses between, in minutes.
+SOJOURN_CANDIDATES = (15.0, 30.0, 60.0, 120.0, 240.0, 480.0)
+
+
+def variance_time(counts: list[int]) -> dict[int, float]:
+    """The variance-time curve of per-minute counts: for each `m`, the
+    variance of `m`-minute means times `m`, over the variance of one
+    minute. Flat at about 1 for independent minutes; still rising at `m`
+    means memory longer than `m` minutes. Non-overlapping stretches; a
+    stretch count below 2 is left out."""
+    n = len(counts)
+    mean = sum(counts) / n if n else 0.0
+    base = sum((c - mean) ** 2 for c in counts) / n if n else 0.0
+    out = {}
+    for m in VT_MINUTES:
+        k = n // m
+        if k < 2 or not base:
+            continue
+        means = [sum(counts[i * m:(i + 1) * m]) / m for i in range(k)]
+        centre = sum(means) / k
+        out[m] = sum((x - centre) ** 2 for x in means) / (k - 1) * m / base
+    return out
+
+
+def stream_counts(rows: list[RowResult]) -> list[int]:
+    """Arrivals per minute of a synthetic stream."""
+    from app.eval.capacity import arrival_ms
+    stamps = [arrival_ms(r.row) for r in rows]
+    first = min(stamps)
+    counts = [0] * ((max(stamps) - first) // 60_000 + 1)
+    for stamp in stamps:
+        counts[(stamp - first) // 60_000] += 1
+    return counts
+
+
+#: The stretch the fit normalises at: about the rule's block on a day of
+#: one-minute buckets. What a block bootstrap misses is the growth of the
+#: curve BEYOND its block, so that growth is what the fit matches.
+VT_BASE = 13
+
+
+def _vt_error(model: dict[int, float], target: dict[int, float]) -> float:
+    """Squared log distance of two variance-time curves' growth beyond
+    `VT_BASE` minutes (each curve divided by its own value there)."""
+    if not model.get(VT_BASE) or not target.get(VT_BASE):
+        return math.inf
+    return sum((math.log(model[m] / model[VT_BASE])
+                - math.log(target[m] / target[VT_BASE])) ** 2
+               for m in target if m > VT_BASE and model.get(m, 0) > 0 and target[m] > 0)
+
+
+def fit_hour_sojourn(profile: dict, *, streams: int = 4, seed: int = 0) -> tuple[float, dict]:
+    """Review M-2: the hour-level sojourn of `shaped_process`, chosen from
+    `SOJOURN_CANDIDATES` as the one whose mean variance-time curve (over
+    `streams` synthetic streams) is nearest the export's own. Returns the
+    sojourn and the model's mean curve, which the script prints beside the
+    export's so an operator can see whether the model matches."""
+    best: tuple[float, float, dict] | None = None
+    for sojourn in SOJOURN_CANDIDATES:
+        process = shaped_process(profile, hour_sojourn_minutes=sojourn)
+        curves = [variance_time(stream_counts(stream(process, seed * 1_000 + k)))
+                  for k in range(streams)]
+        mean = {m: sum(c.get(m, 0.0) for c in curves) / len(curves) for m in VT_MINUTES}
+        error = _vt_error(mean, profile["variance_time"])
+        if best is None or error < best[0]:
+            best = (error, sojourn, mean)
+    return best[1], best[2]
+
+
+def shaped_process(profile: dict, *, hours: float | None = None,
+                   hour_sojourn_minutes: float = 60.0) -> Process:
     """A `shaped` process with an export's profile. The on-state rate is
     raised so that zero-count minutes inside an "on" spell (a Poisson zero)
-    do not lower the mean: the chain alone sets which minutes are off."""
+    do not lower the mean: the chain alone sets which minutes are off.
+
+    The hour-level multipliers are the export's own hourly ratios, drawn in
+    random order (the daily ORDER is not kept: it becomes Markov memory of
+    about `hour_sojourn_minutes`). The sojourn is an assumption unless
+    fitted (`fit_hour_sojourn`)."""
     on_share = profile["p_off_on"] / (profile["p_on_off"] + profile["p_off_on"])
     target = profile["mean_per_minute"] / on_share if on_share else 0.0
     return Process(kind="shaped", hours=hours or profile["minutes"] / 60,
                    on_rate=target, p_on_off=profile["p_on_off"], p_off_on=profile["p_off_on"],
-                   hourly=profile["hourly"], calls=profile["calls"])
+                   hourly=profile["hourly"], hour_sojourn_minutes=hour_sojourn_minutes,
+                   calls=profile["calls"])

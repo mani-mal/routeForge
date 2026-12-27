@@ -1450,7 +1450,8 @@ NO_REMEDY_NOTE = (
 NO_RANGE_NOTE = (
     "Capacity figures are points and carry no range. `--uncertainty` resamples rows as if "
     "their order did not matter; capacity depends on when requests arrive, so a resample of "
-    "rows says nothing about it. Resampling whole blocks of time is not built."
+    "rows says nothing about it. Ranges from resampling whole blocks of time are opt-in: "
+    "`--capacity-ranges`."
 )
 
 #: Printed under the comparison table when it has the peak-load column.

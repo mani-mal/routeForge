@@ -3119,9 +3119,13 @@ output is byte-identical (pinned against 73adfb2). Coverage harness built first
 bursty 0.83–0.88 under the rule vs 0.57–0.79 i.i.d., daily over-covers. At the 2026-12-27
 export's own shape (36 h, `inkling-2-mini`, opencode only): rule `L = 13`, 166 blocks,
 coverage 0.63–0.67; `L = 108` (20 blocks) 0.79–0.83 — memory of hours, which 36 hours cannot
-resample. Ranges for that export: insufficient. Open question for the owner: whether the
-engine should detect long memory itself (it prints a range whenever the minimum is met).
-Reference §11.10.
+resample. Ranges for that export: insufficient. Fix round 1 added the in-engine memory
+check (review C-1): above `R = sqrt(V(M)/V(L)) = 1.2` no range prints, and on that export
+`--capacity-ranges` now prints `insufficient` (`R` 1.34 / 1.28); it is a screen, not a
+guarantee (it stops 26% of 10-minute-MMPP streams, 67–81% of export-shaped ones). Still
+open: ranges are `--proposal` only — `--scenarios` and the shadow load table stay points
+(review M-1); sparse series get ranges (the minimum counts blocks, not traffic; review M-5,
+kept as owner decision). Reference §11.10.
 
 1. **Capacity declared on the onboarded endpoint** *(built — see status)*. Today the limits live in a
    `--capacity` file the operator writes by hand, keyed by slug. An optional declaration on
