@@ -683,10 +683,12 @@ screened for catastrophic backtracking at write time.
 
 ## Worked configs
 
-### 1. Injection-only, Prompt Guard 2 via vLLM `sequence_classifier`
+### 1. Injection-only, Prompt Guard 2 via `sequence_classifier`
 
-Run Prompt Guard 2 behind vLLM as a pooling/classify model, onboard it, then attach it. With the endpoint below, RouteForge calls `POST http://vllm-guard:8000/classify` (the `/v1` is stripped).
+Run Prompt Guard 2 behind a server that exposes `POST /classify`, onboard it, then attach it. With the endpoint below, RouteForge calls `POST http://vllm-guard:8000/classify` (the `/v1` is stripped).
 Start in `monitor`.
+
+> **Serving note.** As of vLLM v0.35.0 there is no DeBERTa sequence classifier, so vLLM cannot serve Prompt Guard 2 (an 86M DeBERTa model). The practical path is a small `transformers` CPU server that exposes `POST /classify` (the response shape in the `sequence_classifier` row above) and `GET /v1/models` (the onboarding probe). Any server with those two routes works; RouteForge does not deploy it.
 
 ```bash
 # Onboard the classifier (role=guard needs guard_protocol)

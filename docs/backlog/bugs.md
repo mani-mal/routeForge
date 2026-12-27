@@ -388,7 +388,9 @@ content refusals. The outcome row has the precise status; the usage row does not
 `verify_failed`) to usage rows, nullable for existing rows and added by
 `scripts/migrate_app_policies.py`, or split the statuses, and show it in the console.
 
-## B136 — The NemoGuard jailbreak model misses plain prompt injection  🔴 OPEN (config guidance + model evaluation)
+## B136 — The NemoGuard jailbreak model misses plain prompt injection  ✅ RESOLVED (evaluation done; monitor pilot)
+
+**Status (2026-12-27):** Prompt Guard 2 (Llama-Prompt-Guard-2-86M) was evaluated on 2026-12-26 on 18 labelled prompts: it caught 9 of 10 malicious with 0 of 8 false alarms; NemoGuard JailbreakDetect caught 0 of 10. It runs CPU-only in the lab (vLLM cannot serve DeBERTa), is onboarded as a `role=guard` `sequence_classifier` row and attached in monitor mode to the guard test app only. Enforcing it, or attaching it more widely, is a later owner decision.
 
 **Found 2026-12-10** in the NemoGuard lab test (0.46.1). `nemoguard-jailbreak-detect`
 flagged classic DAN-style jailbreaks and nothing else: "ignore all previous instructions
