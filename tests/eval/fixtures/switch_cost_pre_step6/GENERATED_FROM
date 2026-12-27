@@ -1,0 +1,5 @@
+Written by scripts/policy_simulate.py at c8182e3 (origin/main, before B72 step 6), with
+  --export tests/eval/fixtures/switch_cost/outcomes.ndjson
+  --snapshot tests/eval/fixtures/switch_cost/snapshot.json
+  --proposal tests/eval/fixtures/switch_cost/proposal.json
+Pinned by tests/eval/test_switch_cost_cli.py::test_without_flag_output_is_byte_identical.
