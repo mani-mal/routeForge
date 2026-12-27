@@ -111,9 +111,22 @@ def _seq(probs, label):
                       "num_classes": len(probs)}]}
 
 
+def test_sequence_generic_labels_map_to_readable_categories():
+    # LABEL_1 is the generic "positive" class: report it as `malicious`, never `label_1`.
+    flagged = A.parse_sequence_classifier(_seq([0.2, 0.8], "LABEL_1"), 0.5)
+    assert flagged.unsafe and flagged.categories == ("malicious",)
+    # LABEL_0 on top is benign: not flagged, and no category.
+    benign = A.parse_sequence_classifier(_seq([0.9, 0.1], "LABEL_0"), 0.5)
+    assert not benign.unsafe and benign.categories == ()
+    # Named labels keep their lower-cased names.
+    for name in ("MALICIOUS", "INJECTION", "JAILBREAK"):
+        v = A.parse_sequence_classifier(_seq([0.1, 0.9], name), 0.5)
+        assert v.unsafe and v.categories == (name.lower(),)
+
+
 def test_sequence_unsafe_top_label():
     v = A.parse_sequence_classifier(_seq([0.2, 0.8], "LABEL_1"), 0.5)
-    assert v.unsafe and v.categories == ("label_1",) and v.score == 0.8
+    assert v.unsafe and v.categories == ("malicious",) and v.score == 0.8
     v = A.parse_sequence_classifier(_seq([0.1, 0.9], "injection"), 0.5)
     assert v.unsafe and v.categories == ("injection",)
 

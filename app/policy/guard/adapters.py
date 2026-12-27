@@ -45,6 +45,8 @@ _REST_PROTOCOLS = ("nemoguard_jailbreak_detect", "sequence_classifier")
 _LLAMA_CODE = re.compile(r"^S([1-9]|1[0-4])$")
 _UNSAFE_LABELS = frozenset({"MALICIOUS", "INJECTION", "JAILBREAK", "LABEL_1"})
 _SAFE_LABELS = frozenset({"BENIGN", "SAFE", "LABEL_0"})
+#: Generic binary labels reported under a readable category (LABEL_0 is benign).
+_LABEL_CATEGORY = {"LABEL_1": "malicious"}
 
 # Aegis 2.0 taxonomy S1-S23, slugified, from NVIDIA's model card:
 # https://huggingface.co/nvidia/llama-3.1-nemoguard-8b-content-safety
@@ -249,7 +251,7 @@ def parse_sequence_classifier(obj: dict, min_score: float) -> GuardVerdict:
     label = top.upper()
     if label in _UNSAFE_LABELS:
         if p_top >= min_score:
-            return GuardVerdict(True, (label.lower(),), p_top)
+            return GuardVerdict(True, (_LABEL_CATEGORY.get(label, label.lower()),), p_top)
         return GuardVerdict(False, (), p_top)
     if label in _SAFE_LABELS and len(vals) == 2:
         unsafe_p = 1.0 - p_top
