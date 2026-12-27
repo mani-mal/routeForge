@@ -426,6 +426,17 @@ class LangfuseCfg(BaseModel):
     public_host: str | None = None
     public_key: str | None = None
     secret_key: str | None = None
+    # B15(c): automatic per-app project provisioning via Langfuse's
+    # organization-scoped API (an Enterprise-Edition feature on self-hosted
+    # Langfuse). Both off by default. `provision_projects` enables the explicit
+    # admin action (POST /admin/applications/{id}/langfuse/provision) and the
+    # console button; `provision_on_create` also runs it when an app is created
+    # and needs `provision_projects` (lint). The org key is read from the env
+    # vars NAMED here -- never put the key itself in config.
+    provision_projects: bool = False
+    provision_on_create: bool = False
+    org_public_key_env: str = "LANGFUSE_ORG_PUBLIC_KEY"
+    org_secret_key_env: str = "LANGFUSE_ORG_SECRET_KEY"
 
 
 class ObservabilityCfg(BaseModel):

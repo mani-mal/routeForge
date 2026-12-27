@@ -698,10 +698,11 @@ independently:
 - **Raw I/O only ever reaches the app's own provisioned Langfuse project**, never the
   shared/default project. `capture_io=full` is rejected (422) unless
   `load_app_langfuse(app)` resolves — the app must have its own project, either
-  auto-provisioned at creation or attached manually via
+  provisioned by RouteForge (B15(c), below) or attached manually via
   `PUT /admin/applications/{app_id}/langfuse` — in the console the credential fields sit in
   *Settings → step 4 Telemetry*, directly above `capture_io`, because they gate it (see
-  `docs/guides/onboarding-models.md`-adjacent Langfuse provisioning notes).
+  `docs/guides/langfuse-per-app-projects.md`). See *Per-app Langfuse project provisioning*
+  below for the opt-in automatic path.
   **The runtime backstop, in full** (`app/obs/export.py::resolve_capture_io`, the one
   place the decision is made, so the trace and the console's `display` block can never
   disagree): `full` with no own project steps down to `redacted`; `redacted` with no
@@ -2379,3 +2380,74 @@ rows are an operator's *intent* that never took effect, and this change grants i
 
 Rows with `policy_mode = 'passthrough'` and `pii_detection IS NULL` are unaffected: the
 preset still resolves detection to `off`, which is exactly what they do today.
+
+## Per-app Langfuse project provisioning (B15(c))
+
+Opt-in, deployment-wide, in `config/serving.yaml` → `observability.langfuse` (serving owns
+`observability`, so these keys pass the one-owner-per-concern lint):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `provision_projects` | `false` | Enables `POST /admin/applications/{app_id}/langfuse/provision` and the console's **Create a project for this app** button (step 4 Telemetry). Needs `enabled: true` (`LANGFUSE_PROVISION_WITHOUT_LANGFUSE`). |
+| `provision_on_create` | `false` | Also provision when an app is created (`POST /admin/applications`). Needs `provision_projects` (`LANGFUSE_PROVISION_ON_CREATE_WITHOUT_PROVISION`). |
+| `org_public_key_env` | `LANGFUSE_ORG_PUBLIC_KEY` | **Name** of the env var holding the organization-scoped public key. Never the key itself (`LANGFUSE_ORG_KEY_ENV_INVALID`). Only the named variable is read. |
+| `org_secret_key_env` | `LANGFUSE_ORG_SECRET_KEY` | Same, for the organization-scoped secret key. |
+
+Helm: `langfuse.provisionProjects`, `langfuse.provisionOnCreate`, `langfuse.orgPublicKeyEnv`,
+`langfuse.orgSecretKeyEnv` (both charts); set the key pair through `extraEnv` with
+`valueFrom.secretKeyRef`.
+
+**Langfuse requirement.** Provisioning uses Langfuse's Organization Management API
+(`GET /api/public/organizations/projects`, `POST /api/public/projects`,
+`POST /api/public/projects/{id}/apiKeys`), which on self-hosted Langfuse is an **Enterprise
+Edition** feature (`LANGFUSE_EE_LICENSE_KEY` on web and worker). On OSS Langfuse every call
+returns 403 and the action reports it; use the manual `PUT .../langfuse` path instead.
+
+**`POST /admin/applications/{app_id}/langfuse/provision`** (admin session):
+
+| Result | When |
+|---|---|
+| `409` | the switches are off (`enabled` and `provision_projects`) — no Langfuse call; or the app has a *partial* credential set (complete or remove it first) |
+| `200`, `created: false` | the app already has its own complete credentials, operator-entered or earlier provisioned. They are never overwritten; no Langfuse call |
+| `503` | the named org-key env var(s) are unset (the detail names them) — no Langfuse call |
+| `422` | the app id is shorter than 3 characters (Langfuse project names are 3–60) — no Langfuse call; attach a project by hand |
+| `502` | Langfuse refused, was unreachable, or returned a malformed body; the detail is content-free (status code, project id). **Nothing is stored** |
+| `409` `credentials_changed_during_provision: …` | credentials were stored for the app (a manual `PUT`, or a provision on another replica) while this provision was talking to Langfuse. **Those credentials are kept**; the detail names the key id and project of the key this call minted, which is now unused — revoke it in Langfuse |
+| `200`, `created: true` | project created (or, `reused_project: true`, found from an earlier half-finished attempt) and a fresh project key stored |
+
+The response is the app record plus `langfuse` (the same non-secret summary as
+`GET .../langfuse`), `created` and `reused_project`. **The secret key is never returned** —
+not even once — and never logged; it is stored with `encrypt_secret` in
+`langfuse_secret_key_enc`, exactly like manually entered credentials, with `langfuse_host` set
+to the host the project was created on (`observability.langfuse.host`).
+
+- **Naming:** the project is named after the app **id** (content-free; the free-text app name
+  is never sent), shortened deterministically past 60 characters, with metadata
+  `routeforge_app` (the id) and `routeforge_app_created_at` (the app's creation time, UTC
+  seconds). A project tagged with the same id but a different creation time belongs to an
+  earlier, deleted app whose id was reused; it is refused (`502`), never attached.
+- **Idempotent at Langfuse too:** a project tagged for *this* app (same id and creation
+  time), left by an attempt that failed while minting the key, is reused instead of
+  duplicated. Older 3.x without the list endpoint get no reuse.
+- **Concurrency.** The credential write is one conditional `UPDATE` that applies only while
+  all four credential columns are empty, so nothing that committed first is ever
+  overwritten (the loser gets the `409` above). Provision calls for one app are serialised
+  within one API process (an in-process lock), so a double-click creates one project.
+  Across replicas this is best-effort: two simultaneous calls on different replicas can
+  each create a project — Langfuse's name check is check-then-act, not a unique index — and
+  one is left unused. It holds no traces; delete it by hand.
+- **On create:** with `provision_on_create`, the create response carries
+  `langfuse_provisioning: {status: created | existing | failed, detail?}`. A failure never
+  fails the create.
+- **Failure ⇒ shared project, fail-closed.** With nothing stored, `load_app_langfuse` is
+  `None`: `capture_io: full` stays refused (`CAPTURE_FULL_NEEDS_OWN_PROJECT`) and
+  `resolve_capture_io` steps a stale `full` down to `redacted`. The shared project never
+  receives raw I/O (rule 2 unchanged).
+- **HTTP:** 5 s connect / 10 s per phase, 30 s total, no redirects, bodies over 4 MiB
+  refused.
+- **Deprovision is manual.** RouteForge never deletes a Langfuse project or key: a project
+  holds the app's traces (and training data). `DELETE .../langfuse` only forgets the
+  credentials locally. To retire a project: export what you need, then in Langfuse
+  (Organization → Projects; find it by the `routeforge_app` metadata or the app id name)
+  revoke its RouteForge key (note `routeforge:<app_id>`) and delete or archive the project.
+

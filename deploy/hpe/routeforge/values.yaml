@@ -180,6 +180,17 @@ langfuse:
     istioGateway: "istio-system/ezaf-gateway"
   # In-cluster host the API exports traces to (OTLP/ingest). Not browser-facing.
   inClusterHost: "http://langfuse-web:3000"
+  # B15(c): per-app Langfuse project provisioning through Langfuse's
+  # organization API -- an Enterprise-Edition feature on self-hosted Langfuse
+  # (LANGFUSE_EE_LICENSE_KEY on web + worker). provisionProjects enables the
+  # admin action and console button; provisionOnCreate also runs it on app
+  # create (needs provisionProjects). The org key pair is read from the env
+  # vars named below: set them through extraEnv with valueFrom.secretKeyRef,
+  # never in values. Projects are never deleted by RouteForge.
+  provisionProjects: false
+  provisionOnCreate: false
+  orgPublicKeyEnv: LANGFUSE_ORG_PUBLIC_KEY
+  orgSecretKeyEnv: LANGFUSE_ORG_SECRET_KEY
 
   # Per-PVC storage class override (else global.storageClassName).
   storageClassName: ""

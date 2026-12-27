@@ -3,6 +3,61 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.55.0).
 
+## Unreleased - B15(c)
+
+No migration (no DB column; the `applications.langfuse_*` columns already exist). Admin API,
+config and console only; nothing in the serving path changes.
+
+### Added
+
+- **Per-app Langfuse project provisioning, opt-in (B15(c)).** `config/serving.yaml`
+  `observability.langfuse` gains `provision_projects` and `provision_on_create` (both
+  `false`) and `org_public_key_env` / `org_secret_key_env` (env-var **names**, default
+  `LANGFUSE_ORG_PUBLIC_KEY` / `LANGFUSE_ORG_SECRET_KEY`). New
+  `POST /admin/applications/{app_id}/langfuse/provision` creates the app's own Langfuse
+  project (named after the app id, metadata `routeforge_app` + `routeforge_app_created_at`)
+  and a project key through Langfuse's organization API, and stores it like manual
+  credentials (secret encrypted, never returned, never logged). Idempotent: an app with
+  credentials gets `created: false` and they are never overwritten; a project left by a
+  half-finished attempt for the same app is reused; one tagged for an earlier app with a
+  reused id is refused. `409` switches off or partial credentials, `503` org-key env var
+  unset (named), `502` Langfuse failure — nothing stored, the app stays on the shared
+  project and `capture_io: full` stays refused (rule 2 unchanged). Outbound calls: 5 s
+  connect / 10 s per phase / 30 s total, no redirects, 4 MiB body cap; a malformed 2xx body
+  is a `502`. Never deletes a Langfuse project or key; retiring one is a documented manual
+  step.
+- The credential write is one conditional `UPDATE` (all four `langfuse_*` columns still
+  empty, exactly one row changed): credentials saved while a provision runs (manual `PUT`,
+  or another replica) are kept, and the provision answers `409
+  credentials_changed_during_provision` naming the now-unused key id and project. Calls
+  for one app are serialised per API process (in-process lock); across replicas a second,
+  empty project can be left behind (Langfuse's name check is not a unique index). App ids
+  under 3 characters get a `422` (Langfuse names are 3–60). New
+  `store.set_langfuse_creds_if_empty`.
+- `GET /admin/me` → `deployment.langfuse_provisioning`; the console's Telemetry step shows
+  **Create a project for this app** only when it is true and the app has no credentials. A
+  create response carries `langfuse_provisioning: {status, detail?}` when
+  `provision_on_create` ran.
+- Boot lint: `LANGFUSE_PROVISION_ON_CREATE_WITHOUT_PROVISION`,
+  `LANGFUSE_PROVISION_WITHOUT_LANGFUSE`, `LANGFUSE_ORG_KEY_ENV_INVALID` (refuses a key pasted
+  where an env-var name belongs, without echoing it).
+- Helm (both charts): `langfuse.provisionProjects`, `provisionOnCreate`, `orgPublicKeyEnv`,
+  `orgSecretKeyEnv`; compose passes `LANGFUSE_ORG_*` from `.env`.
+
+### Changed
+
+- **Behaviour change:** setting `LANGFUSE_ORG_PUBLIC_KEY` / `LANGFUSE_ORG_SECRET_KEY` no
+  longer provisions a project on every `POST /admin/applications`. It now needs
+  `provision_projects: true` and `provision_on_create: true`. The provisioner reads the key
+  pair only from the env vars the config names (no hardcoded fallback).
+- `LangfuseProvisioner` raises a content-free `ProvisionError` instead of returning `None`,
+  and sends Langfuse's required `retention: 0` on project create (it was omitted).
+
+### Requires
+
+- Self-hosted Langfuse **Enterprise Edition** (`LANGFUSE_EE_LICENSE_KEY`) for the
+  organization API; on OSS every call is 403 and the manual `PUT .../langfuse` path remains.
+
 ## Unreleased - B66 item 2
 
 No migration. Offline policy simulator only (`app/eval/capacity_ranges.py`,

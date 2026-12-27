@@ -27,7 +27,9 @@ from app.apps.admin_auth import SESSION_COOKIE, require_admin
 from app.apps.calibration_sets import (
     CalibrationError, validate_bounds, validate_recommendation,
 )
-from app.apps.langfuse_provision import LangfuseProvisioner, encrypt_secret
+from app.apps.langfuse_provision import (
+    PROJECT_NAME_MIN, LangfuseProvisioner, ProvisionError, created_at_tag, encrypt_secret,
+)
 from app.apps.cache_miss import cache_report
 from app.apps.credential_cap import valid_cap
 from app.apps.models import (AppToken, OutcomeFeedback, RoutingOutcome,
@@ -769,6 +771,8 @@ async def me(request: Request, admin_id: str = Depends(require_admin)) -> dict:
             "default_policy_mode": s.serving.default_policy_mode,
             "default_pii_detection": s.serving.pii_detection,
             "default_capture_io": s.serving.observability.langfuse.capture_io,
+            # B15(c): whether "Create a project for this app" is offered.
+            "langfuse_provisioning": _langfuse_provisioning_on(s),
             "reject_stream_requests": s.serving.reject_stream_requests,
             "allow_app_passthrough": s.serving.allow_app_passthrough,
             "allow_app_pii_downgrade": s.serving.allow_app_pii_downgrade,
@@ -815,27 +819,29 @@ async def create_application(body: CreateAppIn, request: Request,
         raw = new_token()
         await store.add_token(session, application_id=body.id, raw_token=raw,
                               name="default")
-        # Best-effort: provision a dedicated Langfuse project so the owner sees
-        # only their own traces. No-op (and never fails app creation) when the
-        # org API isn't configured — traces then fall back to the shared project.
-        provisioned = await _maybe_provision_langfuse(body.id, body.name)
-        if provisioned is not None:
-            await store.update_application(
-                session, body.id,
-                langfuse_project_id=provisioned.project_id,
-                langfuse_public_key=provisioned.public_key,
-                langfuse_secret_key_enc=encrypt_secret(provisioned.secret_key))
         await session.commit()
+    settings = request.app.state.settings
+    provisioning = None
+    if _langfuse_provision_on_create(settings):
+        # B15(c), opt-in: give the app its own Langfuse project now. Never
+        # fails the create -- on failure the app stays on the shared project,
+        # where capture is never raw.
+        try:
+            outcome = await _provision_app_langfuse(request, body.id)
+            provisioning = {"status": "created" if outcome["created"] else "existing"}
+        except HTTPException as exc:
+            provisioning = {"status": "failed", "detail": exc.detail}
+        except Exception:  # noqa: BLE001 -- provisioning must never break app creation
+            logging.getLogger("serving.admin").warning(
+                "Langfuse provisioning raised for app %r (app stays on the shared "
+                "project)", body.id)
+            provisioning = {"status": "failed", "detail": "unexpected provisioning error"}
+    async with request.app.state.db.session() as session:
         full = await store.get_application_with_policy(session, body.id)
-        return {"application": _app_dict(full, settings=request.app.state.settings),
-                "token": raw}
-
-
-async def _maybe_provision_langfuse(app_id: str, name: str):
-    try:
-        return await LangfuseProvisioner().provision(app_id, name)
-    except Exception:  # provisioning must never break app creation
-        return None
+        out = {"application": _app_dict(full, settings=settings), "token": raw}
+    if provisioning is not None:
+        out["langfuse_provisioning"] = provisioning
+    return out
 
 
 @admin_router.get("/applications/{app_id}")
@@ -1093,6 +1099,134 @@ async def delete_langfuse_creds(app_id: str, request: Request,
         await session.commit()
         full = await store.get_application_with_policy(session, app_id)
         return _app_dict(full, settings=settings)
+
+
+# --- B15(c): per-app Langfuse project provisioning ---------------------------
+
+def _langfuse_provisioning_on(settings) -> bool:
+    """The explicit provision action (and the console button) is available."""
+    lf = settings.serving.observability.langfuse
+    return bool(lf.enabled and lf.provision_projects)
+
+
+def _langfuse_provision_on_create(settings) -> bool:
+    """App creation also provisions: needs all three switches."""
+    lf = settings.serving.observability.langfuse
+    return _langfuse_provisioning_on(settings) and bool(lf.provision_on_create)
+
+
+def _langfuse_cred_state(app) -> str:
+    """'none' | 'complete' | 'partial' for the app's own credential columns."""
+    core = (app.langfuse_project_id, app.langfuse_public_key, app.langfuse_secret_key_enc)
+    if all(core):
+        return "complete"
+    if any(core) or app.langfuse_host:
+        return "partial"
+    return "none"
+
+
+CREDENTIALS_CHANGED = "credentials_changed_during_provision"
+
+
+def _provision_lock(request: Request, app_id: str) -> asyncio.Lock:
+    """One provision at a time per app, within this process (B15(c) review M1):
+    a console double-click must not create two Langfuse projects. Kept on
+    app.state so each app instance (and its event loop) has its own locks.
+    Best-effort across replicas -- the conditional credential write is what
+    keeps concurrent provisions from overwriting each other there."""
+    locks = getattr(request.app.state, "langfuse_provision_locks", None)
+    if locks is None:
+        locks = request.app.state.langfuse_provision_locks = {}
+    return locks.setdefault(app_id, asyncio.Lock())
+
+
+async def _provision_app_langfuse(request: Request, app_id: str) -> dict:
+    """Give `app_id` its own Langfuse project, or report the one it has.
+
+    Returns {"created", "reused_project"}; raises HTTPException with a
+    content-free detail. Existing credentials -- operator-entered or earlier
+    provisioned -- are never overwritten. Nothing is stored unless the whole
+    provision succeeded, so a failure leaves the app on the shared project.
+    No DB connection is held during the outbound calls."""
+    settings = request.app.state.settings
+    if not _langfuse_provisioning_on(settings):
+        raise HTTPException(
+            409, "Langfuse project provisioning is disabled for this deployment "
+                 "(observability.langfuse.enabled and provision_projects must both be "
+                 "true in serving.yaml)")
+    async with _provision_lock(request, app_id):
+        return await _provision_app_langfuse_locked(request, app_id)
+
+
+async def _provision_app_langfuse_locked(request: Request, app_id: str) -> dict:
+    settings = request.app.state.settings
+    lf = settings.serving.observability.langfuse
+    async with request.app.state.db.session() as session:
+        app = await store.get_application(session, app_id)
+        if app is None:
+            raise HTTPException(404, "application not found")
+        state = _langfuse_cred_state(app)
+        created_tag = created_at_tag(app.created_at)
+    if state == "complete":
+        return {"created": False, "reused_project": False}
+    if state == "partial":
+        raise HTTPException(
+            409, "this application has partial Langfuse credentials; complete them "
+                 "(PUT .../langfuse) or remove them (DELETE .../langfuse) first")
+    if len(app_id) < PROJECT_NAME_MIN:
+        raise HTTPException(
+            422, f"application id {app_id!r} is too short to name a Langfuse project "
+                 f"(Langfuse needs {PROJECT_NAME_MIN}-60 characters); attach a project by "
+                 "hand with PUT .../langfuse instead")
+    prov = LangfuseProvisioner.from_settings(lf)
+    if not prov.is_configured():
+        missing = prov.missing_env() or ["observability.langfuse.host"]
+        raise HTTPException(
+            503, "Langfuse project provisioning is not configured: "
+                 + ", ".join(missing) + " not set")
+    log = logging.getLogger("serving.admin")
+    try:
+        result = await prov.provision(app_id, created_tag)
+    except ProvisionError as exc:
+        log.warning("Langfuse provisioning failed for app %r: %s "
+                    "(app stays on the shared project)", app_id, exc)
+        raise HTTPException(502, str(exc))
+    async with request.app.state.db.session() as session:
+        # Conditional UPDATE: applies only while all four credential columns
+        # are still empty, so a manual PUT (or another replica's provision)
+        # that committed while we were calling Langfuse always wins.
+        stored = await store.set_langfuse_creds_if_empty(
+            session, app_id, host=result.creds.host,
+            project_id=result.creds.project_id,
+            public_key=result.creds.public_key,
+            secret_key_enc=encrypt_secret(result.creds.secret_key))
+        await session.commit()
+    if not stored:
+        # Ids only, never keys.
+        log.warning("Langfuse key %s in project %s minted for app %r is unused "
+                    "(credentials changed during provisioning); revoke it in Langfuse",
+                    result.key_id, result.creds.project_id, app_id)
+        raise HTTPException(
+            409, f"{CREDENTIALS_CHANGED}: this application's Langfuse credentials were "
+                 "set while provisioning ran and were kept. The key minted for it "
+                 f"(key id {result.key_id}, project {result.creds.project_id}) is unused: "
+                 "revoke it in Langfuse")
+    return {"created": True, "reused_project": result.reused_project}
+
+
+@admin_router.post("/applications/{app_id}/langfuse/provision")
+async def provision_langfuse_project(app_id: str, request: Request,
+                                     _: str = Depends(require_admin)) -> dict:
+    """B15(c): create (or reuse) this application's own Langfuse project and
+    store its key pair the same way manual credentials are stored. Idempotent.
+    The secret key is never returned -- RouteForge is its only consumer."""
+    outcome = await _provision_app_langfuse(request, app_id)
+    async with request.app.state.db.session() as session:
+        full = await store.get_application_with_policy(session, app_id)
+        out = _app_dict(full, settings=request.app.state.settings)
+        out["langfuse"] = _langfuse_summary(full)
+    out.update(outcome)
+    return out
 
 
 @admin_router.put("/applications/{app_id}/policy")

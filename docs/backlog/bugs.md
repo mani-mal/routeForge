@@ -5598,7 +5598,25 @@ top = Improvement Plane = out of scope (CLAUDE.md).
 recreate) on deployed DBs — `create_all` never migrates (see memory
 `routeforge-schema-no-migrations`). Own SDD task; plan first.
 
-## B15 — FEATURE: per-application Langfuse project (isolation) + admin cross-app reporting  🟡 PARTIAL (2026-08-22)
+## B15 — FEATURE: per-application Langfuse project (isolation) + admin cross-app reporting  ✅ FIXED (2026-12-27, part (c) on `feat/b15c-langfuse-project-provisioning`; unreleased)
+
+**Status 2026-12-27 — (c) built.** Provisioning is now an **explicit, opt-in** action, not an
+implicit side effect of `LANGFUSE_ORG_*` being set: `serving.yaml`
+`observability.langfuse.provision_projects` (enables `POST
+/admin/applications/{id}/langfuse/provision` + the console's "Create a project for this app")
+and `provision_on_create` (also on app create), both default `false`; the org key pair is read
+only from the env vars named by `org_public_key_env` / `org_secret_key_env`. Idempotent (reuses
+a project tagged `routeforge_app` + `routeforge_app_created_at` for this app; never overwrites
+existing creds), secret never returned or logged, stored via the same `encrypt_secret` path,
+failure stores nothing (app stays shared, `full` capture still refused). Projects are never
+deleted automatically (manual step documented). Also fixed: the create call now sends
+Langfuse's required `retention` field. **Precondition:** self-hosted Langfuse needs the
+Enterprise licence for the org API; OSS keeps the manual path. Decided *not* to make
+project-per-app the product default (it needs EE and an org key); the optional redacted
+"admin rollup" project stays unbuilt (optional, (a) already covers cross-app reporting).
+No DB schema change. Reference: `docs/reference/per-app-config.md` → *Per-app Langfuse
+project provisioning*.
+
 
 **Status 2026-08-22:** two of three halves shipped. **(a) Admin cross-app reporting ✅** —
 the "Cross-app usage" console tab (`ui/src/admin/CrossAppReport.tsx` ← `GET
