@@ -1117,7 +1117,9 @@ sensitivity, risk class, verification — is inherited.
   renew it. Expiry is a loosening, so choose the lifetime deliberately.
 - **Safe under concurrency.** The envelope is a set of append-only observations that are
   unioned on read, so simultaneous calls of one trajectory cannot overwrite each other.
-  Expired observations are deleted hourly.
+  Expired observations are deleted hourly, one hour (`SP_TRAJECTORY_PRUNE_GRACE_HOURS`) after
+  they expire; a deleted row had already stopped counting
+  ([routing outcomes §12.4](routing-outcomes.md#124-pruning-expired-envelopes)).
 - **Placement and the rule's own signals only.** No protection axis changes. Redaction is
   unaffected: it works on the text of the current request.
 - **Never silent.** The response's `policy` block carries `trajectory_mode` and
@@ -1132,6 +1134,10 @@ sensitivity, risk class, verification — is inherited.
 
 Only type names and a hash are stored (table `trajectory_envelopes`, in the deployment's
 own database). No request text is kept.
+
+Per-trajectory cost, calls, model switches and re-sent tokens are reported by
+`GET /admin/applications/{app_id}/trajectories` and the console's **Trajectories** tab
+([routing outcomes §12](routing-outcomes.md#12-trajectory-reports-b72-step-4)).
 
 ## `governance_narrowings` — letting a client narrow one call (B95)
 

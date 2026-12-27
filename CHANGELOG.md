@@ -3,6 +3,37 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.55.0).
 
+## Unreleased - B72 step 4
+
+No migration: the reports are a query over `routing_outcomes` (`trajectory_key` is already
+indexed by `scripts/migrate_app_policies.py`), and pruning deletes only expired
+`trajectory_envelopes` rows. No routing, gate, placement or envelope-semantics change.
+
+### Added
+
+- **Task-level reporting per trajectory (B72 step 4).**
+  `GET /admin/applications/{app_id}/trajectories` lists an application's trajectories in a
+  window (default 7 days), most recently active first, paged (`limit` ≤ 200, `next_offset`);
+  `GET /admin/applications/{app_id}/trajectories/{trajectory_key}` returns the whole
+  trajectory's summary — calls by status, cost (and guard cost), latency, first/last seen,
+  models, model switches with cause (`policy` | `failover` | `score`), prompt and completion
+  tokens, cached prompt tokens where reported (null otherwise), an estimate of re-sent prompt
+  tokens and the uncached part of them, placement tightenings and inherited types — plus the
+  per-call timeline and the live envelope's types. Admin session: any application; a service
+  credential only its own (`403` otherwise). Content-free. See
+  `docs/reference/routing-outcomes.md` §12.
+- **Trajectories tab** on the per-application console page: list with window select, Refresh
+  and Load more (no polling), and a detail drawer.
+
+### Changed
+
+- **Pruning of expired trajectory envelopes is bounded and delayed by a grace.** Rows go
+  only once `expires_at <= now - SP_TRAJECTORY_PRUNE_GRACE_HOURS` (default 1; a negative or
+  unparseable value falls back to it), at most 20 batches of 5000 per hourly run, each its own
+  transaction, logged as a count. It now runs in its own guarded step instead of inside the
+  observation-log prune's transaction, so a failure in one no longer rolls back the other.
+  A property test shows pruning cannot change any envelope read at or after the prune time.
+
 ## Unreleased - B66 item 2
 
 No migration. Offline policy simulator only (`app/eval/capacity_ranges.py`,
