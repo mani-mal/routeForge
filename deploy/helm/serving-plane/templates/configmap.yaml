@@ -43,6 +43,12 @@ data:
         # is the default baked into the rendered config.
         host: {{ printf "${LANGFUSE_HOST:-%s}" .Values.langfuse.host | quote }}
         redact_on_export: true   # mandatory — never make this settable
+        # B15(c) per-app project provisioning (Langfuse EE org API). Key pair
+        # comes from the env vars NAMED here (set them via extraEnv/secretKeyRef).
+        provision_projects: {{ .Values.langfuse.provisionProjects | default false }}
+        provision_on_create: {{ .Values.langfuse.provisionOnCreate | default false }}
+        org_public_key_env: {{ .Values.langfuse.orgPublicKeyEnv | default "LANGFUSE_ORG_PUBLIC_KEY" | quote }}
+        org_secret_key_env: {{ .Values.langfuse.orgSecretKeyEnv | default "LANGFUSE_ORG_SECRET_KEY" | quote }}
 
     providers:
 {{- /* litellmPrefix defaults per known provider so a --reuse-values upgrade from an
