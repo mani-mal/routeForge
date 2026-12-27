@@ -2290,8 +2290,8 @@ criterion is relaxed accordingly, and stated:** the bursty test passes on the me
 three figures being in 82–96%, each figure allowed `monte_carlo_allowance` below 0.82 — two
 Monte Carlo standard errors, `2·sqrt(p(1−p)/streams)`, 0.054 at `p = 0.82` and 200 streams
 — where the design asked for every figure in the band. The full harness tests are marked
-`slow` (about five CPU-minutes) and run with `--run-slow` (or `SP_RUN_SLOW=1`), as in the
-DGX test-pod full run; the default run keeps a fast smoke test (40 six-hour Poisson streams:
+`slow` (about five CPU-minutes) and run with `--run-slow` (or `SP_RUN_SLOW=1`), as `scripts/test.sh` does by default and as the
+DGX test-pod full run does; the default run keeps a fast smoke test (40 six-hour Poisson streams:
 the code path, and blocks covering at least as often as single buckets). A count quantile
 (the `p95` of `requests_per_minute`, a few integer values) over-covers (0.98–1.0) because its
 interval ends land on the truth.

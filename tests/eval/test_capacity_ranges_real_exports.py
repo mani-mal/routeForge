@@ -49,8 +49,7 @@ def _replay(records: list[dict]) -> list[RowResult]:
 @pytest.mark.parametrize("run", sorted(RUNS))
 def test_each_lab_run_is_too_short_for_a_range(run):
     path = DATA / run / "outcomes.ndjson"
-    if not path.exists():
-        pytest.skip(f"{run}: export not in this checkout")
+    assert path.exists(), f"{run}: tracked lab export missing from this checkout"
     records, _warnings = load_export(str(path))
     rows = _replay(records)
     assert rows
