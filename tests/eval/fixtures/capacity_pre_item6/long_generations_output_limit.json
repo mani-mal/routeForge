@@ -1,0 +1,264 @@
+{
+ "method": "spread_offered_load",
+ "bucket_seconds": 60,
+ "min_buckets": 1,
+ "window": {
+  "first_bucket": "2026-09-20T12:00:00+00:00",
+  "last_bucket": "2026-09-20T12:49:00+00:00",
+  "buckets": 50,
+  "arrival_buckets": 46
+ },
+ "rows": {
+  "simulated": 120,
+  "without_ts": 0,
+  "unusable_latency": 0,
+  "excluded_not_counted": 0,
+  "backend_ms": 120,
+  "request_started_at": 120
+ },
+ "volume_scale": {
+  "base": {},
+  "proposal": {}
+ },
+ "limit_sources": {},
+ "not_modelled": [
+  "queueing",
+  "batching",
+  "autoscaling",
+  "engine_concurrency",
+  "external_load",
+  "sub_bucket_bursts",
+  "failover_load",
+  "moved_request_latency",
+  "overload_behaviour"
+ ],
+ "window_too_short": false,
+ "endpoints": {
+  "e": {
+   "current": {
+    "requests": 120.0,
+    "active_buckets": 50,
+    "service_time_sources": {
+     "recorded": 120,
+     "endpoint_fit": 0,
+     "endpoint_mean": 0,
+     "replay": 0,
+     "asserted": 0
+    },
+    "service_time_ms": {
+     "mean": 124250.0,
+     "max": 239000
+    },
+    "replay_share": 0.0,
+    "replay_source": null,
+    "service_ms_after_window": 0.0,
+    "service_after_window_share": 0.0,
+    "estimated_token_rows": 0,
+    "demand": {
+     "concurrency": {
+      "peak": 6.25,
+      "p95": 6.133333333333334,
+      "mean_window": 4.97,
+      "mean_active": 4.97
+     },
+     "requests_per_minute": {
+      "peak": 3.0,
+      "p95": 3.0,
+      "mean_window": 2.4,
+      "mean_active": 2.4
+     },
+     "tokens_per_minute": {
+      "peak": 26820.0,
+      "p95": 25140.0,
+      "mean_window": 14184.0,
+      "mean_active": 14184.0
+     },
+     "output_tokens_per_minute": {
+      "peak": 24120.0,
+      "p95": 22440.0,
+      "mean_window": 12024.0,
+      "mean_active": 12024.0
+     }
+    },
+    "limits": {
+     "max_concurrency": {
+      "limit": 4.0,
+      "not_computed": null,
+      "peak": 1.5625,
+      "p95": 1.5333333333333334,
+      "peak_bucket": "2026-09-20T12:36:00+00:00",
+      "mean_window": 1.2425,
+      "mean_active": 1.2425,
+      "buckets_over": 44,
+      "buckets_over_share": 0.88,
+      "requests_over_share": 0.95
+     },
+     "tokens_per_minute": {
+      "limit": 10000.0,
+      "not_computed": null,
+      "peak": 2.682,
+      "p95": 2.514,
+      "peak_bucket": "2026-09-20T12:11:00+00:00",
+      "mean_window": 1.4184,
+      "mean_active": 1.4184,
+      "buckets_over": 37,
+      "buckets_over_share": 0.74,
+      "requests_over_share": 0.825
+     },
+     "output_tokens_per_minute": {
+      "limit": 1000.0,
+      "not_computed": null,
+      "peak": 24.12,
+      "p95": 22.44,
+      "peak_bucket": "2026-09-20T12:11:00+00:00",
+      "mean_window": 12.024,
+      "mean_active": 12.024,
+      "buckets_over": 46,
+      "buckets_over_share": 0.92,
+      "requests_over_share": 1.0
+     }
+    },
+    "fit_estimated_rows": 0,
+    "fit_clamped_rows": 0,
+    "fit_clamped_share": null,
+    "output_tokens_spanning_share": 0.9749168330006653
+   },
+   "proposed": {
+    "requests": 120.0,
+    "active_buckets": 50,
+    "service_time_sources": {
+     "recorded": 120,
+     "endpoint_fit": 0,
+     "endpoint_mean": 0,
+     "replay": 0,
+     "asserted": 0
+    },
+    "service_time_ms": {
+     "mean": 124250.0,
+     "max": 239000
+    },
+    "replay_share": 0.0,
+    "replay_source": null,
+    "service_ms_after_window": 0.0,
+    "service_after_window_share": 0.0,
+    "estimated_token_rows": 0,
+    "demand": {
+     "concurrency": {
+      "peak": 6.25,
+      "p95": 6.133333333333334,
+      "mean_window": 4.97,
+      "mean_active": 4.97
+     },
+     "requests_per_minute": {
+      "peak": 3.0,
+      "p95": 3.0,
+      "mean_window": 2.4,
+      "mean_active": 2.4
+     },
+     "tokens_per_minute": {
+      "peak": 26820.0,
+      "p95": 25140.0,
+      "mean_window": 14184.0,
+      "mean_active": 14184.0
+     },
+     "output_tokens_per_minute": {
+      "peak": 24120.0,
+      "p95": 22440.0,
+      "mean_window": 12024.0,
+      "mean_active": 12024.0
+     }
+    },
+    "limits": {
+     "max_concurrency": {
+      "limit": 4.0,
+      "not_computed": null,
+      "peak": 1.5625,
+      "p95": 1.5333333333333334,
+      "peak_bucket": "2026-09-20T12:36:00+00:00",
+      "mean_window": 1.2425,
+      "mean_active": 1.2425,
+      "buckets_over": 44,
+      "buckets_over_share": 0.88,
+      "requests_over_share": 0.95
+     },
+     "tokens_per_minute": {
+      "limit": 10000.0,
+      "not_computed": null,
+      "peak": 2.682,
+      "p95": 2.514,
+      "peak_bucket": "2026-09-20T12:11:00+00:00",
+      "mean_window": 1.4184,
+      "mean_active": 1.4184,
+      "buckets_over": 37,
+      "buckets_over_share": 0.74,
+      "requests_over_share": 0.825
+     },
+     "output_tokens_per_minute": {
+      "limit": 1000.0,
+      "not_computed": null,
+      "peak": 24.12,
+      "p95": 22.44,
+      "peak_bucket": "2026-09-20T12:11:00+00:00",
+      "mean_window": 12.024,
+      "mean_active": 12.024,
+      "buckets_over": 46,
+      "buckets_over_share": 0.92,
+      "requests_over_share": 1.0
+     }
+    },
+    "fit_estimated_rows": 0,
+    "fit_clamped_rows": 0,
+    "fit_clamped_share": null,
+    "output_tokens_spanning_share": 0.9749168330006653
+   }
+  }
+ },
+ "peak": {
+  "current": {
+   "endpoint": "e",
+   "limit": "output_tokens_per_minute",
+   "utilisation": 24.12,
+   "bucket": "2026-09-20T12:11:00+00:00",
+   "p95": 22.44,
+   "mean_window": 12.024,
+   "buckets_over_share": 0.92,
+   "bucket_seconds": 60,
+   "buckets": 50,
+   "service_after_window_share": 0.0
+  },
+  "proposed": {
+   "endpoint": "e",
+   "limit": "output_tokens_per_minute",
+   "utilisation": 24.12,
+   "bucket": "2026-09-20T12:11:00+00:00",
+   "p95": 22.44,
+   "mean_window": 12.024,
+   "buckets_over_share": 0.92,
+   "bucket_seconds": 60,
+   "buckets": 50,
+   "service_after_window_share": 0.0
+  }
+ },
+ "concurrency_not_computed": {
+  "current": [],
+  "proposed": []
+ },
+ "service_fits": {
+  "e": {
+   "basis": "backend_ms",
+   "n": 120,
+   "used": true,
+   "rejected": null,
+   "intercept_ms": -1000.0,
+   "ms_per_completion_token": 25.0,
+   "completion_range": [
+    440,
+    9600
+   ],
+   "fit_check": {
+    "mae_mean_ms": 58989,
+    "mae_fit_ms": 33
+   }
+  }
+ }
+}

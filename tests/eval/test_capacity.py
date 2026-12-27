@@ -1442,7 +1442,8 @@ def test_c10_no_key_ranks_recommends_or_prescribes():                           
         "replay_source", "service_ms_after_window", "service_after_window_share",
         "estimated_token_rows", "demand", "limits",
         # B66 item 6: only because `output_tokens_per_minute` is stated.
-        "output_tokens_spanning_share"}
+        "output_tokens_spanning_share", "output_tokens_moved_share",
+        "output_tokens_after_window", "output_tokens_after_window_share"}
     assert set(block["endpoints"]["local-cheap"]["current"]["limits"]["max_concurrency"]) == {
         "limit", "not_computed", "peak", "p95", "peak_bucket", "mean_window", "mean_active",
         "buckets_over", "buckets_over_share", "requests_over_share"}

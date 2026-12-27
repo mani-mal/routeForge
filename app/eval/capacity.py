@@ -730,10 +730,12 @@ class EndpointLoad:
     so the figures cannot depend on the order rows came in.
 
     A row's requests and tokens are in the bucket it ARRIVED in (a rate
-    limit counts admissions). Its service time is in every bucket its
-    service interval `[arrival, arrival + service time)` overlaps, by the
-    milliseconds of overlap -- so one request is never more than one
-    request's worth of concurrency in any bucket."""
+    limit counts admissions); its output tokens are ALSO kept spread over
+    its service interval (`output_spread`, B66 item 6), which is what a
+    stated `output_tokens_per_minute` is checked against. Its service time
+    is in every bucket its service interval `[arrival, arrival + service
+    time)` overlaps, by the milliseconds of overlap -- so one request is
+    never more than one request's worth of concurrency in any bucket."""
 
     cells: dict[int, dict[str, list[int]]] = field(default_factory=dict)
     # Service milliseconds past the window's last bucket, per application:
@@ -761,12 +763,62 @@ class EndpointLoad:
     #: (no backend count: a failure row): not counted as clamped.
     fit_estimated_rows: int = 0
     #: B66 item 6: per application, the completion tokens of rows whose
-    #: service interval ends after their arrival bucket (a disclosure: they
-    #: are still counted in the arrival bucket).
+    #: service interval ends after their arrival bucket (a disclosure: the
+    #: rows the spread below can move, all their tokens counted).
     spanning_output: dict[str, int] = field(default_factory=dict)
+    #: B66 item 6 (approach A): per bucket and application, the completion
+    #: tokens SPREAD evenly over each row's service interval, in whole tokens
+    #: (`spread_segments`). What a stated `output_tokens_per_minute` is
+    #: checked against; `cells[...][OUTPUT_TOKENS]` keeps the arrival count.
+    #: A row whose service time is a tier default, or zero, is not spread.
+    output_spread: dict[int, dict[str, int]] = field(default_factory=dict)
+    #: Spread tokens past the window's last bucket, per application: in no
+    #: bucket, and reported so output tokens are conserved.
+    output_after_window: dict[str, int] = field(default_factory=dict)
+    #: Per application, the tokens the spread put outside the arrival bucket.
+    moved_output: dict[str, int] = field(default_factory=dict)
 
     def cell(self, bucket: int, app_id: str) -> list[int]:
         return self.cells.setdefault(bucket, {}).setdefault(app_id, [0, 0, 0, 0])
+
+
+def spread_segments(completion: int, start: int, service: int,
+                    bucket_ms: int) -> list[tuple[int, int, int]]:
+    """B66 item 6: `completion` tokens spread evenly over the service
+    interval `[start, start + service)` (milliseconds), as `(first bucket,
+    buckets, tokens in each)` runs in bucket order, zero runs left out.
+
+    A bucket's share is `completion * overlap / service`, its milliseconds
+    of overlap with the interval. Each bucket gets the whole part of its
+    share; the tokens left over (fewer than the buckets) go one each to the
+    buckets with the largest remainder, the earlier bucket first on a tie.
+    So the shares add up to `completion` exactly, in integers. Every full
+    bucket has the same share, so a run of them is one or two runs here,
+    however long the interval: at most five runs for any row."""
+    first = start // bucket_ms
+    if completion <= 0:
+        return []
+    end = start + service
+    last = (end - 1) // bucket_ms if service > 0 else first
+    if last == first:
+        return [(first, 1, completion)]
+    # (first bucket, buckets, milliseconds of overlap in each)
+    pieces = [(first, 1, (first + 1) * bucket_ms - start)]
+    if last - first > 1:
+        pieces.append((first + 1, last - first - 1, bucket_ms))
+    pieces.append((last, 1, end - last * bucket_ms))
+    shares = [(bucket, n, completion * ms // service, completion * ms % service)
+              for bucket, n, ms in pieces]
+    left = completion - sum(n * whole for _, n, whole, _ in shares)
+    runs = []
+    for bucket, n, whole, _ in sorted(shares, key=lambda s: (-s[3], s[0])):
+        extra = min(left, n)
+        left -= extra
+        if extra:
+            runs.append((bucket, extra, whole + 1))
+        if n > extra and whole:
+            runs.append((bucket + extra, n - extra, whole))
+    return sorted(runs)
 
 
 def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
@@ -794,6 +846,9 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
     # Keyed by (application, tier default?) so the tier-default share of each
     # bucket stays known (`EndpointLoad.default_ms`).
     runs: dict[str, dict[tuple[str, bool], dict[int, int]]] = {}
+    # B66 item 6: the same for spread output tokens, per (endpoint,
+    # application): +tokens at a run's first bucket, -tokens after its last.
+    token_runs: dict[str, dict[str, dict[int, int]]] = {}
     for r in results:
         result = getattr(r, arm)
         if result.outcome != "routed":
@@ -830,6 +885,18 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
         arrived[REQUESTS] += 1
         arrived[TOKENS] += (result.prompt_tokens or 0) + completion
         arrived[OUTPUT_TOKENS] += completion
+        # B66 item 6: a tier default is not a service time, so nothing is
+        # spread over it; a zero service time has nothing to spread over.
+        for first, n, tokens in spread_segments(completion, start,
+                                                0 if default else service, bucket_ms):
+            if first != bucket:
+                load.moved_output[app_id] = load.moved_output.get(app_id, 0) + n * tokens
+            if n == 1:
+                _place_tokens(load, first, app_id, tokens, last_bucket)
+            else:
+                diff = token_runs.setdefault(result.model, {}).setdefault(app_id, {})
+                diff[first] = diff.get(first, 0) + tokens
+                diff[first + n] = diff.get(first + n, 0) - tokens
         if service <= 0:
             continue
         end = start + service
@@ -848,7 +915,42 @@ def arm_load(results: list[RowResult], arm: str, *, bucket_seconds: int,
         load = loads[slug]
         for (app_id, default), diff in per_key.items():
             _sweep(load, app_id, diff, bucket_ms, last_bucket, default)
+    for slug, per_app in token_runs.items():
+        for app_id, diff in per_app.items():
+            _sweep_tokens(loads[slug], app_id, diff, last_bucket)
     return loads
+
+
+def _place_tokens(load: EndpointLoad, bucket: int, app_id: str, tokens: int,
+                  last_bucket: int | None) -> None:
+    """B66 item 6: `tokens` spread output tokens in `bucket`, or -- past the
+    window's last bucket -- in `output_after_window`."""
+    if last_bucket is not None and bucket > last_bucket:
+        load.output_after_window[app_id] = load.output_after_window.get(app_id, 0) + tokens
+    else:
+        per_app = load.output_spread.setdefault(bucket, {})
+        per_app[app_id] = per_app.get(app_id, 0) + tokens
+
+
+def _sweep_tokens(load: EndpointLoad, app_id: str, diff: dict[int, int],
+                  last_bucket: int | None) -> None:
+    """The running sum of one application's spread-token difference array
+    (`_sweep`'s, for tokens): each bucket between two change points holds
+    `running` tokens; a run past the window's last bucket goes to
+    `output_after_window` in one multiplication."""
+    running = 0
+    points = sorted(diff)
+    for here, after in zip(points, points[1:]):
+        running += diff[here]
+        if not running:
+            continue
+        inside_end = after if last_bucket is None else min(after, last_bucket + 1)
+        for bucket in range(here, inside_end):
+            _place_tokens(load, bucket, app_id, running, None)
+        outside = after - max(here, inside_end)
+        if outside > 0:
+            load.output_after_window[app_id] = (load.output_after_window.get(app_id, 0)
+                                                + outside * running)
 
 
 def _place(load: EndpointLoad, bucket: int, app_id: str, ms: int,
@@ -967,8 +1069,8 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
     stated `output_tokens_per_minute`."""
     load = load or EndpointLoad()
     no_service_time = "tier_default" in load.replay_sources
+    spread = "output_tokens_per_minute" in limits
     scaled = {index: _scaled(per_app, volume) for index, per_app in sorted(load.cells.items())}
-    rates = {index: _rates(values, bucket_seconds) for index, values in scaled.items()}
     # Totals from exact per-application integers, scaled once.
     totals: dict[str, list[int]] = {}
     for per_app in load.cells.values():
@@ -977,6 +1079,19 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
             for i in range(4):
                 total[i] += cell[i]
     whole = _scaled(totals, volume)
+    arrived_output = whole[OUTPUT_TOKENS]
+    if spread:
+        # B66 item 6: against a stated output-token limit, output tokens are
+        # the SPREAD ones (`EndpointLoad.output_spread`), every bucket of
+        # which already has a cell. Requests and admission tokens are not.
+        for index, values in scaled.items():
+            values[OUTPUT_TOKENS] = _scaled_sum(load.output_spread.get(index, {}), volume)
+        spread_totals: dict[str, int] = {}
+        for per_app in load.output_spread.values():
+            for app_id, tokens in per_app.items():
+                spread_totals[app_id] = spread_totals.get(app_id, 0) + tokens
+        whole[OUTPUT_TOKENS] = _scaled_sum(spread_totals, volume)
+    rates = {index: _rates(values, bucket_seconds) for index, values in scaled.items()}
     whole_rates = _rates(whole, bucket_seconds)
     if no_service_time:
         # B66 item 10: a tier default is not a service time, so a bucket that
@@ -1059,12 +1174,21 @@ def _arm_block(load: EndpointLoad | None, limits: dict[str, float],
         figures["fit_clamped_rows"] = load.fit_clamped_rows
         figures["fit_clamped_share"] = (load.fit_clamped_ms / load.fit_ms if load.fit_ms
                                         else None)
-    if "output_tokens_per_minute" in limits:
-        # B66 item 6: a disclosure, not a correction -- how much of the output
-        # tokens counted in an arrival bucket were produced after it.
+    if spread:
+        # B66 item 6: how much of the endpoint's output tokens are from rows
+        # that run past their arrival bucket, how much the spread moved out of
+        # it, and how much it put past the window's last bucket -- each over
+        # every output token the arm routed there (conserved: spread in the
+        # window + after it).
+        after_tokens = _scaled_sum(load.output_after_window, volume)
         figures["output_tokens_spanning_share"] = (
-            None if no_service_time or not whole[OUTPUT_TOKENS]
-            else _scaled_sum(load.spanning_output, volume) / whole[OUTPUT_TOKENS])
+            None if no_service_time or not arrived_output
+            else _scaled_sum(load.spanning_output, volume) / arrived_output)
+        figures["output_tokens_moved_share"] = (
+            _scaled_sum(load.moved_output, volume) / arrived_output if arrived_output else None)
+        figures["output_tokens_after_window"] = after_tokens
+        figures["output_tokens_after_window_share"] = (
+            after_tokens / arrived_output if arrived_output else None)
     return figures
 
 
@@ -1147,13 +1271,19 @@ class LoadCacheMismatch(RuntimeError):
     a reportable result."""
 
 
-def demand_differs(a: EndpointLoad | None, b: EndpointLoad | None) -> bool:
+def demand_differs(a: EndpointLoad | None, b: EndpointLoad | None, *,
+                   spread: bool = False) -> bool:
     """True when two loads of one endpoint differ in any exact integer cell
     (requests, tokens, output tokens, service milliseconds, per bucket and
-    application) or in the service time past the window. No float is
+    application) or in the service time past the window. `spread` (B66
+    item 6, for an endpoint with a stated `output_tokens_per_minute`): also
+    in the spread output tokens, in the window or past it. No float is
     compared."""
     a, b = a or EndpointLoad(), b or EndpointLoad()
-    return (a.cells, a.after_window) != (b.cells, b.after_window)
+    if (a.cells, a.after_window) != (b.cells, b.after_window):
+        return True
+    return spread and (a.output_spread, a.output_after_window) != (b.output_spread,
+                                                                   b.output_after_window)
 
 
 #: Excluded rows that load no endpoint inside the window, so are not "missing demand".
@@ -1275,29 +1405,30 @@ def capacity_block(results: list[RowResult], plan: CapacityPlan, proposal: dict 
 CAPACITY_CAVEAT = (
     "**Stated capacity against replayed demand.** Every limit below is a figure the operator\n"
     "stated; RouteForge has not measured it and does not manage capacity. Demand is the replayed\n"
-    "route of each recorded request. A request arrives at its estimated arrival time (the time\n"
-    "the record was written minus its recorded latency) and is in service from then for its\n"
-    "service time: requests and tokens are counted in the bucket of arrival, service time in\n"
-    "every bucket it runs through. Service time is the request's own recorded latency where\n"
-    "replay serves it on the endpoint that served it alone; otherwise, where the endpoint's own\n"
-    "served calls support it, a straight-line fit of their backend time on completion tokens,\n"
-    "else that endpoint's mean recorded latency; otherwise replay's latency for the endpoint,\n"
-    "unless that is only a tier default, which is not a service time: no concurrency figure is\n"
-    "then computed. A latency the proposal asserts replaces all three. A recorded latency is\n"
-    "what RouteForge recorded for the whole request, not the backend's own time: it includes the\n"
-    "time RouteForge spent before and after the backend call and any time the request waited in\n"
-    "the endpoint's own queue, and for a request that failed over it cannot be attributed to one\n"
-    "endpoint, so it is not used. So concurrency from recorded requests is the number in flight\n"
-    "as recorded, waiting included, not the number an idle endpoint would have had in service.\n"
-    "The window ends when the last recorded request ended; service time that runs past it is in\n"
-    "no bucket and is reported as a share. A peak is a maximum over buckets: it grows with a\n"
-    "longer window and with a shorter bucket even for a steady stream, so every peak is printed\n"
-    "with the average over the whole window and the share of buckets above the limit. Nothing\n"
-    "here models queueing, batching, autoscaling, the serving engine's real concurrency\n"
-    "behaviour, load that reaches an endpoint without passing through RouteForge, bursts shorter\n"
-    "than a bucket, or the load of failover attempts. RouteForge does not know what an endpoint\n"
-    "does above a stated limit (queue, shed or slow down), so no rejection and no delay is\n"
-    "predicted. An export of a few buckets says little."
+    "route of each recorded request. A request arrives at its estimated arrival time (the time the\n"
+    "record was written minus its recorded latency) and is in service from then for its service\n"
+    "time: requests and tokens are counted in the bucket of arrival, service time in every bucket\n"
+    "it runs through, and output tokens checked against a stated output-token limit are spread\n"
+    "evenly over the service time (an assumed constant rate, not a measured one). Service time is\n"
+    "the request's own recorded latency where replay serves it on the endpoint that served it\n"
+    "alone; otherwise, where the endpoint's own served calls support it, a straight-line fit of\n"
+    "their backend time on completion tokens, else that endpoint's mean recorded latency; otherwise\n"
+    "replay's latency for the endpoint, unless that is only a tier default, which is not a service\n"
+    "time: no concurrency figure is then computed. A latency the proposal asserts replaces all\n"
+    "three. A recorded latency is what RouteForge recorded for the whole request, not the backend's\n"
+    "own time: it includes the time RouteForge spent before and after the backend call and any time\n"
+    "the request waited in the endpoint's own queue, and for a request that failed over it cannot\n"
+    "be attributed to one endpoint, so it is not used. So concurrency from recorded requests is the\n"
+    "number in flight as recorded, waiting included, not the number an idle endpoint would have had\n"
+    "in service. The window ends when the last recorded request ended; service time that runs past\n"
+    "it is in no bucket and is reported as a share. A peak is a maximum over buckets: it grows with\n"
+    "a longer window and with a shorter bucket even for a steady stream, so every peak is printed\n"
+    "with the average over the whole window and the share of buckets above the limit. Nothing here\n"
+    "models queueing, batching, autoscaling, the serving engine's real concurrency behaviour, load\n"
+    "that reaches an endpoint without passing through RouteForge, bursts shorter than a bucket, or\n"
+    "the load of failover attempts. RouteForge does not know what an endpoint does above a stated\n"
+    "limit (queue, shed or slow down), so no rejection and no delay is predicted. An export of a\n"
+    "few buckets says little."
 )
 
 #: Printed under the caveat, verbatim (spec §9.4, invariant C10).
@@ -1354,6 +1485,18 @@ FIT_ASSUMPTION_NOTE = (
 #: A share of an endpoint's output tokens from requests that run past their
 #: arrival bucket that gets a sentence (B66 item 6), like the other shares.
 MATERIAL_SPANNING_SHARE = 0.1
+
+#: Printed once in a capacity section when an output-token limit is stated
+#: (B66 item 6): how output tokens are placed against it, and the assumption.
+SPREAD_NOTE = (
+    "Against a stated `output_tokens_per_minute`, a request's output tokens are spread evenly "
+    "over its service time, from its arrival, in whole tokens (each bucket gets its share of "
+    "the milliseconds; the tokens left over go to the buckets with the largest remainder), so "
+    "every token is counted once. That assumes the endpoint produces tokens at a constant "
+    "rate from the start of the request, with no time to the first token; it is an "
+    "assumption, not a measurement. Requests and `tokens_per_minute`, a quota counted when a "
+    "request is admitted, stay in the bucket of arrival."
+)
 
 #: A share of an endpoint's service time from replay's latency for the
 #: endpoint, rather than from recorded requests, that gets a sentence.
@@ -1493,6 +1636,16 @@ def _scale_text(scale: dict[str, float]) -> str:
     return ", ".join(f"{name}={_num(value)}" for name, value in sorted(scale.items())) or "none"
 
 
+def spreads_output(block: dict) -> bool:
+    """B66 item 6: True when the block spread some endpoint's output tokens
+    (a stated `output_tokens_per_minute`): a capacity block's endpoint
+    carries the spread's figures, a shadow-price head says so
+    (`output_tokens_spread`)."""
+    return bool(block.get("output_tokens_spread")) or any(
+        "output_tokens_moved_share" in figures
+        for entry in (block.get("endpoints") or {}).values() for figures in entry.values())
+
+
 def window_lines(block: dict) -> list[str]:
     """What every scenario of one run shares: the buckets, the window and
     the rows that could not be counted."""
@@ -1528,6 +1681,8 @@ def window_lines(block: dict) -> list[str]:
                   "waited in the endpoint's own queue.", ""]
     if any(fit["used"] for fit in (block.get("service_fits") or {}).values()):
         lines += [FIT_ASSUMPTION_NOTE, ""]
+    if spreads_output(block):
+        lines += [SPREAD_NOTE, ""]
     if rows.get("request_started_at"):
         lines += [f"**Note:** {rows['request_started_at']} simulated row(s) record when the "
                   "request started (`request_started_at`): each arrives then, not at the "
@@ -1612,10 +1767,17 @@ def _arm_notes(arm: str, figures: dict) -> list[str]:
                   "That time is an estimate of an estimate, in either direction.", ""]
     spanning = figures.get("output_tokens_spanning_share")
     if spanning is not None and spanning >= MATERIAL_SPANNING_SHARE:
+        moved = figures["output_tokens_moved_share"]
         lines += [f"**Note:** {_share(spanning)} of this endpoint's output tokens in the {arm} "
-                  "arm are from requests that run past the bucket they arrived in. They are "
-                  "counted in their arrival bucket, so a busy bucket's output-token rate is "
-                  "overstated and the buckets after it understated.", ""]
+                  "arm are from requests that run past the bucket they arrived in; "
+                  f"{_share(moved) if moved else _pct(moved)} were spread out of the bucket "
+                  "they arrived in into the buckets after it.", ""]
+    if figures.get("output_tokens_after_window"):
+        lines += [f"**Note:** {_share(figures['output_tokens_after_window_share'])} of the "
+                  f"{arm} arm's output tokens on this endpoint "
+                  f"({_num(figures['output_tokens_after_window'])} tokens) are spread past the "
+                  "window's last bucket and are in no bucket, so this arm's output-token "
+                  "average on this endpoint is understated.", ""]
     if figures["estimated_token_rows"]:
         lines += [f"**Note:** {figures['estimated_token_rows']} row(s) routed here in the {arm} "
                   "arm have no backend token count; their token demand is RouteForge's own "

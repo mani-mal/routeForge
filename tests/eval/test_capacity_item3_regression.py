@@ -10,8 +10,11 @@ make this pass: a failure is a real change to what an older export reads.
 
 The one addition such an export may carry is item 6's disclosure,
 `output_tokens_spanning_share`, and only on an arm with a stated
-`output_tokens_per_minute`. Every other key and every figure is unchanged,
-byte for byte.
+`output_tokens_per_minute`. Since item 6's token spread (approach A), an arm
+with that limit stated also has its output-token figures spread and three
+more keys (`test_capacity_item6_regression.py` pins exactly that change
+against the tree before it); every other key and figure is unchanged, byte
+for byte.
 """
 from __future__ import annotations
 
@@ -107,13 +110,15 @@ def test_without_an_output_limit_the_block_is_byte_identical():
     assert json.dumps(block, indent=1) + "\n" == _expected("one_endpoint_no_output_limit")
 
 
-def test_with_an_output_limit_only_the_disclosure_is_added():
+def test_with_an_output_limit_only_the_disclosure_and_the_output_figures_change():
+    from tests.eval.test_capacity_item6_regression import _without_output_figures
     for name in ("one_endpoint_all_limits", "replayed_three_endpoints",
                  "moved_rows_endpoint_mean"):
         block, found = _strip_disclosure(_block(name))
         assert found, name                       # beside every stated output limit
         assert "service_fits" not in block
-        assert json.dumps(block, indent=1) + "\n" == _expected(name), name
+        assert _without_output_figures(block) == _without_output_figures(
+            json.loads(_expected(name))), name
 
 
 def test_moved_rows_still_get_the_endpoint_mean_on_an_old_export():

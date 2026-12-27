@@ -989,12 +989,16 @@ protection would present the protection as a capacity lever. No security entry h
   both arms are at, `{"*": global, "<app>": value}`), `not_modelled`, `baseline` (the
   baseline arm's peak object, §11.8 `peak.<arm>`), `concurrency_not_computed.baseline`,
   `service_after_window_share.baseline` (`{slug: share}` for each endpoint with a computed
-  stated `max_concurrency`), and `service_fits` when §11.8 would carry it.
+  stated `max_concurrency`), `service_fits` when §11.8 would carry it, and
+  `output_tokens_spread: true` when some endpoint states an `output_tokens_per_minute`
+  (B66 item 6: its output tokens are spread, §11.5, and the subsection prints the spread
+  note once; absent otherwise).
 - On every binding **non-security** entry, `capacity`: `variant` (the relaxed arm's peak
   object), `endpoints` — only the endpoints with a stated limit whose demand **differs**
   between the two arms (an exact comparison of the integer cells: requests, tokens, output
   tokens and service milliseconds per bucket and application, and the service time past the
-  window) — as `{slug: {limit: {"baseline": {peak, p95, mean_window, buckets_over_share},
+  window; for an endpoint with a stated `output_tokens_per_minute`, also its spread output
+  tokens in and past the window, B66 item 6) — as `{slug: {limit: {"baseline": {peak, p95, mean_window, buckets_over_share},
   "variant": {…}}}}`, `concurrency_not_computed.variant`,
   `service_after_window_share.variant`, and `replay_service_time.variant`: `{slug: {share,
   source}}` for each listed endpoint with a computed stated `max_concurrency` some of whose
@@ -1572,7 +1576,7 @@ model, or an endpoint the proposal adds).
 | `max_concurrency` | offered concurrency: the service time that falls **in** the bucket ÷ the bucket length — the mean number of requests in flight during it. From recorded requests that is the number in flight at RouteForge **as recorded, waiting included** (a recorded latency includes any time spent in the endpoint's queue), not the number an idle endpoint would have had in service |
 | `requests_per_minute` | requests **arriving** in the bucket, per minute |
 | `tokens_per_minute` | prompt + completion tokens of those requests, per minute |
-| `output_tokens_per_minute` | completion tokens of those requests, per minute |
+| `output_tokens_per_minute` | completion tokens **produced** in the bucket, per minute: each request's completion tokens spread evenly over its service time (B66 item 6, §11.5), not counted at arrival |
 
 **A limit of `0` is refused**, not read as "no capacity". Leave the key out for "not stated".
 **A limit is printed exactly as it was stated.** `volume_scale` (§11.3) moves demand and never
@@ -1652,13 +1656,45 @@ nothing, even when the capacity model would have refused it with exit `2`.
   with no `ts` is counted in `rows.without_ts` and is in no bucket.
 - **Where its load goes.** A request is in service from its estimated arrival for its
   service time. Its **requests and tokens are counted in the bucket it arrived in** (a rate
-  limit counts admissions). Its **service time is spread over every bucket it runs
+  limit counts admissions) — except its output tokens against a stated
+  `output_tokens_per_minute`, below. Its **service time is spread over every bucket it runs
   through**, by the milliseconds that fall in each. So one request is never more than one
   request of concurrency in any bucket, however long it runs and however short the bucket.
   The spreading is a difference array (B66 item 8): the two partial buckets at either end
   are placed exactly and the full buckets between them as one run, summed once per endpoint
   and application, so a row costs the same however many buckets it runs through. Exact
   integer milliseconds; the result is what stepping through every bucket gave.
+- **Output tokens against a stated `output_tokens_per_minute` are spread** (B66 item 6,
+  approach A). That limit is a generation-throughput figure, and an endpoint produces a
+  request's tokens over its whole service time, not at its arrival. So for an endpoint
+  that states it, each routed row's completion tokens `C` are spread **uniformly** over its
+  service interval `[arrival, arrival + S)`, where `S` is the row's service time in that arm
+  exactly as below (`recorded`, `endpoint_fit` with its clamp, `endpoint_mean`, `replay`,
+  `asserted`; at RouteForge's output estimate for a row with no backend count). A bucket's
+  share is `C × overlap ÷ S`, `overlap` its milliseconds of the interval; each bucket gets
+  the whole part, and the tokens left over (fewer than the buckets) go one each to the
+  buckets with the largest remainder, the earlier bucket first on a tie. So the shares are
+  integers and add up to `C` exactly: **an endpoint's output tokens are conserved**. Every
+  full bucket has the same share, so a row is at most five runs, placed with the same
+  difference array as service time (item 8). A row with no service time (`S = 0`) or whose
+  service time is a tier default (not a service time, item 10) is **not spread**: its tokens
+  stay in the arrival bucket. **`tokens_per_minute` is never spread** — a provider quota
+  counts at admission — and requests, prompt tokens and every other figure stay where they
+  were; the per-bucket arrival count is still kept, and an endpoint with no
+  `output_tokens_per_minute` stated reads it (its `demand.output_tokens_per_minute` is the
+  arrival count, unchanged). Tokens the spread puts **past the window's last bucket** are in
+  no bucket, like service time past it: they are counted in
+  `output_tokens_after_window` and its share, and the report says so, so conservation is
+  `spread in the window + output_tokens_after_window = every output token routed there`.
+  The `avg (window)` and `avg (active)` of the output-token demand are over the tokens in the
+  window. **The spread is a model, not a measurement**: it assumes a constant decode rate
+  from the start of the interval, with no time to the first token (no prefill). With
+  `request_started_at` (item 9) the interval starts when the request entered RouteForge,
+  before the backend call, so the spread is offset slightly early by RouteForge's own time;
+  on a stream `S` includes any backpressure. Figures change by design wherever an
+  `output_tokens_per_minute` is stated, on every export; with none stated every figure is
+  unchanged (`tests/eval/test_capacity_item6_regression.py`, pinned against blocks written by
+  the code before the spread). The same engine computes the shadow-price load table (§8.8).
 - **Service time, per row, per arm**, the first that applies:
   1. `asserted` — the proposal asserts a `latency_ms` for the arm's endpoint (§2.1). It is
      the operator's claim about the endpoint under that scenario, so it replaces the others.
@@ -1710,7 +1746,9 @@ nothing, even when the capacity model would have refused it with exit `2`.
     2026-12-25 has no fit set, and its **figures are unchanged**
     (`tests/eval/test_capacity_item3_regression.py`, pinned against blocks written by the
     previous code). The additive exceptions: with a stated `output_tokens_per_minute`, each
-    arm gains `output_tokens_spanning_share` (§11.9); and the caveat's text names the fit.
+    arm gains `output_tokens_spanning_share` (§11.9) — and, since item 6's spread (above),
+    its output-token figures change and it gains the spread's keys; and the caveat's text
+    names the fit.
   - **Fit:** ordinary least squares of `S = backend_ms` on `c = completion_tokens`, computed
     exactly (integer sums, `fractions.Fraction`), so it does not depend on row order and no
     float decides a gate. A prediction is rounded half up to whole milliseconds.
@@ -1870,29 +1908,30 @@ Every capacity section opens with this, verbatim:
 
 > **Stated capacity against replayed demand.** Every limit below is a figure the operator
 > stated; RouteForge has not measured it and does not manage capacity. Demand is the replayed
-> route of each recorded request. A request arrives at its estimated arrival time (the time
-> the record was written minus its recorded latency) and is in service from then for its
-> service time: requests and tokens are counted in the bucket of arrival, service time in
-> every bucket it runs through. Service time is the request's own recorded latency where
-> replay serves it on the endpoint that served it alone; otherwise, where the endpoint's own
-> served calls support it, a straight-line fit of their backend time on completion tokens,
-> else that endpoint's mean recorded latency; otherwise replay's latency for the endpoint,
-> unless that is only a tier default, which is not a service time: no concurrency figure is
-> then computed. A latency the proposal asserts replaces all three. A recorded latency is
-> what RouteForge recorded for the whole request, not the backend's own time: it includes the
-> time RouteForge spent before and after the backend call and any time the request waited in
-> the endpoint's own queue, and for a request that failed over it cannot be attributed to one
-> endpoint, so it is not used. So concurrency from recorded requests is the number in flight
-> as recorded, waiting included, not the number an idle endpoint would have had in service.
-> The window ends when the last recorded request ended; service time that runs past it is in
-> no bucket and is reported as a share. A peak is a maximum over buckets: it grows with a
-> longer window and with a shorter bucket even for a steady stream, so every peak is printed
-> with the average over the whole window and the share of buckets above the limit. Nothing
-> here models queueing, batching, autoscaling, the serving engine's real concurrency
-> behaviour, load that reaches an endpoint without passing through RouteForge, bursts shorter
-> than a bucket, or the load of failover attempts. RouteForge does not know what an endpoint
-> does above a stated limit (queue, shed or slow down), so no rejection and no delay is
-> predicted. An export of a few buckets says little.
+> route of each recorded request. A request arrives at its estimated arrival time (the time the
+> record was written minus its recorded latency) and is in service from then for its service
+> time: requests and tokens are counted in the bucket of arrival, service time in every bucket
+> it runs through, and output tokens checked against a stated output-token limit are spread
+> evenly over the service time (an assumed constant rate, not a measured one). Service time is
+> the request's own recorded latency where replay serves it on the endpoint that served it
+> alone; otherwise, where the endpoint's own served calls support it, a straight-line fit of
+> their backend time on completion tokens, else that endpoint's mean recorded latency; otherwise
+> replay's latency for the endpoint, unless that is only a tier default, which is not a service
+> time: no concurrency figure is then computed. A latency the proposal asserts replaces all
+> three. A recorded latency is what RouteForge recorded for the whole request, not the backend's
+> own time: it includes the time RouteForge spent before and after the backend call and any time
+> the request waited in the endpoint's own queue, and for a request that failed over it cannot
+> be attributed to one endpoint, so it is not used. So concurrency from recorded requests is the
+> number in flight as recorded, waiting included, not the number an idle endpoint would have had
+> in service. The window ends when the last recorded request ended; service time that runs past
+> it is in no bucket and is reported as a share. A peak is a maximum over buckets: it grows with
+> a longer window and with a shorter bucket even for a steady stream, so every peak is printed
+> with the average over the whole window and the share of buckets above the limit. Nothing here
+> models queueing, batching, autoscaling, the serving engine's real concurrency behaviour, load
+> that reaches an endpoint without passing through RouteForge, bursts shorter than a bucket, or
+> the load of failover attempts. RouteForge does not know what an endpoint does above a stated
+> limit (queue, shed or slow down), so no rejection and no delay is predicted. An export of a
+> few buckets says little.
 
 `capacity.not_modelled` carries the exclusions as ids: `queueing`, `batching`,
 `autoscaling`, `engine_concurrency`, `external_load`, `sub_bucket_bursts`, `failover_load`,
@@ -1927,7 +1966,7 @@ file — `bucket_seconds`, `min_buckets`), and nothing else changes:
 | `volume_scale` | `base` (the file's) and `proposal`, each `{"*": global, "<app>": value}` |
 | `not_modelled` | the nine ids of §11.7 |
 | `window_too_short` | when true, `endpoints` is empty, both `peak` entries are null and both `concurrency_not_computed` lists are empty |
-| `endpoints.<slug>.<arm>` | `requests` (volume-scaled); `active_buckets`; `service_time_sources` (`recorded`, `endpoint_mean`, `replay`, `asserted` — rows; plus `endpoint_fit` when the block has `service_fits`); `service_time_ms` (`mean`, `max` over those rows; null with none); `replay_share` (the share of the rows' service time that is `replay`) and `replay_source`; `service_ms_after_window` and `service_after_window_share` (that amount over all the service time the arm placed on the endpoint; null with no row there or with no service time); `estimated_token_rows`; `demand.<dimension>.{peak, p95, mean_window, mean_active}` (all null for `concurrency` when the arm has no service time for the endpoint, §11.5); and `limits.<limit>` — the §11.5 figures, only for limits stated for that arm; when the block has `service_fits`, `fit_estimated_rows`, `fit_clamped_rows` and `fit_clamped_share` (§11.5; the share is null with no fitted row); beside a stated `output_tokens_per_minute` only, `output_tokens_spanning_share` (§11.9; null with no output tokens or no service time) |
+| `endpoints.<slug>.<arm>` | `requests` (volume-scaled); `active_buckets`; `service_time_sources` (`recorded`, `endpoint_mean`, `replay`, `asserted` — rows; plus `endpoint_fit` when the block has `service_fits`); `service_time_ms` (`mean`, `max` over those rows; null with none); `replay_share` (the share of the rows' service time that is `replay`) and `replay_source`; `service_ms_after_window` and `service_after_window_share` (that amount over all the service time the arm placed on the endpoint; null with no row there or with no service time); `estimated_token_rows`; `demand.<dimension>.{peak, p95, mean_window, mean_active}` (all null for `concurrency` when the arm has no service time for the endpoint, §11.5); and `limits.<limit>` — the §11.5 figures, only for limits stated for that arm; when the block has `service_fits`, `fit_estimated_rows`, `fit_clamped_rows` and `fit_clamped_share` (§11.5; the share is null with no fitted row); beside a stated `output_tokens_per_minute` only (B66 item 6, §11.5): `output_tokens_spanning_share` (§11.9; null with no output tokens or no service time), `output_tokens_moved_share` (the tokens the spread put outside their arrival bucket, over every output token the arm routed there; null with none), `output_tokens_after_window` (volume-scaled tokens spread past the window's last bucket) and `output_tokens_after_window_share` (over the same total; null with none) — and the `output_tokens_per_minute` demand and utilisation are of the spread tokens |
 | `service_fits` | B66 item 3; present only when some endpoint has a non-empty fit set (never on an export without `backend_ms`): `{slug: {basis: "backend_ms", n, used, rejected (null or the §11.5 gate id), intercept_ms, ms_per_completion_token (null when the fit stopped at gate 1 or 2), completion_range: [c_min, c_max], fit_check: {mae_mean_ms, mae_fit_ms} (null unless gate 5 ran)}}`. `rejected` is one of `too_few_rows`, `no_token_spread`, `negative_slope`, `negative_at_range_start`, `check_not_possible`, `no_better_than_mean`. `fit_check` is gate 5's time-split check: `mae_fit_ms` is the mean absolute error, on the later half, of the line fitted on the **earlier half** (not of the printed whole-export line); `mae_mean_ms` is that of the **earlier half's `backend_ms` mean** (not the `endpoint_mean` a row would otherwise get, which on a mixed export also pools `latency_ms` rows) |
 | `limits.<limit>.not_computed` | null, or `"tier_default_service_time"` on a `max_concurrency` the arm has no service time for; `limit` is still the stated value and every other figure is null |
 | `peak.<arm>` | the arm's most loaded stated limit **among those with a figure**, with its context: `endpoint`, `limit`, `utilisation` (the peak), `bucket`, `p95`, `mean_window`, `buckets_over_share`, `bucket_seconds`, `buckets` (the window's), `service_after_window_share` (that endpoint's); null when the arm has no stated limit with a figure |
@@ -2039,17 +2078,25 @@ arrival pattern, run through `capacity_block` — and the method for each is in 
   latencies from a period in which the endpoint was queueing are inflated; scaling volume or
   moving more traffic onto that endpoint multiplies the inflated service time, and nothing
   feeds the extra load back into it (no queue is modelled).
-- **Tokens are not spread.** A long generation's tokens are all counted in the bucket it
-  arrived in, although the endpoint produces them over the whole service time. Beside a
-  stated `output_tokens_per_minute`, `output_tokens_spanning_share` (B66 item 6) says how
-  much this can matter: the share of the arm's output tokens on the endpoint from requests
-  whose service interval ends after their arrival bucket. At a tenth or more the report
-  says that a busy bucket's output-token rate is overstated and the buckets after it
-  understated. It is a disclosure, not a correction: no figure changes with it. It is an
-  upper bound on the tokens a spread would move (all of a spanning request's tokens are
-  counted, not only the part after its bucket). On the lab's 2026-10-08 run 2 it was
-  0.6–1.8% per endpoint; on the 2026-12-26 `opencode` export (agent-loop generations up to
-  24k tokens) it was **20.7%** on `inkling-2-mini` at 60 s buckets.
+- **Output tokens are spread by an assumed decode rate** (B66 item 6, approach A, §11.5).
+  Against a stated `output_tokens_per_minute`, a request's completion tokens are spread
+  evenly over its service time, which assumes the endpoint produces them at a constant rate
+  from the start of the request, with no time to the first token. Real decoding has a
+  prefill and its rate changes with batching, so a bucket's output-token rate here is a
+  model of when tokens were produced, **not a measured rate**. The interval is the service
+  time the other figures use, so a moved row's tokens are spread over a modelled (fitted or
+  mean) time, and a recorded start (`request_started_at`) puts the interval slightly early.
+  Beside the limit, `output_tokens_spanning_share` gives the share of the arm's output tokens
+  on the endpoint from requests whose service interval ends after their arrival bucket (the
+  rows the spread can move, all their tokens counted), and `output_tokens_moved_share` the
+  share the spread actually moved out of the arrival bucket. At a spanning share of a tenth
+  or more the report gives both in a note; the window's last bucket cuts off
+  `output_tokens_after_window`, stated in its own note. On the lab's 2026-10-08 run 2 the
+  spanning share was 0.6–1.8% per endpoint; on the 2026-12-26 `opencode` export
+  (agent-loop generations up to 24k tokens) it was **20.7%** on `inkling-2-mini` at 60 s
+  buckets — the figure that crossed the design's 10% trigger for building the spread
+  (no-op proposal, test traffic excluded). There the spread moved **11.9%** of those tokens out of their arrival bucket and nothing past the window; the peak bucket's output-token rate fell from 33,789 to 26,781 a minute (the old peak minute, 08:37 UTC, to 22,397; the new peak is 19:50), p95 from 22,706 to 22,091, and the window average is unchanged. Before item 6 these tokens were all counted in the arrival bucket,
+  which overstated a busy bucket's output-token rate and understated the buckets after it.
 - **Arrival is an estimate** (`ts` minus the recorded latency) on a row written before
   `request_started_at` (B66 item 9), and a failure row's latency includes gate time
   (`docs/reference/routing-outcomes.md` §3.2).
