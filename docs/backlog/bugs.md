@@ -3054,7 +3054,7 @@ CI — still not wired into anything).
 Follow-ups (optional hardening from the branch 2 re-review; both fail closed): R2, an archive
 copy unpacked inside another git repo reads that repo's HEAD as `git_sha`, so accept the
 sha only when `--show-toplevel` is the routeForge root; R3, a dirty-tree probe that times
-out or errors is treated as clean, so treat it as `-dirty` (skip the guard) instead. **Optional follow-up: open.**
+out or errors is treated as clean, so treat it as `-dirty` (skip the guard) instead. **Done (2026-12-27):** both built in `app/eval/runner.py::_git_sha`, with tests.
 
 ## B66 — FEATURE: capacity follow-ups — a declaration on the onboarded endpoint, a time-block bootstrap, a service-time model for moved requests, a p95-bucket figure, a faster accumulation, a backend-time field  ✅ RESOLVED (2026-12-27; every wanted item merged, 5 not wanted)
 
