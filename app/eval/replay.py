@@ -31,6 +31,7 @@ code only -- never imported by the serving path.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import dataclass
@@ -56,6 +57,39 @@ REPLAYABLE_SOURCES = ("logprob", "default")
 
 class ReplayError(ValueError):
     """The run directory cannot be replayed: a load error (exit 1)."""
+
+
+def serving_stamp(settings) -> dict:
+    """`run.json`'s `serving` block (fix round 1, I1): the effective
+    deployment detector (`serving.pii_detection` after any env override) and
+    a digest of the serving keys that act before the gateway -- the detector
+    and `context_optimization` -- which decide risk, redaction and the token
+    count the router scores."""
+    detector = settings.serving.pii_detection
+    co = settings.serving.context_optimization.model_dump(mode="json")
+    digest = hashlib.sha256(json.dumps({"pii_detection": detector,
+                                        "context_optimization": co},
+                                       sort_keys=True).encode()).hexdigest()
+    return {"pii_detection": detector, "pre_gateway_digest": digest[:16]}
+
+
+def check_serving_stamp(run: "RecordedRun", now: dict) -> bool:
+    """Refuse a replay whose detector or pre-gateway serving keys differ
+    from the recorded run's (`ReplayError`, naming the values). Returns
+    whether the recorded run carries the stamp at all: a run that predates
+    it cannot be checked here (the runner's `choices.jsonl` guard covers it)."""
+    recorded = run.run.get("serving")
+    if recorded is None:
+        return False
+    for key in ("pii_detection", "pre_gateway_digest"):
+        if recorded.get(key) != now[key]:
+            raise ReplayError(
+                f"--from-run {run.path}: serving.{key} is {now[key]!r} now but the "
+                f"recorded run's is {recorded.get(key)!r} (recorded "
+                f"{recorded}, now {now}); a different detector or context-optimization "
+                "config is not a replay of what the live run scored (set "
+                "SP_PII_DETECTION / serving.yaml to the recorded values)")
+    return True
 
 
 class ReplayCallError(RuntimeError):

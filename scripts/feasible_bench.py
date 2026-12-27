@@ -371,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
         common["escalation"] = True
     if args.from_run is not None:   # only then: run_bench keeps its default call
         common["from_run"] = args.from_run
-        print(f"REPLAY of {args.from_run}: 0 model calls")
+        print(f"REPLAY of {args.from_run}: makes no model call")
     if sweep is not None:
         common["escalation_sweep"] = sweep
     if seeds is not None:
@@ -380,9 +380,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         result = asyncio.run(run_bench(
             args.suite, args.endpoints, out_dir=out,
-            seed=0 if args.seed is None else args.seed, **common))
+            seed=args.seed, **common))
     if result.exit_code != 1:
         print(f"feasible_bench: results in {result.out_dir} (exit {result.exit_code})")
+    if args.from_run is not None and result.exit_code in (0, 3, 4):
+        print("feasible_bench: replay made 0 model calls")
     if result.check is not None and "baseline" in result.check:   # B67 item 6
         name = (result.check.get("candidate") or {}).get("name")
         print(f"feasible_bench: baseline: {baseline_label(result.check['baseline'])}, "

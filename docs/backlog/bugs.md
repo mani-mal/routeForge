@@ -2997,7 +2997,9 @@ different suite or endpoint-file digest or `--seconds-per-case`. With the run's 
 it reproduces `metrics.json` and `choices.jsonl` byte for byte; on the recorded lab run it
 reproduces the escalation-replay table exactly. `--escalation-sweep [LIST]` writes a
 descriptive threshold table (no verdict, no Holm; a rule-8 violation at any point still
-exits 2). Item 5 is complete apart from owner follow-ups: a larger suite near the
+exits 2). Fix round 1: live runs stamp the effective detector and a pre-gateway serving
+digest, and a replay under different values is refused; an unstamped run is guarded by
+comparing `choices.jsonl` when the flags and config match. Item 5 is complete apart from owner follow-ups: a larger suite near the
 boundary (decision 5), and a second recorded run to check a threshold picked from the
 sweep on held-out data.
 

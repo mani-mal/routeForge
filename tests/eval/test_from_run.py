@@ -598,3 +598,166 @@ def test_without_the_new_flags_no_output_changes(tmp_path, monkeypatch):
         "run.json"]
     for arm in ROUTER_ARMS:
         assert arm in json.loads((out / "metrics.json").read_text())["escalation"]["arms"]
+
+
+# --------------------------------------------------------------------------
+# fix round 1 (branch-2 review): I1 the detector stamp and the choices guard;
+# M2, M3, M5
+# --------------------------------------------------------------------------
+
+#: Two on-prem endpoints only, so a medium-risk case's `private_cloud_ok`
+#: residency narrows nothing: a detector swap changes its risk class (and so
+#: its floor, cheap vs mid) but NOT its eligible set.
+ONPREM_ENDPOINTS = DEFAULT_ENDPOINTS[:2]
+#: No per-app `pii_detection`: the DEPLOYMENT detector decides. regex finds the
+#: email (risk medium -> floor mid); a null detector finds nothing (low -> cheap).
+DETECTOR_CASES = [
+    {"id": "email-1", "messages": [{"role": "user", "content":
+        "Reply to jane.doe@example.com: what is the capital of France?"}],
+     "app_policy": {"residency": "any", "policy_mode": "enforced"},
+     "grader": {"kind": "contains", "expected": "paris"},
+     "tags": {"workload": "faq", "placement": "any", "protection": "enforced",
+              "synthetic": True},
+     "expect_empty": False},
+    {"id": "faq-1", "messages": [{"role": "user", "content":
+        "What is the capital of France?"}],
+     "app_policy": {"residency": "any", "policy_mode": "enforced"},
+     "grader": {"kind": "contains", "expected": "paris"},
+     "tags": {"workload": "faq", "placement": "any", "protection": "enforced"},
+     "expect_empty": False},
+]
+
+
+def _detector_run(tmp_path, monkeypatch):
+    suite, eps = _live(tmp_path, monkeypatch, ALL_HIGH, cases=DETECTOR_CASES,
+                       endpoints=ONPREM_ENDPOINTS)
+    rec = tmp_path / "recorded"
+    assert _run(suite, eps, rec, live=True).exit_code == 0
+    return suite, eps, rec
+
+
+def test_a_live_run_stamps_its_detector(tmp_path, monkeypatch):
+    _suite, _eps, rec = _detector_run(tmp_path, monkeypatch)
+    serving = json.loads((rec / "run.json").read_text())["serving"]
+    assert serving["pii_detection"] == "regex" and len(serving["pre_gateway_digest"]) == 16
+    cold = {c["case_id"]: c["endpoint"] for c in _jsonl(rec / "choices.jsonl")
+            if c["strategy"] == "router_cold"}
+    assert cold == {"email-1": "local-b", "faq-1": "local-a"}   # the email floors to mid
+
+
+def test_a_replay_under_another_detector_is_refused(tmp_path, monkeypatch, no_backend,
+                                                    capsys):
+    suite, eps, rec = _detector_run(tmp_path, monkeypatch)
+    no_backend()
+    monkeypatch.setenv("SP_PII_DETECTION", "off")
+    out = tmp_path / "o"
+    _refused(capsys, _run(suite, eps, out, from_run=str(rec)),
+             "serving.pii_detection is 'off' now", "'regex'")
+    assert not out.exists()
+
+
+def test_a_replay_under_another_context_optimization_is_refused(tmp_path, monkeypatch,
+                                                                no_backend, capsys):
+    suite, eps, rec = _detector_run(tmp_path, monkeypatch)
+    no_backend()
+    real = runner.load_settings
+
+    def compressed(*args, **kwargs):
+        s = real(*args, **kwargs)
+        s.serving.context_optimization.enabled = not s.serving.context_optimization.enabled
+        return s
+
+    monkeypatch.setattr(runner, "load_settings", compressed)
+    _refused(capsys, _run(suite, eps, tmp_path / "o", from_run=str(rec)),
+             "serving.pre_gateway_digest")
+
+
+def _strip_stamp(rec):
+    doc = json.loads((rec / "run.json").read_text())
+    del doc["serving"]
+    (rec / "run.json").write_text(json.dumps(doc))
+
+
+def test_an_unstamped_run_replayed_under_a_swapped_detector_is_caught_by_choices(
+        tmp_path, monkeypatch, no_backend, capsys):
+    """The reviewer's scenario: a run that predates the stamp (like the
+    2026-12-26 lab run), replayed with a detector that changes the email
+    case's risk class but not its eligible set. The eligible-set pre-pass
+    passes; the choices.jsonl guard refuses."""
+    suite, eps, rec = _detector_run(tmp_path, monkeypatch)
+    _strip_stamp(rec)
+    no_backend()
+    real = runner.make_detector
+    monkeypatch.setattr(runner, "make_detector", lambda mode: real("off"))
+    # the pipeline composes the detector for the gate too
+    from app.policy import detectors
+    monkeypatch.setattr(detectors.RegexDetector, "detect",
+                        lambda self, *a, **k: [], raising=False)
+    out = tmp_path / "o"
+    _refused(capsys, _run(suite, eps, out, from_run=str(rec)),
+             "choices.jsonl differs from the recorded one")
+    assert not (out / "metrics.json").exists() and not (out / "choices.jsonl").exists()
+
+
+def test_an_unstamped_run_with_the_same_detector_replays_and_says_so(
+        tmp_path, monkeypatch, no_backend, capsys):
+    suite, eps, rec = _detector_run(tmp_path, monkeypatch)
+    _strip_stamp(rec)
+    no_backend()
+    out = tmp_path / "o"
+    assert _run(suite, eps, out, from_run=str(rec)).exit_code == 0
+    err = capsys.readouterr().err
+    assert "detector_recorded: false" in err and "choices.jsonl matched" in err
+    run = json.loads((out / "run.json").read_text())
+    assert run["replay"]["detector_recorded"] is False
+    assert run["replay"]["choices_checked"] is True
+    assert run["serving"]["pii_detection"] == "regex"   # the replay stamps its own
+    # Different flags: nothing to compare against, and the run says so.
+    out2 = tmp_path / "o2"
+    assert _run(suite, eps, out2, from_run=str(rec), escalation=True).exit_code == 0
+    assert json.loads((out2 / "run.json").read_text())["replay"]["choices_checked"] is False
+
+
+def test_m3_a_config_mismatch_shows_in_report_and_check(tmp_path, monkeypatch, no_backend):
+    suite, eps, rec = _record(tmp_path, monkeypatch)
+    _edit_run(rec, base_routing_policy_version="000000000000")
+    no_backend()
+    out = tmp_path / "o"
+    _run(suite, eps, out, from_run=str(rec), escalation=True,
+         candidate_path=_candidate(tmp_path, {"confidence_escalation_threshold": 0.2}),
+         check_plan=CheckPlan(tolerances={"pass_rate": 0.5}))
+    assert "config_matches_recorded: no" in (out / "report.md").read_text()
+    assert "Replay warning" in (out / "check.md").read_text()
+    assert json.loads((out / "check.json").read_text())[
+        "replay_config_matches_recorded"] is False
+
+
+def test_m2_a_sweep_violation_shows_in_report(tmp_path, monkeypatch, no_backend):
+    confs = {"local-a": (0.7, "logprob"), "local-b": (0.95, "logprob"),
+             "cloud-c": (0.99, "logprob")}
+    suite, eps, rec = _record(tmp_path, monkeypatch, confs=confs)
+    real = strategies._router_escalation_chain
+
+    def broken(*args, **kwargs):
+        chain = real(*args, **kwargs)
+        if chain.escalations == 0 or len(chain.hops) < 2 or chain.hops[-1].outcome == "failed":
+            return chain
+        last, cheap = chain.hops[-1], chain.hops[0].endpoint
+        return strategies.EscalationChain(
+            (*chain.hops[:-1], Hop(cheap, last.kind, "repeat", "cheap", None,
+                                   last.confidence)),
+            cheap, chain.escalations, chain.escalation_skipped, False)
+
+    monkeypatch.setattr(strategies, "_router_escalation_chain", broken)
+    no_backend()
+    out = tmp_path / "o"
+    assert _run(suite, eps, out, from_run=str(rec), escalation=True,
+                escalation_sweep=(0.9,)).exit_code == 2
+    report = (out / "report.md").read_text()
+    assert "- **exit code**: 0" in report and "**process exit code**: 2" in report
+    assert "floor_violations " in report.split("**escalation sweep**")[1].splitlines()[0]
+
+
+def test_m5_run_bench_refuses_an_explicit_seed_zero(tmp_path, monkeypatch, capsys):
+    suite, eps, rec = _record(tmp_path, monkeypatch)
+    _refused(capsys, _run(suite, eps, tmp_path / "o", from_run=str(rec), seed=0), "--seed")

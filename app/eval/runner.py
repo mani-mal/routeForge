@@ -112,7 +112,9 @@ from app.eval.replay import (
     ReplayCallError,
     ReplayError,
     TripwireBackend,
+    check_serving_stamp,
     load_recorded_run,
+    serving_stamp,
     matrix_row,
 )
 from app.eval.simulated import SimulatedBackend
@@ -558,7 +560,7 @@ async def _sweep_one(pipeline: Pipeline, backend: _CountingBackend, case: Case,
 # --------------------------------------------------------------------------
 
 async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
-                    seed: int = 0, live: bool = False, keep_text: bool = False,
+                    seed: int | None = None, live: bool = False, keep_text: bool = False,
                     variants_path: str | None = None, parity_tol: float = 0.02,
                     fixed: str | None = None,
                     seconds_per_case: float = DEFAULT_SECONDS_PER_CASE,
@@ -667,6 +669,8 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
     only the threshold changed, and `escalation_sweep.json` / `.md` get a
     descriptive table: no verdict, no Holm, no exit code -- except that a
     rule-8 floor violation at any threshold is exit 2, as everywhere."""
+    seed_given = seed is not None   # an explicit seed, even 0 (refused with from_run)
+    seed = 0 if seed is None else seed
     args = {"suite": suite_path, "endpoints": endpoints_path, "seed": seed,
             "live": live, "keep_text": keep_text, "variants": variants_path,
             "parity_tol": parity_tol, "fixed": fixed,
@@ -700,7 +704,7 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
         if from_run is not None:
             given = [flag for flag, on in (("--live", live), ("--efforts", bool(efforts)),
                                            ("--keep-text", keep_text),
-                                           ("--seed", seed != 0)) if on]
+                                           ("--seed", seed_given)) if on]
             if given:
                 raise BenchError(f"--from-run replays a recorded run and makes no model "
                                  f"call; it cannot be used with {', '.join(given)}")
@@ -745,6 +749,12 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
                 seconds_per_case=seconds_per_case, suite_ids=suite_ids,
                 case_ids=[c.id for c in cases])
         settings = harness_settings(base, specs)
+        if replay is not None:
+            # B67 item 5 branch 2, fix round 1 (I1): the detector and the
+            # pre-gateway serving keys decide risk, redaction and the token
+            # count the router scores. A replay under different values is not
+            # a replay of what the live run scored: refused, not warned.
+            check_serving_stamp(replay, serving_stamp(settings))
         # B67 item 6: the baseline router arms' settings -- the loaded config,
         # or, with a baseline candidate, that file laid over it in a scratch
         # config directory that passed the boot lint. Validated before any call.
@@ -1338,6 +1348,29 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                 else:
                     arm.observe(index, chain, rows_by_endpoint)
 
+    # Fix round 1 (I1): an end-to-end guard on the replays that claim
+    # fidelity. With the recorded run's own scoring flags, no candidate and
+    # the same routing config, the replay's choices.jsonl must be the
+    # recorded one, byte for byte; any difference means the gate, the
+    # detector or the token count differs from the recorded run's.
+    config_matches = choices_checked = False
+    if replay is not None:
+        config_matches = (
+            replay.run.get("base_routing_policy_version") == settings.routing_policy_version
+            and replay.run.get("attempt_cap") == max_attempts)
+        if config_matches and _same_scoring_flags(replay.run.get("args", {}),
+                                                  stamp["args"]):
+            choices_checked = True
+            recorded_choices = Path(replay.path) / "choices.jsonl"
+            if (not recorded_choices.is_file()
+                    or recorded_choices.read_bytes() != (out / "choices.jsonl").read_bytes()):
+                for name in ("choices.jsonl", "matrix.jsonl", "confidences.jsonl"):
+                    (out / name).unlink(missing_ok=True)
+                raise ReplayError(
+                    f"--from-run {replay.path}: with the recorded run's flags and routing "
+                    "config the replay's choices.jsonl differs from the recorded one: the "
+                    "gate, the detector or the token count differs from the recorded run's")
+
     per_strategy = {n: strategy_metrics(case_infos, rows, choices, n)
                     for n in strategy_names}
     groups = {n: {tag: grouped(case_infos, rows, choices, n, tag) for tag in GROUP_TAGS}
@@ -1422,6 +1455,9 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             "temperature": (settings.routing.confidence_logprob_temperature
                             if replay is None else replay.temperature),
             "rows": len(confidence_lines), "sources": dict(sorted(counts.items()))}
+        # Fix round 1 (I1): what acts before the gateway, so a replay can
+        # refuse a different detector or context-optimization config.
+        run_stamp["serving"] = serving_stamp(settings)
     if replay is not None:   # only then: a live run's `run.json` keeps its keys
         rec = replay.run
         run_stamp["replay"] = {
@@ -1429,12 +1465,19 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             "recorded": {k: rec.get(k) for k in (
                 "started_at", "finished_at", "git_sha", "base_routing_policy_version",
                 "registry_version", "seed", "attempt_cap", "exit_code")},
-            "config_matches_recorded": (
-                rec.get("base_routing_policy_version") == settings.routing_policy_version
-                and rec.get("attempt_cap") == max_attempts),
+            "config_matches_recorded": config_matches,
+            "detector_recorded": "serving" in rec,
+            "choices_checked": choices_checked,
             "note": REPLAY_NOTE}
         run_stamp["seed"] = rec.get("seed", seed)
         run_stamp["notes"]["replay"] = REPLAY_NOTE
+        if "serving" not in rec:
+            print("feasible_bench: warning: the recorded run predates the detector stamp "
+                  "(detector_recorded: false); its detector and context-optimization "
+                  "config cannot be checked"
+                  + ("; choices.jsonl matched the recorded run's" if choices_checked
+                     else "; flags differ from the recorded run's, so choices.jsonl "
+                     "could not be checked either"), file=sys.stderr)
         if not run_stamp["replay"]["config_matches_recorded"]:
             print("feasible_bench: warning: the routing config or attempt cap differs "
                   "from the recorded run's; the replay scores the recorded answers under "
@@ -1479,8 +1522,15 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             escalation_doc=(check_escalation_doc(
                 arm_stats[arms[0]], arm_stats[arms[1]], arms,
                 (esc_params[arms[0]], esc_params[arms[1]])) if esc else None))))
+        check_md = render_check(check_doc)
+        if replay is not None and not config_matches:   # fix round 1, M3
+            check_doc["replay_config_matches_recorded"] = False
+            check_md += ("\n**Replay warning:** the routing config or attempt cap differs "
+                         "from the recorded run's (config_matches_recorded: false); this "
+                         "verdict scores the recorded answers under the config as loaded "
+                         "now.\n")
         (out / "check.json").write_text(_dump(check_doc), encoding="utf-8")
-        (out / "check.md").write_text(render_check(check_doc), encoding="utf-8")
+        (out / "check.md").write_text(check_md, encoding="utf-8")
         # The process exit code. `metrics.json`'s `exit_code` stays the bench
         # run's own integrity code (0 or 2), as it always was.
         run_stamp["candidate"] = {"id": candidate.id, "name": candidate.name,
@@ -1513,6 +1563,22 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     (out / "report.md").write_text(_report(metrics, run_stamp), encoding="utf-8")
     return RunResult(exit_code=exit_code, out_dir=str(out), metrics=metrics,
                      groups=groups_doc, check=check_doc, effort_rows=effort_rows)
+
+
+#: `run.json` `args` keys that do not change what a replay scores: the input
+#: paths (their digests are checked), the call-making flags a replay refuses,
+#: and the descriptive sweep.
+_NON_SCORING_ARGS = frozenset({"suite", "endpoints", "live", "keep_text", "seed",
+                               "from_run", "escalation_sweep", "efforts"})
+
+
+def _same_scoring_flags(recorded: dict, now: dict) -> bool:
+    """Whether a replay runs with the recorded run's own scoring flags and
+    no candidate (fix round 1, I1's guard condition)."""
+    if "candidate" in recorded or "candidate" in now:
+        return False
+    pick = lambda args: {k: v for k, v in args.items() if k not in _NON_SCORING_ARGS}  # noqa: E731
+    return pick(recorded) == pick(now)
 
 
 def _gate_context(pipeline: Pipeline, gate: Gate, case: Case):
@@ -1915,10 +1981,22 @@ def _report(metrics: dict, run: dict) -> str:
     if "replay" in run:   # B67 item 5 branch 2: only with --from-run
         rec = run["replay"]["recorded"]
         lines.append(f"- **replayed from**: {run['replay']['from_run']} (recorded "
-                     f"{_fmt(rec.get('started_at'))}; model calls in this replay: 0)")
+                     f"{_fmt(rec.get('started_at'))}; model calls in this replay: 0; "
+                     f"config_matches_recorded: "
+                     f"{_fmt(run['replay']['config_matches_recorded'])}; "
+                     f"detector_recorded: {_fmt(run['replay']['detector_recorded'])})")
+        if not run["replay"]["config_matches_recorded"]:
+            lines.append("- **warning**: the routing config or attempt cap differs from "
+                         "the recorded run's; the recorded answers were scored under the "
+                         "config as loaded now")
     if "escalation_sweep" in run:   # only with --escalation-sweep
         lines.append("- **escalation sweep**: escalation_sweep.md (descriptive, "
-                     f"{len(run['escalation_sweep']['thresholds'])} thresholds, none judged)")
+                     f"{len(run['escalation_sweep']['thresholds'])} thresholds, none judged; "
+                     f"floor_violations {run['escalation_sweep']['floor_violations']})")
+        if run["escalation_sweep"]["floor_violations"]:
+            lines.append(f"- **process exit code**: {run['exit_code']} (a rule-8 floor "
+                         "violation at a swept threshold; the bench's own integrity code "
+                         f"above is {metrics['exit_code']})")
     if "baseline" in run:   # B67 item 6: only with a baseline candidate
         b = run["baseline"]
         lines.append(f"- **baseline**: {baseline_label(b)}, routing_policy_version "

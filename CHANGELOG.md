@@ -25,7 +25,13 @@ No migration. Offline evaluation bench only; nothing in the serving path changes
   reproduces its `metrics.json`, `choices.jsonl`, `matrix.jsonl` and `confidences.jsonl`
   byte for byte (pinned with and without `--escalation`; also checked on the one recorded
   lab run). A run recorded without `--escalation` can be replayed with it. `run.json` gains
-  a `replay` block (`model_calls: 0`, the recorded stamp, `config_matches_recorded`).
+  a `replay` block (`model_calls: 0`, the recorded stamp, `config_matches_recorded`,
+  `detector_recorded`, `choices_checked`). Every live run now stamps `run.json` `serving`
+  (the effective deployment detector and a digest of the pre-gateway serving keys, the
+  detector and `context_optimization`); a replay under different values is refused (exit
+  1, naming them). For a run that predates the stamp the replay warns, and whenever its
+  flags and routing config equal the recorded run's it refuses a `choices.jsonl` that
+  differs from the recorded one.
 - **`--escalation-sweep [LIST]`: a descriptive threshold table (needs `--escalation`, live
   or replayed).** For every threshold in `LIST` (`0.8,0.9` or `A:B:STEP`; default 0.6 to
   0.99), the baseline router arms are re-scored with only the threshold changed:
@@ -81,8 +87,8 @@ No migration. Offline evaluation bench only; nothing in the serving path changes
 ### Changed
 
 - The three escalation keys' refusal reason without `--escalation` is now "it needs
-  --escalation on a live run". Offline replay of a recorded run (`--from-run`) comes with
-  branch 2 and is not available yet.
+  --escalation on a live run" (since branch 2: "or on a recorded one replayed with
+  --from-run").
 
 ## Unreleased - B66 item 3
 

@@ -766,11 +766,21 @@ uv run python scripts/feasible_bench.py --suite S --endpoints E --from-run resul
   `--suite` or `--endpoints` whose digest is not `run.json`'s `suite_hash` /
   `endpoints_hash`; a `--seconds-per-case` other than the run's; a case whose eligible set,
   re-derived now, is not the set of endpoints the run swept (the gate, the detector or the
-  config changed); a confidence line for a row that errored, a successful row with none, a
+  config changed); a deployment detector (`serving.pii_detection`, after `SP_PII_DETECTION`)
+  or `context_optimization` config other than the one the run stamped in `run.json`
+  `serving` (they decide risk, redaction and the token count the router scores, so a
+  replay under different values is not a replay; set them back to the recorded values); a confidence line for a row that errored, a successful row with none, a
   source other than `logprob` / `default` or a figure outside [0, 1] (the replay never
   guesses one); counts that disagree with `run.json`'s `confidence` block; and `--out` equal
   to `DIR` (the replay would overwrite the recording). Also with `--live`, `--seed`,
   `--efforts`, `--keep-text` or `--check-seeds`.
+- **Runs that predate the `serving` stamp** (before B67 item 5 branch 2's fix round, e.g.
+  the 2026-12-26 lab run) cannot be checked for the detector: `run.json` `replay` says
+  `detector_recorded: false` and a warning is printed. As an end-to-end guard, whenever a
+  replay's scoring flags equal the recorded `args` (no candidate) and the routing config
+  matches, its `choices.jsonl` must equal the recorded one byte for byte, or the replay is
+  refused (exit 1) and its partial outputs removed; `replay.choices_checked` says whether
+  this guard applied.
 - **Fidelity.** With the recorded run's own flags, a replay writes the same `metrics.json`,
   `choices.jsonl`, `matrix.jsonl` and `confidences.jsonl`, **byte for byte**; a test pins
   it with and without `--escalation`. A run recorded **without** `--escalation` can be
@@ -780,7 +790,9 @@ uv run python scripts/feasible_bench.py --suite S --endpoints E --from-run resul
 - **Outputs.** As a live run's, plus `run.json` `replay` (the directory, `model_calls: 0`,
   the recorded stamp, and `config_matches_recorded`: whether the routing config and attempt
   cap loaded now are the recorded run's; if not, a warning says the recorded answers are
-  scored under the config as loaded now) and a "replayed from" line in `report.md`.
+  scored under the config as loaded now, on stderr, in `report.md` and in `check.md`) and a
+  "replayed from" line in `report.md`. Every live run (and replay) also writes `run.json`
+  `serving`.
   `mode` stays `live`: the answers are live answers. Completion text is never copied, even
   from a `--keep-text` run. A replay's own directory can be replayed again.
 
