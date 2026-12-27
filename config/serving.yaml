@@ -151,6 +151,19 @@ observability:
     # for the current contract.
     # Quoted: bare `off` is a YAML boolean, but this is a string enum.
     capture_io: "off"   # off | redacted | full
+    # B15(c) per-app Langfuse project provisioning (opt-in; both off). Uses
+    # Langfuse's organization-scoped API, an Enterprise-Edition feature on
+    # self-hosted Langfuse (LANGFUSE_EE_LICENSE_KEY); on OSS use the manual
+    # PUT /admin/applications/{id}/langfuse path instead.
+    #   provision_projects  — enables POST /admin/applications/{id}/langfuse/provision
+    #                         and the console's "Create a project for this app"
+    #   provision_on_create — also provision when an app is created (needs the above)
+    # The org key pair is read from the env vars NAMED below — never put the key
+    # itself here. See docs/guides/langfuse-per-app-projects.md.
+    provision_projects: false
+    provision_on_create: false
+    org_public_key_env: LANGFUSE_ORG_PUBLIC_KEY
+    org_secret_key_env: LANGFUSE_ORG_SECRET_KEY
 
 # Provider *availability* (infra on/off) only. Tier membership is defined by the
 # pool in routing.yaml — the single source of truth for which model is which tier.

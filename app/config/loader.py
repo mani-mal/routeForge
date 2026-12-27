@@ -138,6 +138,15 @@ def load_settings(config_dir: str = "config") -> Settings:
                              if lf_raw.get("public_host") else None) or None),
             public_key=os.environ.get("LANGFUSE_PUBLIC_KEY"),
             secret_key=os.environ.get("LANGFUSE_SECRET_KEY"),
+            # B15(c) provisioning switches; absent keys keep the safe defaults.
+            # Passed through unconverted: Pydantic's bool parsing refuses a
+            # value like "maybe" at boot instead of reading it as True.
+            provision_projects=lf_raw.get("provision_projects", False),
+            provision_on_create=lf_raw.get("provision_on_create", False),
+            org_public_key_env=str(lf_raw.get(
+                "org_public_key_env", "LANGFUSE_ORG_PUBLIC_KEY")),
+            org_secret_key_env=str(lf_raw.get(
+                "org_secret_key_env", "LANGFUSE_ORG_SECRET_KEY")),
         )
     )
 
