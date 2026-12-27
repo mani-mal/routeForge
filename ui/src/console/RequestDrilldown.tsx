@@ -12,6 +12,7 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 import { STEPS, stepMeta, TIER_COLOR, api } from "../api";
 import type { AdvisorRecord, ChatResponse, GuardLayerResult, QualityFloorRecord, RequestSummary, TraceRecord } from "../api";
+import { categoryDisplay } from "../guardCategory";
 import { TIER_HEX, SIGNAL_HEX } from "../tokens";
 import type { Tier } from "../tokens";
 import { Panel, StatTile, TierDot, formatUsd, formatUsdPrecise, formatMs, formatPct } from "../components/common";
@@ -158,7 +159,7 @@ function GuardLayerTable({ layers }: { layers: GuardLayerResult[] }) {
               <td className={`${cell} ${l.outcome === "block" ? "text-frontier font-semibold" : l.outcome === "error" ? "text-mid" : ""}`}>
                 {l.outcome}{l.error ? ` (${l.error})` : ""}
               </td>
-              <td className={cell}>{l.categories?.length ? l.categories.join(", ") : "—"}</td>
+              <td className={cell}>{l.categories?.length ? l.categories.map((c) => categoryDisplay(c, l.layer)).join(", ") : "—"}</td>
               <td className={`${cell} font-mono`}>{l.rule_ids?.length ? l.rule_ids.join(", ") : "—"}</td>
               <td className={`${cell} text-right font-mono`}>{formatMs(l.latency_ms)}</td>
             </tr>
