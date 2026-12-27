@@ -408,19 +408,27 @@ def _git_sha() -> str:
     checkout, the release commit the image was built with
     (`COMMIT_ENV_VARS`); else `"unknown"`."""
     root = Path(__file__).resolve().parents[2]
+    sha = ""
     try:
-        proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
-                              capture_output=True, text=True, timeout=5)
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root,
+                             capture_output=True, text=True, timeout=5)
+        # R2: accept git only when this repository's own root is the toplevel; an
+        # archive copy unpacked inside another repo would read that repo's HEAD.
+        if (top.returncode == 0 and top.stdout.strip()
+                and Path(top.stdout.strip()).resolve() == root):
+            proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
+                                  capture_output=True, text=True, timeout=5)
+            sha = proc.stdout.strip() if proc.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
-        proc = None
-    sha = proc.stdout.strip() if proc is not None and proc.returncode == 0 else ""
+        sha = ""
     if sha:
         try:
             diff = subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root,
                                   capture_output=True, timeout=5)
-            dirty = diff.returncode == 1
+            # git diff --quiet: 0 clean, 1 dirty; anything else is an error.
+            dirty = diff.returncode != 0
         except (OSError, subprocess.SubprocessError):
-            dirty = False
+            dirty = True   # R3: an unanswered probe is not "clean"
         return sha + (DIRTY_SUFFIX if dirty else "")
     for var in COMMIT_ENV_VARS:
         value = os.environ.get(var, "").strip()

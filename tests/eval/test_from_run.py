@@ -918,16 +918,22 @@ class _Proc:
         self.returncode, self.stdout = returncode, stdout
 
 
-def _fake_git(monkeypatch, *, head: str | None, dirty: bool = False):
+def _fake_git(monkeypatch, *, head: str | None, dirty: bool = False,
+              toplevel: str | None = None, diff_error: Exception | None = None,
+              diff_code: int | None = None):
     """`subprocess.run` as seen by `runner._git_sha`: `head=None` is no git
     checkout at all (git fails)."""
     def run(cmd, *args, **kwargs):
         if head is None:
             raise FileNotFoundError("git")
+        if cmd[:3] == ["git", "rev-parse", "--show-toplevel"]:
+            return _Proc(0, (toplevel or str(runner.Path(runner.__file__).resolve().parents[2])) + "\n")
         if cmd[:2] == ["git", "rev-parse"]:
             return _Proc(0, head + "\n")
         if cmd[:2] == ["git", "diff"]:
-            return _Proc(1 if dirty else 0)
+            if diff_error is not None:
+                raise diff_error
+            return _Proc(diff_code if diff_code is not None else (1 if dirty else 0))
         raise AssertionError(cmd)
     monkeypatch.setattr(runner.subprocess, "run", run)
 
@@ -951,6 +957,26 @@ def test_git_sha_marks_a_dirty_tree(monkeypatch):
     _fake_git(monkeypatch, head="d" * 40)
     assert REAL_GIT_SHA() == "d" * 40
     _fake_git(monkeypatch, head="d" * 40, dirty=True)
+    assert REAL_GIT_SHA() == "d" * 40 + "-dirty"
+
+
+def test_git_sha_ignores_an_enclosing_repository(monkeypatch, tmp_path):
+    """R2: a copy unpacked inside another repo must not read that repo's HEAD."""
+    for var in runner.COMMIT_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    _fake_git(monkeypatch, head="e" * 40, toplevel=str(tmp_path))
+    assert REAL_GIT_SHA() == "unknown"
+    monkeypatch.setenv("ROUTEFORGE_COMMIT", "c" * 40)
+    assert REAL_GIT_SHA() == "c" * 40
+
+
+def test_git_sha_treats_a_failed_dirty_probe_as_dirty(monkeypatch):
+    """R3: a probe that times out or errors is not evidence of a clean tree."""
+    import subprocess as sp
+    for err in (sp.TimeoutExpired("git", 5), OSError("boom")):
+        _fake_git(monkeypatch, head="d" * 40, diff_error=err)
+        assert REAL_GIT_SHA() == "d" * 40 + "-dirty"
+    _fake_git(monkeypatch, head="d" * 40, diff_code=128)
     assert REAL_GIT_SHA() == "d" * 40 + "-dirty"
 
 

@@ -61,6 +61,24 @@ describe("guardLines (B152)", () => {
       "classifier cs-1 · error timeout",
     ]);
   });
+  it("shows a sequence classifier's generic labels readably, only for the classifier layer", () => {
+    const base = { model: "pg2", outcome: "block" as const, rule_ids: [], error: null };
+    expect(
+      guardLines({
+        step: "content_guard",
+        verdict: "block",
+        layers: [
+          { ...base, layer: "classifier", categories: ["label_1"] },
+          { ...base, layer: "classifier", categories: ["label_0"] },
+          { ...base, layer: "deterministic", categories: ["label_1"] },
+        ],
+      }),
+    ).toEqual([
+      "classifier pg2 · malicious (label_1)",
+      "classifier pg2 · benign (label_0)",
+      "deterministic pg2 · label_1",
+    ]);
+  });
   it("no guard detail gives no lines", () => {
     expect(guardLines(null)).toEqual([]);
     expect(guardLines(undefined)).toEqual([]);
