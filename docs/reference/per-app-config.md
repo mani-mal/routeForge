@@ -1117,8 +1117,8 @@ sensitivity, risk class, verification — is inherited.
   renew it. Expiry is a loosening, so choose the lifetime deliberately.
 - **Safe under concurrency.** The envelope is a set of append-only observations that are
   unioned on read, so simultaneous calls of one trajectory cannot overwrite each other.
-  Expired observations are deleted hourly, one hour (`SP_TRAJECTORY_PRUNE_GRACE_HOURS`) after
-  they expire; a deleted row had already stopped counting
+  Expired observations are deleted hourly, one hour (`SP_TRAJECTORY_PRUNE_GRACE_HOURS`,
+  at least 5 minutes) after they expire; a deleted row had already stopped counting
   ([routing outcomes §12.4](routing-outcomes.md#124-pruning-expired-envelopes)).
 - **Placement and the rule's own signals only.** No protection axis changes. Redaction is
   unaffected: it works on the text of the current request.

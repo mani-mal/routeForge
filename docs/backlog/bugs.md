@@ -2675,8 +2675,8 @@ often air-gapped, and routing on a live third-party leaderboard is already decli
 `GET /admin/applications/{app_id}/trajectories[/{key}]` (admin, or a service credential for
 its own app) and a console Trajectories tab report per trajectory: calls, cost, latency,
 models, switches with cause, cached prompt tokens where reported, a re-sent-token estimate,
-placement tightenings and the live envelope. A query over `routing_outcomes`, no schema
-change. Expired envelope rows are pruned in bounded batches one grace
+placement tightenings and what the next call inherits. A query over `routing_outcomes` plus
+one additive index (`ix_routing_outcomes_app_ts`, in `scripts/migrate_app_policies.py`). Expired envelope rows are pruned in bounded batches one grace
 (`SP_TRAJECTORY_PRUNE_GRACE_HOURS`, default 1) after expiry; a property test shows pruning
 cannot change a live decision. Step 5 was delivered by B141 (`cached_prompt_tokens`). Still
 not built: client-unchoosable id binding, parent/child linkage, an explicit lowering
