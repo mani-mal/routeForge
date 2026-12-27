@@ -23,7 +23,7 @@ onboarding-relevant ones:
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Seeds the first admin login on first boot | Defaults `admin@routeforge.local` / `changeme` — **override these**. |
 | `ENCRYPTION_KEY` | Fernet key encrypting per-app Langfuse secrets and onboarded endpoint API keys at rest | 32-byte / 64-hex. Unset → Langfuse secrets stored as plaintext (dev only); an endpoint `api_key` is **refused** (`422`), never stored in clear — also when the key decodes to fewer than 32 bytes. Changing it makes stored endpoint keys undecryptable (re-enter them). |
 | `LANGFUSE_HOST` | Langfuse ingestion host | Needed for any Langfuse feature. |
-| `LANGFUSE_ORG_PUBLIC_KEY` / `LANGFUSE_ORG_SECRET_KEY` | Org-scoped keys that enable **per-app Langfuse project auto-provisioning** | Optional. Absent → all apps share the default project. |
+| `LANGFUSE_ORG_PUBLIC_KEY` / `LANGFUSE_ORG_SECRET_KEY` | Org-scoped keys used by **per-app Langfuse project provisioning** (only when `observability.langfuse.provision_projects` is on; names configurable) | Optional. Absent → provisioning refuses; all apps share the default project. |
 
 **Config files** (one owner per concern — don't restate a value across files; the
 boot-time config lint fails otherwise):
@@ -411,12 +411,15 @@ with the first violation, and nothing is saved.
 
 ## 6. Per-application observability (optional)
 
-If you set `LANGFUSE_ORG_PUBLIC_KEY` / `LANGFUSE_ORG_SECRET_KEY` (org-scoped),
-creating an application automatically creates a **dedicated Langfuse project**
-for it and stores the project's keys (secret encrypted with `ENCRYPTION_KEY`).
-The developer then sees only their own traces. This is best-effort: if Langfuse
-is unreachable or the org keys are absent, the app is still created and its
-traces land in the shared project.
+With `observability.langfuse.provision_projects: true` in `serving.yaml` and an
+org-scoped key pair in `LANGFUSE_ORG_PUBLIC_KEY` / `LANGFUSE_ORG_SECRET_KEY` (Langfuse
+Enterprise Edition on self-hosted), the app's Telemetry step offers **Create a project for
+this app** (`POST /admin/applications/{id}/langfuse/provision`), which creates a
+**dedicated Langfuse project** and stores its keys (secret encrypted with
+`ENCRYPTION_KEY`, never shown). With `provision_on_create: true` it also runs when an app is
+created. The developer then sees only their own traces. If provisioning fails, nothing is
+stored and the app's traces stay in the shared project (never raw there). RouteForge never
+deletes a Langfuse project; retire one by hand in Langfuse.
 
 Give the developer read access to their project in Langfuse, or point them at the
 `trace` array returned in every response (see the API reference).

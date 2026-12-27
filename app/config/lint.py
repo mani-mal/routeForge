@@ -185,6 +185,34 @@ class ConfigLintError(Exception):
     """Raised when a startup config invariant is violated."""
 
 
+_ENV_VAR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _langfuse_provisioning_errors(lf) -> list[str]:
+    """B15(c): the per-app project provisioning switches. The org key is named
+    by env var, never inlined, so a value that looks like a key (or is not an
+    env-var name at all) is refused -- and not echoed back into the log."""
+    errs: list[str] = []
+    if lf.provision_on_create and not lf.provision_projects:
+        errs.append("LANGFUSE_PROVISION_ON_CREATE_WITHOUT_PROVISION "
+                    "observability.langfuse.provision_on_create needs "
+                    "provision_projects: true")
+    if lf.provision_projects and not lf.enabled:
+        errs.append("LANGFUSE_PROVISION_WITHOUT_LANGFUSE "
+                    "observability.langfuse.provision_projects needs "
+                    "observability.langfuse.enabled: true")
+    for field in ("org_public_key_env", "org_secret_key_env"):
+        value = getattr(lf, field)
+        if not _ENV_VAR_NAME.match(value or ""):
+            errs.append(f"LANGFUSE_ORG_KEY_ENV_INVALID observability.langfuse.{field} "
+                        "must be the NAME of an environment variable (letters, digits, "
+                        "underscore), not the key itself")
+        elif value.lower().startswith(("pk_lf", "sk_lf")):
+            errs.append(f"LANGFUSE_ORG_KEY_ENV_INVALID observability.langfuse.{field} "
+                        "looks like a key; it must name the env var that holds it")
+    return errs
+
+
 def lint_settings(s: Settings) -> list[str]:
     errs: list[str] = []
 
@@ -559,6 +587,7 @@ def lint_settings(s: Settings) -> list[str]:
                 f"names {protected}, which carry an absolute redaction guarantee "
                 "(CLAUDE.md rules 3/8) and can never be subject to the bar")
 
+    errs.extend(_langfuse_provisioning_errors(s.serving.observability.langfuse))
     return errs
 
 

@@ -719,6 +719,28 @@ async def update_application(session: AsyncSession, app_id: str, **fields
     return app
 
 
+async def set_langfuse_creds_if_empty(session: AsyncSession, app_id: str, *,
+                                     host: str, project_id: str, public_key: str,
+                                     secret_key_enc: bytes) -> bool:
+    """Store a provisioned Langfuse credential set only while the app has none
+    (B15(c)). One conditional UPDATE, so a manual PUT or another provision
+    that commits first is never overwritten -- on SQLite and Postgres alike.
+    True when exactly one row changed; the caller commits."""
+    from sqlalchemy import update
+    stmt = (update(Application)
+            .where(Application.id == app_id,
+                   Application.langfuse_project_id.is_(None),
+                   Application.langfuse_public_key.is_(None),
+                   Application.langfuse_secret_key_enc.is_(None),
+                   Application.langfuse_host.is_(None))
+            .values(langfuse_host=host, langfuse_project_id=project_id,
+                    langfuse_public_key=public_key,
+                    langfuse_secret_key_enc=secret_key_enc)
+            .execution_options(synchronize_session=False))
+    result = await session.execute(stmt)
+    return result.rowcount == 1
+
+
 # The writable per-app policy columns — the single authority for "is this a
 # legal policy field name?". `upsert_policy` filters writes through it, and the
 # admin API validates `PolicyIn.reset` names against it (a name outside this set

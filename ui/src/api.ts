@@ -641,6 +641,9 @@ export interface DeploymentEnvelope {
   allow_app_pii_downgrade: boolean;
   // B80: absent on a server that predates quality floors.
   quality_floors?: { mode: QualityFloorMode; workloads: Record<string, number> };
+  // B15(c): observability.langfuse.enabled && provision_projects. Absent on an
+  // older server, which means "not offered".
+  langfuse_provisioning?: boolean;
 }
 
 // `deployment` is optional so the console still boots (and still authenticates)
@@ -826,7 +829,8 @@ export const adminApi = {
   logout: () => fetch("/admin/logout", opts("POST")).then(j<{ ok: boolean }>),
   apps: () => fetch("/admin/applications", { credentials: "same-origin" }).then(j<AdminApp[]>),
   createApp: (body: { id: string; name: string; owner_email?: string; default_residency?: string }) =>
-    fetch("/admin/applications", opts("POST", body)).then(j<{ application: AdminApp; token: string }>),
+    fetch("/admin/applications", opts("POST", body)).then(j<{ application: AdminApp; token: string;
+      langfuse_provisioning?: { status: "created" | "existing" | "failed"; detail?: string } }>),
   updateApp: (id: string, body: Partial<{ name: string; owner_email: string; status: string; default_residency: string }>) =>
     fetch(`/admin/applications/${id}`, opts("PATCH", body)).then(j<AdminApp>),
   guardPresets: () =>
@@ -844,6 +848,11 @@ export const adminApi = {
     verify = true) =>
     fetch(`/admin/applications/${id}/langfuse${verify ? "" : "?verify=false"}`, opts("PUT", body))
       .then(j<AdminApp & { verified: boolean; langfuse: LangfuseSummary }>),
+  // B15(c): create (or reuse) the app's own Langfuse project. Idempotent; never
+  // returns the secret key, and never overwrites credentials already set.
+  provisionLangfuse: (id: string) =>
+    fetch(`/admin/applications/${id}/langfuse/provision`, opts("POST"))
+      .then(j<AdminApp & { langfuse: LangfuseSummary; created: boolean; reused_project: boolean }>),
   deleteLangfuseCreds: (id: string) =>
     fetch(`/admin/applications/${id}/langfuse`, opts("DELETE")).then(j<AdminApp>),
   createToken: (id: string, name: string, maxSpendUsd?: number | null) =>

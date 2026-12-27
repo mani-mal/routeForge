@@ -26,6 +26,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { adminApi, getPrivacy, GOVERNANCE_NARROWINGS } from "../api";
 import type { AdminApp, AdminPolicy, DeploymentEnvelope, LangfuseSummary } from "../api";
+import { canOfferProvision, provisionNote } from "./langfuseProvision";
 import { BUILTIN_ENTITIES, PrivacyRulesEditor } from "./PrivacyRulesEditor";
 import { TokenReveal } from "./clipboard";
 import { wholeOrNull } from "./limits";
@@ -568,7 +569,16 @@ function ExemptPatternTester({ patterns }: { patterns: string[] }) {
 // reason: the two were ~1000px apart while one gates the other. Fields reset
 // after a successful save; the secret is write-only and is never rendered back,
 // before or after saving.
-function LangfuseCredsForm({ app, onSaved }: { app: AdminApp; onSaved: () => void }) {
+//
+// B15(c): when the deployment switches provisioning on, an app with no
+// credentials also gets "Create a project for this app", which asks RouteForge
+// to create the project and key through Langfuse's organization API. The
+// secret is stored server-side and never comes back to the browser.
+function LangfuseCredsForm({ app, deployment, onSaved }: {
+  app: AdminApp;
+  deployment: DeploymentEnvelope | null;
+  onSaved: () => void;
+}) {
   const [saved, setSaved] = useState<LangfuseSummary | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -634,6 +644,28 @@ function LangfuseCredsForm({ app, onSaved }: { app: AdminApp; onSaved: () => voi
     }
   }
 
+  async function provision() {
+    setBusy(true);
+    setErr(null);
+    setNote(null);
+    try {
+      const r = await adminApi.provisionLangfuse(app.id);
+      setSaved(r.langfuse);
+      resetForm();
+      setNote(provisionNote(r));
+      onSaved();
+    } catch (e) {
+      // The server's detail is content-free and names the cause (licence,
+      // unset org-key env var, unreachable host); show it verbatim.
+      setErr(e instanceof Error ? e.message : "Could not create a project.");
+      // A 409 credentials_changed_during_provision means someone else's
+      // credentials were stored meanwhile; show what is stored now.
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function remove() {
     if (!window.confirm("Remove this app's Langfuse credentials? It will share the default project again.")) return;
     setBusy(true);
@@ -683,6 +715,18 @@ function LangfuseCredsForm({ app, onSaved }: { app: AdminApp; onSaved: () => voi
           <span>secret <code className="font-mono text-gray-100">{secretShown}</code></span>
           <button type="button" onClick={startEdit} disabled={busy} className={`${btnCls} py-1`}>Edit</button>
           <button type="button" onClick={remove} disabled={busy} className={`${btnCls} py-1`}>Remove</button>
+        </div>
+      )}
+
+      {loaded && !editing && canOfferProvision(deployment, saved) && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
+          <button type="button" onClick={provision} disabled={busy} className={`${btnCls} py-1`}>
+            {busy ? "creating…" : "Create a project for this app"}
+          </button>
+          <span className="text-[11px] text-gray-500">
+            RouteForge creates a Langfuse project named <code className="font-mono">{app.id}</code> and
+            stores its key — or enter an existing project's keys below.
+          </span>
         </div>
       )}
 
@@ -1908,7 +1952,7 @@ function PolicySteps({ app, deployment, uid, open, toggle, onSaved, tokens, priv
           sit ~1000px apart with the dependency invisible. */}
       <Step n={4} title="Telemetry" summary={telemetrySummary(p, app, effCapture)} dirty={dirty[4]}
         open={open.has(4)} onToggle={() => toggle(4)}>
-        <LangfuseCredsForm key={app.id} app={app} onSaved={onSaved} />
+        <LangfuseCredsForm key={app.id} app={app} deployment={deployment} onSaved={onSaved} />
 
         <Row label="eval capture" htmlFor={`${uid}-capture`}
           hint="raw (full) goes only to this app's own project"
