@@ -35,7 +35,9 @@ No migration. Offline evaluation bench only; nothing in the serving path changes
   `git_sha` and every input digest all equal the recorded run's, a replay whose
   `choices.jsonl` differs from the recorded one is refused. Otherwise the check is
   skipped, `choices_check_skipped` names why, and a warning says fidelity is
-  unverified.
+  unverified. A run's `git_sha` now carries `-dirty` for uncommitted tracked changes
+  (which skips the check) and, with no git checkout, falls back to the image's
+  `ROUTEFORGE_COMMIT` / `RELEASE_COMMIT` before `unknown`.
 - **`--escalation-sweep [LIST]`: a descriptive threshold table (needs `--escalation`, live
   or replayed).** For every threshold in `LIST` (`0.8,0.9` or `A:B:STEP`; default 0.6 to
   0.99), the baseline router arms are re-scored with only the threshold changed:

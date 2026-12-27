@@ -59,6 +59,20 @@ SWEEP_ARMS = ("router_cold", "router_online", "router_online:breaker_off",
               "router_warm_prior")
 
 
+#: The real code-version function, before the autouse fixture patches it.
+REAL_GIT_SHA = runner._git_sha
+FIXED_SHA = "a" * 40
+
+
+@pytest.fixture(autouse=True)
+def fixed_code_version(monkeypatch):
+    """Fix round 3: every test here sees one fixed code version, so the
+    choices.jsonl guard behaves the same in a git checkout, a `git archive`
+    copy with no .git (the DGX test pod) and a dirty tree. A test that wants
+    another version patches it again."""
+    monkeypatch.setattr(runner, "_git_sha", lambda: FIXED_SHA)
+
+
 @pytest.fixture
 def no_backend(monkeypatch):
     """Fail the test if anything builds a model backend."""
@@ -892,3 +906,73 @@ def test_a_replay_of_a_stamped_run_carries_the_recorded_stamp(tmp_path, monkeypa
     assert _run(suite, eps, out, from_run=str(rec)).exit_code == 0
     assert json.loads((out / "run.json").read_text())["serving"] == \
         json.loads((rec / "run.json").read_text())["serving"]
+
+
+
+# --------------------------------------------------------------------------
+# fix round 3: the code version without git, and a dirty tree
+# --------------------------------------------------------------------------
+
+class _Proc:
+    def __init__(self, returncode, stdout=""):
+        self.returncode, self.stdout = returncode, stdout
+
+
+def _fake_git(monkeypatch, *, head: str | None, dirty: bool = False):
+    """`subprocess.run` as seen by `runner._git_sha`: `head=None` is no git
+    checkout at all (git fails)."""
+    def run(cmd, *args, **kwargs):
+        if head is None:
+            raise FileNotFoundError("git")
+        if cmd[:2] == ["git", "rev-parse"]:
+            return _Proc(0, head + "\n")
+        if cmd[:2] == ["git", "diff"]:
+            return _Proc(1 if dirty else 0)
+        raise AssertionError(cmd)
+    monkeypatch.setattr(runner.subprocess, "run", run)
+
+
+def test_git_sha_without_git_falls_back_to_the_release_commit(monkeypatch):
+    for var in runner.COMMIT_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    _fake_git(monkeypatch, head=None)
+    assert REAL_GIT_SHA() == "unknown"
+    monkeypatch.setenv("RELEASE_COMMIT", "b" * 40)
+    assert REAL_GIT_SHA() == "b" * 40
+    # The released image's runtime name (Dockerfile: ENV ROUTEFORGE_COMMIT) wins.
+    monkeypatch.setenv("ROUTEFORGE_COMMIT", "c" * 40)
+    assert REAL_GIT_SHA() == "c" * 40
+    monkeypatch.setenv("ROUTEFORGE_COMMIT", "  ")
+    assert REAL_GIT_SHA() == "b" * 40
+
+
+def test_git_sha_marks_a_dirty_tree(monkeypatch):
+    monkeypatch.setenv("ROUTEFORGE_COMMIT", "c" * 40)   # ignored when git works
+    _fake_git(monkeypatch, head="d" * 40)
+    assert REAL_GIT_SHA() == "d" * 40
+    _fake_git(monkeypatch, head="d" * 40, dirty=True)
+    assert REAL_GIT_SHA() == "d" * 40 + "-dirty"
+
+
+def test_the_dockerfile_exposes_the_commit_the_fallback_reads():
+    from tests.eval.test_runner import REPO_ROOT
+    text = (REPO_ROOT / "Dockerfile").read_text()
+    assert "ROUTEFORGE_COMMIT=${RELEASE_COMMIT}" in text
+    assert "ROUTEFORGE_COMMIT" in runner.COMMIT_ENV_VARS
+
+
+def test_a_dirty_tree_skips_the_guard_with_a_reason(tmp_path, monkeypatch, no_backend,
+                                                    capsys):
+    """The same detector swap the guard refuses on a clean tree is skipped,
+    not refused, when the code that ran is a dirty tree."""
+    monkeypatch.setattr(runner, "_git_sha", lambda: FIXED_SHA + "-dirty")
+    suite, eps, rec = _detector_run(tmp_path, monkeypatch)
+    _strip_stamp(rec)
+    no_backend()
+    _swap_detector_off(monkeypatch)
+    out = tmp_path / "o"
+    assert _run(suite, eps, out, from_run=str(rec)).exit_code == 0
+    replay = json.loads((out / "run.json").read_text())["replay"]
+    assert replay["choices_checked"] is False
+    assert "uncommitted changes" in replay["choices_check_skipped"]
+    assert "replay fidelity is unverified" in capsys.readouterr().err

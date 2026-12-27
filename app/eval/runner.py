@@ -41,6 +41,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from dataclasses import dataclass, field, replace
@@ -391,15 +392,41 @@ UNSPLIT_WARNING = ("router_floor was evaluated on the cases its bounds were "
                    "fitted on; this is not a held-out result.")
 
 
+#: Env vars the released image sets from its build args (`Dockerfile`:
+#: `ARG RELEASE_COMMIT` -> `ENV ROUTEFORGE_COMMIT`), read when there is no git
+#: checkout (a `git archive` copy, a container). `RELEASE_COMMIT` itself is
+#: accepted too, for a build that exports the arg as-is.
+COMMIT_ENV_VARS = ("ROUTEFORGE_COMMIT", "RELEASE_COMMIT")
+#: The suffix of a checkout with uncommitted changes to tracked files: the sha
+#: alone would not name the code that ran.
+DIRTY_SUFFIX = "-dirty"
+
+
 def _git_sha() -> str:
+    """The code version a run is stamped with: `git rev-parse HEAD`, plus
+    `-dirty` when tracked files have uncommitted changes; with no git
+    checkout, the release commit the image was built with
+    (`COMMIT_ENV_VARS`); else `"unknown"`."""
+    root = Path(__file__).resolve().parents[2]
     try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[2],
-            capture_output=True, text=True, timeout=5)
+        proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
+                              capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
-        return "unknown"
-    sha = proc.stdout.strip()
-    return sha if proc.returncode == 0 and sha else "unknown"
+        proc = None
+    sha = proc.stdout.strip() if proc is not None and proc.returncode == 0 else ""
+    if sha:
+        try:
+            diff = subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root,
+                                  capture_output=True, timeout=5)
+            dirty = diff.returncode == 1
+        except (OSError, subprocess.SubprocessError):
+            dirty = False
+        return sha + (DIRTY_SUFFIX if dirty else "")
+    for var in COMMIT_ENV_VARS:
+        value = os.environ.get(var, "").strip()
+        if value:
+            return value
+    return "unknown"
 
 
 def _now() -> str:
@@ -1644,6 +1671,9 @@ def _choices_guard_skip(recorded: dict, stamp: dict, config_matches: bool,
     if not rec_sha or rec_sha == "unknown" or current_sha == "unknown":
         return (f"the scoring code cannot be compared (recorded git_sha {rec_sha!r}, "
                 f"now {current_sha!r})")
+    if rec_sha.endswith(DIRTY_SUFFIX) or current_sha.endswith(DIRTY_SUFFIX):
+        return (f"the scoring code has uncommitted changes (recorded git_sha {rec_sha}, "
+                f"now {current_sha}), so the sha does not name the code that ran")
     if rec_sha != current_sha:
         return f"the scoring code differs (recorded git_sha {rec_sha}, now {current_sha})"
     rec_hashes, now_hashes = recorded.get("input_hashes"), stamp["input_hashes"]

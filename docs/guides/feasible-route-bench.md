@@ -789,8 +789,13 @@ uv run python scripts/feasible_bench.py --suite S --endpoints E --from-run resul
   (exit 1, naming what was compared) and its partial outputs removed. When any of those
   differs or was not recorded, the guard is **skipped, never refused**:
   `replay.choices_checked: false`, `replay.choices_check_skipped` names the reason, and a
-  warning says replay fidelity is unverified. (`git_sha` does not see uncommitted
-  changes. The 2026-12-26 lab run's is `unknown`, so its replays are always unverified.)
+  warning says replay fidelity is unverified. `git_sha` is `git rev-parse HEAD`, with
+  `-dirty` appended when tracked files have uncommitted changes (a dirty sha always skips
+  the guard: it does not name the code that ran). With no git checkout (a released image,
+  a `git archive` copy) it is the release commit the image was built with
+  (`ROUTEFORGE_COMMIT`, set from the `RELEASE_COMMIT` build arg, or `RELEASE_COMMIT`
+  itself), else `unknown`. The 2026-12-26 lab run's is `unknown`, so its replays are
+  always unverified.
 - **Fidelity.** With the recorded run's own flags, a replay writes the same `metrics.json`,
   `choices.jsonl`, `matrix.jsonl` and `confidences.jsonl`, **byte for byte**; a test pins
   it with and without `--escalation`. A run recorded **without** `--escalation` can be
