@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { adminApi } from "../api";
 import type { AdminApp, GuardBlock, GuardBlockLayer, RejectionsResponse } from "../api";
 import { Panel, formatUsd } from "../components/common";
+import { categoryDisplay } from "../guardCategory";
 
 const REASON_LABELS: Record<string, string> = {
   budget: "Daily budget exhausted",
@@ -35,7 +36,7 @@ export function guardLines(guard: GuardBlock | null | undefined): string[] {
   return ordered.map((l) =>
     [
       l.model ? `${l.layer} ${l.model}` : l.layer,
-      ...l.categories,
+      ...l.categories.map((c) => categoryDisplay(c, l.layer)),
       ...l.rule_ids.map((id) => `rule ${id}`),
       ...(l.error ? [`error ${l.error}`] : []),
     ].join(" · ") + (monitorOnly(l) ? " (monitor)" : ""),

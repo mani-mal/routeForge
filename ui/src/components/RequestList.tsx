@@ -4,6 +4,7 @@
 import { useState } from "react";
 import type { RequestSummary } from "../api";
 import type { BlockedRow } from "../console/streamEvents";
+import { categoryDisplay } from "../guardCategory";
 import { Panel, TierDot, formatUsdPrecise, formatMs } from "./common";
 
 type Group = { key: string; session_id: string | null; rows: RequestSummary[] };
@@ -132,7 +133,7 @@ function BlockedRowView({ b }: { b: BlockedRow }) {
   const g = b.content_guard;
   const unavailable = b.status === "content_guard_unavailable";
   const label = unavailable ? "guard unavailable" : "blocked";
-  const detail = [g?.layer, ...(g?.categories ?? []), ...(g?.rule_ids ?? []).map((id) => `rule ${id}`)]
+  const detail = [g?.layer, ...(g?.categories ?? []).map((c) => categoryDisplay(c, g?.layer)), ...(g?.rule_ids ?? []).map((id) => `rule ${id}`)]
     .filter(Boolean).join(" · ");
   return (
     <div className="rounded-md border border-frontier/50 bg-frontier/5 px-3 py-2 text-sm" data-testid="blocked-row">

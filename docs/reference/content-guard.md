@@ -260,7 +260,7 @@ error, never "safe"**.
 | `nemoguard_content_safety` | OpenAI chat with NVIDIA's content-safety prompt template | JSON `{"User Safety": "safe"\|"unsafe", "Safety Categories": "..."}`. Categories are the Aegis taxonomy, slugified. |
 | `nemoguard_jailbreak_detect` | `POST {endpoint}/classify` when the endpoint already ends in `/v1`, else `POST {endpoint}/v1/classify` (always `.../v1/classify`); body `{"input": text}` | `{"jailbreak": bool, "score": float}`. The `jailbreak` field decides; `min_score` does not override it. |
 | `granite_guardian` | OpenAI chat with `guardian_config.risk_name = "harm"` | First token `Yes` = unsafe, `No` = safe. |
-| `sequence_classifier` | vLLM `POST` to the server root `/classify`: a trailing `/v1` is stripped from the endpoint first (`http://host:8000/v1` calls `http://host:8000/classify`) (pooling models such as Prompt Guard 2) | The top label: `MALICIOUS` / `INJECTION` / `JAILBREAK` / `LABEL_1` at probability `>= min_score` is unsafe; for a two-class model whose top label is `BENIGN` / `SAFE` / `LABEL_0`, unsafe mass is `1 - p_top`. Any other label is an error. |
+| `sequence_classifier` | vLLM `POST` to the server root `/classify`: a trailing `/v1` is stripped from the endpoint first (`http://host:8000/v1` calls `http://host:8000/classify`) (pooling models such as Prompt Guard 2) | The top label: `MALICIOUS` / `INJECTION` / `JAILBREAK` / `LABEL_1` at probability `>= min_score` is unsafe; for a two-class model whose top label is `BENIGN` / `SAFE` / `LABEL_0`, unsafe mass is `1 - p_top`. Any other label is an error. The category is the model's own label, lower-cased: Prompt Guard 2 reports `label_1` for malicious, so `block_categories` and `category_actions` must use `label_1`, not a readable name (the console only displays it as "malicious (label_1)"). |
 
 **Choosing between the NemoGuard models.** In a lab test (DGX, December 2026),
 `nemoguard_content_safety` (Llama 3.1 NemoGuard 8B ContentSafety NIM 1.10.2) classified
@@ -683,10 +683,12 @@ screened for catastrophic backtracking at write time.
 
 ## Worked configs
 
-### 1. Injection-only, Prompt Guard 2 via vLLM `sequence_classifier`
+### 1. Injection-only, Prompt Guard 2 via `sequence_classifier`
 
-Run Prompt Guard 2 behind vLLM as a pooling/classify model, onboard it, then attach it. With the endpoint below, RouteForge calls `POST http://vllm-guard:8000/classify` (the `/v1` is stripped).
+Run Prompt Guard 2 behind a server that exposes `POST /classify`, onboard it, then attach it. With the endpoint below, RouteForge calls `POST http://vllm-guard:8000/classify` (the `/v1` is stripped).
 Start in `monitor`.
+
+> **Serving note.** As of vLLM v0.35.0 there is no DeBERTa sequence classifier, so vLLM cannot serve Prompt Guard 2 (an 86M DeBERTa model). The practical path is a small `transformers` CPU server that exposes `POST /classify` (the response shape in the `sequence_classifier` row above) and `GET /v1/models` (the onboarding probe). Any server with those two routes works; RouteForge does not deploy it.
 
 ```bash
 # Onboard the classifier (role=guard needs guard_protocol)
