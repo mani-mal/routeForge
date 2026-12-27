@@ -2987,6 +2987,20 @@ escalation. Still OPEN: branch 2 (`--from-run` offline replay, `--escalation-swe
 and the one coordinated live run (owner decision 1). See
 `docs/guides/feasible-route-bench.md` §6.6.
 
+**Progress (2026-12-26, branch `feat/b67-item5-branch2`):** item 5 **branch 2 built**; the
+one approved live run (owner decision 1) was made on 2026-12-26 (72 calls, all
+logprob-sourced, 0 escalations at the deployment's 0.6). `--from-run DIR` replays a
+recorded live run with **no model call** (a tripwire backend raises on `generate`; the
+gate and `feasible_set` are re-run and each case's eligible set must match the recorded
+rows), refusing, by name, a missing or inconsistent directory, a simulated run, a
+different suite or endpoint-file digest or `--seconds-per-case`. With the run's own flags
+it reproduces `metrics.json` and `choices.jsonl` byte for byte; on the recorded lab run it
+reproduces the escalation-replay table exactly. `--escalation-sweep [LIST]` writes a
+descriptive threshold table (no verdict, no Holm; a rule-8 violation at any point still
+exits 2). Item 5 is complete apart from owner follow-ups: a larger suite near the
+boundary (decision 5), and a second recorded run to check a threshold picked from the
+sweep on held-out data.
+
 **Severity:** low (the group report and the router-version check work as designed; these
 are what they do not yet cover).
 **Found:** 2026-10-07, the P2 evaluation-metrics design
