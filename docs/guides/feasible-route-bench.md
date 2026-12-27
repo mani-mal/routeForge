@@ -776,11 +776,21 @@ uv run python scripts/feasible_bench.py --suite S --endpoints E --from-run resul
   `--efforts`, `--keep-text` or `--check-seeds`.
 - **Runs that predate the `serving` stamp** (before B67 item 5 branch 2's fix round, e.g.
   the 2026-12-26 lab run) cannot be checked for the detector: `run.json` `replay` says
-  `detector_recorded: false` and a warning is printed. As an end-to-end guard, whenever a
-  replay's scoring flags equal the recorded `args` (no candidate) and the routing config
-  matches, its `choices.jsonl` must equal the recorded one byte for byte, or the replay is
-  refused (exit 1) and its partial outputs removed; `replay.choices_checked` says whether
-  this guard applied.
+  `detector_recorded: false` and a warning is printed, and a replay of such a run writes no
+  `serving` block either, so it stays unverified when replayed again (a replay of a
+  stamped run carries the recorded block forward).
+- **The `choices.jsonl` guard.** It applies only when nothing but the gate, the detector or
+  the token count could explain a difference: the same scoring flags (no candidate on
+  either side), the same base routing config and attempt cap, a known `git_sha` equal to
+  the current code's, and the same content digest (`run.json` `input_hashes`, recorded on
+  live runs and replays) for every input file the flags name (suite, endpoints,
+  `--variants`, `--baseline-candidate`, `--floor-bounds`). Then the replay's
+  `choices.jsonl` must equal the recorded one byte for byte, or the replay is refused
+  (exit 1, naming what was compared) and its partial outputs removed. When any of those
+  differs or was not recorded, the guard is **skipped, never refused**:
+  `replay.choices_checked: false`, `replay.choices_check_skipped` names the reason, and a
+  warning says replay fidelity is unverified. (`git_sha` does not see uncommitted
+  changes. The 2026-12-26 lab run's is `unknown`, so its replays are always unverified.)
 - **Fidelity.** With the recorded run's own flags, a replay writes the same `metrics.json`,
   `choices.jsonl`, `matrix.jsonl` and `confidences.jsonl`, **byte for byte**; a test pins
   it with and without `--escalation`. A run recorded **without** `--escalation` can be

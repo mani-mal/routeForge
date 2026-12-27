@@ -39,6 +39,7 @@ Offline harness code only -- never imported by the serving path.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import subprocess
 import sys
@@ -851,7 +852,13 @@ async def run_bench(suite_path: str, endpoints_path: str, *, out_dir: str,
                 baseline=baseline, esc_plan=esc_plan, replay=replay,
                 sweep=escalation_sweep,
                 stamp={"suite_hash": suite_hash, "endpoints_hash": endpoints_hash,
-                       "args": args, "started_at": started})
+                       "args": args, "started_at": started,
+                       # Fix round 2 (N1): only on a live run or a replay, so a
+                       # simulated run's `run.json` keeps its keys.
+                       **({"input_hashes": _input_hashes(
+                           suite_hash, endpoints_hash, variants_path,
+                           baseline_candidate_path, floor_bounds_path)}
+                          if live or from_run is not None else {})})
         except LeakageError as exc:
             # A signal arm's own leak guard fired (B48 global "no leakage"
             # constraint) -- a harness integrity bug, not a policy violation
@@ -1353,13 +1360,21 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
     # the same routing config, the replay's choices.jsonl must be the
     # recorded one, byte for byte; any difference means the gate, the
     # detector or the token count differs from the recorded run's.
+    #
+    # Fix round 2 (N1): the guard applies ONLY when nothing but the gate, the
+    # detector or the token count can explain a difference -- the same flags,
+    # base routing config, scoring code (git_sha) and input-file contents.
+    # When any of them differs or was not recorded, it is skipped and the
+    # replay says fidelity is unverified; it never refuses for those.
     config_matches = choices_checked = False
+    skipped: str | None = None
+    current_sha = _git_sha()
     if replay is not None:
         config_matches = (
             replay.run.get("base_routing_policy_version") == settings.routing_policy_version
             and replay.run.get("attempt_cap") == max_attempts)
-        if config_matches and _same_scoring_flags(replay.run.get("args", {}),
-                                                  stamp["args"]):
+        skipped = _choices_guard_skip(replay.run, stamp, config_matches, current_sha)
+        if skipped is None:
             choices_checked = True
             recorded_choices = Path(replay.path) / "choices.jsonl"
             if (not recorded_choices.is_file()
@@ -1367,9 +1382,13 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                 for name in ("choices.jsonl", "matrix.jsonl", "confidences.jsonl"):
                     (out / name).unlink(missing_ok=True)
                 raise ReplayError(
-                    f"--from-run {replay.path}: with the recorded run's flags and routing "
-                    "config the replay's choices.jsonl differs from the recorded one: the "
-                    "gate, the detector or the token count differs from the recorded run's")
+                    f"--from-run {replay.path}: the replay's choices.jsonl differs from the "
+                    f"recorded one. Compared under the same scoring flags, base routing "
+                    f"config {settings.routing_policy_version} with attempt cap "
+                    f"{max_attempts}, scoring code git_sha {current_sha} and input-file "
+                    f"digests {sorted(k for k, v in stamp['input_hashes'].items() if v)}, "
+                    "all equal to the recorded run's; what is left is the gate, the "
+                    "detector or the token count, which differ from the recorded run's")
 
     per_strategy = {n: strategy_metrics(case_infos, rows, choices, n)
                     for n in strategy_names}
@@ -1425,7 +1444,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
         "base_routing_policy_version": settings.routing_policy_version,
         "registry_version": registry.registry_version(),
         "seed": seed,
-        "git_sha": _git_sha(),
+        "git_sha": current_sha if replay is not None else _git_sha(),
         "mode": "live" if records else "simulated",
         "keep_text": keep_text,
         "strategies": strategy_names,
@@ -1457,7 +1476,13 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             "rows": len(confidence_lines), "sources": dict(sorted(counts.items()))}
         # Fix round 1 (I1): what acts before the gateway, so a replay can
         # refuse a different detector or context-optimization config.
-        run_stamp["serving"] = serving_stamp(settings)
+        # Fix round 2 (N2): a replay carries the RECORDED stamp forward (equal
+        # to now's whenever it exists: it was checked); a replay of an
+        # unstamped run writes none, so the next replay is unverified too.
+        if replay is None:
+            run_stamp["serving"] = serving_stamp(settings)
+        elif "serving" in replay.run:
+            run_stamp["serving"] = replay.run["serving"]
     if replay is not None:   # only then: a live run's `run.json` keeps its keys
         rec = replay.run
         run_stamp["replay"] = {
@@ -1468,6 +1493,7 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
             "config_matches_recorded": config_matches,
             "detector_recorded": "serving" in rec,
             "choices_checked": choices_checked,
+            **({"choices_check_skipped": skipped} if skipped is not None else {}),
             "note": REPLAY_NOTE}
         run_stamp["seed"] = rec.get("seed", seed)
         run_stamp["notes"]["replay"] = REPLAY_NOTE
@@ -1476,8 +1502,10 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
                   "(detector_recorded: false); its detector and context-optimization "
                   "config cannot be checked"
                   + ("; choices.jsonl matched the recorded run's" if choices_checked
-                     else "; flags differ from the recorded run's, so choices.jsonl "
-                     "could not be checked either"), file=sys.stderr)
+                     else "; choices.jsonl could not be checked either"), file=sys.stderr)
+        if skipped is not None:
+            print(f"feasible_bench: warning: replay fidelity is unverified: the "
+                  f"choices.jsonl check was skipped because {skipped}", file=sys.stderr)
         if not run_stamp["replay"]["config_matches_recorded"]:
             print("feasible_bench: warning: the routing config or attempt cap differs "
                   "from the recorded run's; the replay scores the recorded answers under "
@@ -1570,6 +1598,63 @@ async def _run_loaded(*, cases, specs, settings, registry, detector,
 #: and the descriptive sweep.
 _NON_SCORING_ARGS = frozenset({"suite", "endpoints", "live", "keep_text", "seed",
                                "from_run", "escalation_sweep", "efforts"})
+
+
+#: The file-valued flags whose CONTENT a replay's choices depend on.
+_FILE_FLAGS = ("variants", "baseline_candidate", "floor_bounds")
+
+
+def _file_digest(path: str | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _input_hashes(suite_hash: str, endpoints_hash: str, variants: str | None,
+                  baseline_candidate: str | None, floor_bounds: str | None) -> dict:
+    """`run.json` `input_hashes` (fix round 2, N1): the content digest of
+    every input file the flags name, `None` for a flag not given."""
+    return {"suite": suite_hash, "endpoints": endpoints_hash,
+            "variants": _file_digest(variants),
+            "baseline_candidate": _file_digest(baseline_candidate),
+            "floor_bounds": _file_digest(floor_bounds)}
+
+
+def _choices_guard_skip(recorded: dict, stamp: dict, config_matches: bool,
+                        current_sha: str) -> str | None:
+    """Why the choices.jsonl guard cannot apply to this replay, or None when
+    it does: everything except the gate, the detector and the token count
+    must be the recorded run's -- the scoring flags (no candidate), the base
+    routing config, a KNOWN and equal git_sha, and every named input file's
+    content digest."""
+    rec_args, now_args = recorded.get("args", {}), stamp["args"]
+    if "candidate" in rec_args or "candidate" in now_args:
+        return "a candidate is checked"
+    if not _same_scoring_flags(rec_args, now_args):
+        pick = lambda a: {k: v for k, v in a.items() if k not in _NON_SCORING_ARGS}  # noqa: E731
+        r, n = pick(rec_args), pick(now_args)
+        diff = sorted(k for k in set(r) | set(n) if r.get(k) != n.get(k))
+        return f"the scoring flags differ from the recorded run's ({', '.join(diff)})"
+    if not config_matches:
+        return "the base routing config or attempt cap differs from the recorded run's"
+    rec_sha = recorded.get("git_sha")
+    if not rec_sha or rec_sha == "unknown" or current_sha == "unknown":
+        return (f"the scoring code cannot be compared (recorded git_sha {rec_sha!r}, "
+                f"now {current_sha!r})")
+    if rec_sha != current_sha:
+        return f"the scoring code differs (recorded git_sha {rec_sha}, now {current_sha})"
+    rec_hashes, now_hashes = recorded.get("input_hashes"), stamp["input_hashes"]
+    for flag in _FILE_FLAGS:
+        if now_hashes.get(flag) is None:
+            continue
+        if rec_hashes is None or rec_hashes.get(flag) is None:
+            return f"the recorded run has no content digest for its {flag} file"
+        if rec_hashes[flag] != now_hashes[flag]:
+            return f"the {flag} file's content differs from the recorded run's"
+    return None
 
 
 def _same_scoring_flags(recorded: dict, now: dict) -> bool:

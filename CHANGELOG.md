@@ -29,9 +29,13 @@ No migration. Offline evaluation bench only; nothing in the serving path changes
   `detector_recorded`, `choices_checked`). Every live run now stamps `run.json` `serving`
   (the effective deployment detector and a digest of the pre-gateway serving keys, the
   detector and `context_optimization`); a replay under different values is refused (exit
-  1, naming them). For a run that predates the stamp the replay warns, and whenever its
-  flags and routing config equal the recorded run's it refuses a `choices.jsonl` that
-  differs from the recorded one.
+  1, naming them). For a run that predates the stamp the replay warns and stays unverified
+  in its own `run.json`. Live runs and replays also record `input_hashes` (suite,
+  endpoints, variants, baseline-candidate, floor-bounds). When the flags, base config,
+  `git_sha` and every input digest all equal the recorded run's, a replay whose
+  `choices.jsonl` differs from the recorded one is refused. Otherwise the check is
+  skipped, `choices_check_skipped` names why, and a warning says fidelity is
+  unverified.
 - **`--escalation-sweep [LIST]`: a descriptive threshold table (needs `--escalation`, live
   or replayed).** For every threshold in `LIST` (`0.8,0.9` or `A:B:STEP`; default 0.6 to
   0.99), the baseline router arms are re-scored with only the threshold changed:

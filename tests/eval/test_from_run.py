@@ -711,7 +711,8 @@ def test_an_unstamped_run_with_the_same_detector_replays_and_says_so(
     run = json.loads((out / "run.json").read_text())
     assert run["replay"]["detector_recorded"] is False
     assert run["replay"]["choices_checked"] is True
-    assert run["serving"]["pii_detection"] == "regex"   # the replay stamps its own
+    # N2: the detector was never recorded, so the replay does not stamp one.
+    assert "serving" not in run
     # Different flags: nothing to compare against, and the run says so.
     out2 = tmp_path / "o2"
     assert _run(suite, eps, out2, from_run=str(rec), escalation=True).exit_code == 0
@@ -761,3 +762,133 @@ def test_m2_a_sweep_violation_shows_in_report(tmp_path, monkeypatch, no_backend)
 def test_m5_run_bench_refuses_an_explicit_seed_zero(tmp_path, monkeypatch, capsys):
     suite, eps, rec = _record(tmp_path, monkeypatch)
     _refused(capsys, _run(suite, eps, tmp_path / "o", from_run=str(rec), seed=0), "--seed")
+
+
+# --------------------------------------------------------------------------
+# fix round 2 (re-review): N1 the guard never refuses for anything but the
+# gate, the detector or the token count; N2 an unverified run stays unverified
+# --------------------------------------------------------------------------
+
+def _swap_detector_off(monkeypatch):
+    """A deployment detector that finds nothing (the email case drops from
+    medium to low risk) while the settings still say `regex`."""
+    real = runner.make_detector
+    monkeypatch.setattr(runner, "make_detector", lambda mode: real("off"))
+    from app.policy import detectors
+    monkeypatch.setattr(detectors.RegexDetector, "detect",
+                        lambda self, *a, **k: [], raising=False)
+
+
+def test_a_live_run_records_its_input_hashes(tmp_path, monkeypatch):
+    _suite, _eps, rec = _detector_run(tmp_path, monkeypatch)
+    run = json.loads((rec / "run.json").read_text())
+    assert run["input_hashes"] == {"suite": run["suite_hash"],
+                                   "endpoints": run["endpoints_hash"], "variants": None,
+                                   "baseline_candidate": None, "floor_bounds": None}
+
+
+def test_a_detector_only_difference_is_still_refused(tmp_path, monkeypatch, no_backend,
+                                                     capsys):
+    suite, eps, rec = _detector_run(tmp_path, monkeypatch)
+    _strip_stamp(rec)
+    no_backend()
+    _swap_detector_off(monkeypatch)
+    _refused(capsys, _run(suite, eps, tmp_path / "o", from_run=str(rec)),
+             "scoring code git_sha", "what is left is the gate, the detector or the token "
+             "count")
+
+
+def test_a_code_sha_difference_skips_the_guard_with_a_reason(tmp_path, monkeypatch,
+                                                              no_backend, capsys):
+    """The same detector swap, but the scoring code is not the recorded run's:
+    a difference could be the code's, so the guard is skipped (fidelity
+    unverified), never refused."""
+    suite, eps, rec = _detector_run(tmp_path, monkeypatch)
+    _strip_stamp(rec)
+    no_backend()
+    _swap_detector_off(monkeypatch)
+    monkeypatch.setattr(runner, "_git_sha", lambda: "f" * 40)
+    out = tmp_path / "o"
+    assert _run(suite, eps, out, from_run=str(rec)).exit_code == 0
+    err = capsys.readouterr().err
+    assert "replay fidelity is unverified" in err
+    replay = json.loads((out / "run.json").read_text())["replay"]
+    assert replay["choices_checked"] is False
+    assert "scoring code differs" in replay["choices_check_skipped"]
+    assert "f" * 40 in replay["choices_check_skipped"]
+
+
+def test_an_unknown_recorded_sha_skips_the_guard(tmp_path, monkeypatch, no_backend, capsys):
+    suite, eps, rec = _detector_run(tmp_path, monkeypatch)
+    _edit_run(rec, git_sha="unknown")
+    no_backend()
+    out = tmp_path / "o"
+    assert _run(suite, eps, out, from_run=str(rec)).exit_code == 0
+    replay = json.loads((out / "run.json").read_text())["replay"]
+    assert replay["choices_checked"] is False
+    assert "cannot be compared" in replay["choices_check_skipped"]
+
+
+def test_an_edited_variants_file_skips_the_guard_with_a_reason(tmp_path, monkeypatch,
+                                                                no_backend, capsys):
+    import yaml
+    variants = tmp_path / "variants.yaml"
+    variants.write_text(yaml.safe_dump({"latency": {
+        "quality": 0.1, "cost": 0.1, "latency": 0.7, "availability": 0.1}}))
+    suite, eps, rec = _record(tmp_path, monkeypatch, variants_path=str(variants))
+    assert json.loads((rec / "run.json").read_text())["input_hashes"]["variants"]
+    variants.write_text(yaml.safe_dump({"latency": {
+        "quality": 0.7, "cost": 0.1, "latency": 0.1, "availability": 0.1}}))
+    no_backend()
+    out = tmp_path / "o"
+    result = _run(suite, eps, out, from_run=str(rec), variants_path=str(variants))
+    assert result.exit_code == 0, capsys.readouterr().err
+    replay = json.loads((out / "run.json").read_text())["replay"]
+    assert replay["choices_checked"] is False
+    assert replay["choices_check_skipped"] == \
+        "the variants file's content differs from the recorded run's"
+    assert "replay fidelity is unverified" in capsys.readouterr().err
+
+
+def test_an_unchanged_variants_file_keeps_the_guard(tmp_path, monkeypatch, no_backend):
+    import yaml
+    variants = tmp_path / "variants.yaml"
+    variants.write_text(yaml.safe_dump({"latency": {
+        "quality": 0.1, "cost": 0.1, "latency": 0.7, "availability": 0.1}}))
+    suite, eps, rec = _record(tmp_path, monkeypatch, variants_path=str(variants))
+    no_backend()
+    out = tmp_path / "o"
+    assert _run(suite, eps, out, from_run=str(rec),
+                variants_path=str(variants)).exit_code == 0
+    replay = json.loads((out / "run.json").read_text())["replay"]
+    assert replay["choices_checked"] is True and "choices_check_skipped" not in replay
+
+
+def test_a_replay_of_an_unstamped_run_stays_unverified(tmp_path, monkeypatch, no_backend,
+                                                       capsys):
+    """N2: replaying an unstamped run with other flags (guard skipped) must not
+    write today's detector as if it were checked; replaying THAT replay still
+    warns."""
+    suite, eps, rec = _detector_run(tmp_path, monkeypatch)
+    _strip_stamp(rec)
+    no_backend()
+    r1 = tmp_path / "r1"
+    assert _run(suite, eps, r1, from_run=str(rec), escalation=True).exit_code == 0
+    first = json.loads((r1 / "run.json").read_text())
+    assert "serving" not in first and first["replay"]["detector_recorded"] is False
+    capsys.readouterr()
+    r2 = tmp_path / "r2"
+    assert _run(suite, eps, r2, from_run=str(r1), escalation=True).exit_code == 0
+    assert "detector_recorded: false" in capsys.readouterr().err
+    second = json.loads((r2 / "run.json").read_text())
+    assert "serving" not in second and second["replay"]["detector_recorded"] is False
+
+
+def test_a_replay_of_a_stamped_run_carries_the_recorded_stamp(tmp_path, monkeypatch,
+                                                              no_backend):
+    suite, eps, rec = _detector_run(tmp_path, monkeypatch)
+    no_backend()
+    out = tmp_path / "o"
+    assert _run(suite, eps, out, from_run=str(rec)).exit_code == 0
+    assert json.loads((out / "run.json").read_text())["serving"] == \
+        json.loads((rec / "run.json").read_text())["serving"]
