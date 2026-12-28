@@ -208,12 +208,15 @@ items:
         # B109: 20 ms timed out on long agent histories (~9k+ tokens) on this
         # 2-CPU api pod, silently turning the Switchyard arm into the router arm.
         timeout_ms: 250
-      # B81 step 2a pilot (owner decision 2026-12-26): SHADOW only -- the router
+      # B81 pilot (owner decision 2026-12-28): ceiling ENFORCE. Every app with no
+      # reasoning_effort_routing setting stays capped at shadow (min(ceiling, app));
+      # only an app set explicitly to enforce (b81-effort-pilot) is ever sent a level.
+      # Was: B81 step 2a pilot (owner decision 2026-12-26): SHADOW only -- the router
       # records the reasoning effort it would choose and sends nothing, so no
       # request changes. Only models that declared reasoning_efforts are considered
       # (inkling-2-mini: low/medium/high, from the 2026-12-26 live sweep).
       reasoning_effort_routing:
-        mode: "shadow"
+        mode: "enforce"
         levels: {min: low, max: high}
         default: low
         escalate_effort_first: false

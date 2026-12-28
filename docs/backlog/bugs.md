@@ -492,6 +492,14 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
+## B153 — Editing an onboarded model without `api_key_env` drops an env-sourced key and disables the model  🔴 OPEN
+
+**Found 2026-12-28 (lab).** `PUT /admin/infra/models/{slug}` with a body that copies every field of `GET /admin/infra/models` except the key fields (the GET never returns the key, only `api_key_env` / `api_key_source` / a hint) cleared `api_key_env` on an env-sourced row. The re-probe then got 401 and the model was saved `enabled: false` (qwen3.8-27b, disabled for about a minute; no request failed, since no app was routed to it then).
+
+**Why it surprises:** `_resolved_api_key(..., preserve=True)` preserves a stored encrypted key when the body omits it, but not an env-variable name, so a "change one field" edit silently changes credentials.
+
+**Fix:** treat an omitted `api_key_env` like an omitted `api_key`: keep the existing value, and clear it only on an explicit `null` (or a separate clear flag). Add a test that a PUT omitting both key fields leaves an env-sourced row's `api_key_env` and probe status unchanged. Consider a PATCH route for single-field edits.
+
 ## B152 — Console can't show which guard layer, rule or category blocked a request  ✅ FIXED
 
 **Fixed:** `routing_outcomes.guard_block` (migration in `scripts/migrate_app_policies.py`), `guard` on `/admin/rejections`, one line per layer in the Rejections panel. Tests: `tests/guard/test_guard_block_detail.py` (`test_deterministic_block_records_layer_category_rule_and_surfaces_in_rejections`, `test_only_non_allow_layers_are_recorded_and_no_score_or_cost`, `test_classifier_error_in_enforce_records_error_code`, `test_output_check_refusal_records_the_output_step`, `test_ok_and_monitor_would_block_rows_have_null_guard_block`, `test_rejection_without_a_guard_block_has_guard_null`); `ui/src/admin/RejectionsPanel.test.ts` (`guardLines`). The original report follows.
@@ -1888,6 +1896,15 @@ proposal's "uncertainty-aware routing". Add to its scope:
   is reported, not hidden.
 
 ## B81 — FEATURE: reasoning effort as a routing choice  🟡 STEP 2a DONE, PILOT MOVING to a non-opencode test app (owner, 2026-12-28)
+
+**Pilot result (2026-12-28, lab, test app `b81-effort-pilot`, qwen3.8-27b):** first live run of `enforce`.
+- `inkling-2-mini` stayed opencode-only (DevFoundry declined to widen its allowlist), so the pilot used qwen3.8-27b. Its declared levels are `low, medium, xhigh` (it rejects `high`; `xhigh` is its default).
+- Sweep, 30 graded cases per level: 30/30 correct at every level; median completion tokens 55 / 57 / 57 (low / medium / xhigh), 44 with none sent.
+- Shadow pass, 90 cases: 90/90 correct, shadow level `low` on every row, nothing sent.
+- Enforce pass, 180 cases, sample rate 0.8: 141 treatment (sent `low`) and 39 control; all served and graded correct; `effort_report` verdict `no_loss_detected` on feedback, escalation, length and empty-reply rates; cost and token differences are within noise.
+- Limits: the extended suite's tasks are too easy to show any quality effect of effort, so this run validates the mechanism (sending, arms, feedback, report), not the value. A harder task set is needed for that.
+- The lab ceiling is now `enforce` (ConfigMap, owner-approved); every app without a setting stays capped at shadow. The pilot app's token is revoked.
+- The pilot app uses `pii_detection: regex`: Presidio redacted plain numbers in the prompts as DATE_TIME (the B20/B122 false-positive family).
 
 **Owner decision 2026-12-28:** the shadow pilot on opencode is ended. In about 24 hours, 95.2% of its requests abstained under the high-risk hard abstain (owner decision 3, which stays absolute), so more opencode days add almost nothing. The pilot moves to a new non-opencode lab test app with low- and medium-risk traffic, on-prem only. RouteForge's session drives that traffic itself, after a DevFoundry ping each time. Step 2b's per-pair work also needs mimo-v2.6-flash and inkling-2-small reachable for an `--efforts` sweep.
 
