@@ -23,10 +23,13 @@ PRICE = {CHEAP: (0.2, 0.8), CAPABLE: (1.0, 4.0)}  # USD per 1M input, output
 APP = {"A": "b121-a-cheap", "D": "b121-d-switchyard", "B": "b121-b-capable"}
 SEED = "12345"
 PLAN = "ab" * 32
-COLUMNS = ["spec_id", "arm", "attempt_ids", "attempt1_id", "validation_attempt1", "scripted_check",
-           "failure_class", "failure_class_platform", "failure_category", "failure_reason",
-           "failure_evidence", "final_state", "kind", "started_at", "ended_at", "run_label", "seed",
-           "plan_sha256", "study", "scripted_check_isolation", "scripted_check_manual"]
+# DevFoundry's stated column order (devfoundry-export-schema.md, with Update 2's three
+# columns after plan_sha256).
+COLUMNS = ["spec_id", "kind", "arm", "project", "status", "attempt_ids", "diagnosis_attempt_ids",
+           "repair_attempt_ids", "attempt1_id", "attempt_count", "validation_attempt1", "final_state",
+           "scripted_check", "started_at", "ended_at", "failure_reason", "failure_category",
+           "failure_class", "failure_evidence", "failure_class_platform", "study", "run_label", "seed",
+           "plan_sha256", "scripted_check_isolation", "manual_review", "manual_verdict"]
 
 SNAPSHOT = {"settings": {"routing": {"tiers": ["cheap", "mid", "frontier"]}},
             "onboarded": [
@@ -59,20 +62,23 @@ def scenario(n: int, a_pass: set[int], d_pass: set[int], b_pass: set[int], *,
             ok = i in passes[arm]
             sess = f"att-{spec_id(i)}-{arm}"
             rows.append({
-                "spec_id": spec_id(i), "arm": arm, "attempt_ids": sess, "attempt1_id": sess,
+                "spec_id": spec_id(i), "arm": arm, "project": APP[arm], "status": "done",
+                "attempt_ids": sess, "diagnosis_attempt_ids": "", "repair_attempt_ids": "",
+                "attempt1_id": sess, "attempt_count": "1",
                 "validation_attempt1": "passed" if ok else "failed",
                 "scripted_check": "passed" if ok else "failed",
                 "failure_class": "none" if ok else "agent",
                 "failure_class_platform": "none" if ok else "agent",
-                "failure_category": "none" if ok else "validation_failure",
+                # A pass carries no failure category: the natural export encoding (review C1).
+                "failure_category": "" if ok else "validation_failure",
                 "failure_reason": "" if ok else "hidden tests failed",
-                "failure_evidence": "validation=passed" if ok else "validation=failed",
+                "failure_evidence": "" if ok else "validation=failed",
                 "final_state": "awaiting_review" if ok else "failed",
                 "kind": "issue-resolver" if i % 2 == 0 else "ci-repair",
                 "started_at": start.isoformat(), "ended_at": end.isoformat(),
                 "run_label": "b121-trial" if i < trial else "b121-run1",
                 "seed": SEED, "plan_sha256": PLAN, "study": "b121",
-                "scripted_check_isolation": "bwrap", "scripted_check_manual": "false"})
+                "scripted_check_isolation": "bwrap", "manual_review": "", "manual_verdict": ""})
             for k, prompt in enumerate((100_000, 150_000, 200_000)):
                 model = {"A": CHEAP, "B": CAPABLE, "D": CHEAP if k == 0 else CAPABLE}[arm]
                 rid += 1

@@ -332,8 +332,11 @@ The first **10 specs** of the frozen order, all three arms, on the study tokens.
    D's and B's verdicts are scored but stay sealed, so nobody sees D − A before the run.
 3. **Ping: done**, with the end time and the spend per token.
 4. **Projections** (by the analysis script's trial mode, §7.1):
-   - each arm's cost for 100 specs = its mean trial cost per spec × 100, plus what was
-     already spent (calibration and trial);
+   - each arm's study-token cost for 100 specs = its mean trial cost per spec × 100. The
+     trial specs are specs 1–10 of the 100, so trial spend is counted once, inside this
+     figure, and never added again;
+   - the projected total = the three arms' projections + the calibration spend (calibration
+     runs on its own tokens, §2.4, so it enters the total and no arm's cap check);
    - A's trial success rate;
    - lab time for 100 specs from the trial's wall-clock time per spec.
 5. **Stop and return to the owner** if any of these holds:
@@ -341,7 +344,10 @@ The first **10 specs** of the frozen order, all three arms, on the study tokens.
    - any arm's projection exceeds its cap;
    - A's trial success is outside **45–75%**;
    - the projected lab time exceeds **30 h**;
-   - any constraint violation (§7.3).
+   - any constraint violation (§7.3);
+   - any attempt hit a credential-cap 429 (`insufficient_quota`): §6.7 pauses the run;
+   - the export has no `scripted_check_isolation` column (§9 item 3a: nothing is scored
+     without F-1230 isolation).
 6. **Otherwise the full run goes ahead.** The 10 trial specs count as specs 1–10, because
    nothing changed and the stop rule looked at nothing that decides a gate. If anything
    changes after the trial (tasks, config, caps, models), the trial is void and not pooled.
@@ -439,6 +445,13 @@ training data).
 
 - §5a: single attempt, symmetric exclusion of infra failures, the failure-class mapping,
   timeouts count as agent, blind manual review, the >10% exclusion rule.
+  **One change, pending the owner's confirmation (2026-12-28, before any data):** the
+  mechanical rule (a session whose RouteForge rows show `backend_failed`, a 5xx or a
+  non-budget `no_eligible` is infra) applies to **every** session, whatever the task's
+  outcome. This replaces B109 §5a's last bullet, which kept such a session when its task
+  succeeded. Why: gating on the outcome makes exclusion depend on it, which can favour the
+  arm with more 5xx exposure (D on glm). The analysis script reports how many passed
+  sessions this excludes, and the §5e view still re-includes them as failures.
 - §5e: `--gateway-infra` evidence and the sensitivity view that scores gateway-infra
   sessions as failures.
 - §5g: no probes, and the cross-traffic report.
@@ -461,17 +474,28 @@ training data).
 | §5e and §5g | `scripts/b121_analysis.py --mode full` | written; §5e reads DevFoundry's `failure_class_platform` |
 
 **Analysis.** `scripts/b121_analysis.py` reads DevFoundry's attempt export (CSV, JSON or
-NDJSON; joined on `attempt_ids` = `routing_outcomes.session`) and RouteForge's
-`/admin/outcomes/export` NDJSON. Optional inputs: `--config-snapshot`
-(`GET /admin/config-snapshot`, for prices and tiers), `--advisor-latency`, and the frozen
-`--policy-yaml` / `--routing-yaml`. Its thresholds are this file's. It is offline and
-deterministic: the bootstrap seed is the export's plan seed unless `--seed` is given.
+NDJSON, columns as in `docs/features/b121-study/devfoundry-export-schema.md`; joined on
+`attempt_ids` = `routing_outcomes.session`) and RouteForge's `/admin/outcomes/export`
+NDJSON. Its thresholds are this file's. It is offline and deterministic. Other inputs:
+
+- `--seed`: **required in full mode**, the plan seed `int(main_sha[:8], 16)` at the freeze
+  (§3). The export's `seed` column is not assumed to be it; a difference is noted.
+- `--config-snapshot` (`GET /admin/config-snapshot`): prices and tiers, for §5.2 and §5.3.
+- `--usage-export` (a `usage_records` CSV for the window: `application_id`, `cost_usd`) and
+  `--token-spend` (JSON, each study token's `spent_usd`): the §5.1 cross-check. A gap above
+  max($0.01, 0.1%) is reported. Without them, the report says the check was not done.
+- `--advisor-latency`, the frozen `--policy-yaml` / `--routing-yaml`, and
+  `--expect-plan-sha256` (fails unless the export's `plan_sha256` matches).
+
+Outcome rows of the study apps that join no analysed attempt are counted and costed per
+app, never dropped; in-window orphan cost above $0.01 is flagged.
 
 - `--mode trial` (§6.2): prints only A's success rate, each arm's cost and projected cost,
-  and the projected lab time, and evaluates every stop rule (plus a §6.7 credential-cap
-  429). D's and B's verdicts are dropped when the export is loaded, so they are never
-  computed. It exits 3 if any rule fires.
-- `--mode full` (§7.2): applies the §5a/§6.7 exclusions and the §9 item 3a isolation
+  and the projected lab time, and evaluates every §6.2 stop rule. D's and B's rows are
+  rebuilt from a whitelist of non-verdict columns before anything else reads them, so
+  their verdicts are never computed. It exits 3 if any rule fires.
+- `--mode full` (§7.2): applies the §5a/§6.7 exclusions (the §5a mechanical rule on every
+  session, whatever its outcome), the §9 item 3a isolation exclusion and the manual-review
   exclusion, checks the validity rules, and gives the verdict on recorded cost, the
   sensitivity views (§5e, warm prefix, cold on switch), the secondary measures and the
   §5g summary, in `report.json` and `report.md`. It exits 4 on a constraint violation.
@@ -499,7 +523,17 @@ runs**.
 The result is **INCONCLUSIVE** if any of these holds:
 
 - A's success in the analysed run is outside 45–75%;
-- more than 10% of specs are excluded;
+- more than 10% of specs are excluded. Exclusions include §5a/§6.7 infra, rows not run under
+  full isolation (§9 item 3a), and **rows check.py flagged for manual review
+  (`manual_review` non-empty) that have no `manual_verdict` yet**: such a row is not
+  evaluable, so its spec is excluded from all three arms, like infra, and counted on its
+  own line. The rules mirror DevFoundry's scorer: a flagged row succeeds only when
+  `validation_attempt1`, `scripted_check` and `manual_verdict` are all `passed`;
+  `manual_verdict: failed` fails it; any other value on a flagged row refuses the file; a
+  stray `manual_verdict` on an unflagged row is ignored. In the trial (§6.2), exclusions are
+  reported only as an unlabelled total, never by arm or spec, so D's and B's flags stay
+  sealed;
+- any row has `attempt_count` above 1 (the one-attempt rule, §3);
 - more than 5% of D's calls have an advisor fallback of `timeout` or `error`;
 - the gates fall in neither the pass nor the fail region (§4);
 - the owner stopped the run early on budget.

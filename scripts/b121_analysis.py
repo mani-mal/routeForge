@@ -10,7 +10,8 @@ switch prefix, price book, and the `--switch-cost` report as a cross-check, §5.
         --devfoundry trial-export.csv --outcomes outcomes.ndjson --out results/trial
     uv run python scripts/b121_analysis.py --mode full \\
         --devfoundry run-export.csv --outcomes outcomes.ndjson \\
-        --config-snapshot snapshot.json [--advisor-latency advisor_latency.csv] --out results/run1
+        --config-snapshot snapshot.json --seed <plan seed> [--advisor-latency advisor_latency.csv] \
+        [--usage-export usage.csv] [--token-spend spend.json] --out results/run1
 
 Modes:
   trial  §6.2. Prints ONLY A's success rate, each arm's cost and projected full-run cost,
@@ -20,12 +21,17 @@ Modes:
          (§5e gateway-infra as failure, warm prefix, cold on switch), secondary measures (§4)
          and the §5g cross-traffic summary. Writes report.json and report.md.
 
-Exit codes: 0 ok; 1 input or schema error; 2 isolation column missing (refused unless
---allow-missing-isolation); 3 a trial stop rule fired; 4 full mode found a constraint
-violation (§7.3: the study stops).
+Exit codes: 0 ok; 1 input or schema error (a missing column, a value outside its set,
+a spec under two labels, a session shared by two attempts, no --seed in full mode);
+2 isolation column missing (refused unless --allow-missing-isolation); 3 a trial stop
+rule fired; 4 full mode found a constraint violation (§7.3: the study stops).
 
-Deterministic: the bootstrap seed is the export's plan seed unless --seed is given; no
-clock is read; JSON keys are sorted.
+Full mode requires --seed, the pre-registered plan seed (§3). Deterministic: no clock is
+read, JSON keys are sorted, and report.json records the Python version (random.Random's
+stream is fixed only within one version).
+
+Optional §5.1 inputs: --usage-export (usage_records CSV) and --token-spend (JSON). Without
+them the report says the cross-check was not done.
 """
 from __future__ import annotations
 
@@ -56,40 +62,46 @@ from app.eval.uncertainty import interval_of  # noqa: E402
 # =====================================================================================
 # INPUT SCHEMA -- DevFoundry attempt export (one row per spec x arm x run label).
 #
-# Names follow the coordinator's note on DevFoundry's fixed export schema (2026-12-28)
-# and B109's `devfoundry.b109.results/1` export. Accepted file forms: CSV, JSON
-# (`{"rows": [...]}` or a list) or NDJSON. `attempt_ids` is a `;`-joined string (CSV) or
-# a list; each id is a `routing_outcomes.session`. `validate_rows` fails loudly on a
-# missing required column.
+# Names follow DevFoundry's stated export schema (2026-12-28, DevFoundry main 69595d716, with
+# Updates 2 and 3, confirmed): docs/features/b121-study/devfoundry-export-schema.md. Accepted file
+# forms: CSV (lists joined with `;`, booleans `true`/`false`), JSON (`{"rows": [...]}` or a
+# list) or NDJSON. Each id in `attempt_ids` is a `routing_outcomes.session`; for ci-repair it
+# already includes the diagnosis's and the repair's attempts. `validate_rows` fails loudly
+# (exit 1) on a missing required column or a value outside the sets below.
 # =====================================================================================
 REQUIRED_COLUMNS = (
-    "spec_id",              # frozen spec id
-    "arm",                  # A | D | B
-    "attempt_ids",          # ';'-joined attempt ids == routing_outcomes.session
-    "attempt1_id",          # the scored attempt; must be one of attempt_ids
-    "validation_attempt1",  # "passed" | anything else
-    "scripted_check",       # "passed" | anything else (hidden tests + check.py)
-    "failure_class",        # none | agent | infra   (B109 §5a, with the §6.7 amendment)
-    "failure_class_platform",  # none | agent | infra, platform view (§5e sensitivity)
-    "started_at", "ended_at",  # ISO-8601 per attempt (§5g, lab time)
-    "run_label",            # b121-trial | b121-run1 (others, e.g. calibration, ignored)
-    "seed",                 # the plan seed, int(main_sha[:8], 16)
-    "plan_sha256",          # sha256 of the frozen plan; one value across analysed rows
-    "study",                # "b121"
+    "spec_id", "kind", "arm",          # arm: A | D | B; kind: issue-resolver | ci-repair
+    "attempt_ids",                     # ';'-joined attempt ids == routing_outcomes.session
+    "attempt1_id",                     # the scored attempt; must be one of attempt_ids
+    "attempt_count",                   # integer >= 1; > 1 breaks the one-attempt rule (§3)
+    "validation_attempt1",             # VALIDATION_VALUES
+    "scripted_check",                  # SCRIPTED_CHECK_VALUES (hidden tests + check.py)
+    "final_state",
+    "failure_category", "failure_reason", "failure_evidence",
+    "failure_class",                   # CLASS_VALUES (B109 §5a + the §6.7 amendment)
+    "failure_class_platform",          # CLASS_VALUES, the view without gateway infra (§5e)
+    "started_at", "ended_at",          # UTC ISO-8601 (§5g, lab time)
+    "run_label",                       # b121-trial | b121-run1 (others, e.g. calibration, ignored)
+    "seed",                            # an integer; NOT assumed to be the plan seed (see --seed)
+    "plan_sha256",                     # one value across analysed rows
+    "study",                           # "b121"
 )
-OPTIONAL_COLUMNS = {
-    "failure_category": "",   # §5a categories (agent_error, timeout, worker_lost, ...)
-    "failure_reason": "",
-    "failure_evidence": "",
-    "final_state": "",
-    "kind": "(unknown)",      # workload: issue-resolver | ci-repair
-    "scripted_check_manual": "false",
-    "diagnosis_attempt_ids": "",  # ci-repair step ids, joined like attempt_ids
-    "repair_attempt_ids": "",
+OPTIONAL_COLUMNS = {  # present in the schema, not needed for scoring
+    "diagnosis_attempt_ids": "", "repair_attempt_ids": "",
 }
+VALIDATION_VALUES = frozenset({"passed", "failed", ""})
+SCRIPTED_CHECK_VALUES = frozenset({"passed", "failed", ""})  # assumed; the schema names only "passed"
+CLASS_VALUES = frozenset({"none", "agent", "infra"})
+# The three columns after plan_sha256 (Update 2). If the isolation column is absent the
+# export predates them: refused (exit 2) unless --allow-missing-isolation, which stamps the
+# report and treats both manual columns as "" (not flagged). Otherwise all three are required.
 ISOLATION_COLUMN = "scripted_check_isolation"  # §9 item 3a (DevFoundry F-1230)
 ISOLATED_VALUES = frozenset({"bwrap"})          # the only value accepted as full isolation
 NOT_ISOLATED_STAMP = "NOT ISOLATED, not valid for a verdict"
+MANUAL_REVIEW_COLUMN = "manual_review"    # check.py's flag REASONS; "" = not flagged
+MANUAL_VERDICT_COLUMN = "manual_verdict"  # the blind manual verdict of a flagged row
+MANUAL_VERDICT_VALUES = frozenset({"passed", "failed", ""})  # on a FLAGGED row; else refused
+# Update 3 (mirrors DevFoundry's scorer): on an unflagged row a stray manual_verdict is ignored.
 # =====================================================================================
 
 STUDY = "b121"
@@ -121,6 +133,9 @@ ARM_CAP_USD = {"A": 40.0, "D": 120.0, "B": 320.0}
 MAX_LAB_HOURS = 30.0
 # §5g
 BIG_PROMPT = 50_000
+# §5.1 reconciliation tolerance: a gap above max(1 cent, 0.1%) is reported as a mismatch.
+RECONCILE_ABS_USD = 0.01
+RECONCILE_REL = 0.001
 
 # §5a failure-class mapping (DevFoundry dc8d70e + 7dd4d73 + c23c7f4), first match wins.
 INFRA_STATE_REASONS = ("worker_lost", "lease_expired", "stale", "worker_error", "tree_not_verified")
@@ -129,10 +144,10 @@ INFRA_CATEGORIES = frozenset({"provider_unavailable", "capacity", "infrastructur
 AGENT_CATEGORIES = frozenset({"agent_error", "validation_failure", "timeout", "budget_exhausted",
                               "no_change", "output_truncated"})
 NONE_STATES = frozenset({"completed", "awaiting_review"})
-HTTP_INFRA = re.compile(r"\b(5\d\d|429)\b")
+HTTP_INFRA = re.compile(r"HTTP\s*(5\d\d|429)\b")  # matched in failure_reason only (§5a)
 # §6.7 amendment: a lifetime-cap 429 (`insufficient_quota`) is infra and drops the spec.
 CREDENTIAL_CAP = re.compile(r"insufficient_quota")
-# RouteForge statuses that make a FAILED task infra (§5a mechanical rule; 5xx statuses).
+# RouteForge statuses that make a session infra (§5a mechanical rule; 5xx statuses).
 INFRA_STATUSES = frozenset({"backend_failed", "at_capacity"})
 
 
@@ -157,10 +172,6 @@ def _ids(v) -> list[str]:
     return [x.strip() for x in str(v or "").split(";") if x.strip()]
 
 
-def _truthy(v) -> bool:
-    return v is True or str(v).strip().lower() in ("true", "t", "1", "yes")
-
-
 def load_devfoundry(path: Path) -> list[dict]:
     text = path.read_text(encoding="utf-8")
     if path.suffix == ".csv":
@@ -172,9 +183,9 @@ def load_devfoundry(path: Path) -> list[dict]:
 
 
 def validate_rows(rows: list[dict], *, allow_missing_isolation: bool) -> dict:
-    """Check the schema block. Raises InputError on a missing required column, an
-    unknown arm, a duplicate (spec, arm, run_label), or attempt1_id outside attempt_ids.
-    Returns `{"isolation_column": bool}`."""
+    """Check the schema block. Raises InputError on a missing required column, a value
+    outside its documented set, a duplicate (spec, arm, run_label), or attempt1_id outside
+    attempt_ids. Returns which optional-but-coming columns are present."""
     if not rows:
         raise InputError("DevFoundry export has no rows")
     missing = sorted({c for r in rows for c in REQUIRED_COLUMNS if c not in r})
@@ -186,10 +197,33 @@ def validate_rows(rows: list[dict], *, allow_missing_isolation: bool) -> dict:
         raise IsolationMissing(f"column {ISOLATION_COLUMN!r} is missing: scoring is refused (protocol "
                          "§9 item 3a). Pass --allow-missing-isolation to run anyway; the report is "
                          f"then stamped {NOT_ISOLATED_STAMP!r}.")
+    if has_iso:
+        miss = sorted({c for r in rows for c in (MANUAL_REVIEW_COLUMN, MANUAL_VERDICT_COLUMN) if c not in r})
+        if miss:
+            raise InputError(f"DevFoundry export has {ISOLATION_COLUMN} but is missing {', '.join(miss)} "
+                             "(Update 2: the three columns come together)")
+    has_manual = all(MANUAL_REVIEW_COLUMN in r and MANUAL_VERDICT_COLUMN in r for r in rows)
     seen = set()
     for r in rows:
+        where = f"{r['spec_id']}/{r['arm']}/{r['run_label']}"
         if r["arm"] not in ARMS:
             raise InputError(f"unknown arm {r['arm']!r} on spec {r['spec_id']!r}")
+        for col, allowed in (("validation_attempt1", VALIDATION_VALUES),
+                             ("scripted_check", SCRIPTED_CHECK_VALUES),
+                             ("failure_class", CLASS_VALUES), ("failure_class_platform", CLASS_VALUES)):
+            v = "" if r.get(col) is None else str(r[col])
+            if col in r and v not in allowed:
+                raise InputError(f"{col}={r[col]!r} on {where} is not one of {sorted(allowed)}")
+        for col in ("attempt_count", "seed"):
+            try:
+                int(str(r[col]))
+            except ValueError:
+                raise InputError(f"{col}={r[col]!r} on {where} is not an integer") from None
+        if flagged(r) and str(r.get(MANUAL_VERDICT_COLUMN) or "") not in MANUAL_VERDICT_VALUES:
+            raise InputError(f"manual_verdict={r[MANUAL_VERDICT_COLUMN]!r} on a flagged row ({where}) is "
+                             f"not one of {sorted(MANUAL_VERDICT_VALUES)}: file refused (Update 3)")
+        if int(str(r["attempt_count"])) < 1:
+            raise InputError(f"attempt_count={r['attempt_count']!r} on {where} is below 1")
         key = (r["spec_id"], r["arm"], r["run_label"])
         if key in seen:
             raise InputError(f"duplicate row for spec x arm x label {key}")
@@ -199,11 +233,20 @@ def validate_rows(rows: list[dict], *, allow_missing_isolation: bool) -> dict:
                              f"({r['spec_id']}/{r['arm']})")
         for c, default in OPTIONAL_COLUMNS.items():
             r.setdefault(c, default)
-    return {"isolation_column": has_iso}
+        for c in (MANUAL_REVIEW_COLUMN, MANUAL_VERDICT_COLUMN):
+            r[c] = "" if r.get(c) is None else str(r[c])
+    return {"isolation_column": has_iso, "manual_columns": has_manual}
 
 
 def select_rows(rows: list[dict], labels: tuple[str, ...]) -> tuple[list[dict], dict]:
     picked = [r for r in rows if r["study"] == STUDY and r["run_label"] in labels]
+    seen: dict[tuple, str] = {}
+    for r in picked:  # build_cells keys on (spec, arm): a spec under two labels must fail
+        key = (r["spec_id"], r["arm"])
+        if key in seen:
+            raise InputError(f"spec x arm {key} appears under {seen[key]!r} and {r['run_label']!r}; "
+                             "pass --exclude-trial if the trial was void")
+        seen[key] = r["run_label"]
     ignored = Counter((r["study"], r["run_label"]) for r in rows
                       if not (r["study"] == STUDY and r["run_label"] in labels))
     if not picked:
@@ -220,24 +263,58 @@ def sessions_of(r: dict) -> set[str]:
         | set(_ids(r.get("repair_attempt_ids")))
 
 
+def flagged(r: dict) -> bool:
+    """check.py flagged the patch for blind manual review: `manual_review` holds reasons."""
+    return bool(str(r.get(MANUAL_REVIEW_COLUMN) or "").strip())
+
+
+def manual_pending(r: dict) -> bool:
+    """A flagged row with an empty manual verdict: not evaluable (Update 3), so the spec is
+    excluded from every arm, like infra, and counted separately."""
+    return flagged(r) and str(r.get(MANUAL_VERDICT_COLUMN) or "") == ""
+
+
 def success(r: dict) -> bool:
-    return r["validation_attempt1"] == "passed" and r["scripted_check"] == "passed"
+    """DevFoundry's scorer (Update 3). Every row: validation_attempt1 passed AND
+    scripted_check passed. A flagged row also needs manual_verdict == passed (`failed`
+    fails it; "" makes it not evaluable, see manual_pending). An unflagged row's stray
+    manual_verdict is ignored."""
+    if r["validation_attempt1"] != "passed" or r["scripted_check"] != "passed":
+        return False
+    return r.get(MANUAL_VERDICT_COLUMN) == "passed" if flagged(r) else True
 
 
-def seal(rows: list[dict]) -> None:
-    """Trial mode: drop D's and B's verdicts at load (§6.2, §9 item 8). Only `infra` of
-    the failure class survives, because exclusion needs it; none/agent would reveal the
-    verdict."""
+#: Trial mode keeps ONLY these columns of D's and B's rows (§6.2, §9 item 8): ids, times,
+#: the isolation field and the workload. Everything else is rebuilt, never copied. Two
+#: booleans survive because they exclude the spec from every arm (paired): infra, and a
+#: flagged row with no manual verdict. Trial output reports exclusions only as one
+#: unlabelled total, so neither reveals which arm or spec caused it.
+SEAL_KEEP = ("spec_id", "arm", "kind", "attempt_ids", "diagnosis_attempt_ids", "repair_attempt_ids",
+             "attempt1_id", "attempt_count", "started_at", "ended_at", "run_label", "seed",
+             "plan_sha256", "study", ISOLATION_COLUMN)
+SEALED = "sealed"
+
+
+def seal(rows: list[dict]) -> list[dict]:
+    """Trial mode: rebuild D's and B's rows from a whitelist, BEFORE any classification.
+    The only verdict-adjacent fact kept is whether the row is infra by DevFoundry's own
+    class or a credential-cap 429 (both exclude the spec, §5a/§6.7); the recomputed §5a
+    mapping, manual review and every verdict field are dropped."""
+    out = []
     for r in rows:
         if r["arm"] == "A":
+            out.append(r)
             continue
-        for c in ("validation_attempt1", "scripted_check", "scripted_check_manual"):
-            r[c] = "sealed"
-        for c in ("failure_class", "failure_class_platform"):
-            r[c] = "infra" if r[c] == "infra" else "sealed"
-        if map_failure_class(r)[0] != "infra":
-            r["failure_category"] = r["failure_reason"] = r["failure_evidence"] = "sealed"
-            r["final_state"] = "sealed"
+        cap = any(CREDENTIAL_CAP.search(str(r.get(c) or "")) for c in
+                  ("failure_category", "failure_reason", "failure_evidence", "final_state"))
+        infra = r["failure_class"] == "infra" or cap
+        new = {k: r[k] for k in SEAL_KEEP if k in r}
+        new.update({c: SEALED for c in ("validation_attempt1", "scripted_check", "final_state",
+                                        "failure_category", "failure_reason", "failure_evidence")})
+        new["failure_class"] = new["failure_class_platform"] = "infra" if infra else SEALED
+        new["_sealed"] = {"infra": infra, "credential_cap": cap, "manual_pending": manual_pending(r)}
+        out.append(new)
+    return out
 
 
 # ------------------------------------------------------------------------- §5a classes
@@ -253,20 +330,22 @@ def is_budget_no_eligible(o: dict) -> bool:
 def map_failure_class(r: dict) -> tuple[str, str]:
     """B109 §5a's fixed mapping from DevFoundry's attempt-1 fields, first match wins.
     Returns `(class, cause)`."""
+    if "_sealed" in r:
+        raise AssertionError("map_failure_class must never read a sealed row")
     cat = str(r.get("failure_category") or "")
-    if cat == "sealed":
-        return "sealed", "sealed"
+    reason = str(r.get("failure_reason") or "")
     text = " ".join(str(r.get(c) or "") for c in ("failure_reason", "failure_evidence", "final_state"))
     if CREDENTIAL_CAP.search(text) or CREDENTIAL_CAP.search(cat):
         return "infra", "credential_cap_429"
     if cat == "":
-        # No category exported: DevFoundry's own class is the output of this mapping.
-        fc = str(r.get("failure_class") or "")
-        return (fc, "devfoundry_class") if fc in ("none", "agent", "infra") else ("infra", "unmapped")
-    if cat == "agent_error" and HTTP_INFRA.search(text):
-        return "infra", "agent_error_http_" + HTTP_INFRA.search(text).group(1)
+        # No category exported (a pass, typically): DevFoundry's own class is the output of
+        # this mapping. validate_rows has already checked it is none | agent | infra.
+        return str(r["failure_class"]), "devfoundry_class"
+    if cat == "agent_error" and HTTP_INFRA.search(reason):
+        return "infra", "agent_error_http_" + HTTP_INFRA.search(reason).group(1)
+    state_text = f"{reason} {r.get('final_state') or ''}"
     for s in INFRA_STATE_REASONS:
-        if re.search(rf"\b{s}\b", text):
+        if re.search(rf"\b{s}\b", state_text):
             return "infra", f"state:{s}"
     if "repair_not_offered: diagnosis=" in text:
         return "agent", "repair_not_offered_diagnosis"
@@ -284,12 +363,12 @@ def map_failure_class(r: dict) -> tuple[str, str]:
     return "infra", "unmapped"
 
 
-def mechanical_class(r: dict, calls: list[dict]) -> tuple[str | None, str | None]:
-    """§5a mechanical rule on RouteForge rows, with the §6.7 amendment: a FAILED task whose
-    session has a backend_failed / at_capacity (5xx) row or a non-budget `no_eligible` row
-    is infra. A budget `no_eligible` row is the arm's own behaviour: agent."""
-    if success(r) or r["validation_attempt1"] == "sealed":
-        return None, None  # sealed (trial D/B): DevFoundry's infra class stands alone
+def mechanical_class(calls: list[dict]) -> tuple[str | None, str | None]:
+    """§5a mechanical rule on RouteForge rows, with the §6.7 amendment: a session with a
+    backend_failed / at_capacity (5xx) row or a non-budget `no_eligible` row is infra,
+    WHATEVER the task's outcome (review I1: gating on the outcome makes exclusion depend on
+    it). A budget `no_eligible` row is the arm's own behaviour: agent. Reads only RouteForge
+    rows, so it is the same in trial mode for sealed arms."""
     for o in calls:
         if o.get("status") in INFRA_STATUSES:
             return "infra", f"outcome:{o['status']}"
@@ -301,17 +380,31 @@ def mechanical_class(r: dict, calls: list[dict]) -> tuple[str | None, str | None
 
 
 def classify(r: dict, calls: list[dict]) -> dict:
+    mech, mcause = mechanical_class(calls)
+    if "_sealed" in r:  # trial D/B: no verdict-derived input at all
+        sealed = r["_sealed"]
+        final = "infra" if sealed["infra"] or mech == "infra" else SEALED
+        return {"devfoundry": SEALED, "mapped": SEALED, "mapped_cause": SEALED,
+                "mechanical": mech, "mechanical_cause": mcause, "final": final,
+                "credential_cap": sealed["credential_cap"], "passed": None, "flags": []}
     mapped, cause = map_failure_class(r)
-    mech, mcause = mechanical_class(r, calls)
+    passed = success(r)
+    flags = []
+    if mapped == "infra" and passed and cause != "credential_cap_429":
+        # Review I2: the recomputed mapping never turns a passed row into infra.
+        flags.append(f"mapped_infra_on_passed_row:{cause}")
+        mapped = "none"
+    if cause == "unmapped":
+        flags.append("unmapped_category_or_state")
+    if r["failure_class"] == "infra" and mech == "agent" and mapped != "infra":
+        flags.append("devfoundry_infra_over_budget_no_eligible")  # review M5: §6.7 not applied
     if "infra" in (r["failure_class"], mapped, mech):
         final = "infra"
-    elif r["validation_attempt1"] == "sealed":
-        final = "sealed"
     else:
-        final = "none" if success(r) else "agent"
+        final = "none" if passed else "agent"
     return {"devfoundry": r["failure_class"], "mapped": mapped, "mapped_cause": cause,
             "mechanical": mech, "mechanical_cause": mcause, "final": final,
-            "credential_cap": cause == "credential_cap_429"}
+            "credential_cap": cause == "credential_cap_429", "passed": passed, "flags": flags}
 
 
 # ------------------------------------------------------------------------- joining
@@ -327,11 +420,18 @@ def index_outcomes(records: list[dict]) -> dict:
 
 
 def build_cells(rows: list[dict], idx: dict) -> dict:
-    cells = {}
+    cells, owner = {}, {}
     for r in rows:
-        calls = [o for s in sorted(sessions_of(r)) for o in idx.get((APP[r["arm"]], s), [])]
+        for s in sessions_of(r):  # review I5: one session id, one cell
+            key = (APP[r["arm"]], s)
+            if key in owner:
+                raise InputError(f"session {s!r} of app {key[0]} belongs to both {owner[key]} and "
+                                 f"{r['spec_id']}/{r['arm']}")
+            owner[key] = f"{r['spec_id']}/{r['arm']}"
+        calls = sorted((o for s in sessions_of(r) for o in idx.get((APP[r["arm"]], s), [])),
+                       key=lambda o: (_ts(o["ts"]), str(o.get("request_id"))))  # time order (M4)
         cells[(r["spec_id"], r["arm"])] = {
-            "row": r, "calls": calls, "success": success(r),
+            "row": r, "calls": calls, "success": "_sealed" not in r and success(r),
             "cost": sum(float(o.get("cost_usd") or 0) for o in calls),
             "tokens": sum(int(o.get("prompt_tokens") or 0) + int(o.get("completion_tokens") or 0)
                           for o in calls),
@@ -353,6 +453,10 @@ def exclusions(cells: dict, specs: list[str], *, view: str = "primary") -> dict:
                 continue
             if not c["isolated"]:
                 reasons[s].append(f"{a}:not_isolated")
+            pending = (c["row"]["_sealed"]["manual_pending"] if "_sealed" in c["row"]
+                       else manual_pending(c["row"]))
+            if pending:
+                reasons[s].append(f"{a}:manual_review_pending")
             if c["class"]["credential_cap"]:
                 reasons[s].append(f"{a}:credential_cap_429")
             elif view == "primary" and c["class"]["final"] == "infra":
@@ -364,12 +468,17 @@ def exclusions(cells: dict, specs: list[str], *, view: str = "primary") -> dict:
 
 # ------------------------------------------------------------------------- §5.2 cost views
 
-def cost_views(cells: dict, book: dict) -> dict:
+def cost_views(cells: dict, book: dict, included: list[str]) -> dict:
     """Per (spec, arm): recorded, warm-prefix and cold-on-switch cost, and the source
-    counts of the discounted prefix (measured / estimated / unknown)."""
+    counts of the discounted prefix (measured / estimated / unknown), over included specs.
+    Warm ignores switch cost (§5.2): on a call that switched endpoint, the new server's
+    measured cache (about 0) is not used; the prefix is estimated from growth instead."""
     out, sources = {}, {a: Counter() for a in ARMS}
+    inc = set(included)
     for key, c in cells.items():
         arm = key[1]
+        if key[0] not in inc:
+            continue
         seqs, _ = group_sequences(c["calls"])
         warm = cold = 0.0
         for seq in seqs:
@@ -379,7 +488,8 @@ def cost_views(cells: dict, book: dict) -> dict:
                     continue
                 prev = calls[i - 1]
                 p_cur = int(cur.get("prompt_tokens") or 0)
-                if cur.get("cached_prompt_tokens") is not None:
+                switched = cur.get("chosen") != prev.get("chosen")
+                if cur.get("cached_prompt_tokens") is not None and not switched:
                     prefix, src = min(int(cur["cached_prompt_tokens"]), p_cur), "measured"
                 elif int(prev.get("prompt_tokens") or 0) > 0 and p_cur >= int(prev["prompt_tokens"]):
                     prefix, src = int(prev["prompt_tokens"]), "estimated"
@@ -393,7 +503,7 @@ def cost_views(cells: dict, book: dict) -> dict:
                 disc = min(prefix * float(price) * (1 - CACHED_INPUT_RATIO) / 1e6,
                            float(cur.get("cost_usd") or 0))
                 warm += disc
-                if cur.get("chosen") != prev.get("chosen"):
+                if switched:
                     sources[arm]["cold_after_switch"] += 1
                 else:
                     cold += disc
@@ -419,6 +529,8 @@ def gates(units: dict[str, list[tuple]], seed: int, replicates: int) -> dict:
     `units[view]` is a per-spec list of `(s_A, s_D, c_A, c_D)`."""
     views = list(units)
     n = len(next(iter(units.values())))
+    if any(len(u) != n for u in units.values()):
+        raise ValueError("every view must cover the same specs (paired)")
     out = {}
     if n == 0:
         return {v: {"specs": 0, "pass_gate1": False, "pass_gate2": False} for v in views}
@@ -624,8 +736,8 @@ def secondary(cells, specs, tiers, snapshot, adv_rows) -> dict:
         if adv_rows else "not computed (no --advisor-latency)",
         "per_request_cap_refusals": refusals,
         "D_budget_fallbacks_to_cheap": d_budget_fallbacks,
-        "manual_rows_per_arm": {a: sum(_truthy(cells[(s, a)]["row"]["scripted_check_manual"])
-                                       for s in specs) for a in ARMS},
+        "manual_review_rows_per_arm": {a: sum(flagged(cells[(s, a)]["row"]) for s in specs)
+                                       for a in ARMS},
     }
 
 
@@ -675,6 +787,89 @@ def cross_traffic(rows: list[dict], records: list[dict], cells: dict) -> dict:
     }
 
 
+# ------------------------------------------------------------------------- §5.1 reconciliation
+
+def _within(a: float, b: float) -> bool:
+    return abs(a - b) <= max(RECONCILE_ABS_USD, RECONCILE_REL * max(abs(a), abs(b)))
+
+
+def orphans(records: list[dict], cells: dict, all_rows: list[dict], window: tuple) -> dict:
+    """Study-app outcome rows that join no analysed attempt (review I5): never dropped
+    silently. `other_label` rows belong to an attempt of a label not analysed here (e.g.
+    calibration); the rest have no session or an unknown one, split by the run window."""
+    owned = {(APP[c["row"]["arm"]], s) for c in cells.values() for s in sessions_of(c["row"])}
+    other = {(APP[r["arm"]], s) for r in all_rows if r.get("arm") in APP for s in sessions_of(r)}
+    w0, w1 = window
+    out = {a: {"in_window": {"rows": 0, "cost_usd": 0.0}, "outside_window": {"rows": 0, "cost_usd": 0.0},
+               "other_label": {"rows": 0, "cost_usd": 0.0}, "no_session_rows": 0}
+           for a in APP.values()}
+    for o in records:
+        app = o.get("application_id")
+        if app not in out:
+            continue
+        key = (app, o.get("session"))
+        if key in owned:
+            continue
+        cost = float(o.get("cost_usd") or 0)
+        if key in other:
+            bucket = "other_label"
+        else:
+            bucket = "in_window" if w0 <= _ts(o["ts"]) <= w1 else "outside_window"
+            out[app]["no_session_rows"] += not o.get("session")
+        out[app][bucket]["rows"] += 1
+        out[app][bucket]["cost_usd"] += cost
+    flagged = sorted(a for a, v in out.items() if v["in_window"]["cost_usd"] > RECONCILE_ABS_USD)
+    return {"by_app": out, "flagged_apps": flagged,
+            "tolerance_usd": RECONCILE_ABS_USD,
+            "note": "in-window orphan cost above the tolerance means some of an arm's cost is not "
+                    "attributed to any attempt (attempt_ids incomplete, or a missing session header)"}
+
+
+def load_usage(path: str) -> dict[str, float]:
+    """`--usage-export`: a CSV dump of `usage_records` for the run window, with at least
+    `application_id` and `cost_usd` columns (RouteForge has no usage export endpoint)."""
+    rows = list(csv.DictReader(Path(path).read_text().splitlines()))
+    if rows and not {"application_id", "cost_usd"} <= set(rows[0]):
+        raise InputError("--usage-export needs application_id and cost_usd columns")
+    tot: dict[str, float] = defaultdict(float)
+    for r in rows:
+        tot[r["application_id"]] += float(r["cost_usd"] or 0)
+    return dict(tot)
+
+
+def load_token_spend(path: str) -> dict[str, float]:
+    """`--token-spend`: JSON `{app_id or arm: spent_usd}`, each study token's `spent_usd`
+    from `GET /admin/applications/{id}`."""
+    raw = json.loads(Path(path).read_text())
+    return {APP.get(k, k): float(v) for k, v in raw.items()}
+
+
+def reconcile(records: list[dict], usage: dict | None, spend: dict | None) -> dict:
+    """§5.1: per study app, the outcome rows' total cost against `usage_records` and the
+    token's `spent_usd`. All three must agree within max($0.01, 0.1%)."""
+    if usage is None and spend is None:
+        return {"checked": False,
+                "note": "§5.1 cross-check NOT done: no --usage-export or --token-spend given"}
+    out = {}
+    for arm, app in APP.items():
+        rec = sum(float(o.get("cost_usd") or 0) for o in records if o.get("application_id") == app)
+        entry = {"outcome_rows_usd": rec}
+        for name, src in (("usage_records_usd", usage), ("token_spent_usd", spend)):
+            if src is not None:
+                entry[name] = src.get(app, 0.0)
+                entry[name.replace("_usd", "_agrees")] = _within(rec, entry[name])
+        out[arm] = entry
+    mism = sorted(a for a, e in out.items() if not all(v for k, v in e.items() if k.endswith("_agrees")))
+    return {"checked": True, "by_arm": out, "mismatched_arms": mism,
+            "tolerance": f"max(${RECONCILE_ABS_USD}, {RECONCILE_REL:.1%})",
+            "note": "outcome rows = every row of the app in the outcome export given (the run "
+                    "window); a gap is reported, never corrected"}
+
+
+def _window(rows: list[dict]) -> tuple:
+    return min(_ts(r["started_at"]) for r in rows), max(_ts(r["ended_at"]) for r in rows)
+
+
 # ------------------------------------------------------------------------- modes
 
 def _load_config(policy: Path, routing: Path) -> tuple[list[dict], dict]:
@@ -686,7 +881,7 @@ def _load_config(policy: Path, routing: Path) -> tuple[list[dict], dict]:
 
 
 def run_trial(args, rows, records, meta) -> tuple[dict, int]:
-    seal(rows)
+    rows = seal(rows)  # first, before anything reads a D or B row
     idx = index_outcomes(records)
     cells = build_cells(rows, idx)
     specs = sorted({r["spec_id"] for r in rows})
@@ -721,8 +916,10 @@ def run_trial(args, rows, records, meta) -> tuple[dict, int]:
         "projected_lab_time_over_30h": {"value_h": lab_h, "limit_h": MAX_LAB_HOURS,
                                         "fires": lab_h > MAX_LAB_HOURS},
         "constraint_violation": {"count": len(viol["violations"]), "fires": not viol["pass"]},
-        "credential_cap_429": {"attempts": caps, "fires": bool(caps),
+        "credential_cap_429": {"count": len(caps), "fires": bool(caps),
                                "note": "§6.7: a lifetime-cap 429 pauses the run"},
+        "not_isolated": {"fires": bool(meta.get("stamp")),
+                         "note": "§9 item 3a: no trial spec is scored without F-1230 isolation"},
     }
     stops["arm_projection_over_cap"]["fires"] = bool(stops["arm_projection_over_cap"]["arms"])
     fired = [k for k, v in stops.items() if v["fires"]]
@@ -730,13 +927,17 @@ def run_trial(args, rows, records, meta) -> tuple[dict, int]:
         "schema": "routeforge.b121-trial/v1", "mode": "trial",
         "sealed": "D and B verdicts are dropped at load and never computed (§6.2, §9 item 8)",
         "plan_sha256": meta["plan_sha256"], "trial_specs": len(specs),
-        "excluded_specs": excl, "A_success": {"successes": a_succ, "n": len(included), "rate": a_rate},
+        # Only an unlabelled total: an arm or spec id would reveal D's and B's flags.
+        "excluded_specs_total": len(excl), "A_success": {"successes": a_succ, "n": len(included), "rate": a_rate},
         "cost": cost, "calibration_spent_usd": args.calibration_spent,
         "projected_total_usd": total, "n_specs_projected": args.n_specs,
         "projected_lab_hours": lab_h, "constraint_violations": viol["violations"],
         "stop_rules": stops, "stop_rules_fired": fired,
         "decision": "STOP: return to the owner" if fired else "GO: the full run may proceed",
         "ignored_rows": meta["ignored"],
+        "orphan_outcome_rows": orphans(records, cells, meta["all_rows"], _window(rows)),
+        "s5_1_reconciliation": reconcile(records, meta["usage"], meta["spend"]),
+        "manual_columns_present": meta["manual_columns"],
     }
     if meta.get("stamp"):
         report["stamp"] = meta["stamp"]
@@ -762,7 +963,7 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
     tiers = tier_map(book)
     rules, floors = _load_config(args.policy_yaml, args.routing_yaml)
     viol = constraint_violations(cells, floors, tiers)
-    seed = args.seed if args.seed is not None else int(meta["seed"])
+    seed = args.seed  # required in full mode: the pre-registered plan seed (review I3)
 
     d_calls = [o for s in specs if (s, "D") in cells for o in cells[(s, "D")]["calls"]]
     d_fb = sum(o.get("switchyard_fallback_cause") in ("timeout", "error") for o in d_calls)
@@ -772,7 +973,7 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
 
     units = {"primary_recorded": [(cells[(s, "A")]["success"], cells[(s, "D")]["success"],
                                    cells[(s, "A")]["cost"], cells[(s, "D")]["cost"]) for s in included]}
-    cv = cost_views(cells, book) if book else None
+    cv = cost_views(cells, book, included) if book else None
     if cv:
         for name, view in (("warm_prefix", "warm"), ("cold_on_switch", "cold")):
             units[name] = [(cells[(s, "A")]["success"], cells[(s, "D")]["success"],
@@ -804,6 +1005,9 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         validity.append("constraint violation: the study stops (§7.3)")
     if meta.get("stamp"):
         validity.append(NOT_ISOLATED_STAMP)
+    multi = sorted(f"{s}/{a}" for (s, a), c in cells.items() if int(str(c["row"]["attempt_count"])) > 1)
+    if multi:
+        validity.append(f"one-attempt rule broken (§3): {len(multi)} row(s) with attempt_count > 1")
     if args.replicates != B_REPLICATES:
         validity.append(f"bootstrap B={args.replicates}, not the pre-registered {B_REPLICATES}")
     primary = g["primary_recorded"]
@@ -827,7 +1031,15 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
                                            if any(x.endswith(":not_isolated") for x in r)),
         "credential_cap_dropped_specs": sorted(s for s, r in excl.items()
                                                if any(x.endswith(":credential_cap_429") for x in r)),
+        "manual_review_excluded_specs": sorted(s for s, r in excl.items()
+                                               if any(x.endswith(":manual_review_pending") for x in r)),
+        "manual_columns_present": meta["manual_columns"],
+        "multi_attempt_rows": multi,
         "failure_classes": classes,
+        "classification_flags": {k: c["flags"] for k, c in classes.items() if c["flags"]},
+        "unmapped_rows": sorted(k for k, c in classes.items() if "unmapped_category_or_state" in c["flags"]),
+        "passed_sessions_with_infra_evidence": sorted(
+            k for k, c in classes.items() if c["passed"] and c["mechanical"] == "infra"),
         "class_disagreements": sorted(k for k, c in classes.items()
                                       if c["devfoundry"] != "infra" and c["final"] == "infra"),
         "constraint_violations": viol,
@@ -845,7 +1057,12 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         "counterfactual_production_floors": counterfactual_floors(cells, included, rules, floors, tiers),
         "s5g_cross_traffic": cross_traffic(rows, records, cells),
         "ignored_rows": meta["ignored"],
+        "orphan_outcome_rows": orphans(records, cells, meta["all_rows"], _window(rows)),
+        "s5_1_reconciliation": reconcile(records, meta["usage"], meta["spend"]),
+        "python_version": sys.version.split()[0],
     }
+    if meta.get("seed_note"):
+        report["seed_note"] = meta["seed_note"]
     if meta.get("stamp"):
         report["stamp"] = meta["stamp"]
     return _round6(report), (4 if not viol["pass"] else 0)
@@ -895,6 +1112,14 @@ def render_full(r: dict) -> str:
           f"- Specs: {r['specs']}; included {r['included_specs']}; excluded {len(r['excluded_specs'])} "
           f"({_f(100 * r['excluded_share'], 1)}%), of which not isolated "
           f"{len(r['isolation_excluded_specs'])}, credential-cap 429 {len(r['credential_cap_dropped_specs'])}.",
+          f"- Manual review pending (flagged, no manual verdict; excluded): "
+          f"{len(r['manual_review_excluded_specs'])} spec(s)"
+          + ("" if r["manual_columns_present"] else " -- manual_review/manual_verdict absent") + ".",
+          f"- Unmapped failure rows: {len(r['unmapped_rows'])}; passed sessions with infra evidence "
+          f"(excluded by the §5a mechanical rule): {len(r['passed_sessions_with_infra_evidence'])}.",
+          f"- Orphan outcome rows in the window: flagged apps {r['orphan_outcome_rows']['flagged_apps'] or 'none'}; "
+          f"§5.1 cross-check: " + ("mismatched arms " + str(r['s5_1_reconciliation']['mismatched_arms'])
+                                  if r['s5_1_reconciliation']['checked'] else "not done (no input given)") + ".",
           f"- Validity rules fired: {', '.join(r['validity_rules_fired']) or 'none'}.",
           f"- Constraint violations: {len(r['constraint_violations']['violations'])}.", "",
           "## Gates (recorded cost)", "",
@@ -947,7 +1172,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--routing-yaml", type=Path, default=REPO_ROOT / "config" / "routing.yaml",
                    help="frozen routing.yaml (risk_floors)")
     p.add_argument("--out", type=Path, help="output directory")
-    p.add_argument("--seed", type=int, help="bootstrap seed (default: the export's plan seed)")
+    p.add_argument("--seed", type=int,
+                   help="the pre-registered plan seed, int(main_sha[:8], 16) at the freeze; required "
+                        "in full mode (the export's `seed` column is not assumed to be it)")
+    p.add_argument("--expect-plan-sha256", help="fail unless the export's plan_sha256 equals this")
+    p.add_argument("--usage-export", help="§5.1: usage_records CSV (application_id, cost_usd)")
+    p.add_argument("--token-spend", help="§5.1: JSON {app_id or arm: spent_usd} per study token")
     p.add_argument("--replicates", type=int, default=B_REPLICATES, help=argparse.SUPPRESS)
     p.add_argument("--n-specs", type=int, default=N_SPECS, help="frozen spec count to project to")
     p.add_argument("--calibration-spent", type=float, default=0.0,
@@ -968,8 +1198,17 @@ def main(argv: list[str] | None = None) -> int:
         info = validate_rows(rows, allow_missing_isolation=args.allow_missing_isolation)
         labels = (TRIAL_LABEL,) if args.mode == "trial" else (
             (RUN_LABEL,) if args.exclude_trial else (TRIAL_LABEL, RUN_LABEL))
+        all_rows = rows
         rows, ignored = select_rows(rows, labels)
+        if args.expect_plan_sha256 and rows[0]["plan_sha256"] != args.expect_plan_sha256:
+            raise InputError(f"plan_sha256 {rows[0]['plan_sha256']!r} != expected "
+                             f"{args.expect_plan_sha256!r}")
+        if args.mode == "full" and args.seed is None:
+            raise InputError("--seed is required in full mode: the pre-registered plan seed "
+                             "(int(main_sha[:8], 16) at the freeze, protocol §3)")
         records, warnings = load_export(args.outcomes)
+        usage = load_usage(args.usage_export) if args.usage_export else None
+        spend = load_token_spend(args.token_spend) if args.token_spend else None
     except IsolationMissing as exc:
         print(f"b121_analysis: {exc}", file=sys.stderr)
         return 2
@@ -980,7 +1219,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"b121_analysis: input error: {exc}", file=sys.stderr)
         return 1
     meta = {"plan_sha256": rows[0]["plan_sha256"], "seed": rows[0]["seed"], "ignored": ignored,
-            "labels": list(labels)}
+            "labels": list(labels), "all_rows": all_rows, "usage": usage, "spend": spend,
+            "manual_columns": info["manual_columns"]}
+    if args.seed is not None and str(args.seed) != str(rows[0]["seed"]):
+        meta["seed_note"] = (f"--seed {args.seed} differs from the export's seed column "
+                             f"{rows[0]['seed']} (which may be DevFoundry's generator seed)")
     if not info["isolation_column"]:
         meta["stamp"] = NOT_ISOLATED_STAMP
         for r in rows:  # a row with no isolation value is let through only under the flag
@@ -992,7 +1235,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             report, code = run_full(args, rows, records, meta)
             text = render_full(report)
-    except (InputError, KeyError) as exc:
+    except (InputError, KeyError, ValueError) as exc:
         print(f"b121_analysis: {exc}", file=sys.stderr)
         return 1
     if warnings:
