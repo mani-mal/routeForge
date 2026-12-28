@@ -1480,7 +1480,9 @@ Step 1 (2026-11-15, feat/b119-detector-timing): per-request queue-wait/run-time 
   - *Low:* step-9 `verify` (and the cache re-verify) over an empty completion, i.e. a tool-call-only turn under `client_output: redact`; and the redacted export/display with an empty completion.
   - *Single-source the raw check:* B120 repeats `_tool_turn_messages`' raw/redact selection at the call site. Prefer `run_detector_for(None if raw else reps.detector, ...)` or a helper.
 
-## B121 — Does Switchyard's escalation beat a cheap-only default?  🔴 OPEN (design agreed 2026-11-15)
+## B121 — Does Switchyard's escalation beat a cheap-only default?  ⏸️ HELD (owner, 2026-12-28)
+
+**Owner decision 2026-12-28:** held until the owner gives the run a go. Proposed spend cap: about $150. Before the run, glm needs `--enable-prompt-tokens-details` so cached tokens are reported; otherwise cached input is estimated. B111 is parked behind this item.
 
 **Follow-up to B109.** B109 answered Switchyard (D) against the plain router (C). But the
 always-cheap arm (A) beat every arm: 37/38 at $0.26 per success against D's 35/38 at $1.06.
@@ -1636,7 +1638,9 @@ the upstream CHANGELOG entry. The blocking CI always runs the pinned version. To
 B100's single importer, an upstream bump becomes: read the changelog, bump the pin, fix the
 adapter and go green.
 
-## B111 — FEATURE (Switchyard P3, gated on B109 = go): policy-safe routing-time calls  🔴 OPEN
+## B111 — FEATURE (Switchyard P3, gated on B109 = go): policy-safe routing-time calls  ⏸️ PARKED behind B121 (owner, 2026-12-28)
+
+**Owner decision 2026-12-28:** parked until B121 reports. If a cheap-only default does as well as Switchyard's escalation, routing-time model calls aren't worth their per-request cost and complexity.
 
 This enables the classifier, escalation judge, Advisor Gate and VGR. The adapter serves
 `CallModel` / `CallDecision` through an internal dispatcher:
@@ -1693,7 +1697,9 @@ the B109 harness.
 > 4. **Probes consume, they don't host.** They stay inside residency, count against budget,
 >    and are off by default.
 >
-## B94 — FEATURE (SMARt G0): governance interface spec for RouteForge's share  🟡 OWNER SIGNED (2026-12-26) — first-harness sign-off pending
+## B94 — FEATURE (SMARt G0): governance interface spec for RouteForge's share  ✅ RESOLVED (owner signed; closed 2026-12-28)
+
+**Closed 2026-12-28 on the owner's signature (2026-12-26).** No calling application uses the header yet. DevFoundry declined to sign as the first harness while it runs its bundled 0.45.0. The first harness to adopt the governance hint reviews `docs/architecture/governance-interface.md` at that point; any change it needs is a new item.
 
 **Draft delivered (2026-12-24):** `docs/architecture/governance-interface.md`, marked DRAFT
 until the owner and the first consuming harness sign off. The header is in
@@ -1881,7 +1887,9 @@ proposal's "uncertainty-aware routing". Add to its scope:
   coverage and all-in cost together. Then shadow it on live traffic. A negative result
   is reported, not hidden.
 
-## B81 — FEATURE: reasoning effort as a routing choice  🟡 STEP 2a DONE, STEP 2b OPEN
+## B81 — FEATURE: reasoning effort as a routing choice  🟡 STEP 2a DONE, PILOT MOVING to a non-opencode test app (owner, 2026-12-28)
+
+**Owner decision 2026-12-28:** the shadow pilot on opencode is ended. In about 24 hours, 95.2% of its requests abstained under the high-risk hard abstain (owner decision 3, which stays absolute), so more opencode days add almost nothing. The pilot moves to a new non-opencode lab test app with low- and medium-risk traffic, on-prem only. RouteForge's session drives that traffic itself, after a DevFoundry ping each time. Step 2b's per-pair work also needs mimo-v2.6-flash and inkling-2-small reachable for an `--efforts` sweep.
 
 > **Step 2a done (2026-12-25, feat/b81-step2a-effort-routing)** -- the router chooses a
 > reasoning effort, after model selection, from an operator table (design option C). Ships
@@ -2374,7 +2382,16 @@ different cached count than a non-streamed one. **Wanted:** read both from the f
 with the same helpers, and add a parity test (same request streamed vs. not → equal outcome-row
 token fields).
 
-## B79 — Voice models can't be routed: no `/v1/audio/*` endpoints  (FEATURE — open, needs owner discussion before build)
+## B79 — Voice models can't be routed: no `/v1/audio/*` endpoints  (FEATURE — design decided 2026-12-28; build not yet confirmed)
+
+**Owner decisions 2026-12-28** (the five questions below):
+1. Gate: an audio request is forced to `onprem_only`, and rejected when no healthy on-prem audio-capable model exists (fail closed). Transcribing inside the gate is a later option.
+2. Placement: the operator declares each model's modality at onboarding (text, speech-to-text, text-to-speech). Audio requests are filtered to declared models in the feasible set, before scoring.
+3. Pricing and metering: per-second and per-character units in usage, cost and pricing. Audio is left out of the savings baseline at first.
+4. Step 9 and telemetry: text-to-speech output is not verified at first, and the trace says so. Traces carry audio duration and format only, never audio content.
+5. Onboarding: the modality declaration is required; a modality-specific probe is optional.
+
+**Still open:** whether to build voice routing at all. The video editor currently calls its voice model directly. Ask the owner before starting.
 
 **Severity:** feature gap; nothing broken.
 **Found:** 2026-10-28. The owner wanted to onboard a voice model on the DGX Spark and use it
@@ -4897,7 +4914,9 @@ actually computes.
 > real tools. B25's "what's wrong today" section below describes the removed build-time
 > arrangement and is kept for the design constraints it records, not as current state.
 
-## B25 — FEATURE: application-registered tools must be deployment-time, not a RouteForge source change
+## B25 — FEATURE: application-registered tools must be deployment-time, not a RouteForge source change  ✅ CLOSED (obsolete, 2026-12-28)
+
+**Closed as obsolete 2026-12-28 (owner).** The built-in NAT demo agent this item is about was removed on 2026-09-17 (agent loops are client-driven): `app/agent/`, `nat_tools/` and `config/nat_workflow.yaml` no longer exist. Tools are always executed by the calling application through the client-driven `tool_calls` loop. The text below is kept for history.
 
 **Severity:** design debt (no defect in the serving path; the shipped behaviour is correct
 and safe — this is about a missing operator surface)
