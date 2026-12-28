@@ -352,6 +352,17 @@ The first **10 specs** of the frozen order, all three arms, on the study tokens.
 - Each spec runs all three arms back to back, in its own random arm order.
 - Scheduled in windows around DevFoundry, 20–30 h of lab time in total. Each window opens
   with **go** and **starting now** and closes with **done**.
+- **Booked windows** (the owner confirmed with DevFoundry, 2026-12-28), US Central,
+  09:00–18:00: W1 Sat 2027-01-09, W2 Sun 2027-01-10, W3 Sat 2027-01-16, W4 Sun
+  2027-01-17; spare Sat/Sun 2027-01-23/24. That is 36 h on offer for a 20–30 h need;
+  unused hours are released.
+- **Each window ends by 18:00 with nothing running.** A spec's three-arm group that cannot
+  finish before 18:00 is not started; it carries over to the next window. Evenings belong
+  to DevFoundry, for deploys and lab tests.
+- **No other workloads on the lab's control nodes during a window.** Attempts run on
+  DevFoundry's API and workers on the three 16 GB control nodes, so a deploy or a
+  test-suite pod there can evict an attempt, which counts as an infra exclusion. That
+  includes RouteForge's own DGX test pod: it runs only outside windows.
 - **No RouteForge deploys** during the run, including between windows.
 - **DevFoundry's attempt path is frozen.** At the freeze, the run record holds the digests
   of the worker image, the harness and agent pack, and the workspace image, plus the
