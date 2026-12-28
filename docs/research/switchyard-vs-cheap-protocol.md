@@ -445,13 +445,16 @@ training data).
 
 - §5a: single attempt, symmetric exclusion of infra failures, the failure-class mapping,
   timeouts count as agent, blind manual review, the >10% exclusion rule.
-  **One change, pending the owner's confirmation (2026-12-28, before any data):** the
+  **One change, pending the owner's decision; the script supports both, default
+  all-sessions (2026-12-28, before any data):** the
   mechanical rule (a session whose RouteForge rows show `backend_failed`, a 5xx or a
   non-budget `no_eligible` is infra) applies to **every** session, whatever the task's
   outcome. This replaces B109 §5a's last bullet, which kept such a session when its task
   succeeded. Why: gating on the outcome makes exclusion depend on it, which can favour the
-  arm with more 5xx exposure (D on glm). The analysis script reports how many passed
-  sessions this excludes, and the §5e view still re-includes them as failures.
+  arm with more 5xx exposure (D on glm). `scripts/b121_analysis.py --mechanical-rule
+  {all-sessions,failed-only}` gives the verdict under the chosen rule and the other as a
+  sensitivity view; it reports the passed sessions on which they differ. The trial always
+  uses all-sessions, because failed-only would let D's outcome move the excluded total.
 - §5e: `--gateway-infra` evidence and the sensitivity view that scores gateway-infra
   sessions as failures.
 - §5g: no probes, and the cross-traffic report.
@@ -501,7 +504,9 @@ app, never dropped; in-window orphan cost above $0.01 is flagged.
   §5g summary, in `report.json` and `report.md`. It exits 4 on a constraint violation.
 - If the export has no `scripted_check_isolation` column, it refuses to score (exit 2).
   The exception is `--allow-missing-isolation`, which stamps the report "NOT ISOLATED, not
-  valid for a verdict". Only `bwrap` counts as full isolation.
+  valid for a verdict". The column is free text; a row counts as fully isolated only when its
+  value, stripped, starts with `bwrap` (DevFoundry's confirmed values). `in-process: …` and
+  anything else is excluded.
 
 Tests on synthetic inputs: `tests/eval/test_b121_analysis.py`, with fixtures under
 `tests/eval/fixtures/b121/`. The script is reviewed and committed **before the trial slice

@@ -95,7 +95,8 @@ def test_a_rate_outside_band_is_inconclusive(tmp_path):
 def test_sensitivity_views_and_secondary_present(tmp_path):
     _, rep = full(tmp_path, *scen("d_win"), *FAST)
     views = rep["sensitivity"]["views"]
-    assert set(views) == {"warm_prefix", "cold_on_switch", "s5e_gateway_infra_as_failure"}
+    assert set(views) == {"warm_prefix", "cold_on_switch", "s5e_gateway_infra_as_failure",
+                          "mechanical_rule_failed-only"}
     # Discounts favour D in warm prefix more than in cold-on-switch; recorded is least favourable.
     assert views["warm_prefix"]["gate2"]["V_usd_per_task"] > views["cold_on_switch"]["gate2"]["V_usd_per_task"] \
         > rep["gates"]["gate2"]["V_usd_per_task"]
@@ -244,7 +245,8 @@ def test_s5e_view_scores_gateway_infra_as_failure(tmp_path):
 
 # ------------------------------------------------------------------ isolation (§9 item 3a)
 
-@pytest.mark.parametrize("value", ["none", "subprocess", ""])
+@pytest.mark.parametrize("value", ["in-process: unittest runner", "none", "", "  ", "Bwrap: x",
+                                   "sandbox bwrap"])
 def test_rows_not_under_full_isolation_are_excluded_and_counted(tmp_path, value):
     rows, recs = scen("d_win")
     row(rows, "S010", "B")["scripted_check_isolation"] = value
@@ -565,7 +567,7 @@ def test_a_session_shared_by_two_attempts_fails(tmp_path, capsys):
     rows, recs = scen("null")
     row(rows, "S001", "D").update(attempt_ids="att-S000-D", attempt1_id="att-S000-D")
     code, _ = run(tmp_path, "full", rows, recs, "--seed", PLAN_SEED)
-    assert code == 1 and "belongs to both" in capsys.readouterr().err
+    assert code == 1 and "belongs to two attempts" in capsys.readouterr().err
 
 
 def test_reconciliation_absent_is_stated(tmp_path):
@@ -627,7 +629,7 @@ def test_success_rule_for_flagged_and_unflagged_rows():
     assert not ba.success({**base, "manual_review": FLAG, "manual_verdict": "failed"})
     # Flagged, case 3: "" -> not evaluable (excluded, see the end-to-end tests).
     assert ba.manual_pending({**base, "manual_review": FLAG})
-    assert not ba.manual_pending({**base, "manual_review": "  "})  # whitespace is not a reason
+    assert ba.manual_pending({**base, "manual_review": "  "})  # N2: any non-empty value is flagged
     # Unflagged: a stray verdict is ignored.
     assert ba.success({**base, "manual_verdict": "failed"})
     assert not ba.manual_pending({**base, "manual_verdict": ""})
@@ -810,3 +812,127 @@ def test_success_needs_the_scripted_check(tmp_path):
     row(rows, "S000", "D").update(scripted_check="failed", failure_class="agent")
     _, rep_ = full(tmp_path, rows, recs, *FAST)
     assert rep_["gates"]["s_D"] == pytest.approx(35 / 40)
+
+
+# ------------------------------------------------------------------ fix round 2 (N1, N2, I1 switch)
+
+def _trial_stderr(tmp_path, rows, recs, name, capsys, *extra):
+    code, _ = run(tmp_path, "trial", rows, recs, *extra, name=name)
+    return code, capsys.readouterr().err
+
+
+@pytest.mark.parametrize("defect", [
+    {"validation_attempt1": "Passed"}, {"scripted_check": "PASS"}, {"failure_class": "Agent"},
+    {"failure_class_platform": "Infra"}, {"manual_review": "touches __contains__", "manual_verdict": "ok"},
+    {"attempt1_id": "att-x"}, {"attempt_count": "one"},
+])
+def test_trial_refusal_reveals_no_sealed_value_or_location(tmp_path, capsys, defect):
+    """N1: a refusal names only the column and the problem. The same defect on D's PASSED
+    rows or on D's FAILED rows gives the same stderr, with no spec id, arm or value."""
+    rows, recs = trial_inputs()
+    errs = []
+    for which in (True, False):
+        rs = copy.deepcopy(rows)
+        for r in rs:
+            if r["arm"] == "D" and (r["validation_attempt1"] == "passed") == which:
+                r.update(defect)
+        code, err = _trial_stderr(tmp_path, rs, recs, str(which), capsys)
+        assert code == 1
+        for leak in ("S00", "/D", "D/", "'D'", *[str(v) for v in defect.values()], "b121-trial"):
+            assert leak not in err
+        errs.append(err)
+    assert errs[0] == errs[1]
+
+
+def test_trial_refusal_is_the_same_whichever_d_rows_are_malformed(tmp_path, capsys):
+    rows, recs = trial_inputs()
+    a, b = copy.deepcopy(rows), copy.deepcopy(rows)
+    row(a, "S000", "D")["validation_attempt1"] = "PASSED"  # a D pass, malformed
+    row(b, "S009", "D")["validation_attempt1"] = "FAILED"  # a D failure, malformed
+    _, err_a = _trial_stderr(tmp_path, a, recs, "a", capsys)
+    _, err_b = _trial_stderr(tmp_path, b, recs, "b", capsys)
+    assert err_a == err_b
+    assert "validation_attempt1" in err_a and "location withheld" in err_a
+
+
+def test_full_mode_refusal_names_the_row_index_not_the_value(tmp_path, capsys):
+    rows, recs = scen("null")
+    row(rows, "S003", "D")["scripted_check"] = "PASS"
+    code, _ = run(tmp_path, "full", rows, recs, "--seed", PLAN_SEED)
+    err = capsys.readouterr().err
+    idx = next(i for i, r in enumerate(rows) if r["spec_id"] == "S003" and r["arm"] == "D")
+    assert code == 1 and f"data row {idx + 1}" in err and "scripted_check" in err
+    assert "PASS" not in err and "S003" not in err
+
+
+def test_whitespace_manual_review_is_flagged(tmp_path):
+    rows, recs = scen("d_win")
+    row(rows, "S002", "A")["manual_review"] = " "  # non-empty: flagged, no verdict -> excluded
+    _, rep_ = full(tmp_path, rows, recs, *FAST)
+    assert rep_["manual_review_excluded_specs"] == ["S002"]
+    row(rows, "S002", "A")["manual_verdict"] = "Junk"
+    code, _ = run(tmp_path, "full", rows, recs, "--seed", PLAN_SEED, name="junk")
+    assert code == 1  # a whitespace flag makes the verdict checked, like any flag
+
+
+def test_mechanical_rule_switch_in_full_mode(tmp_path):
+    rows, recs = scen("d_win")
+    recs.append(_backend_failed_row("att-S000-D", "b121-d-switchyard"))  # D passed S000
+    _, all_s = full(tmp_path, rows, recs, *FAST, name="all")
+    _, fo = full(tmp_path, rows, recs, *FAST, "--mechanical-rule", "failed-only", name="fo")
+    assert all_s["mechanical_rule"]["verdict"] == "all-sessions"
+    assert all_s["included_specs"] == 39 and "S000" in all_s["excluded_specs"]
+    v = all_s["sensitivity"]["views"]["mechanical_rule_failed-only"]
+    assert v["specs"] == 40 and v["s_D"] == pytest.approx(36 / 40)
+    assert fo["mechanical_rule"] == {**fo["mechanical_rule"], "verdict": "failed-only",
+                                     "sensitivity_view": "all-sessions"}
+    assert fo["included_specs"] == 40 and "S000" not in fo["excluded_specs"]
+    assert fo["gates"]["s_D"] == pytest.approx(36 / 40)
+    assert fo["sensitivity"]["views"]["mechanical_rule_all-sessions"]["specs"] == 39
+    # Same seed, same draws: each rule's primary equals the other run's sensitivity view.
+    assert fo["gates"]["gate2"] == v["gate2"]
+    assert "mechanical_rule_failed-only" in all_s["sensitivity"]["verdict_if_used"]
+    # Failed-only never ignores DevFoundry's own infra class.
+    rows2, recs2 = scen("d_win")
+    fail_row(row(rows2, "S030", "A"), "capacity", cls="infra")
+    _, fo2 = full(tmp_path, rows2, recs2, *FAST, "--mechanical-rule", "failed-only", name="fo2")
+    assert "S030" in fo2["excluded_specs"]
+
+
+def test_trial_always_uses_all_sessions(tmp_path, capsys):
+    rows, recs = trial_inputs()
+    recs.append(_backend_failed_row("att-S000-D", "b121-d-switchyard"))  # D passed S000
+    base = _outputs(tmp_path, rows, recs, "default", capsys)
+    fo = _outputs(tmp_path, rows, recs, "fo", capsys, "--mechanical-rule", "failed-only")
+    assert base == fo  # the flag is ignored in trial mode
+    rep_ = json.loads(base[2]["trial.json"])
+    assert rep_["excluded_specs_total"] == 1 and rep_["A_success"]["n"] == 9
+    assert rep_["mechanical_rule"].startswith("all-sessions (always, in trial mode")
+
+
+@pytest.mark.parametrize("variant", range(4))
+def test_trial_seal_holds_with_failed_only_requested(tmp_path, capsys, variant):
+    rows, recs = _committed_trial()
+    recs = recs + [_backend_failed_row("att-S002-D", "b121-d-switchyard")]
+    base = _outputs(tmp_path, rows, recs, "base", capsys, "--mechanical-rule", "failed-only")
+    other = _outputs(tmp_path, _vary(rows, 100 + variant), recs, f"v{variant}", capsys,
+                     "--mechanical-rule", "failed-only")
+    assert base == other
+
+
+@pytest.mark.parametrize("value", ["bwrap", "bwrap: ro-root, no-net, no-caps", "  bwrap (child)"])
+def test_bwrap_prefixed_isolation_is_isolated(tmp_path, value):
+    # Update 4: free text, isolated iff the stripped value starts with "bwrap".
+    assert ba.is_isolated({"scripted_check_isolation": value})
+    rows, recs = scen("d_win")
+    for r in rows:
+        r["scripted_check_isolation"] = value
+    _, rep_ = full(tmp_path, rows, recs, *FAST)
+    assert rep_["isolation_excluded_specs"] == [] and rep_["included_specs"] == 40
+
+
+def test_isolation_is_never_validated_against_a_set(tmp_path):
+    rows, recs = scen("d_win")
+    row(rows, "S010", "B")["scripted_check_isolation"] = "in-process: any free text at all"
+    code, rep_ = full(tmp_path, rows, recs, *FAST)
+    assert code == 0 and rep_["isolation_excluded_specs"] == ["S010"]

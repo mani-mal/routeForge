@@ -24,9 +24,11 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
     `report.json` and `report.md`.
   - Failure classes follow §5a with the §6.7 amendments: a budget-only `no_eligible` is
     agent, and a credential-cap 429 is infra and drops the spec from every arm.
-    The §5a mechanical rule applies to every session, whatever the outcome (pending the
-    owner's confirmation; recorded in the protocol's §6.8).
-  - Rows not run under `bwrap` isolation are excluded and counted. An export without the
+    `--mechanical-rule {all-sessions,failed-only}` (default all-sessions; pending the
+    owner, protocol §6.8) picks the §5a mechanical-rule variant for the verdict. The other
+    variant is a sensitivity view. The trial always uses all-sessions.
+  - Rows whose `scripted_check_isolation` (free text) does not start with `bwrap` are
+    excluded and counted. An export without the
     `scripted_check_isolation` column is refused unless `--allow-missing-isolation` is
     given, which stamps the report "NOT ISOLATED, not valid for a verdict" (and stops a
     trial).
@@ -37,7 +39,9 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
     an unflagged row is ignored. Trial output gives exclusions only as an unlabelled total.
   - Full mode requires `--seed`, the pre-registered plan seed. Values outside their
     documented sets, a spec under two labels and a session shared by two attempts fail
-    the run (exit 1).
+    the run (exit 1). A refusal names only the column and the problem, plus the row index
+    in full mode. It never names a value, a spec or an arm, so a refused trial file reveals
+    nothing sealed.
   - Outcome rows that join no attempt are counted and costed, never dropped. Optional
     `--usage-export` / `--token-spend` run the §5.1 cross-check.
   - Tests: `tests/eval/test_b121_analysis.py`. Trial output is checked byte for byte

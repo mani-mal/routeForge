@@ -63,7 +63,7 @@ from app.eval.uncertainty import interval_of  # noqa: E402
 # INPUT SCHEMA -- DevFoundry attempt export (one row per spec x arm x run label).
 #
 # Names follow DevFoundry's stated export schema (2026-12-28, DevFoundry main 69595d716, with
-# Updates 2 and 3, confirmed): docs/features/b121-study/devfoundry-export-schema.md. Accepted file
+# Updates 2-4, confirmed): docs/features/b121-study/devfoundry-export-schema.md. Accepted file
 # forms: CSV (lists joined with `;`, booleans `true`/`false`), JSON (`{"rows": [...]}` or a
 # list) or NDJSON. Each id in `attempt_ids` is a `routing_outcomes.session`; for ci-repair it
 # already includes the diagnosis's and the repair's attempts. `validate_rows` fails loudly
@@ -90,13 +90,14 @@ OPTIONAL_COLUMNS = {  # present in the schema, not needed for scoring
     "diagnosis_attempt_ids": "", "repair_attempt_ids": "",
 }
 VALIDATION_VALUES = frozenset({"passed", "failed", ""})
-SCRIPTED_CHECK_VALUES = frozenset({"passed", "failed", ""})  # assumed; the schema names only "passed"
+SCRIPTED_CHECK_VALUES = frozenset({"passed", "failed", ""})  # exactly these (Update 4)
 CLASS_VALUES = frozenset({"none", "agent", "infra"})
 # The three columns after plan_sha256 (Update 2). If the isolation column is absent the
 # export predates them: refused (exit 2) unless --allow-missing-isolation, which stamps the
 # report and treats both manual columns as "" (not flagged). Otherwise all three are required.
 ISOLATION_COLUMN = "scripted_check_isolation"  # §9 item 3a (DevFoundry F-1230)
-ISOLATED_VALUES = frozenset({"bwrap"})          # the only value accepted as full isolation
+ISOLATED_PREFIX = "bwrap"  # Update 4: free text; isolated iff it starts with "bwrap" (stripped,
+                           # case-sensitive). "in-process: ..." or anything else is not isolated.
 NOT_ISOLATED_STAMP = "NOT ISOLATED, not valid for a verdict"
 MANUAL_REVIEW_COLUMN = "manual_review"    # check.py's flag REASONS; "" = not flagged
 MANUAL_VERDICT_COLUMN = "manual_verdict"  # the blind manual verdict of a flagged row
@@ -133,6 +134,13 @@ ARM_CAP_USD = {"A": 40.0, "D": 120.0, "B": 320.0}
 MAX_LAB_HOURS = 30.0
 # §5g
 BIG_PROMPT = 50_000
+# I1 (protocol §6.8, pending the owner's decision): which sessions the §5a mechanical rule
+# reads. all-sessions: every session; failed-only: only sessions of a failed task (B109 §5a's
+# last bullet). Trial mode always uses all-sessions: failed-only would let D's outcome move
+# the excluded total.
+MECHANICAL_RULES = ("all-sessions", "failed-only")
+TRIAL_MECHANICAL_RULE_NOTE = ("all-sessions (always, in trial mode: failed-only would let D's and "
+                              "B's outcomes move the excluded total)")
 # §5.1 reconciliation tolerance: a gap above max(1 cent, 0.1%) is reported as a mismatch.
 RECONCILE_ABS_USD = 0.01
 RECONCILE_REL = 0.001
@@ -182,7 +190,15 @@ def load_devfoundry(path: Path) -> list[dict]:
     return obj["rows"] if isinstance(obj, dict) else obj
 
 
-def validate_rows(rows: list[dict], *, allow_missing_isolation: bool) -> dict:
+def _locator(mode: str):
+    """Where a refusal points (review N1). Never a value, a spec id or an arm: in trial mode
+    those could reveal a sealed D or B verdict. Full mode adds the 1-based data-row index."""
+    if mode == "full":
+        return lambda i: f"data row {i + 1}"
+    return lambda i: "a row (location withheld in trial mode)"
+
+
+def validate_rows(rows: list[dict], *, allow_missing_isolation: bool, mode: str = "full") -> dict:
     """Check the schema block. Raises InputError on a missing required column, a value
     outside its documented set, a duplicate (spec, arm, run_label), or attempt1_id outside
     attempt_ids. Returns which optional-but-coming columns are present."""
@@ -204,33 +220,33 @@ def validate_rows(rows: list[dict], *, allow_missing_isolation: bool) -> dict:
                              "(Update 2: the three columns come together)")
     has_manual = all(MANUAL_REVIEW_COLUMN in r and MANUAL_VERDICT_COLUMN in r for r in rows)
     seen = set()
-    for r in rows:
-        where = f"{r['spec_id']}/{r['arm']}/{r['run_label']}"
+    loc = _locator(mode)
+    for i, r in enumerate(rows):
+        where = loc(i)
         if r["arm"] not in ARMS:
-            raise InputError(f"unknown arm {r['arm']!r} on spec {r['spec_id']!r}")
+            raise InputError(f"arm: value outside {list(ARMS)} on {where}; file refused")
         for col, allowed in (("validation_attempt1", VALIDATION_VALUES),
                              ("scripted_check", SCRIPTED_CHECK_VALUES),
                              ("failure_class", CLASS_VALUES), ("failure_class_platform", CLASS_VALUES)):
             v = "" if r.get(col) is None else str(r[col])
             if col in r and v not in allowed:
-                raise InputError(f"{col}={r[col]!r} on {where} is not one of {sorted(allowed)}")
+                raise InputError(f"{col}: value outside {sorted(allowed)} on {where}; file refused")
         for col in ("attempt_count", "seed"):
             try:
                 int(str(r[col]))
             except ValueError:
-                raise InputError(f"{col}={r[col]!r} on {where} is not an integer") from None
+                raise InputError(f"{col}: not an integer on {where}; file refused") from None
         if flagged(r) and str(r.get(MANUAL_VERDICT_COLUMN) or "") not in MANUAL_VERDICT_VALUES:
-            raise InputError(f"manual_verdict={r[MANUAL_VERDICT_COLUMN]!r} on a flagged row ({where}) is "
-                             f"not one of {sorted(MANUAL_VERDICT_VALUES)}: file refused (Update 3)")
+            raise InputError(f"manual_verdict: value outside {sorted(MANUAL_VERDICT_VALUES)} on a flagged "
+                             f"row, {where}; file refused (Update 3)")
         if int(str(r["attempt_count"])) < 1:
-            raise InputError(f"attempt_count={r['attempt_count']!r} on {where} is below 1")
+            raise InputError(f"attempt_count: below 1 on {where}; file refused")
         key = (r["spec_id"], r["arm"], r["run_label"])
         if key in seen:
-            raise InputError(f"duplicate row for spec x arm x label {key}")
+            raise InputError(f"spec_id/arm/run_label: duplicate row at {where}; file refused")
         seen.add(key)
         if r["attempt1_id"] not in _ids(r["attempt_ids"]):
-            raise InputError(f"attempt1_id {r['attempt1_id']!r} is not in attempt_ids "
-                             f"({r['spec_id']}/{r['arm']})")
+            raise InputError(f"attempt1_id: not one of attempt_ids on {where}; file refused")
         for c, default in OPTIONAL_COLUMNS.items():
             r.setdefault(c, default)
         for c in (MANUAL_REVIEW_COLUMN, MANUAL_VERDICT_COLUMN):
@@ -238,15 +254,17 @@ def validate_rows(rows: list[dict], *, allow_missing_isolation: bool) -> dict:
     return {"isolation_column": has_iso, "manual_columns": has_manual}
 
 
-def select_rows(rows: list[dict], labels: tuple[str, ...]) -> tuple[list[dict], dict]:
+def select_rows(rows: list[dict], labels: tuple[str, ...], mode: str = "full"
+                ) -> tuple[list[dict], dict]:
     picked = [r for r in rows if r["study"] == STUDY and r["run_label"] in labels]
-    seen: dict[tuple, str] = {}
-    for r in picked:  # build_cells keys on (spec, arm): a spec under two labels must fail
+    seen: set[tuple] = set()
+    loc = _locator(mode)
+    for i, r in enumerate(picked):  # build_cells keys on (spec, arm): a spec under two labels fails
         key = (r["spec_id"], r["arm"])
         if key in seen:
-            raise InputError(f"spec x arm {key} appears under {seen[key]!r} and {r['run_label']!r}; "
-                             "pass --exclude-trial if the trial was void")
-        seen[key] = r["run_label"]
+            raise InputError(f"spec_id/arm: repeated across run labels at analysed {loc(i)}; pass "
+                             "--exclude-trial if the trial was void")
+        seen.add(key)
     ignored = Counter((r["study"], r["run_label"]) for r in rows
                       if not (r["study"] == STUDY and r["run_label"] in labels))
     if not picked:
@@ -264,8 +282,9 @@ def sessions_of(r: dict) -> set[str]:
 
 
 def flagged(r: dict) -> bool:
-    """check.py flagged the patch for blind manual review: `manual_review` holds reasons."""
-    return bool(str(r.get(MANUAL_REVIEW_COLUMN) or "").strip())
+    """check.py flagged the patch for blind manual review: `manual_review` holds reasons.
+    Flagged = non-empty (Update 3), so a whitespace-only value is flagged too (review N2)."""
+    return str(r.get(MANUAL_REVIEW_COLUMN) or "") != ""
 
 
 def manual_pending(r: dict) -> bool:
@@ -386,6 +405,7 @@ def classify(r: dict, calls: list[dict]) -> dict:
         final = "infra" if sealed["infra"] or mech == "infra" else SEALED
         return {"devfoundry": SEALED, "mapped": SEALED, "mapped_cause": SEALED,
                 "mechanical": mech, "mechanical_cause": mcause, "final": final,
+                "final_failed_only": final,  # never used: trial mode is always all-sessions
                 "credential_cap": sealed["credential_cap"], "passed": None, "flags": []}
     mapped, cause = map_failure_class(r)
     passed = success(r)
@@ -402,8 +422,12 @@ def classify(r: dict, calls: list[dict]) -> dict:
         final = "infra"
     else:
         final = "none" if passed else "agent"
+    # Infra ONLY because the mechanical rule read a passed session: not infra under failed-only.
+    mech_only_on_pass = (final == "infra" and passed and mech == "infra"
+                         and r["failure_class"] != "infra" and mapped != "infra")
     return {"devfoundry": r["failure_class"], "mapped": mapped, "mapped_cause": cause,
             "mechanical": mech, "mechanical_cause": mcause, "final": final,
+            "final_failed_only": ("none" if mech_only_on_pass else final),
             "credential_cap": cause == "credential_cap_429", "passed": passed, "flags": flags}
 
 
@@ -419,15 +443,22 @@ def index_outcomes(records: list[dict]) -> dict:
     return idx
 
 
-def build_cells(rows: list[dict], idx: dict) -> dict:
-    cells, owner = {}, {}
-    for r in rows:
+def is_isolated(r: dict) -> bool:
+    """§9 item 3a, DevFoundry Update 4: `scripted_check_isolation` is free text, never
+    validated against a set; a row is isolated iff the stripped value starts with "bwrap"."""
+    return str(r.get(ISOLATION_COLUMN) or "").strip().startswith(ISOLATED_PREFIX)
+
+
+def build_cells(rows: list[dict], idx: dict, mode: str = "full") -> dict:
+    cells, owner = {}, set()
+    loc = _locator(mode)
+    for i, r in enumerate(rows):
         for s in sessions_of(r):  # review I5: one session id, one cell
             key = (APP[r["arm"]], s)
             if key in owner:
-                raise InputError(f"session {s!r} of app {key[0]} belongs to both {owner[key]} and "
-                                 f"{r['spec_id']}/{r['arm']}")
-            owner[key] = f"{r['spec_id']}/{r['arm']}"
+                raise InputError(f"attempt_ids: a session id belongs to two attempts (second at analysed "
+                                 f"{loc(i)}); file refused")
+            owner.add(key)
         calls = sorted((o for s in sessions_of(r) for o in idx.get((APP[r["arm"]], s), [])),
                        key=lambda o: (_ts(o["ts"]), str(o.get("request_id"))))  # time order (M4)
         cells[(r["spec_id"], r["arm"])] = {
@@ -436,14 +467,20 @@ def build_cells(rows: list[dict], idx: dict) -> dict:
             "tokens": sum(int(o.get("prompt_tokens") or 0) + int(o.get("completion_tokens") or 0)
                           for o in calls),
             "class": classify(r, calls),
-            "isolated": str(r.get(ISOLATION_COLUMN, "")) in ISOLATED_VALUES,
+            "isolated": is_isolated(r),
         }
     return cells
 
 
-def exclusions(cells: dict, specs: list[str], *, view: str = "primary") -> dict:
+def is_infra(c: dict, rule: str) -> bool:
+    return c["class"]["final" if rule == "all-sessions" else "final_failed_only"] == "infra"
+
+
+def exclusions(cells: dict, specs: list[str], *, view: str = "primary",
+               rule: str = "all-sessions") -> dict:
     """Spec-level exclusions, symmetric across arms. `view="s5e"` uses
-    failure_class_platform instead of the primary class (gateway infra re-included)."""
+    failure_class_platform instead of the primary class (gateway infra re-included);
+    `rule` picks the §5a mechanical-rule variant (I1)."""
     reasons: dict[str, list[str]] = defaultdict(list)
     for s in specs:
         for a in ARMS:
@@ -459,7 +496,7 @@ def exclusions(cells: dict, specs: list[str], *, view: str = "primary") -> dict:
                 reasons[s].append(f"{a}:manual_review_pending")
             if c["class"]["credential_cap"]:
                 reasons[s].append(f"{a}:credential_cap_429")
-            elif view == "primary" and c["class"]["final"] == "infra":
+            elif view == "primary" and is_infra(c, rule):
                 reasons[s].append(f"{a}:infra")
             elif view == "s5e" and c["row"]["failure_class_platform"] == "infra":
                 reasons[s].append(f"{a}:platform_infra")
@@ -883,9 +920,9 @@ def _load_config(policy: Path, routing: Path) -> tuple[list[dict], dict]:
 def run_trial(args, rows, records, meta) -> tuple[dict, int]:
     rows = seal(rows)  # first, before anything reads a D or B row
     idx = index_outcomes(records)
-    cells = build_cells(rows, idx)
+    cells = build_cells(rows, idx, mode="trial")
     specs = sorted({r["spec_id"] for r in rows})
-    excl = exclusions(cells, specs)
+    excl = exclusions(cells, specs, rule="all-sessions")  # never --mechanical-rule (I1, seal)
     included = [s for s in specs if s not in excl]
     a_succ = sum(cells[(s, "A")]["success"] for s in included)
     a_rate = a_succ / len(included) if included else None
@@ -938,6 +975,7 @@ def run_trial(args, rows, records, meta) -> tuple[dict, int]:
         "orphan_outcome_rows": orphans(records, cells, meta["all_rows"], _window(rows)),
         "s5_1_reconciliation": reconcile(records, meta["usage"], meta["spend"]),
         "manual_columns_present": meta["manual_columns"],
+        "mechanical_rule": TRIAL_MECHANICAL_RULE_NOTE,
     }
     if meta.get("stamp"):
         report["stamp"] = meta["stamp"]
@@ -955,9 +993,11 @@ def load_book(args) -> dict:
 
 def run_full(args, rows, records, meta) -> tuple[dict, int]:
     idx = index_outcomes(records)
-    cells = build_cells(rows, idx)
+    cells = build_cells(rows, idx, mode="full")
     specs = sorted({r["spec_id"] for r in rows})
-    excl = exclusions(cells, specs)
+    rule = args.mechanical_rule
+    other_rule = next(x for x in MECHANICAL_RULES if x != rule)
+    excl = exclusions(cells, specs, rule=rule)
     included = [s for s in specs if s not in excl]
     book = load_book(args)
     tiers = tier_map(book)
@@ -985,10 +1025,17 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
 
     def s5e_success(s, a):
         c = cells[(s, a)]
-        return False if c["class"]["final"] == "infra" else c["success"]
+        return False if is_infra(c, rule) else c["success"]
     g_e = gates({"s5e_gateway_infra_as_failure": [
         (s5e_success(s, "A"), s5e_success(s, "D"), cells[(s, "A")]["cost"], cells[(s, "D")]["cost"])
         for s in inc_e]}, seed, args.replicates)
+    # I1: the other mechanical-rule variant as a sensitivity view, built like §5e: a second
+    # exclusions pass and its own gates() call with the same seed (its specs differ).
+    excl_m = exclusions(cells, specs, rule=other_rule)
+    inc_m = [s for s in specs if s not in excl_m]
+    g_m = gates({f"mechanical_rule_{other_rule}": [
+        (cells[(s, "A")]["success"], cells[(s, "D")]["success"], cells[(s, "A")]["cost"],
+         cells[(s, "D")]["cost"]) for s in inc_m]}, seed, args.replicates)
 
     lo, hi = A_RATE_BAND
     validity = []
@@ -1018,6 +1065,7 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         validity_note = None
     sens = {k: v for k, v in g.items() if k != "primary_recorded"}
     sens.update(g_e)
+    sens.update(g_m)
     changes = {k: verdict_of(v, validity) for k, v in sens.items()}
     classes = {f"{s}/{a}": c["class"] for (s, a), c in sorted(cells.items())}
     report = {
@@ -1038,6 +1086,10 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         "failure_classes": classes,
         "classification_flags": {k: c["flags"] for k, c in classes.items() if c["flags"]},
         "unmapped_rows": sorted(k for k, c in classes.items() if "unmapped_category_or_state" in c["flags"]),
+        "mechanical_rule": {"verdict": rule, "sensitivity_view": other_rule,
+                            "view_excluded_specs": excl_m,
+                            "note": "pending the owner's decision (protocol §6.8); the specs where "
+                                    "the two rules differ are passed_sessions_with_infra_evidence"},
         "passed_sessions_with_infra_evidence": sorted(
             k for k, c in classes.items() if c["passed"] and c["mechanical"] == "infra"),
         "class_disagreements": sorted(k for k, c in classes.items()
@@ -1116,7 +1168,9 @@ def render_full(r: dict) -> str:
           f"{len(r['manual_review_excluded_specs'])} spec(s)"
           + ("" if r["manual_columns_present"] else " -- manual_review/manual_verdict absent") + ".",
           f"- Unmapped failure rows: {len(r['unmapped_rows'])}; passed sessions with infra evidence "
-          f"(excluded by the §5a mechanical rule): {len(r['passed_sessions_with_infra_evidence'])}.",
+          f"(excluded under all-sessions): {len(r['passed_sessions_with_infra_evidence'])}.",
+          f"- §5a mechanical rule: verdict under `{r['mechanical_rule']['verdict']}`; "
+          f"`{r['mechanical_rule']['sensitivity_view']}` is a sensitivity view (pending the owner, §6.8).",
           f"- Orphan outcome rows in the window: flagged apps {r['orphan_outcome_rows']['flagged_apps'] or 'none'}; "
           f"§5.1 cross-check: " + ("mismatched arms " + str(r['s5_1_reconciliation']['mismatched_arms'])
                                   if r['s5_1_reconciliation']['checked'] else "not done (no input given)") + ".",
@@ -1186,6 +1240,11 @@ def _parser() -> argparse.ArgumentParser:
                    help="full mode: do not pool b121-trial (the trial was void, §6.2)")
     p.add_argument("--stopped-early-on-budget", action="store_true",
                    help="full mode: the owner stopped the run on budget; analyse as partial")
+    p.add_argument("--mechanical-rule", choices=MECHANICAL_RULES, default="all-sessions",
+                   help="full mode: which sessions the §5a mechanical rule reads (protocol §6.8, "
+                        "pending the owner). The chosen rule gives the verdict; the other is a "
+                        "sensitivity view. IGNORED in trial mode, which always uses all-sessions: "
+                        "failed-only would let D's and B's outcomes move the excluded total.")
     p.add_argument("--allow-missing-isolation", action="store_true",
                    help=f"score without the {ISOLATION_COLUMN} column; stamps the report")
     return p
@@ -1195,11 +1254,11 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         rows = load_devfoundry(args.devfoundry)
-        info = validate_rows(rows, allow_missing_isolation=args.allow_missing_isolation)
+        info = validate_rows(rows, allow_missing_isolation=args.allow_missing_isolation, mode=args.mode)
         labels = (TRIAL_LABEL,) if args.mode == "trial" else (
             (RUN_LABEL,) if args.exclude_trial else (TRIAL_LABEL, RUN_LABEL))
         all_rows = rows
-        rows, ignored = select_rows(rows, labels)
+        rows, ignored = select_rows(rows, labels, mode=args.mode)
         if args.expect_plan_sha256 and rows[0]["plan_sha256"] != args.expect_plan_sha256:
             raise InputError(f"plan_sha256 {rows[0]['plan_sha256']!r} != expected "
                              f"{args.expect_plan_sha256!r}")
