@@ -5312,7 +5312,9 @@ give downstream pipeline failures their own label + status (e.g. 502/504 for
 backend/timeout), so the gate 503 means what it says. Keep fail-closed
 semantics for anything before the gate clears. Own SDD task.
 
-## B2 — Multi-step burst saturates single vLLM (real inference capacity)
+## B2 — Multi-step burst saturates single vLLM (real inference capacity)  ⛔ OBSOLETE (2026-12-28)
+
+**Closed 2026-12-28 (housekeeping).** The overlapping long-lived requests were the server-side multi-step agent runtime, removed 2026-09-17: agent loops are now client-driven, and each call is one request. The remaining lever, scaling vLLM, is the operator's: RouteForge is a pure router and deploys or scales no inference (CLAUDE.md). The per-app timeout and failover already cover a saturated endpoint. Original write-up kept below.
 
 **Severity:** medium (capacity characteristic, not a correctness bug)
 **Found:** 2026-07-31, DGX burst on `:0.6.0`
@@ -5831,7 +5833,7 @@ datasets → external TRL prompt/chosen/rejected transform). Full field list, ma
 and pipeline progression in the RLHF-readiness note. Own SDD task; plan first
 (after/with B13–B15).
 
-## B17 — FEATURE: group a client-driven workflow's requests under one parent row (correlation id)
+## B17 — FEATURE: group a client-driven workflow's requests under one parent row (correlation id)  ✅ RESOLVED (2026-08-06)
 
 **RESOLVED 2026-08-06 (branch `feat/b17-request-grouping`).** A client tags a workflow run
 via the `X-RouteForge-Session` header (opaque, ≤128 chars, `[A-Za-z0-9._:-]`, fail-open);
