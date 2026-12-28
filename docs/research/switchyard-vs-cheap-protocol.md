@@ -590,6 +590,7 @@ stops at once, and it is reported and fixed before anything resumes.
   DevFoundry's attempt path (§6.3), a model-server restart (including
   the glm flag), a price change, or an app policy edit. Any one of them voids the affected
   windows.
+- **Old commits on the task remote.** The CI remote (a private repo with a neutral name) was force-replaced once to remove compiled files that embedded a build path naming the study. The old commits are referenced by no branch or tag, but GitHub serves them by SHA, and its repository Events API lists each force-push's before/after SHAs. An agent could reach them only with GitHub API access through its workspace credential. They reveal the study name, not the arms or any fix. Mitigation: the setup credential check confirms the workspace credential reads only this repository and that workspace egress allows git traffic, not the GitHub API.
 - **A forged hidden-test result.** A patch runs in-process with the hidden-test runner, so it could in principle write its own pass. The check.py name scan only trips on suspicious code; it is not a boundary. Item 3a (DevFoundry F-1230) isolates the result before any scoring, and blind manual review remains the backstop.
 - **Budget truncation.** A run stopped on a cap may be underpowered.
 - **Other CI branches are visible.** An agent that runs `git branch -a` sees the remote's
