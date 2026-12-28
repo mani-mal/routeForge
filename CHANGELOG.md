@@ -3,6 +3,54 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
+## Unreleased - B121 analysis script
+
+**Offline only.** No change to serving, routing, the schema or the lab; no migration.
+
+### Added
+
+- **`scripts/b121_analysis.py`, the B121 Switchyard vs cheap-only analysis** (protocol
+  `docs/research/switchyard-vs-cheap-protocol.md` §7.1). It is adapted from
+  `scripts/b109_pilot_analysis.py`, with three arms (A, D, B) and B109's gates replaced by
+  B121's. It reuses `app/eval` for the outcome loader, the percentile interval, the Wilson
+  interval and `switch_cost`. It joins DevFoundry's attempt export to
+  `/admin/outcomes/export` on `attempt_ids` = `session`.
+  - `--mode trial` prints only A's success, each arm's cost and projected cost, and the lab
+    time, and checks every §6.2 stop rule (exit 3 if one fires). D's and B's verdicts are
+    dropped when the export is loaded.
+  - `--mode full` writes the verdict (gates 1 and 2, paired bootstrap, B = 20 000), the
+    validity rules, the §5e, warm-prefix and cold-on-switch views, the secondary measures,
+    the counterfactual production floors and the §5g cross-traffic summary to
+    `report.json` and `report.md`.
+  - Failure classes follow §5a with the §6.7 amendments: a budget-only `no_eligible` is
+    agent, and a credential-cap 429 is infra and drops the spec from every arm.
+    `--mechanical-rule {all-sessions,failed-only}` (default all-sessions; pending the
+    owner, protocol §6.8) picks the §5a mechanical-rule variant for the verdict. The other
+    variant is a sensitivity view. The trial always uses all-sessions.
+  - Rows whose `scripted_check_isolation` (free text) does not start with `bwrap` are
+    excluded and counted. An export without the
+    `scripted_check_isolation` column is refused unless `--allow-missing-isolation` is
+    given, which stamps the report "NOT ISOLATED, not valid for a verdict" (and stops a
+    trial).
+  - DevFoundry's confirmed `manual_review` (flag reasons) and `manual_verdict` columns,
+    scored as DevFoundry's scorer does. A flagged row succeeds only when validation, the
+    scripted check and `manual_verdict` all passed. With no verdict, its spec is excluded
+    from every arm and counted. Any other verdict value refuses the file. A stray verdict on
+    an unflagged row is ignored. Trial output gives exclusions only as an unlabelled total.
+  - Full mode requires `--seed`, the pre-registered plan seed. Values outside their
+    documented sets, a spec under two labels and a session shared by two attempts fail
+    the run (exit 1). A refusal names only the column and the problem, plus the row index
+    in full mode. It never names a value, a spec or an arm, so a refused trial file reveals
+    nothing sealed.
+  - Outcome rows that join no attempt are counted and costed, never dropped. Optional
+    `--usage-export` / `--token-spend` run the §5.1 cross-check.
+  - Run labels default to the neutral `t1` (trial) and `r1` (full run), and can be changed
+    with `--trial-label` / `--run-label`. DevFoundry appends the label to the task title
+    the agent sees.
+  - Tests: `tests/eval/test_b121_analysis.py`. Trial output is checked byte for byte
+    against many encodings of D's and B's verdicts, and the gates against an independent
+    paired bootstrap. Fixtures: `tests/eval/fixtures/b121/`.
+
 ## 0.57.0 - B154
 
 **Additive endpoint.** No change to the serving path, routing or the schema; no migration.

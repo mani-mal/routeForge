@@ -1,0 +1,27 @@
+{
+ "onboarded": [
+  {
+   "price_cached_input": null,
+   "price_input": 0.2,
+   "provider": "onprem",
+   "slug": "qwen38-cheap-b121",
+   "tier": "cheap"
+  },
+  {
+   "price_cached_input": null,
+   "price_input": 1.0,
+   "provider": "onprem",
+   "slug": "glm-5.3-flash",
+   "tier": "mid"
+  }
+ ],
+ "settings": {
+  "routing": {
+   "tiers": [
+    "cheap",
+    "mid",
+    "frontier"
+   ]
+  }
+ }
+}
