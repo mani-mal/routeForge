@@ -412,21 +412,28 @@ async def token_self(request: Request) -> dict:
     A ledger error is a 503 (fail closed: never a guessed remainder).
 
     A service credential (`rf_svc_…`) is not an inference token: it gets 403
-    `service_credential_not_a_token`, with nothing about it echoed back."""
+    `service_credential_not_a_token`, with nothing about it echoed back.
+
+    Known behaviour: an uncapped token reports `spent_usd` 0.0 (not metered,
+    not "nothing spent"); the call is not throttled; every call reads the DB
+    and, through `_authenticate`, stamps `last_used_at`."""
     auth = await _authenticate(request)
     if auth is None:
         if await _is_service_credential(request):
             raise ApiError(403, "a service credential is not an API token; call this "
                            "endpoint with the application token it issued",
                            code=CODE_SERVICE_CREDENTIAL_NOT_A_TOKEN)
-        raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
+        _token_self_unauthorized(request, "missing" if not _bearer(request)
+                                 else "not_accepted")
     tenant, _app_policy, _, scope = auth
     if scope.token_id is None:
-        raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
+        _token_self_unauthorized(request, "no_token_id")
     async with request.app.state.db.session() as session:
+        # Read the row even on an auth-cache hit: a token revoked on another
+        # replica stops reading at once (stricter than chat's cache TTL).
         token = await session.get(AppToken, scope.token_id)
         if token is None or token.application_id != tenant or token.status != "active":
-            raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
+            _token_self_unauthorized(request, "token_inactive")
         name = token.name
     cap = scope.max_spend_usd
     spent, reserved = 0.0, 0.0
@@ -442,20 +449,34 @@ async def token_self(request: Request) -> dict:
                            headers={"Retry-After": str(UNAVAILABLE_RETRY_AFTER_S)})
         spent, reserved = spend.get(scope.token_id, (0.0, 0.0))
     remaining = None if cap is None else max(0.0, float(cap) - spent - reserved)
+    # Exactly these fields. Not the token's workload or alias scope: an
+    # operator label (e.g. a study arm) must not be readable by the holder.
     return {"object": "token", "token_id": scope.token_id, "application_id": tenant,
-            "name": name, "workload": scope.workload,
-            "allowed_aliases": (list(scope.allowed_aliases)
-                                if scope.allowed_aliases is not None else None),
-            "max_spend_usd": cap, "spent_usd": spent, "reserved_usd": reserved,
-            "remaining_usd": remaining,
+            "name": name, "max_spend_usd": cap, "spent_usd": spent,
+            "reserved_usd": reserved, "remaining_usd": remaining,
             "as_of": dt.datetime.now(dt.timezone.utc).isoformat()}
+
+
+def _bearer(request: Request) -> str:
+    return request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+
+
+def _token_self_unauthorized(request: Request, reason: str):
+    """Log a refused `GET /v1/token` and raise chat's exact 401. The line is
+    content-free: a closed-set `reason` and a fresh `request_id`, never the
+    bearer or anything derived from it. Not counted in the request metric:
+    this is not a model request."""
+    logging.getLogger("serving.api").warning(json.dumps(
+        {"event": "token_self_read_unauthorized", "request_id": f"req-{uuid.uuid4().hex}",
+         "route": "/v1/token", "status": 401, "reason": reason}, sort_keys=True))
+    raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
 
 
 async def _is_service_credential(request: Request) -> bool:
     """Whether the bearer is a live service credential (B154's 403). Read
     only: the `last_used_at` stamp `resolve_service_credential` sets is never
     committed. Any error answers False (the caller's 401)."""
-    raw = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    raw = _bearer(request)
     if not raw.startswith("rf_svc_"):
         return False
     try:

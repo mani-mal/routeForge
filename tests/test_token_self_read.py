@@ -63,7 +63,8 @@ def _priced(c: TestClient) -> None:
     add_model(c, "selfm", tier="cheap", price_input=1.0, price_output=2.0)
 
 
-_KEYS = {"object", "token_id", "application_id", "name", "workload", "allowed_aliases",
+# Exactly the spec fields: no scope (workload/aliases), no secret, no hash.
+_KEYS = {"object", "token_id", "application_id", "name",
          "max_spend_usd", "spent_usd", "reserved_usd", "remaining_usd", "as_of"}
 
 
@@ -263,21 +264,76 @@ def test_a_token_sees_only_itself_never_another_token_or_app():
     assert tid_a not in str(b) and tid_a not in str(a2)
 
 
-def test_a_scoped_token_sees_its_own_scope():
+def test_a_scoped_token_reads_exactly_the_spec_fields_and_not_its_scope():
     with conformance_client() as c:
         add_model(c, "slug-a")
         onboard(c, "self-scope")
         _login(c)
         assert c.put("/admin/applications/self-scope/policy",
                      json={"model_aliases": {"memory": "slug-a"}}).status_code == 200
-        token, tid = _issue(c, "self-scope", 1.0, workload="memory",
+        token, tid = _issue(c, "self-scope", 1.0, workload="arm-cheap-only",
                             allowed_aliases=["memory"])
+        uncapped, _ = _issue(c, "self-scope", workload="arm-cheap-only")
         c.cookies.clear()
         # The self-read takes no model or workload: a scoped token needs no header.
-        body = _self(c, token).json()
+        r = _self(c, token)
+        free = _self(c, uncapped)
+    assert r.status_code == 200 and free.status_code == 200
+    body = r.json()
+    assert set(body) == _KEYS and set(free.json()) == _KEYS
     assert body["token_id"] == tid
-    assert body["workload"] == "memory" and body["allowed_aliases"] == ["memory"]
     assert body["max_spend_usd"] == 1.0 and body["remaining_usd"] == 1.0
+    # An operator label (e.g. a study arm) is never readable by the holder.
+    assert "arm-cheap-only" not in r.text and "arm-cheap-only" not in free.text
+    assert "memory" not in r.text
+
+
+def test_a_token_revoked_behind_a_warm_auth_cache_reads_401():
+    """The row re-check, not `_authenticate`, refuses here: the revocation is
+    written the way another replica's would look to this one (no local cache
+    invalidation), so chat still accepts the token from the cache."""
+    from sqlalchemy import update
+    from app.apps.db import AUTH_STAMP_OPTION
+    from app.apps.models import AppToken
+    from app.apps.tokens import hash_token
+    with conformance_client() as c:
+        onboard(c, "self-warm")
+        token, tid = _issue(c, "self-warm", 1.0)
+        c.cookies.clear()
+        assert _self(c, token).status_code == 200  # warms the auth cache
+
+        async def revoke_elsewhere():
+            async with c.app.state.db.session() as s:
+                await s.execute(update(AppToken).where(AppToken.id == tid)
+                                .values(status="revoked")
+                                .execution_options(**{AUTH_STAMP_OPTION: True}))
+                await s.commit()
+        c.portal.call(revoke_elsewhere)
+        h = {"Authorization": f"Bearer {token}"}
+        cached = c.app.state.auth_cache.get(hash_token(token))
+        mine = c.get("/v1/token", headers=h)
+    assert cached is not None, "precondition: the auth cache still holds the token"
+    assert mine.status_code == 401
+    assert v1_error(mine)["code"] == "invalid_api_key"
+
+
+def test_a_401_logs_a_reason_and_never_the_token(caplog):
+    import json
+    import logging
+    with conformance_client() as c:
+        onboard(c, "self-log")
+        c.cookies.clear()
+        secret = "rf_live_leaked-looking-secret"
+        with caplog.at_level(logging.WARNING, logger="serving.api"):
+            assert _self(c, secret).status_code == 401
+            assert _self(c, None).status_code == 401
+    lines = [json.loads(r.getMessage()) for r in caplog.records
+             if "token_self_read_unauthorized" in r.getMessage()]
+    assert [ln["reason"] for ln in lines] == ["not_accepted", "missing"]
+    assert all(ln["status"] == 401 and ln["request_id"].startswith("req-") for ln in lines)
+    assert all(r.levelno == logging.WARNING for r in caplog.records
+               if "token_self_read_unauthorized" in r.getMessage())
+    assert secret not in caplog.text and "leaked-looking" not in caplog.text
 
 
 def test_a_service_credential_is_refused_with_403():

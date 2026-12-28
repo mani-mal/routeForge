@@ -1243,7 +1243,8 @@ POST /admin/applications/{app_id}/tokens
   always refused (403), since no in-scope outcome can be verified. Unscoped tokens are
   unchanged.
 - `GET /v1/token` (B154) needs no workload header or model: a scoped token reads its own
-  identity, scope and spend like any other. A service credential is not an inference token
+  identity and spend like any other, and its scope is **not** returned (an operator label
+  such as a study arm stays unreadable to the holder). A service credential is not an inference token
   and gets `403 service_credential_not_a_token` there.
 
 | Status | Code | When |
@@ -2052,8 +2053,11 @@ budget enforced at the gateway. RouteForge keeps no task or trajectory budget.
   reserved, floored at 0; `null` with no cap) from `GET /v1/token`, the same ledger figures
   the admin view shows. It describes the calling token only, is authenticated and fails
   exactly like `/v1/chat/completions` (401), and is not a model request: no admission
-  charge, no usage or `routing_outcomes` row. A workload- or alias-scoped token sees its
-  own scope echoed; a service credential gets `403 service_credential_not_a_token`. See
+  charge, no usage or `routing_outcomes` row. The token's workload and alias scope are not
+  returned (its `name` is — keep labels the holder must not see out of it); a service
+  credential gets `403 service_credential_not_a_token`. Known behaviour: an uncapped token
+  reports `spent_usd` 0 (not metered); calls are not throttled, read the database each time
+  and stamp `last_used_at`. See
   [`api-reference.md`](api-reference.md#get-v1token-b154).
 - **Order.** After B59's app admission, before the daily app budget.
 

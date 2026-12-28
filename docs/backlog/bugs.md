@@ -499,7 +499,7 @@ not see how much of its B82 `max_spend_usd` was left, so it could not stop clean
 the cap refused a request mid-task (needed by the B121 study runner).
 
 **Fixed:** `GET /v1/token` returns the calling token's `token_id`, `application_id`,
-`name`, B143 scope (`workload`, `allowed_aliases`), `max_spend_usd`, `spent_usd`,
+`name`, `max_spend_usd`, `spent_usd`,
 `reserved_usd`, `remaining_usd` (cap − spent − reserved, floored at 0; `null` with no cap)
 and `as_of`. Spend comes from `CredentialLedger.spend`, the read the admin view uses.
 Authenticated through `_authenticate`, so every failure is `/v1/chat/completions`'s 401;

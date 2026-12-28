@@ -12,14 +12,15 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 - **A token reads its own spend cap: `GET /v1/token` (B154).** Authenticated with the
   same bearer path as `/v1/chat/completions` (revocation, expiry, session binding and
   disabled applications included; every failure is the same `401 invalid_api_key`), it
-  returns the calling token only: `token_id`, `application_id`, `name`, its B143 scope
-  (`workload`, `allowed_aliases`), `max_spend_usd`, `spent_usd`, `reserved_usd`,
+  returns the calling token only: `token_id`, `application_id`, `name`, `max_spend_usd`, `spent_usd`, `reserved_usd`,
   `remaining_usd` (cap − spent − reserved, floored at 0; `null` with no cap) and `as_of`.
   Spend is the B82 ledger read the admin view shows. An uncapped token gets `null` cap and
   remainder; a service credential gets `403 service_credential_not_a_token`; a ledger error
   for a capped token is `503 admission_unavailable`. It is not a model request: no gate, no
   admission charge, no usage or `routing_outcomes` row. Never the secret, its hash, another
-  token or another application. See `docs/reference/api-reference.md` (`GET /v1/token`).
+  token or another application, and not the token's B143 scope (an operator label stays
+  unreadable to the holder). A 401 logs one content-free line. Not throttled; each call
+  reads the database and stamps `last_used_at`. See `docs/reference/api-reference.md` (`GET /v1/token`).
 
 ## Unreleased - B72 step 6 (offline)
 
