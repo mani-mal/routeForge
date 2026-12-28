@@ -452,18 +452,36 @@ training data).
 
 | Purpose | Script | Status |
 |---|---|---|
-| Gates 1 and 2, k, break-even, Wilson intervals, bootstrap | `scripts/b121_analysis.py` | **to be written**, adapted from `scripts/b109_pilot_analysis.py` (stdlib only; three arms; gates replaced) |
-| Trial projection (§6.2) | `scripts/b121_analysis.py --trial` | to be written with the above |
-| Cost both ways (§5.2) | `scripts/b121_analysis.py` | to be written |
-| Counterfactual production floors | `scripts/b121_analysis.py` | to be written; re-derives floors from `detected_entity_types` with the frozen global rules, clamped to mid |
-| Switch counts and re-sent prefix | `scripts/policy_simulate.py --switch-cost` | exists (B72 step 6) |
+| Gates 1 and 2, k, break-even, Wilson intervals, bootstrap | `scripts/b121_analysis.py --mode full` | written (2026-12-28), adapted from `scripts/b109_pilot_analysis.py` (three arms; gates replaced) |
+| Trial projection and stop rules (§6.2) | `scripts/b121_analysis.py --mode trial` | written |
+| Cost both ways (§5.2) | `scripts/b121_analysis.py --mode full` | written (needs `--config-snapshot` for input prices) |
+| Counterfactual production floors | `scripts/b121_analysis.py --mode full` | written; re-derives floors from `detected_entity_types` with the frozen global rules, clamped to mid |
+| Switch counts and re-sent prefix | `scripts/policy_simulate.py --switch-cost` | exists (B72 step 6); the analysis script also calls it as a cross-check |
 | Per-app outcome summary, as a sanity check | `scripts/outcome_report.py` | exists |
-| §5e and §5g | reused from `scripts/b109_pilot_analysis.py` | exists; to be moved into the new script |
+| §5e and §5g | `scripts/b121_analysis.py --mode full` | written; §5e reads DevFoundry's `failure_class_platform` |
 
-`scripts/b121_analysis.py` is written, reviewed and committed, with tests on synthetic
-inputs, **before the trial slice runs**. Its thresholds are this file's. It reads
-DevFoundry's export, `outcomes.csv`, `advisor_latency.csv` and `gateway-infra.json`, and
-prints one JSON report, as B109's did.
+**Analysis.** `scripts/b121_analysis.py` reads DevFoundry's attempt export (CSV, JSON or
+NDJSON; joined on `attempt_ids` = `routing_outcomes.session`) and RouteForge's
+`/admin/outcomes/export` NDJSON. Optional inputs: `--config-snapshot`
+(`GET /admin/config-snapshot`, for prices and tiers), `--advisor-latency`, and the frozen
+`--policy-yaml` / `--routing-yaml`. Its thresholds are this file's. It is offline and
+deterministic: the bootstrap seed is the export's plan seed unless `--seed` is given.
+
+- `--mode trial` (§6.2): prints only A's success rate, each arm's cost and projected cost,
+  and the projected lab time, and evaluates every stop rule (plus a §6.7 credential-cap
+  429). D's and B's verdicts are dropped when the export is loaded, so they are never
+  computed. It exits 3 if any rule fires.
+- `--mode full` (§7.2): applies the §5a/§6.7 exclusions and the §9 item 3a isolation
+  exclusion, checks the validity rules, and gives the verdict on recorded cost, the
+  sensitivity views (§5e, warm prefix, cold on switch), the secondary measures and the
+  §5g summary, in `report.json` and `report.md`. It exits 4 on a constraint violation.
+- If the export has no `scripted_check_isolation` column, it refuses to score (exit 2).
+  The exception is `--allow-missing-isolation`, which stamps the report "NOT ISOLATED, not
+  valid for a verdict". Only `bwrap` counts as full isolation.
+
+Tests on synthetic inputs: `tests/eval/test_b121_analysis.py`, with fixtures under
+`tests/eval/fixtures/b121/`. The script is reviewed and committed **before the trial slice
+runs**.
 
 ### 7.2 Order of analysis
 

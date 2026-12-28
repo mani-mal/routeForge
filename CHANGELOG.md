@@ -3,6 +3,33 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
+## Unreleased - B121 analysis script
+
+**Offline only.** No change to serving, routing, the schema or the lab; no migration.
+
+### Added
+
+- **`scripts/b121_analysis.py`, the B121 Switchyard vs cheap-only analysis** (protocol
+  `docs/research/switchyard-vs-cheap-protocol.md` §7.1). It is adapted from
+  `scripts/b109_pilot_analysis.py`, with three arms (A, D, B) and B109's gates replaced by
+  B121's. It reuses `app/eval` for the outcome loader, the percentile interval, the Wilson
+  interval and `switch_cost`. It joins DevFoundry's attempt export to
+  `/admin/outcomes/export` on `attempt_ids` = `session`.
+  - `--mode trial` prints only A's success, each arm's cost and projected cost, and the lab
+    time, and checks every §6.2 stop rule (exit 3 if one fires). D's and B's verdicts are
+    dropped when the export is loaded.
+  - `--mode full` writes the verdict (gates 1 and 2, paired bootstrap, B = 20 000), the
+    validity rules, the §5e, warm-prefix and cold-on-switch views, the secondary measures,
+    the counterfactual production floors and the §5g cross-traffic summary to
+    `report.json` and `report.md`.
+  - Failure classes follow §5a with the §6.7 amendments: a budget-only `no_eligible` is
+    agent, and a credential-cap 429 is infra and drops the spec from every arm.
+  - Rows not run under `bwrap` isolation are excluded and counted. An export without the
+    `scripted_check_isolation` column is refused unless `--allow-missing-isolation` is
+    given, which stamps the report "NOT ISOLATED, not valid for a verdict".
+  - Tests: `tests/eval/test_b121_analysis.py`, including a check that trial output does not
+    change when D's and B's verdicts are flipped. Fixtures: `tests/eval/fixtures/b121/`.
+
 ## Unreleased - B153
 
 ### Fixed
