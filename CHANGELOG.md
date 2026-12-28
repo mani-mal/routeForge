@@ -3,6 +3,42 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
+## Unreleased - B81 hard effort suite
+
+**Offline only.** No change to serving, routing, the schema or the lab; no migration.
+
+### Added
+
+- **`eval/suites/hard_effort.jsonl`, a harder suite for B81 (reasoning effort as a
+  routing choice).** The B81 pilot scored 30/30 at effort low, medium and xhigh on
+  `extended.jsonl`, so it showed the mechanism works but not whether effort changes
+  quality. This suite has 120 cases in six families: word problems with distractors,
+  calendar arithmetic, constraint puzzles, multi-hop lookups, short programs and table
+  queries. Each family has four difficulty tiers (`d1`..`d4`, tag `difficulty`), with
+  5 cases per tier.
+  - Written by `eval/suites/build_hard_effort.py` (`--check`, `--seed`, `--per-cell`,
+    `--out`). It is seeded, and difficulty is tuned through per-tier parameter tables. No
+    case is selected by how a model scores. The generator's own solver computes every
+    answer (the code family runs the program text shown in the prompt). A draw is dropped
+    only when it is ill-posed, for example a puzzle without exactly one solution.
+  - Workload tags reuse `extended.jsonl`'s slugs (`arithmetic`, `classification`,
+    `reading`, `code`, `extraction`), so `scripts/effort_report.py` and an app's
+    `reasoning_effort_workloads` table apply unchanged.
+  - Every case is `onprem_only` with `pii_detection: regex`. Its text has no people's
+    names and no SSN-, phone-, card- or account-shaped numbers, and a test checks that the
+    regex detector flags nothing.
+  - Built, not yet run: running it needs lab time coordinated with DevFoundry, outside the
+    B121 windows.
+- **Grader kind `final_answer`** (`app/eval/graders.py`). It scores the answer on the
+  reply's last `ANSWER:` line, or else on its last non-empty line, ignoring `<think>`
+  blocks. The comparison ignores case, spacing, markdown emphasis, quotes, `\boxed{}`
+  and a trailing full stop. When the expected answer is a number, the comparison is
+  numeric and accepts thousands separators and a trailing unit word. It is deterministic,
+  with no model judge. `numeric` reads the *first* number, so it would score a correct
+  reply that shows its working as wrong. The simulated backend answers it with
+  `expected`, as it does for `exact`, `contains` and `numeric`.
+- Tests: `tests/eval/test_hard_effort_suite.py`, `tests/eval/test_final_answer_grader.py`.
+
 ## Unreleased - B121 analysis script
 
 **Offline only.** No change to serving, routing, the schema or the lab; no migration.

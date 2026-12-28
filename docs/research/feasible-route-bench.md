@@ -507,8 +507,9 @@ declared mean ± jitter.
 
 ### 6.2 Deterministic graders only
 
-`exact`, `contains`, `regex`, `json_schema` and `numeric` each return 0 or 1. There is no
-LLM judge, no partial credit, and no free-text summary quality. The regex and schema cases
+`exact`, `contains`, `regex`, `json_schema`, `numeric` and `final_answer` each return 0 or
+1 (`final_answer`, added for the B81 hard effort suite, reads the reply's last `ANSWER:`
+line, so a reply may show its working). There is no LLM judge, no partial credit, and no free-text summary quality. The regex and schema cases
 check a required *format*, not the content of a summary. With binary quality and
 floor 1.0, quality regret equals the floor-miss rate whenever no case is infeasible-at-floor.
 The two differ only in denominator: all non-empty cases vs cases with `P ≠ ∅`.

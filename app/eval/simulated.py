@@ -54,8 +54,8 @@ class SimulatedEndpointFailure(Exception):
 def _expected_answer(case: Case) -> str:
     """The text that, returned verbatim, scores 1.0 against `case.grader`.
 
-    `exact`/`contains`/`numeric` graders compare against `expected`
-    directly, so `str(expected)` always passes. `regex`/`json_schema`
+    `exact`/`contains`/`numeric`/`final_answer` graders compare against
+    `expected` directly, so `str(expected)` always passes. `regex`/`json_schema`
     graders match a pattern or schema rather than a literal value, so
     simulation needs the case author's own known-passing answer --
     `grader.sample`, which `app/eval/cases.py::load_suite` requires and
@@ -63,7 +63,7 @@ def _expected_answer(case: Case) -> str:
     suite can load at all.
     """
     grader = case.grader
-    if grader.kind in ("exact", "contains", "numeric"):
+    if grader.kind in ("exact", "contains", "numeric", "final_answer"):
         return str(grader.expected)
     assert grader.sample is not None, (
         f"case {case.id!r}: grader kind {grader.kind!r} has no sample "

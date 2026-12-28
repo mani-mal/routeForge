@@ -5,7 +5,11 @@ This slice's five kinds are all 0/1 (no partial credit): `exact` (string
 equality after stripping whitespace), `contains` (case-insensitive
 substring), `regex` (full-match on stripped text), `json_schema` (the text
 parses as JSON and validates against the schema), `numeric` (the first
-number found in the text is within `tol` of `expected`).
+number found in the text is within `tol` of `expected`), and `final_answer`
+(the answer on the reply's last `ANSWER:` line -- else its last non-empty
+line -- equals `expected` after normalisation; numerically when `expected`
+is a number). `final_answer` lets a reply show its working: `numeric` reads
+the *first* number, so a correct reply that shows working scores 0 under it.
 
 Offline harness code only -- never imported by the serving path.
 """
@@ -26,7 +30,7 @@ class GraderSpec(BaseModel):
     string for exact/contains/regex, a JSON Schema dict for json_schema, a
     number for numeric."""
 
-    kind: Literal["exact", "contains", "regex", "json_schema", "numeric"]
+    kind: Literal["exact", "contains", "regex", "json_schema", "numeric", "final_answer"]
     expected: str | dict | float
     tol: float = 0.0
     # A literal answer known to score 1.0 against this grader. Required for
@@ -55,7 +59,7 @@ def compile_grader(spec: GraderSpec) -> None:
       does not itself score 1.0 against the grader (spec §5.1: the
       simulated backend needs a literal answer it can hand back).
     """
-    if spec.kind in ("exact", "contains", "regex"):
+    if spec.kind in ("exact", "contains", "regex", "final_answer"):
         if not isinstance(spec.expected, str):
             raise ValueError(
                 f"grader kind {spec.kind!r} requires a string expected value")
@@ -112,4 +116,59 @@ def grade(spec: GraderSpec, text: str) -> float:
             return 0.0
         value = float(match.group())
         return 1.0 if abs(value - float(spec.expected)) <= spec.tol else 0.0
+    if spec.kind == "final_answer":
+        return 1.0 if _answers_match(final_answer_text(text), spec.expected) else 0.0
     raise ValueError(f"unknown grader kind: {spec.kind}")
+
+
+# --- final_answer ----------------------------------------------------------
+
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+# "ANSWER: x", optionally bolded ("**ANSWER:** x", "**Final answer**: x").
+_ANSWER_LINE_RE = re.compile(r"^[ \t>*_#-]*(?:final[ \t]+)?answer[ \t*_]*:[ \t*_]*(.*?)[ \t]*$",
+                             re.IGNORECASE | re.MULTILINE)
+_BOXED_RE = re.compile(r"\\boxed\{(.*)\}")
+# A number, optionally with a currency sign, thousands separators and a
+# trailing unit word or two ("42 crates", "$1,250").
+_NUMBER_ANSWER_RE = re.compile(r"^\$?([-+]?\d[\d,]*(?:\.\d+)?)(?:\s+[a-z][a-z ]*)?$")
+_PLAIN_NUMBER_RE = re.compile(r"^[-+]?\d+(?:\.\d+)?$")
+
+
+def final_answer_text(text: str) -> str:
+    """The answer a reply commits to: the content of its last `ANSWER:` line
+    (reasoning inside `<think>...</think>` ignored), else its last non-empty
+    line, else ''. Deterministic; no model involved."""
+    body = _THINK_RE.sub("", text)
+    found = _ANSWER_LINE_RE.findall(body)
+    if found:
+        return found[-1]
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def normalize_answer(answer: str) -> str:
+    """Case, spacing and wrapping are not part of an answer: lower-case,
+    unwrap `\\boxed{}`, strip markdown emphasis, code ticks, quotes, angle
+    brackets and a
+    trailing full stop, collapse whitespace, and drop spaces next to commas
+    (so "Alder, Birch" == "alder,birch" and "[3, 8]" == "[3,8]")."""
+    s = answer.strip()
+    boxed = _BOXED_RE.search(s)
+    if boxed:
+        s = boxed.group(1)
+    s = s.strip().strip("*_`\"'<> ").rstrip(".").strip().strip("*_`\"'<> ")
+    s = re.sub(r"\s+", " ", s.lower())
+    return re.sub(r"\s*,\s*", ",", s)
+
+
+def _answers_match(answer: str, expected: str) -> bool:
+    got, want = normalize_answer(answer), normalize_answer(expected)
+    if _PLAIN_NUMBER_RE.match(want):
+        m = _NUMBER_ANSWER_RE.match(got)
+        if m is None:
+            return False
+        try:
+            return float(m.group(1).replace(",", "")) == float(want)
+        except ValueError:
+            return False
+    return got == want

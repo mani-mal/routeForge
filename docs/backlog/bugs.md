@@ -1927,6 +1927,24 @@ proposal's "uncertainty-aware routing". Add to its scope:
 - The lab ceiling is now `enforce` (ConfigMap, owner-approved); every app without a setting stays capped at shadow. The pilot app's token is revoked.
 - The pilot app uses `pii_detection: regex`: Presidio redacted plain numbers in the prompts as DATE_TIME (the B20/B122 false-positive family).
 
+**Hard suite (2026-12-28, feat/b81-hard-effort-suite): built, not yet run.**
+`eval/suites/hard_effort.jsonl` (120 cases, written by `eval/suites/build_hard_effort.py`)
+is for the gap the pilot left: tasks where effort plausibly changes quality. Six families
+in four difficulty tiers (`d1`..`d4`, 5 cases each): word problems with distractors and
+calendar arithmetic (workload `arithmetic`), shift-order constraint puzzles
+(`classification`), multi-hop lookups over a fact list (`reading`), short programs
+(`code`) and table queries (`extraction`). Seeded and tunable by per-tier parameters; no
+case is chosen by model outcome; every answer is computed by the generator's solver, and
+a puzzle without exactly one solution is dropped. Graded by a new deterministic
+`final_answer` grader (the reply's last `ANSWER:` line), so a worked reply is not marked
+wrong. Every case is `onprem_only` with `pii_detection: regex`; a test checks that the
+regex detector flags nothing (Presidio would tag the calendar family's ISO dates).
+- Running it needs lab time. Ping DevFoundry first, and stay outside the B121 windows
+  (Jan 9/10/16/17/23/24 2027, 09:00-18:00 CT).
+- When it is run: send each case's `tags.workload` as the workload tag (the pilot driver
+  sent none), and raise `max_tokens` above the driver's 2048 default so a high-effort
+  reply is not cut off and scored as a loss.
+
 **Owner decision 2026-12-28:** the shadow pilot on opencode is ended. In about 24 hours, 95.2% of its requests abstained under the high-risk hard abstain (owner decision 3, which stays absolute), so more opencode days add almost nothing. The pilot moves to a new non-opencode lab test app with low- and medium-risk traffic, on-prem only. RouteForge's session drives that traffic itself, after a DevFoundry ping each time. Step 2b's per-pair work also needs mimo-v2.6-flash and inkling-2-small reachable for an `--efforts` sweep.
 
 > **Step 2a done (2026-12-25, feat/b81-step2a-effort-routing)** -- the router chooses a
