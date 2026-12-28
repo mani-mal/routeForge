@@ -288,8 +288,12 @@ stored or returned. A `422` for a malformed onboarding body does not echo the bo
 `api_key_env`, and sending `api_key_env` removes the stored key. `api_key: null`
 (with no `api_key_env`) removes the stored key. **Omitting `api_key` on a `PUT`
 keeps the stored key** — the console cannot resubmit a write-only value, so an
-unrelated edit (a price, a display name) must not wipe it. (`api_key_env` itself
-still full-replaces, as before.)
+unrelated edit (a price, a display name) must not wipe it. **Omitting `api_key_env`
+likewise keeps the stored env-var name** (B153): a body that carries neither key
+field changes no credential, so a script that copies a `GET` row minus the key
+fields no longer disables an env-keyed model. Only an explicit `"api_key_env":
+null` (or `api_key: null`) clears the name. A preserved env name, like a stored
+key, is `422` if the endpoint's scheme, host or port changes without re-sending it.
 
 **A stored key never follows the endpoint to a new host.** A `PUT` that changes
 the endpoint's scheme, host or port with `api_key` omitted is `422 changing the

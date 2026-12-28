@@ -599,10 +599,10 @@ class OnboardIn(BaseModel):
     api_key_env: str | None = None
     # B68: the endpoint's API key itself, stored encrypted (ENCRYPTION_KEY)
     # and never returned. Exactly one of api_key / api_key_env per model:
-    # both -> 422. Unlike api_key_env (full replace), an OMITTED api_key
-    # preserves the stored key -- the console cannot resubmit a write-only
-    # value -- while an explicit `null` clears it and a non-null api_key_env
-    # replaces it. See `_resolved_api_key`. SecretStr keeps it out of any
+    # both -> 422. On PUT an OMITTED api_key preserves the stored key
+    # -- the console cannot resubmit a write-only value -- and (B153) an OMITTED
+    # api_key_env preserves the stored env-var name; an explicit `null` clears
+    # either, and a non-null api_key_env replaces the stored key. See `_resolved_api_key`. SecretStr keeps it out of any
     # repr/log of the body.
     api_key: SecretStr | None = None
     price_input: float
@@ -2446,7 +2446,8 @@ def _resolved_api_key(body: OnboardIn, existing, *, preserve: bool
     - api_key_env given -> stored key cleared (stored -> env);
     - explicit `api_key: null` (and no env) -> both cleared;
     - api_key omitted -> the stored key is PRESERVED (the console never holds
-      it to resubmit), and the probe uses it. A preserved key that no longer
+      it to resubmit), and the probe uses it. Likewise (B153) an omitted
+      api_key_env keeps the stored env-var name; an explicit null clears it. A preserved key that no longer
       decrypts probes with no key: the endpoint answers 401 -> unauthorized.
     Surrounding whitespace is stripped from a given key (a pasted key with a
     trailing newline is never a valid bearer token)."""
@@ -2457,11 +2458,18 @@ def _resolved_api_key(body: OnboardIn, existing, *, preserve: bool
         return None, body.api_key_env, None
     if "api_key" in body.model_fields_set:
         return None, None, None
-    enc = existing.api_key_enc if (preserve and existing is not None) else None
-    if enc and _origin(body.endpoint) != _origin(existing.endpoint):
+    inherit = preserve and existing is not None
+    # B153: an omitted api_key_env keeps the stored env-var NAME, like an omitted
+    # api_key keeps the stored key; only an explicit `api_key_env: null` clears it.
+    keep_env = (existing.api_key_env if inherit
+                and "api_key_env" not in body.model_fields_set else None)
+    enc = existing.api_key_enc if inherit else None
+    if (enc or keep_env) and _origin(body.endpoint) != _origin(existing.endpoint):
         raise HTTPException(
-            422, "changing the endpoint requires re-entering api_key, or sending "
-            "api_key: null to remove it")
+            422, "changing the endpoint requires re-entering api_key (or api_key_env), "
+            "or sending api_key: null to remove it")
+    if keep_env and not enc:
+        return None, keep_env, None
     return enc, None, decrypt_or_none(enc)
 
 
