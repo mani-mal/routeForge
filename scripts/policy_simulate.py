@@ -200,7 +200,7 @@ def _parser() -> argparse.ArgumentParser:
                         "simulated row")
     p.add_argument("--shadow-prices", action="store_true",
                    help="price what each constraint costs (P3c-1); makes --proposal optional")
-    p.add_argument("--max-relaxations", type=int, default=50,
+    p.add_argument("--max-relaxations", type=int, default=None,
                    help="cap on relaxations evaluated with --shadow-prices (default: 50)")
     p.add_argument("--since", default=None, metavar="TS",
                    help="ISO-8601 UTC timestamp; rows before it are excluded "
@@ -554,7 +554,8 @@ def main(argv: list[str] | None = None) -> int:
             ("--capacity", args.capacity is not None or args.capacity_ranges),
             ("--uncertainty", args.uncertainty), ("--min-agreement",
                                                   args.min_agreement is not None),
-            ("--fail-on-new-rejections", args.fail_on_new_rejections)) if on]
+            ("--fail-on-new-rejections", args.fail_on_new_rejections),
+            ("--max-relaxations", args.max_relaxations is not None)) if on]
         if others:
             parser.error(f"--switch-cost (the switch-cost replay) cannot be combined with "
                          f"{', '.join(others)}")
@@ -589,6 +590,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: narrowing scenario: {exc}", file=sys.stderr)
         return 2
 
+    if args.max_relaxations is None:
+        args.max_relaxations = 50  # the documented default; None only to detect it was given
     if args.max_relaxations < 1:
         print("error: --max-relaxations must be >= 1", file=sys.stderr)
         return 2

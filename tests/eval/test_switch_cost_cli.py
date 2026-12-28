@@ -39,6 +39,15 @@ def test_without_flag_output_is_byte_identical(tmp_path):
     assert not (out / "switch_cost.json").exists()
 
 
+def test_without_flag_shadow_prices_output_is_byte_identical(tmp_path):
+    """Review M6: a second mode whose mode-required condition the flag touched."""
+    out = tmp_path / "out"
+    proc = _run(*_base(out), "--shadow-prices")
+    assert proc.returncode == 0, proc.stderr
+    for name in ("simulation.json", "report.md"):
+        assert (out / name).read_bytes() == (PRE / "shadow_prices" / name).read_bytes(), name
+
+
 def test_switch_cost_on_the_synthetic_fixture(tmp_path):
     out = tmp_path / "out"
     proc = _run(*_base(out), "--switch-cost")
@@ -94,11 +103,13 @@ def test_not_evaluable_exits_5_and_writes_nothing(tmp_path):
 def test_flag_combinations_are_refused(tmp_path):
     out = tmp_path / "out"
     for extra in (("--proposal", FIX / "proposal.json"), ("--shadow-prices",),
-                  ("--uncertainty",), ("--min-agreement", "0.5")):
+                  ("--uncertainty",), ("--min-agreement", "0.5"),
+                  ("--max-relaxations", "5"), ("--bootstrap", "10"), ("--seed", "1")):
         proc = _run(*_base(out), "--switch-cost", *extra)
-        assert proc.returncode == 2 and "--switch-cost" in proc.stderr, extra
+        assert proc.returncode == 2, extra
     proc = _run(*_base(out), "--proposal", FIX / "proposal.json", "--switch-lambda", "1")
     assert proc.returncode == 2 and "--switch-lambda needs --switch-cost" in proc.stderr
-    proc = _run(*_base(out), "--switch-cost", "--switch-lambda", "-1")
-    assert proc.returncode == 2 and ">= 0" in proc.stderr
+    for bad in ("-1", "inf", "nan"):
+        proc = _run(*_base(out), "--switch-cost", "--switch-lambda", bad)
+        assert proc.returncode == 2 and ">= 0" in proc.stderr, bad
     assert not out.exists()

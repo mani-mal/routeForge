@@ -1,0 +1,38 @@
+{
+  "inputs": {
+    "export_sha256": "4c9e281326d6a01028c980e81697e02c5bf3b77081b8e8bb01c8b5b32fb8e3db",
+    "proposal_sha256": null,
+    "proposal_title": null,
+    "registry_version": "test",
+    "routing_policy_version": "34e96a9a666b",
+    "serving_policy": {
+      "allow_app_passthrough": true,
+      "allow_app_pii_downgrade": true,
+      "default_policy_mode": "enforced",
+      "pii_detection": "presidio"
+    },
+    "since": null,
+    "snapshot_generated_at": "2026-12-27T00:00:00Z",
+    "snapshot_sha256": "ac5856beba1ef5a84133c580fca6537ba79e8dcdb04d6a096a6932d8ff91d32a"
+  },
+  "rows": {
+    "estimated_tokens": 0,
+    "excluded": {
+      "before_since": 0,
+      "cache_hit": 0,
+      "missing_features": 0,
+      "missing_routing_tokens": 0,
+      "unknown_app": 0,
+      "unknown_status": 0
+    },
+    "simulated": 14
+  },
+  "schema": "routeforge.simulation/v1",
+  "shadow_prices": {
+    "baseline": "snapshot",
+    "constraints": [],
+    "evaluated": 1,
+    "non_binding": 1,
+    "skipped_by_cap": 0
+  }
+}
