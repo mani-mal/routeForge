@@ -489,7 +489,8 @@ training data).
 | §5e and §5g | `scripts/b121_analysis.py --mode full` | written; §5e reads DevFoundry's `failure_class_platform` |
 
 **Analysis.** `scripts/b121_analysis.py` reads DevFoundry's attempt export (CSV, JSON or
-NDJSON, columns as in `docs/features/b121-study/devfoundry-export-schema.md`; joined on
+NDJSON; columns as in DevFoundry's `client/b109.py` COLUMNS and the INPUT SCHEMA block at
+the top of the script; joined on
 `attempt_ids` = `routing_outcomes.session`) and RouteForge's `/admin/outcomes/export`
 NDJSON. Its thresholds are this file's. It is offline and deterministic. Other inputs:
 

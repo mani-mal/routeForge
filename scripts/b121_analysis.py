@@ -63,7 +63,8 @@ from app.eval.uncertainty import interval_of  # noqa: E402
 # INPUT SCHEMA -- DevFoundry attempt export (one row per spec x arm x run label).
 #
 # Names follow DevFoundry's stated export schema (2026-12-28, DevFoundry main 69595d716, with
-# Updates 2-4, confirmed): docs/features/b121-study/devfoundry-export-schema.md. Accepted file
+# the later manual-review and isolation columns, all confirmed; DevFoundry's
+# backend/src/devfoundry/client/b109.py COLUMNS is the source of truth). Accepted file
 # forms: CSV (lists joined with `;`, booleans `true`/`false`), JSON (`{"rows": [...]}` or a
 # list) or NDJSON. Each id in `attempt_ids` is a `routing_outcomes.session`; for ci-repair it
 # already includes the diagnosis's and the repair's attempts. `validate_rows` fails loudly
