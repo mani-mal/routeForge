@@ -3,7 +3,7 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
-## Unreleased - B154
+## 0.57.0 - B154
 
 **Additive endpoint.** No change to the serving path, routing or the schema; no migration.
 
@@ -22,7 +22,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   unreadable to the holder). A 401 logs one content-free line. Not throttled; each call
   reads the database and stamps `last_used_at`. See `docs/reference/api-reference.md` (`GET /v1/token`).
 
-## Unreleased - B153
+## 0.57.0 - B153
 
 ### Fixed
 
@@ -36,7 +36,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   console form always sends `api_key_env` explicitly, so it is unaffected. Tests:
   `tests/test_b153_edit_keeps_key_env.py`.
 
-## Unreleased - B72 step 6 (offline)
+## 0.57.0 - B72 step 6 (offline)
 
 **Replay only.** No change to live routing, scoring, the serving path or the schema; no
 migration. The live and shadow versions are parked.
