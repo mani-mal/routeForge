@@ -2680,8 +2680,10 @@ prefix on the new endpoint (`measured` from `cached_prompt_tokens`, else
 `estimated_from_growth`, else `unknown`; no cached-input price = no discount, USD 0, flagged)
 and compares per-call ranking with a switch-aware pick (`λ_S × switch` on the cost term's
 scale) among each call's recorded eligible candidates. Invariants pinned: only reorders inside
-the recorded eligible set, never below the recorded floor, never a rejected or failed
-candidate, a one-candidate call never changes. Exit `5` = not evaluable. **Replay only: no
+the recorded eligible set; a call whose floor is not certain from the row (an escalation,
+including one recorded under `failover`; an enforced quality floor; a served model off the
+floor tier) is held, not replayed; a replayed call never goes below the floor tier or to a
+rejected or failed candidate; a one-candidate call never changes. Exit `5` = not evaluable. **Replay only: no
 change to live routing, scoring, the serving path or the schema; the live and shadow versions
 are parked (owner decision).** On the 2026-12-27 lab export: `not evaluable` (no sequence
 key, 98.7% one eligible candidate, no cache report). Still not built: the switch term in live

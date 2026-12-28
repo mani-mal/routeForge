@@ -21,8 +21,14 @@ migration. The live and shadow versions are parked.
   recorded scores, replayed) with a switch-aware pick among each call's recorded eligible
   candidates and writes `switch_cost.json` + `switch_cost.md`: sequences evaluated, switches
   per sequence, switch tokens and USD under both, decisions changed and the prefix-source mix.
-  Never picks outside the recorded eligible set, below the recorded floor, or a rejected or
-  failed candidate; a one-candidate call never changes. **Exit `5`** with `not evaluable` and
+  A call is replayed only when its floor is certain from the row — the served model was
+  scored and sits exactly at the floor tier (`scoring.tier_downgrade.to`, else `tier_target`),
+  with no escalation hop (including one recorded under `failover`), no enforced quality floor
+  and no `failover` without `backend_errors`; otherwise it keeps its recorded choice, counted
+  by reason (`escalation`, `quality_floor`, `no_floor`, `floor_uncertain`, …). On a replayed
+  call neither strategy picks outside the recorded eligible set, below the floor tier, above a
+  governance `max_tier`, off-prem on an `onprem_only` row, or a rejected or failed candidate;
+  a one-candidate call never changes. **Exit `5`** with `not evaluable` and
   reason counts, nothing written, when no sequence has a choice. A mode of its own (exit `2`
   with any other mode). Without the flag every output is byte-identical. See
   `docs/reference/policy-simulator.md` §14.

@@ -2543,12 +2543,13 @@ uv run python scripts/policy_simulate.py --export outcomes.ndjson \
 
 `--switch-cost` is a mode of its own: combined with `--proposal`, `--scenarios`,
 `--shadow-prices`, `--switchyard-report`, a narrowing forecast, `--capacity`,
-`--uncertainty`, `--min-agreement` or `--fail-on-new-rejections` it is exit `2`.
-`--switch-lambda` (λ_S, default `1.0`, must be `>= 0`) without `--switch-cost` is exit `2`.
+`--uncertainty` (or its tuning flags), `--min-agreement`, `--fail-on-new-rejections` or
+`--max-relaxations` it is exit `2`. `--switch-lambda` (λ_S, default `1.0`, a finite number
+`>= 0`) without `--switch-cost` is exit `2`.
 `--config-dir` is not read. It writes `switch_cost.json` (`routeforge.switch-cost/v1`) and
 `switch_cost.md`. **Without `--switch-cost` every other mode's output is byte-identical to
-what it was before** (`tests/eval/test_switch_cost_cli.py` pins it against outputs written
-by the previous release).
+what it was before** (`tests/eval/test_switch_cost_cli.py` pins `--proposal` and
+`--shadow-prices` output against outputs written by the previous release).
 
 **Exit `5` — not evaluable.** When no sequence has two or more model calls with two or more
 eligible candidates on a later call, it prints `not evaluable` and the reason counts to
@@ -2575,24 +2576,41 @@ over the whole export).
   full input rate, so the discount, and the switch's USD, is `0`. The switch is still
   counted, its tokens still reported, and it is listed under `unpriced_switches.no_cached_price`.
   No discount is invented.
-- **What may be picked** on a call: the recorded `eligible` names that the recorded `scoring`
-  record scored, minus any the row rejects with a code, any that failed on that call
-  (`backend_errors`, or the non-served attempts of a `failover` row), and any whose tier
-  (from the snapshot) is unknown or below the recorded floor (`scoring.tier_downgrade.to`
-  when present, else `tier_target`; CLAUDE.md rule 8). A call keeps its recorded `chosen`
-  under both strategies when it has one eligible candidate, no scoring record, no floor, is an
-  `escalation` row, or has nothing pickable; these are counted in `fixed_calls`.
+- **When a call is replayed at all.** The recorded `eligible`, `scoring` and `tier_target`
+  describe the request's *first* routing decision, so a call is replayed only when its floor
+  can be read from the row with certainty; otherwise it keeps its recorded `chosen` under both
+  strategies and is counted in `fixed_calls` under the first matching reason:
+  `one_eligible_candidate`; `no_scoring`; `escalation` (`route_reason` is `escalation`, or an
+  attempt neither failed nor served — an escalation recorded under `failover`);
+  `quality_floor` (`route_reason` is `quality_floor`, or `scoring.quality_floor` is present
+  with any mode other than `shadow`); `no_floor` (the floor tier — `scoring.tier_downgrade.to`
+  when present, else `tier_target` — is not a canonical tier); `floor_uncertain` (a `failover`
+  row with no `backend_errors`, a served model the scoring record did not score, or a served
+  model whose snapshot tier is unknown or is not exactly the floor tier — this also holds a
+  budget fallback); `nothing_pickable`.
+- **What may be picked** on a replayed call: the recorded `eligible` names that the recorded
+  `scoring` record scored, minus any the row rejects with a code, any that failed on that call
+  (`backend_errors` models, or the non-served attempts of a `failover` row; never the served
+  model itself, which a failed B81 effort re-send is recorded under), any whose snapshot tier
+  is unknown or below the floor tier (CLAUDE.md rule 8) or above a recorded governance
+  `max_tier`, and any endpoint whose snapshot provider is not `onprem` on a row that is
+  `onprem_only` or carries `placement=onprem_only`.
 - **(a) per-call:** the highest recorded score among the pickable candidates (ties: lower
-  `est_usd`, then name) — today's ranking replayed. `per_call_agrees_with_record` says how
-  often that is the recorded `chosen`.
+  `est_usd`, then the recorded order) — today's ranking replayed. `per_call_agrees_with_record`
+  says how often that is the recorded `chosen`. Agreement is expected by construction — the
+  router records candidates best-first and serves the first — so it checks the replay's
+  filtering and ordering, not an independent ranking model.
 - **(b) switch-aware:** along its own path, each candidate other than (b)'s previous pick
-  loses `w_cost × λ_S × switch_usd / max_est_usd` from its recorded score — the switch on the
+  loses `w_cost × λ_S × switch_usd / max_est_usd` from its recorded score (`max_est_usd`
+  over the whole scoring record, as the router's own cost term) — the switch on the
   cost term's own scale, so `λ_S = 1` weighs a dollar of re-processed prefix like a dollar of
   the call's own estimated cost. `λ_S = 0` is (a).
 
 Invariants, each pinned in `tests/eval/test_switch_cost.py`: (b) only reorders inside the
-recorded eligible set; it never picks a candidate below the recorded floor, rejected with a
-code, or failed on that call; a call with one eligible candidate is never changed.
+recorded eligible set; on a replayed call it never picks a candidate below the floor tier,
+rejected with a code, or failed on that call; a call whose floor is not certain (above) is
+held, never replayed — including a call that escalated and then failed over; a call with one
+eligible candidate is never changed.
 
 ### 14.4 Output
 
@@ -2613,7 +2631,9 @@ counts and USD. No trajectory key and no session label is written.
 - Recorded scores are taken as given; a different pick's quality, latency and failure are not
   modelled, and nor is whether the endpoint's cache would still have been warm.
 - The prefix is the recorded client prompt size: tokenizers differ between endpoints, and
-  `estimated_from_growth` is an upper bound.
+  `estimated_from_growth` is an upper bound. So is `measured`: a reported cached count can
+  include a prefix shared across sessions (a system prompt) that the new endpoint may already
+  hold warm.
 - On the 2026-12-27 lab export (16,263 rows) the mode is `not evaluable`: no row has a
   trajectory key or a session label, 98.7% of model calls had one eligible candidate, and no
   row carries `cached_prompt_tokens`.
