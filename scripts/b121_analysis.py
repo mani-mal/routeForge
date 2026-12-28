@@ -136,7 +136,7 @@ ARM_CAP_USD = {"A": 40.0, "D": 120.0, "B": 320.0}
 MAX_LAB_HOURS = 30.0
 # §5g
 BIG_PROMPT = 50_000
-# I1 (protocol §6.8, pending the owner's decision): which sessions the §5a mechanical rule
+# I1 (protocol §6.8; the owner chose all-sessions for the verdict, 2026-12-28): which sessions the §5a mechanical rule
 # reads. all-sessions: every session; failed-only: only sessions of a failed task (B109 §5a's
 # last bullet). Trial mode always uses all-sessions: failed-only would let D's outcome move
 # the excluded total.
@@ -1090,7 +1090,7 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         "unmapped_rows": sorted(k for k, c in classes.items() if "unmapped_category_or_state" in c["flags"]),
         "mechanical_rule": {"verdict": rule, "sensitivity_view": other_rule,
                             "view_excluded_specs": excl_m,
-                            "note": "pending the owner's decision (protocol §6.8); the specs where "
+                            "note": "the owner chose all-sessions for the verdict (protocol §6.8); the specs where "
                                     "the two rules differ are passed_sessions_with_infra_evidence"},
         "passed_sessions_with_infra_evidence": sorted(
             k for k, c in classes.items() if c["passed"] and c["mechanical"] == "infra"),
@@ -1172,7 +1172,7 @@ def render_full(r: dict) -> str:
           f"- Unmapped failure rows: {len(r['unmapped_rows'])}; passed sessions with infra evidence "
           f"(excluded under all-sessions): {len(r['passed_sessions_with_infra_evidence'])}.",
           f"- §5a mechanical rule: verdict under `{r['mechanical_rule']['verdict']}`; "
-          f"`{r['mechanical_rule']['sensitivity_view']}` is a sensitivity view (pending the owner, §6.8).",
+          f"`{r['mechanical_rule']['sensitivity_view']}` is a sensitivity view (owner decision, §6.8).",
           f"- Orphan outcome rows in the window: flagged apps {r['orphan_outcome_rows']['flagged_apps'] or 'none'}; "
           f"§5.1 cross-check: " + ("mismatched arms " + str(r['s5_1_reconciliation']['mismatched_arms'])
                                   if r['s5_1_reconciliation']['checked'] else "not done (no input given)") + ".",
@@ -1246,7 +1246,7 @@ def _parser() -> argparse.ArgumentParser:
                    help="full mode: the owner stopped the run on budget; analyse as partial")
     p.add_argument("--mechanical-rule", choices=MECHANICAL_RULES, default="all-sessions",
                    help="full mode: which sessions the §5a mechanical rule reads (protocol §6.8, "
-                        "pending the owner). The chosen rule gives the verdict; the other is a "
+                        "the owner chose all-sessions, the default). The chosen rule gives the verdict; the other is a "
                         "sensitivity view. IGNORED in trial mode, which always uses all-sessions: "
                         "failed-only would let D's and B's outcomes move the excluded total.")
     p.add_argument("--allow-missing-isolation", action="store_true",

@@ -457,8 +457,8 @@ training data).
 
 - §5a: single attempt, symmetric exclusion of infra failures, the failure-class mapping,
   timeouts count as agent, blind manual review, the >10% exclusion rule.
-  **One change, pending the owner's decision; the script supports both, default
-  all-sessions (2026-12-28, before any data):** the
+  **One change, decided by the owner on 2026-12-28, before any data: the verdict uses
+  all-sessions, and B109's failed-only rule is reported as a sensitivity view:** the
   mechanical rule (a session whose RouteForge rows show `backend_failed`, a 5xx or a
   non-budget `no_eligible` is infra) applies to **every** session, whatever the task's
   outcome. This replaces B109 §5a's last bullet, which kept such a session when its task
