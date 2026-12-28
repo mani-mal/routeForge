@@ -1,0 +1,531 @@
+# Switchyard vs cheap-only — evaluation protocol (B121)
+
+**Status:** draft, 2026-12-28. Owner approved the budget on 2026-12-28. Not yet
+pre-registered: the task set is not frozen and no arm has run. The gates in §4 and the
+analysis plan in §7 are fixed when this file is committed with the frozen task list.
+After that, any change is recorded here, with the date and the reason, before the result
+it affects exists.
+
+**Backlog:** B121. **Follows:** B109 (`switchyard-pilot-protocol.md`,
+`switchyard-pilot-results.md`). **Requested by:** DevFoundry's request of 2026-11-15.
+**Results:** go to `docs/research/switchyard-vs-cheap-results.md`.
+
+---
+
+## 1. The question
+
+> When the cheap model fails, does Switchyard escalate the right calls, so that D succeeds
+> more often than cheap-only at a cost that is worth paying?
+
+**Why we ask.** B109 tested Switchyard (D) against the plain router (C), and D won on cost
+at equal success. But the cheap-only arm (A) beat every arm:
+
+| B109 arm | Success | Cost per success |
+|---|---|---|
+| A, cheap only | 37/38 | $0.26 |
+| D, Switchyard | 35/38 | $1.06 |
+| B, capable only | 35/38 | $2.95 |
+| C, plain router | 34/38 | $3.23 |
+
+The B109 task set was too easy for escalation to matter. And most of D's extra cost came
+from the policy risk floor, not from Switchyard: 172 of D's 580 calls were floored to mid by
+Presidio false positives on code.
+
+If escalation buys nothing on harder tasks, cheap-only should be the production default
+for this kind of workload, and B111 (routing-time model calls) is not worth building.
+B111 stays parked until this study reports.
+
+---
+
+## 2. Arms
+
+Three arms. C (the plain router) is dropped: B109 already settled D against C.
+
+| Arm | App id | Allowed models | Switchyard | Role in the study |
+|---|---|---|---|---|
+| A | `b121-a-cheap` | cheap model only | off | the baseline to beat |
+| D | `b121-d-switchyard` | cheap + capable | `enforce`, rate 1.0 | the treatment |
+| B | `b121-b-capable` | capable model only | off | the success ceiling |
+
+### 2.1 Models: on-prem only
+
+- **No cloud endpoint in any arm.** No OpenRouter, no Azure, no Bedrock. Every app is
+  `onprem_only`, and `allowed_models` names on-prem endpoints only. A cloud candidate is
+  filtered out before scoring (CLAUDE.md rule 3).
+- **Cheap:** the same Qwen3.8-27B server B109 used as its cheap tier
+  (`qwen38-cheap-b109`, tier `cheap`). Its `allowed_app_ids` is extended to the three B121
+  apps, or the server is onboarded once more as `qwen38-cheap-b121`. Either way it is the
+  same server, and the choice is recorded at setup.
+- **Capable:** `glm-5.3-flash`, tier `mid`. The lab has no frontier model, so `capable`
+  clamps to mid, as in B109.
+- Prices are the operator-entered lab prices at the time of the freeze. They are recorded
+  in §6.1 and not changed during the run.
+
+### 2.2 Per-app policy
+
+Every arm copies B109's eval-app policy, which copied `dev-foundary`:
+
+- `onprem_only`, `policy_mode: passthrough`, `pii_detection: presidio`;
+- `model_input: raw`, `client_output: raw`, `content_integrity: exact`;
+- `stream_mode: verified_then_stream`, `capture_io: redacted`, `compression_enabled: false`;
+- **no `model_aliases`**: every request sends `model: "auto"`, so tier choice is live;
+- `max_cost_usd_per_request: 3` (the figure agreed in November; B109 used 2);
+- `trajectory_mode: off`, so no envelope carries detected types from call to call;
+- everything else at its default and identical across arms: `adaptive_routing` off on A
+  and B, no `content_guard`, no `reasoning_effort_routing`, `risk_min_score` 0.0, no
+  `quality_floors`.
+
+Only two things differ between arms: `allowed_models`, and Switchyard on D.
+
+**D's Switchyard setting:** `adaptive_routing: enforce`, `adaptive_routing_sample_rate:
+1.0`. The lab ceiling is already `enforce`, and `switchyard.timeout_ms` stays at 250 (B109
+§5d). D also keeps the router's ordinary confidence escalation (`max_escalations: 1`), as
+production would. A and B have one model each, so neither can escalate.
+
+### 2.3 Risk floors off, per app
+
+**What it means.** The deployment-global `risk_floors` in `config/routing.yaml`
+(`medium → mid`, `high → frontier`) is **not edited**. Instead, each B121 app gets its own
+sensitivity rules through `PUT /admin/applications/{id}/privacy` (stored per app, read by
+`app/apps/privacy.py::effective_rules`). They are the global `sensitivity_rules` copied
+exactly, with one change: every rule's `risk_class` is `low`.
+
+```json
+{"recognizers": [],
+ "rules": [
+  {"entities": ["US_SSN","MEDICAL_LICENSE","US_BANK_NUMBER","CREDIT_CARD","EMPLOYEE_ID"],
+   "sensitivity": "restricted", "risk_class": "low",
+   "residency": "onprem_only", "require_verification": true},
+  {"entities": ["PERSON","EMAIL_ADDRESS","PHONE_NUMBER","LOCATION","DATE_TIME"],
+   "sensitivity": "confidential", "risk_class": "low",
+   "residency": "private_cloud_ok", "require_verification": false},
+  {"entities": [], "sensitivity": "public", "risk_class": "low",
+   "residency": "any", "require_verification": false}
+ ]}
+```
+
+The rules are copied from `config/policy.yaml` at the freeze. If the global rules differ
+then, the copy follows them, and only `risk_class` changes.
+
+With every rule at `low`, the router's floor is `cheap` on every call. A can then serve
+every call on cheap, and D's tier comes only from Switchyard and escalation, not from the
+floor.
+
+**What it does not change:**
+
+- **Detection.** Presidio runs exactly as before. Every detected type is still recorded in
+  `detected_entity_types` on the outcome row and the trace.
+- **Redaction.** Telemetry is still redacted (`capture_io: redacted`). Under `passthrough`
+  the model and the client see raw text, as in production for `dev-foundary`.
+- **Sensitivity labels, placement and verification.** `sensitivity` is still set,
+  `onprem_only` still holds, and the restricted rule still sets `require_verification`.
+- **Unlike B109,** no `pii_entity_denylist` is used. A denylist drops types before
+  classification and redaction. Per-app rules only move the floor.
+
+**Counterfactual production floors.** The analysis re-derives, for every call, the floor
+that the global rules and `risk_floors` would have set, from `detected_entity_types` (§7).
+That tells us how much of each arm's traffic production would have floored to mid.
+
+### 2.4 Tokens and budget caps
+
+Each arm's app has its own API token. Each token has a lifetime `max_spend_usd` cap
+(B82). The caps split the $500 by expected cost:
+
+| Token | Cap | Why this size |
+|---|---|---|
+| calibration (A and B apps, separate tokens) | $20 total | calibration runs A and B only, on a few specs |
+| `b121-a-cheap` study token | $40 | B109: about $0.25 per task; harder tasks assumed 1.5× |
+| `b121-d-switchyard` study token | $120 | B109: about $0.97 per task, lower with floors off, higher on harder tasks |
+| `b121-b-capable` study token | $320 | B109: about $2.72 per task; harder tasks assumed 1.5× |
+| **Total** | **$500** | |
+
+**What the $500 is.** It is RouteForge's own recorded cost: the sum of `cost_usd` on the
+outcome rows, priced at the operator-entered on-prem prices. It is not a cloud bill and not
+Claude usage. No money is spent; the cap is how much of the lab's priced capacity the study
+may claim.
+
+**B is the tight one.** On B109's per-task figures, B alone could cost $300–450 over 110
+tasks. The trial slice (§6.2) will show whether $320 is enough. If it is not, the owner
+decides before the full run (for example: more budget, B on a random half of the specs,
+or fewer specs). B is the ceiling, not a gate arm, so the gates do not depend on it.
+
+**Setup token.** Each app also gets a setup token capped at $1, used only for the setup
+checks in §6.1, so they never touch a study cap.
+
+---
+
+## 3. Tasks
+
+- **Source.** About **100** harder specs from DevFoundry's spec generator, with hidden
+  tests and the scripted check. Synthetic or sample repositories only, no customer code.
+  Split between issue-resolver and ci-repair, as in B109.
+- **Calibration target.** A succeeds on **50–70%** of calibration specs. The result is
+  INCONCLUSIVE if A's success in the analysed run falls outside **45–75%**.
+- **Calibration adjusts the generator, never single specs.** Calibration rounds run A and B
+  on separate calibration specs and tune the generator's difficulty settings. A run spec is
+  never chosen or dropped because of how A did on it: picking specs where A failed would
+  carry chance failures into the run and favour D. Calibration specs and sessions are
+  listed and excluded, as in B109 §5b.
+- **Stopping rule.** At most three calibration rounds. If A is still above 70% after round
+  3, the set is frozen anyway, and "the cheap model saturates this task set" is reported.
+  The owner then decides whether to run.
+- **Freeze.** The task list is frozen by id and hash in
+  `docs/research/data/b121-tasks.json`: hashes only, no request text, no hidden tests.
+  The file's sha256 is written here at the freeze.
+- **Seeds.**
+  - The plan seed is `int(main_sha[:8], 16)` of RouteForge `main` at the freeze, so it
+    can't be chosen in hindsight.
+  - The plan seed sets the spec order and, per spec, a random order of the three arms.
+  - DevFoundry records the generator seed and the model sampling settings. They are the
+    same for every arm.
+- **One attempt per spec per arm.** The power calculation assumes one paired run per spec.
+- **Blind scoring.** Success = DevFoundry validation passed **and** the hidden-test check
+  passed. Manual verdicts are blind, as in B109 §5a: patches renamed to random ids, the
+  id→arm key sealed until every manual verdict is recorded. DevFoundry scores; RouteForge
+  never sees a verdict before the key is opened.
+- **check.py.** The two false-positive classes found in B109 are fixed before calibration:
+  agent-written test scaffolding flagged as suspicious, and doc-only edits rejected by the
+  path allowlist.
+
+---
+
+## 4. Power and gates
+
+These are B121's gates, unchanged.
+
+**Power.** About 92 specs detect +12 pp at 22% discordance (the share of specs where A and
+D disagree), one-sided α 0.05, 80% power. 100 specs leave room for up to 8 exclusions.
+
+**Definitions** (over the analysed specs, paired):
+
+- `s_A`, `s_D`: success rates.
+- `c_A`, `c_D`: mean recorded cost per task, failures included.
+- All intervals: paired bootstrap over specs (each resample draws whole specs, all three
+  arms together), percentile, **B = 20 000**, seed = the plan seed. Pre-registered here,
+  unlike B109.
+
+**Gate 1 — success.** `s_D − s_A ≥ +10 pp`, and the lower end of its 90% interval is
+above 0.
+
+**Gate 2 — net value.** `V = (s_D − s_A) × $20 − (c_D − c_A)`, per task. The lower end of
+V's 90% interval is above 0. The $20 per failed task is the owner's figure.
+
+**Reported, not gated:**
+
+- the implied **k** = D's cost per success ÷ A's cost per success, with its interval;
+- the **break-even value** of a success, `(c_D − c_A) / (s_D − s_A)`, when `s_D > s_A`.
+
+**Verdict.**
+
+| Verdict | When |
+|---|---|
+| **ESCALATION PAYS** | both gates pass, and no validity rule (§7.3) fires |
+| **CHEAP-ONLY** | the upper end of the `s_D − s_A` interval is below +10 pp, or the upper end of V's interval is below 0, and no validity rule fires |
+| **INCONCLUSIVE** | anything else, or any validity rule fires |
+
+**Secondary measures** (per arm, overall and per workload):
+
+- success rate with a Wilson 95% interval; B's lead over A (how much there was to gain);
+- **escalation precision:** of the specs A failed, the share D turned into successes;
+- **escalation harm:** of the specs A passed, the share D failed;
+- total cost, cost per task and cost per success; calls and tokens per task;
+- D: share of calls served on mid, by Switchyard role; tier switches per task; advisor
+  fallback causes; `sp.switchyard.latency_ms` p50/p99;
+- timeouts and `output_truncated` failures per arm;
+- counterfactual production floors (§2.3);
+- per-request $3 refusals and fallbacks per arm (§6.6);
+- §5g cross-traffic report, as in B109.
+
+---
+
+## 5. Cost accounting
+
+### 5.1 Where cost comes from
+
+- **Per call:** `routing_outcomes.cost_usd` (all hops, guard spend included, none here),
+  `prompt_tokens`, `completion_tokens`, `cached_prompt_tokens`, `chosen`.
+- **Per task:** the sum over the attempt's calls, joined by the `session` column. DevFoundry
+  sends a unique `x-routeforge-session` label per spec × arm attempt (for ci-repair, both
+  steps share the label).
+- **Cross-check:** `usage_records` per app over the run window, and each token's
+  `spent_usd` from `GET /admin/applications/{id}`. The three must agree within rounding;
+  a gap is reported.
+- **Export:** `GET /admin/outcomes/export` for the three apps and the run window. Only
+  DevFoundry's export sessions are analysed; setup and calibration sessions are not.
+
+### 5.2 Two ways to count cached input
+
+An agent re-sends its whole history on every call. A server with a prefix cache serves most
+of that from cache. A single-model arm keeps a warm prefix all session. D pays a cold
+prefix on the first call after each tier switch, because the other server has never seen
+that history.
+
+- **Recorded cost (primary).** What RouteForge metered. The lab rows declare no cached-input
+  price, so every input token is billed at the full input rate (the pricing code's rule:
+  no cached price, no discount). Warm and cold cost the same. This is the figure the
+  budget is measured in, and the gates use it. It is also the least favourable to D in V,
+  because discounts shrink every cost difference.
+- **Warm prefix (sensitivity).** Cached input priced at 10% of the input price (the ratio
+  `config/pricing.yaml` uses for its one cached-input price). Every call after the first in
+  a session is discounted on its cached prefix, in every arm, including D across switches.
+  This ignores D's switch cost, so it favours D.
+- **Cold on switch (sensitivity).** As warm prefix, except that D's first call on a tier
+  after a switch gets no discount. This is the realistic view for D.
+
+**The cached prefix of a call** is, in order of preference:
+
+1. **measured:** `cached_prompt_tokens` from the server, when it reports it;
+2. **estimated:** the previous call's `prompt_tokens` in the same session, when the prompt
+   did not shrink (an upper bound; the B72 step-6 reading);
+3. **unknown:** otherwise. Not discounted, and counted.
+
+Every table says which source each figure used. glm reports measured values only when it
+runs with `--enable-prompt-tokens-details` (§6.1). Without it, glm's figures are estimated
+and labelled so.
+
+### 5.3 Counting switches
+
+`scripts/policy_simulate.py --switch-cost` counts D's endpoint switches per sequence and the
+prefix each one forced the next endpoint to re-process. It keys sequences by session
+label, as here. Its USD figures stay at 0 because no lab row has a cached-input price; the
+analysis script prices them at the 10% ratio instead. The two must agree on switch and
+token counts.
+
+---
+
+## 6. Run procedure
+
+### 6.1 Before anything runs (RouteForge side)
+
+1. **Ping DevFoundry: go?** No setup traffic until they say go.
+2. **Freeze and record here:** the lab RouteForge image and version (it must include B82,
+   B117 and B119), the Switchyard version, `routing.yaml`, `policy.yaml`, the model set,
+   each endpoint's operator-entered prices and whether it reports cached tokens.
+3. **Create the three apps** with the policy in §2.2 and the privacy profile in §2.3. Read
+   each back (`GET /admin/applications/{id}` and `…/privacy`) and record the compiled
+   policy and `app_policy_version`.
+4. **Issue the tokens** in §2.4 and hand them to DevFoundry by their usual secure channel.
+5. **Setup checks**, on the setup tokens, session label `b121-setup` (never analysed):
+   - one short request per arm, served by the expected model;
+   - one code-like request with names and dates per arm: `risk_class: low`, entities still
+     in `detected_entity_types`;
+   - on D, a request with repeated test failures shows `switchyard_applied: true`.
+6. **glm cached tokens (optional).** The `--enable-prompt-tokens-details` restart is in
+   namespace `runai-glm-coding`, not RouteForge's. It needs separate owner approval and a
+   DevFoundry ping. If approved, it happens **before** calibration. If not, or if it comes
+   later, it waits until the full run ends: a model server is never restarted mid-study.
+   The protocol works either way (§5.2).
+7. **Ping DevFoundry: done** with the setup.
+
+### 6.2 Trial slice
+
+The first **10 specs** of the frozen order, all three arms, on the study tokens.
+
+1. **Ping DevFoundry: go?** Then **starting now**, with the label `b121-trial`.
+2. DevFoundry runs the 10 specs and reports **A's success and every arm's cost only.**
+   D's and B's verdicts are scored but stay sealed, so nobody sees D − A before the run.
+3. **Ping: done**, with the end time and the spend per token.
+4. **Projections** (by the analysis script's trial mode, §7.1):
+   - each arm's cost for 100 specs = its mean trial cost per spec × 100, plus what was
+     already spent (calibration and trial);
+   - A's trial success rate;
+   - lab time for 100 specs from the trial's wall-clock time per spec.
+5. **Stop and return to the owner** if any of these holds:
+   - the projected total exceeds **$500**;
+   - any arm's projection exceeds its cap;
+   - A's trial success is outside **45–75%**;
+   - the projected lab time exceeds **30 h**;
+   - any constraint violation (§7.3).
+6. **Otherwise the full run goes ahead.** The 10 trial specs count as specs 1–10, because
+   nothing changed and the stop rule looked at nothing that decides a gate. If anything
+   changes after the trial (tasks, config, caps, models), the trial is void and not pooled.
+
+### 6.3 Full run
+
+- Specs 11 onward, in the frozen order, label `b121-run1`.
+- Each spec runs all three arms back to back, in its own random arm order.
+- Scheduled in windows around DevFoundry, 20–30 h of lab time in total. Each window opens
+  with **go** and **starting now** and closes with **done**.
+- **No deploys** of RouteForge or DevFoundry during the run, including between windows.
+- **No probe traffic.** RouteForge sends no smoke, probe or test request to the lab while a
+  window is open (B109 §5g). Admin reads (`GET`) are allowed: they call no model.
+- If a crash or pause runs longer than one window, the next window still starts with
+  **go**.
+
+### 6.4 DevFoundry ping etiquette
+
+Three messages, every time, before any lab traffic:
+
+| Message | When | Contains |
+|---|---|---|
+| **go?** | before setup, the trial and each window | what will run and roughly how long |
+| **starting now** | when traffic begins | the label and the start time |
+| **done** | when traffic ends, or on any stop | end time, specs covered, spend per token, anything unusual |
+
+A stop for a cap, a crash or a violation is also a **done**, with the reason.
+
+### 6.5 What is recorded, and where
+
+| What | Where | Owner |
+|---|---|---|
+| Per call: routing, tokens, cost, session, Switchyard fields, entities | `routing_outcomes` (lab Postgres) | RouteForge |
+| Per request usage and spend | `usage_records`; token ledger `spent_usd` | RouteForge |
+| Advisor latency | Langfuse root spans (`sp.switchyard.latency_ms`) | RouteForge |
+| Per spec × arm: verdict, failure class, sessions, timings | DevFoundry's run export | DevFoundry |
+| Blind ids and the sealed key | DevFoundry | DevFoundry |
+| Frozen task hashes, analysis inputs, report | `docs/research/data/b121-run1/` | RouteForge |
+
+The committed data is content-free: ids, hashes, counts, verdicts and costs. No request
+text, no spec content, no hidden tests. The lab tables are kept, never dropped (they are
+training data).
+
+### 6.6 Durable state and resuming
+
+- **Runner state is durable.** DevFoundry's runner records each attempt before and after
+  it runs, as in B109, where a WSL crash was resumed with nothing lost or sent twice.
+- **On a crash,** the runner resumes from its state. An attempt still running is adopted
+  with its session label. An attempt that was lost is classed by §5a: `worker_lost` and
+  similar are infra, so the spec is excluded from all three arms.
+- **RouteForge state is durable too.** Outcome rows, usage and the token ledger live in
+  Postgres. A reservation held by a replica that died is settled at its full amount when
+  its 60 s lease lapses, so a crash can over-count a cap, never under-count it.
+- **Labels never change on resume.** A resumed window keeps `b121-run1`.
+
+### 6.7 Budget caps: what happens when one is hit
+
+- **Before each spec,** the runner (or, failing that, the RouteForge operator between
+  windows) reads each token's `spent_usd` and `reserved_usd`. If any arm's remaining cap is
+  below **twice its largest per-task cost so far, and at least $10**, the run pauses at the
+  spec boundary and goes back to the owner. A capped token refuses a request whose worst
+  case (up to about $5 for B on a large prompt) exceeds what is left, so it must never get
+  that close mid-task.
+- **If a lifetime cap is hit mid-task anyway,** the request gets 429
+  `insufficient_quota` with `x-should-retry: false`. That attempt is **infra** (a study
+  limit, not the arm's work), the spec is excluded from all arms, and the run pauses.
+- **The per-request cap ($3)** works differently:
+  - In A and B, a request whose estimate exceeds $3 has no eligible model and gets 422
+    `no_eligible_model`. That is the arm's own behaviour (a huge prompt), so it counts as
+    **agent**.
+  - In D, the router first falls back to the cheaper tier, and refuses only if that is over
+    $3 too. This is production behaviour and is reported per arm.
+  - **Amendment to B109 §5a:** B109 classed any `no_eligible` row as infra. A `no_eligible`
+    row whose rejected candidates are all budget rejections (`code: null`, see
+    `routing-outcomes.md` §3.3) is **agent**. Every other `no_eligible` stays infra.
+- **The total.** If recorded spend reaches $500 before the run ends, it stops and the owner
+  decides. A partial run is analysed only if the owner says so, and is labelled partial.
+
+### 6.8 Carried over from B109 unchanged
+
+- §5a: single attempt, symmetric exclusion of infra failures, the failure-class mapping,
+  timeouts count as agent, blind manual review, the >10% exclusion rule.
+- §5e: `--gateway-infra` evidence and the sensitivity view that scores gateway-infra
+  sessions as failures.
+- §5g: no probes, and the cross-traffic report.
+- §5d: D's advisor timeout/error fallback rule (>5% → INCONCLUSIVE).
+
+---
+
+## 7. Analysis plan (written before any data)
+
+### 7.1 Scripts
+
+| Purpose | Script | Status |
+|---|---|---|
+| Gates 1 and 2, k, break-even, Wilson intervals, bootstrap | `scripts/b121_analysis.py` | **to be written**, adapted from `scripts/b109_pilot_analysis.py` (stdlib only; three arms; gates replaced) |
+| Trial projection (§6.2) | `scripts/b121_analysis.py --trial` | to be written with the above |
+| Cost both ways (§5.2) | `scripts/b121_analysis.py` | to be written |
+| Counterfactual production floors | `scripts/b121_analysis.py` | to be written; re-derives floors from `detected_entity_types` with the frozen global rules, clamped to mid |
+| Switch counts and re-sent prefix | `scripts/policy_simulate.py --switch-cost` | exists (B72 step 6) |
+| Per-app outcome summary, as a sanity check | `scripts/outcome_report.py` | exists |
+| §5e and §5g | reused from `scripts/b109_pilot_analysis.py` | exists; to be moved into the new script |
+
+`scripts/b121_analysis.py` is written, reviewed and committed, with tests on synthetic
+inputs, **before the trial slice runs**. Its thresholds are this file's. It reads
+DevFoundry's export, `outcomes.csv`, `advisor_latency.csv` and `gateway-infra.json`, and
+prints one JSON report, as B109's did.
+
+### 7.2 Order of analysis
+
+1. Apply §5a exclusions. Count them.
+2. Check the validity rules (§7.3).
+3. Compute gates 1 and 2 on recorded cost. That is the verdict.
+4. Compute the sensitivity views: §5e gateway-infra as failure; warm prefix; cold on switch.
+   If a view would change the verdict, say so. It does not change the verdict.
+5. Secondary measures (§4).
+6. An independent recomputation from scratch, without seeing the first numbers, as in
+   B109.
+
+### 7.3 Validity rules and what INCONCLUSIVE means
+
+The result is **INCONCLUSIVE** if any of these holds:
+
+- A's success in the analysed run is outside 45–75%;
+- more than 10% of specs are excluded;
+- more than 5% of D's calls have an advisor fallback of `timeout` or `error`;
+- the gates fall in neither the pass nor the fail region (§4);
+- the owner stopped the run early on budget.
+
+**INCONCLUSIVE means the data can't decide.** It is not a pass and not a fail. Nothing
+changes: the production default stays as it is and B111 stays parked. Any extension (more
+specs, more seeds) needs a new owner decision and budget, recorded here first. It is never
+automatic.
+
+**A constraint violation stops the study.** A call served outside the app's feasible set,
+or by a non-on-prem endpoint, or under a floor, is a product bug, not a result. The run
+stops at once, and it is reported and fixed before anything resumes.
+
+---
+
+## 8. Risks and what would invalidate the result
+
+- **Two-tier lab.** Capable is mid, not frontier. That understates both what escalation
+  could gain and what it costs.
+- **Floors off is not production.** Production would floor some calls to mid. The
+  counterfactual (§2.3) reports how many; the verdict is about escalation, not the floor.
+- **Prices are operator-entered.** The costs, V and k scale with them. The $20 per failed
+  task is the owner's figure; the break-even value lets a reader apply their own.
+- **Cached input is estimated** unless glm (and qwen) report it. Estimates are upper bounds
+  on the prefix and are labelled.
+- **Cross-arm cache warming.** Arms of one spec run back to back on shared servers, so one
+  arm can warm another's prefix cache. It does not move recorded cost; it can move latency
+  and measured cached tokens. The random arm order spreads it.
+- **Calibration bias.** Choosing specs by A's outcome would favour D. §3 forbids it.
+- **Load.** If D escalates more on hard tasks, prompts grow on glm, and B119's detector
+  queue and concurrent production traffic can slow sessions. §5g reports it.
+- **The capable model's runaway repetition** (`output_truncated`) is treated as part of the
+  capable model wherever it serves, as in B109.
+- **Mid-run changes would invalidate the run:** a deploy, a model-server restart (including
+  the glm flag), a price change, or an app policy edit. Any one of them voids the affected
+  windows.
+- **Budget truncation.** A run stopped on a cap may be underpowered.
+- **One attempt per spec,** and model output is not deterministic. The bootstrap covers
+  spec-to-spec variation, not run-to-run.
+- **Scope.** One coding agent, one harness, Switchyard alpha. The verdict covers this
+  version and this workload only.
+
+---
+
+## 9. Open items for DevFoundry
+
+1. Bind arms A, D and B in the runner and export to the new B121 tokens; confirm the export
+   is unchanged apart from the arm list.
+2. Supply about 100 harder specs with hidden tests, and run calibration to A ≈ 50–70%,
+   adjusting the generator and never selecting single specs.
+3. Confirm both check.py false-positive fixes are in before calibration.
+4. Send a unique `x-routeforge-session` per spec × arm attempt and `model: "auto"` on every
+   call, with no aliases.
+5. Confirm one attempt per spec, and identical task budgets and timeouts across arms; send
+   the values.
+6. Confirm the §5a failure-class mapping is unchanged from B109, and accept the §6.7
+   amendment (budget `no_eligible` = agent; a credential-cap 429 = infra and pause).
+7. Say whether the runner can read each token's remaining cap before every spec (§6.7). If
+   not, the operator checks between windows.
+8. Report only A's success and per-arm cost after the trial slice; keep D's and B's verdicts
+   sealed.
+9. Provide reviewer time for blind manual verdicts, with the sealed-key procedure.
+10. Agree the lab windows (20–30 h in total) and the go / starting now / done pings, and
+    say whether other DevFoundry lab traffic runs during windows.
+11. Approve or decline the glm `--enable-prompt-tokens-details` restart (it also needs the
+    owner), and confirm whether the cheap qwen server reports cached tokens.
+12. Record and send the generator seed and the model sampling settings for every arm.
+13. Include per-session start and end times in the export, for the §5g report.

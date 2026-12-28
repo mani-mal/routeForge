@@ -1488,9 +1488,11 @@ Step 1 (2026-11-15, feat/b119-detector-timing): per-request queue-wait/run-time 
   - *Low:* step-9 `verify` (and the cache re-verify) over an empty completion, i.e. a tool-call-only turn under `client_output: redact`; and the redacted export/display with an empty completion.
   - *Single-source the raw check:* B120 repeats `_tool_turn_messages`' raw/redact selection at the call site. Prefer `run_detector_for(None if raw else reps.detector, ...)` or a helper.
 
-## B121 — Does Switchyard's escalation beat a cheap-only default?  ⏸️ HELD (owner, 2026-12-28)
+## B121 — Does Switchyard's escalation beat a cheap-only default?  📝 protocol drafted (2026-12-28), owner approved budget
 
 **Owner decision 2026-12-28:** held until the owner gives the run a go. Proposed spend cap: about $150. Before the run, glm needs `--enable-prompt-tokens-details` so cached tokens are reported; otherwise cached input is estimated. B111 is parked behind this item.
+
+**Owner decisions 2026-12-28 (later):** budget about $500 of recorded RouteForge cost (operator-entered on-prem prices; not a cloud bill), on-prem models only, 20–30 h of lab time around DevFoundry, one app and one capped token per arm, a 10-task trial slice with stop rules, $3 per-request cap. The glm restart for cached tokens needs separate approval; the protocol works without it. Protocol: `docs/research/switchyard-vs-cheap-protocol.md`.
 
 **Follow-up to B109.** B109 answered Switchyard (D) against the plain router (C). But the
 always-cheap arm (A) beat every arm: 37/38 at $0.26 per success against D's 35/38 at $1.06.
@@ -1519,7 +1521,7 @@ nothing, cheap-only should be the production default.
 - The B119 decision waits on the queue-wait data.
 - The HarnessLab check.py false positives are DevFoundry's to fix.
 - glm needs `--enable-prompt-tokens-details`, so cached tokens are reported.
-- Next: the protocol draft, `docs/research/switchyard-vs-cheap-protocol.md`.
+- Next: DevFoundry's open items (protocol §9), then freeze the task set.
 
 ## B122 — Presidio false positives on code put `dev-foundary` at the medium floor  ✅ RESOLVED (2026-12-25, feat/b122-noisy-entity-risk; unreleased)
 
