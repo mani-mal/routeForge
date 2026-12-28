@@ -358,6 +358,17 @@ The first **10 specs** of the frozen order, all three arms, on the study tokens.
 - Each spec runs all three arms back to back, in its own random arm order.
 - Scheduled in windows around DevFoundry, 20–30 h of lab time in total. Each window opens
   with **go** and **starting now** and closes with **done**.
+- **Booked windows** (the owner confirmed with DevFoundry, 2026-12-28), US Central,
+  09:00–18:00: W1 Sat 2027-01-09, W2 Sun 2027-01-10, W3 Sat 2027-01-16, W4 Sun
+  2027-01-17; spare Sat/Sun 2027-01-23/24. That is 36 h on offer for a 20–30 h need;
+  unused hours are released.
+- **Each window ends by 18:00 with nothing running.** A spec's three-arm group that cannot
+  finish before 18:00 is not started; it carries over to the next window. Evenings belong
+  to DevFoundry, for deploys and lab tests.
+- **No other workloads on the lab's control nodes during a window.** Attempts run on
+  DevFoundry's API and workers on the three 16 GB control nodes, so a deploy or a
+  test-suite pod there can evict an attempt, which counts as an infra exclusion. That
+  includes RouteForge's own DGX test pod: it runs only outside windows.
 - **No RouteForge deploys** during the run, including between windows.
 - **DevFoundry's attempt path is frozen.** At the freeze, the run record holds the digests
   of the worker image, the harness and agent pack, and the workspace image, plus the
@@ -619,6 +630,15 @@ Reviewed by DevFoundry 2026-12-28. Items 1, 3, 4, 6 (including the §6.7 amendme
    a lying `__contains__`, `== None`) lands before the first scored calibration round.
    Calibration and trial results record the `isolation` field; any row not run under full
    isolation is excluded.
+   **Met (2026-12-28):** the operator follow-up landed on DevFoundry main (e3c295215, merged
+   b5842b4af, third review round b3f05e0fa). In the trusted parent, comparisons with plain
+   values fall back to identity, operators and conversions must return package objects, and
+   `in` is decided in the parent. The 48 reference specs score as before, both isolated and
+   in-process. **One documented allowance remains:** a lying `__contains__` on the three
+   classes the visible suite uses (DateRange, LRUCache, Scheduler) could still forge an
+   `assertIn` against them. Mitigation: check.py flags any patch that defines or changes
+   `__contains__` on those classes, and every flagged patch gets a blind manual verdict
+   (item 9) before it is scored.
 4. Send a unique `x-routeforge-session` per spec × arm attempt and `model: "auto"` on every
    call, with no aliases. **Accepted.**
 5. Confirm one attempt per spec, and identical task budgets and timeouts across arms; send

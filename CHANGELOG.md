@@ -48,7 +48,26 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
     against many encodings of D's and B's verdicts, and the gates against an independent
     paired bootstrap. Fixtures: `tests/eval/fixtures/b121/`.
 
-## Unreleased - B153
+## 0.57.0 - B154
+
+**Additive endpoint.** No change to the serving path, routing or the schema; no migration.
+
+### Added
+
+- **A token reads its own spend cap: `GET /v1/token` (B154).** Authenticated with the
+  same bearer path as `/v1/chat/completions` (revocation, expiry, session binding and
+  disabled applications included; every failure is the same `401 invalid_api_key`), it
+  returns the calling token only: `token_id`, `application_id`, `name`, `max_spend_usd`, `spent_usd`, `reserved_usd`,
+  `remaining_usd` (cap − spent − reserved, floored at 0; `null` with no cap) and `as_of`.
+  Spend is the B82 ledger read the admin view shows. An uncapped token gets `null` cap and
+  remainder; a service credential gets `403 service_credential_not_a_token`; a ledger error
+  for a capped token is `503 admission_unavailable`. It is not a model request: no gate, no
+  admission charge, no usage or `routing_outcomes` row. Never the secret, its hash, another
+  token or another application, and not the token's B143 scope (an operator label stays
+  unreadable to the holder). A 401 logs one content-free line. Not throttled; each call
+  reads the database and stamps `last_used_at`. See `docs/reference/api-reference.md` (`GET /v1/token`).
+
+## 0.57.0 - B153
 
 ### Fixed
 
@@ -62,7 +81,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   console form always sends `api_key_env` explicitly, so it is unaffected. Tests:
   `tests/test_b153_edit_keeps_key_env.py`.
 
-## Unreleased - B72 step 6 (offline)
+## 0.57.0 - B72 step 6 (offline)
 
 **Replay only.** No change to live routing, scoring, the serving path or the schema; no
 migration. The live and shadow versions are parked.
