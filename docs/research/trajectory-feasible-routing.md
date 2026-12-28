@@ -199,11 +199,18 @@ that leaves the envelope — the trajectory form of FeasibleRouteBench's oracle.
 | 3 | Sequence properties in the harness over generated event sequences | **built** for invariants 1, 2, 5 and 6; 3 and 4 hold only through a shared id; 7 (an explicit lowering operation) does not exist — only expiry lowers |
 | 4 | Task-level reporting: cost and calls per trajectory, switches, tokens re-sent | 1 |
 | 5 | Cached-token counts recorded per call where the endpoint reports them | exists for pricing (P2a); not on the outcome row |
-| 6 | A switch-cost term in scoring and in replay | 4, 5 |
+| 6 | A switch-cost term in scoring and in replay | **built offline, in replay only** (`policy_simulate.py --switch-cost`, `docs/reference/policy-simulator.md` §14): per-call against switch-aware picks among each recorded call's eligible set. Not in live scoring, not shadowed (parked by owner decision, 2026-12-27) |
 | 7 | A feasible trajectory oracle and regret in the benchmark | 4, 5 |
 
 Steps 1 to 3 are a privacy feature and are worth building on their own. Steps 4 to 7 are
-the routing and evaluation half.
+the routing and evaluation half. Step 4 is built (B72, 2026-12-27) and step 5 by B141
+(`cached_prompt_tokens` on the outcome row). Step 6 is built **offline only**: the replay
+groups an export into sequences, prices each switch as the re-processed prefix (measured
+from `cached_prompt_tokens`, else estimated from prompt growth, else unknown) and compares
+the two strategies; it changes no live routing. On the 2026-12-27 lab export it reports
+`not evaluable` — no row carries a trajectory key or session label, 98.7% of model calls had
+one eligible candidate, and none reports cached tokens — so T-E2/T-E3 still wait for
+recorded agent sessions with a choice of endpoint.
 
 **Boundaries.** RouteForge stays a router. Prefix caches, queues and GPU placement belong
 to the serving systems behind the endpoints; RouteForge would read what they report and

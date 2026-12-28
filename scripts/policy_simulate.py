@@ -69,7 +69,16 @@ introduces new rejections and `--fail-on-new-rejections` is set (for
 CI/GitOps gating); 4 the baseline's agreement with the record -- the lower
 of model agreement and outcome agreement (and, B81 step 2a, the reasoning-
 effort agreement when the export records one) -- is below `--min-agreement`
-(nothing is written).
+(nothing is written); 5 `--switch-cost` found nothing evaluable -- no sequence
+with two or more model calls and two or more eligible candidates on a later call
+(it prints `not evaluable` with the reason counts; nothing is written).
+
+With `--switch-cost` (B72 step 6, **replay only**) it instead groups the export into
+sequences (`trajectory_key`, else `session`), prices each endpoint switch as the
+re-processed prefix, and compares today's per-call ranking with a switch-aware pick
+among each call's recorded eligible candidates; it writes `switch_cost.json` plus
+`switch_cost.md`. It says nothing about live routing. See `app/eval/switch_cost.py`
+and docs/reference/policy-simulator.md §14.
 """
 from __future__ import annotations
 
@@ -111,6 +120,10 @@ from app.eval.scenario import (  # noqa: E402
 from app.eval.scenarios import (  # noqa: E402
     ComparisonInvariantError, ScenarioError, compare, comparison_doc, load_scenarios,
     render_comparison,
+)
+from app.eval.switch_cost import (  # noqa: E402
+    DEFAULT_SWITCH_LAMBDA, EXIT_NOT_EVALUABLE, render_refusal, render_switch_cost,
+    switch_cost_report,
 )
 from app.eval.shadow import ShadowInvariantError, render_shadow_section, shadow_prices  # noqa: E402
 from app.eval.simulate import (  # noqa: E402
@@ -187,7 +200,7 @@ def _parser() -> argparse.ArgumentParser:
                         "simulated row")
     p.add_argument("--shadow-prices", action="store_true",
                    help="price what each constraint costs (P3c-1); makes --proposal optional")
-    p.add_argument("--max-relaxations", type=int, default=50,
+    p.add_argument("--max-relaxations", type=int, default=None,
                    help="cap on relaxations evaluated with --shadow-prices (default: 50)")
     p.add_argument("--since", default=None, metavar="TS",
                    help="ISO-8601 UTC timestamp; rows before it are excluded "
@@ -239,6 +252,16 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--capacity-block", type=int, default=None, metavar="SECONDS",
                    help="lengthen the capacity ranges' block to at least SECONDS (never "
                         "shorter than its rule). Needs --capacity-ranges")
+    p.add_argument("--switch-cost", action="store_true",
+                   help="B72 step 6, replay only: group the export into sequences "
+                        "(trajectory_key, else session), price each endpoint switch as the "
+                        "re-processed prefix, and compare per-call ranking with a "
+                        "switch-aware pick among each call's recorded eligible candidates. "
+                        "Writes switch_cost.json + switch_cost.md; exit 5 (nothing "
+                        "written) when nothing is evaluable. A mode of its own")
+    p.add_argument("--switch-lambda", type=float, default=None, metavar="X",
+                   help=f"lambda_S >= 0, the weight of the switch term on the score's cost "
+                        f"scale (default: {DEFAULT_SWITCH_LAMBDA:g}). Needs --switch-cost")
     return p
 
 
@@ -377,6 +400,31 @@ def _switchyard_report(args: argparse.Namespace, *, records: list[dict], warning
     return 0
 
 
+def _switch_cost(args: argparse.Namespace, *, records: list[dict], warnings: list[str],
+                 snapshot: dict, since, inputs: dict) -> int:
+    """B72 step 6 (offline): `switch_cost.json` + `switch_cost.md`, or
+    `not evaluable` and exit 5 with nothing written."""
+    lam = DEFAULT_SWITCH_LAMBDA if args.switch_lambda is None else args.switch_lambda
+    try:
+        doc = switch_cost_report(records, snapshot, lam=lam, since=since, inputs=inputs)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if not doc["evaluable"]:
+        sys.stdout.write(render_refusal(doc))
+        return EXIT_NOT_EVALUABLE
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    json_path, md_path = out / "switch_cost.json", out / "switch_cost.md"
+    json_path.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(render_switch_cost(doc), encoding="utf-8")
+    print(f"policy_simulate: switch-cost replay, {doc['sequences']['evaluated']} sequences "
+          f"evaluated ({len(warnings)} export warnings) -> {out}")
+    print(str(json_path))
+    print(str(md_path))
+    return 0
+
+
 def _narrowing_scenario(args: argparse.Namespace):
     """B97: the narrowing scenario from `--narrowing-scenario FILE` or the
     inline `--narrow` / `--match-*` flags, or `(None, None)` when neither is
@@ -493,6 +541,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
 
+    if args.switch_lambda is not None and not args.switch_cost:
+        parser.error("--switch-lambda needs --switch-cost")
+    if args.switch_cost:
+        others = [f for f, on in (
+            ("--proposal", args.proposal), ("--scenarios", args.scenarios),
+            ("--shadow-prices", args.shadow_prices),
+            ("--switchyard-report", args.switchyard_report),
+            ("--narrowing-scenario", args.narrowing_scenario), ("--narrow", args.narrow),
+            ("--match-*", args.match_app or args.match_state is not None
+             or args.match_workload is not None or args.match_share is not None),
+            ("--capacity", args.capacity is not None or args.capacity_ranges),
+            ("--uncertainty", args.uncertainty), ("--min-agreement",
+                                                  args.min_agreement is not None),
+            ("--fail-on-new-rejections", args.fail_on_new_rejections),
+            ("--max-relaxations", args.max_relaxations is not None)) if on]
+        if others:
+            parser.error(f"--switch-cost (the switch-cost replay) cannot be combined with "
+                         f"{', '.join(others)}")
+
     narrowing_flags = [f for f, v in (
         ("--narrowing-scenario", args.narrowing_scenario), ("--narrow", args.narrow),
         ("--match-app", args.match_app), ("--match-state", args.match_state),
@@ -513,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
         # Shadow prices of N scenarios is out of scope (P3c-2 spec §6).
         parser.error("--scenarios cannot be combined with --proposal or --shadow-prices")
     if not (args.shadow_prices or args.proposal or args.scenarios or args.switchyard_report
-            or narrowing_flags):
+            or narrowing_flags or args.switch_cost):
         parser.error("--proposal is required unless --shadow-prices, --scenarios, "
                      "--switchyard-report or a narrowing forecast (--narrowing-scenario, "
                      "--narrow with --match-*) is given")
@@ -523,6 +590,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: narrowing scenario: {exc}", file=sys.stderr)
         return 2
 
+    if args.max_relaxations is None:
+        args.max_relaxations = 50  # the documented default; None only to detect it was given
     if args.max_relaxations < 1:
         print("error: --max-relaxations must be >= 1", file=sys.stderr)
         return 2
@@ -579,6 +648,12 @@ def main(argv: list[str] | None = None) -> int:
             json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+    if args.switch_cost:
+        return _switch_cost(args, records=records, warnings=warnings, snapshot=snapshot,
+                            since=since, inputs={"export_sha256": export_sha256,
+                                                 "snapshot_sha256": snapshot_sha256,
+                                                 "since": args.since})
 
     # P3c-4: after the snapshot and the proposals, which say whether any
     # capacity is stated and which endpoints and applications exist.

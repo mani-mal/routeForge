@@ -3,6 +3,36 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
+## Unreleased - B72 step 6 (offline)
+
+**Replay only.** No change to live routing, scoring, the serving path or the schema; no
+migration. The live and shadow versions are parked.
+
+### Added
+
+- **Switch-cost replay in the policy simulator (B72 step 6, offline).**
+  `scripts/policy_simulate.py --switch-cost [--switch-lambda X]` (λ_S, default `1.0`) groups
+  the export's served model calls into sequences — same application and `trajectory_key`,
+  else `session`, as B72 step 4 keys them; the anonymous key `-` is counted, not evaluated —
+  and prices each endpoint switch as the previous call's prompt re-processed on the new
+  endpoint at `input − cached_input` (`measured` from `cached_prompt_tokens`, else
+  `estimated_from_growth`, else `unknown`; an endpoint with no cached-input price gets no
+  invented discount and is flagged `no_cached_price`). It compares per-call ranking (the
+  recorded scores, replayed) with a switch-aware pick among each call's recorded eligible
+  candidates and writes `switch_cost.json` + `switch_cost.md`: sequences evaluated, switches
+  per sequence, switch tokens and USD under both, decisions changed and the prefix-source mix.
+  A call is replayed only when its floor is certain from the row — the served model was
+  scored and sits exactly at the floor tier (`scoring.tier_downgrade.to`, else `tier_target`),
+  with no escalation hop (including one recorded under `failover`), no enforced quality floor
+  and no `failover` without `backend_errors`; otherwise it keeps its recorded choice, counted
+  by reason (`escalation`, `quality_floor`, `no_floor`, `floor_uncertain`, …). On a replayed
+  call neither strategy picks outside the recorded eligible set, below the floor tier, above a
+  governance `max_tier`, off-prem on an `onprem_only` row, or a rejected or failed candidate;
+  a one-candidate call never changes. **Exit `5`** with `not evaluable` and
+  reason counts, nothing written, when no sequence has a choice. A mode of its own (exit `2`
+  with any other mode). Without the flag every output is byte-identical. See
+  `docs/reference/policy-simulator.md` §14.
+
 ## 0.56.0 - B72 step 4
 
 **Migration: one additive index.** Run `scripts/migrate_app_policies.py` before rolling: it

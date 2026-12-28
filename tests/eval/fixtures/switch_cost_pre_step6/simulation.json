@@ -1,0 +1,249 @@
+{
+  "affected_apps": [],
+  "assumptions": {
+    "cached_share": {},
+    "latency_ms": {},
+    "saturated_complexity_estimated": 0,
+    "token_scale": {}
+  },
+  "baseline": {
+    "agreement": 0.428571,
+    "breaker_diverted": 0,
+    "breaker_diverted_by_app": {},
+    "breaker_diverted_reproduced": 0,
+    "by_app": {
+      "agent-app": 0.428571
+    },
+    "cost_by_app": {
+      "agent-app": {
+        "guard": 0.0,
+        "guard_exceeds_total_rows": 0,
+        "guard_unknown_rows": 14,
+        "recorded": 0.115625,
+        "recorded_total": 0.115625,
+        "replayed": 0.11243
+      }
+    },
+    "cost_usd": {
+      "guard": 0.0,
+      "guard_exceeds_total_rows": 0,
+      "guard_unknown_rows": 14,
+      "recorded": 0.115625,
+      "recorded_total": 0.115625,
+      "replayed": 0.11243
+    },
+    "outcome_agreement": 1.0,
+    "outcome_by_app": {
+      "agent-app": {
+        "agreement": 1.0,
+        "recorded_rejected": 0,
+        "recorded_rejected_but_routed": 0,
+        "recorded_routed_but_rejected": 0,
+        "rows": 14
+      }
+    },
+    "outcome_rows_compared": 14,
+    "outcome_warning": false,
+    "overflow_contradicted": 0,
+    "recorded_failure_rows": 0,
+    "recorded_rejected": 0,
+    "recorded_rejected_but_routed": 0,
+    "recorded_routed_but_rejected": 0,
+    "rows_compared": 14,
+    "top_disagreements": [
+      {
+        "count": 8,
+        "recorded": "ep-a",
+        "simulated": "ep-b"
+      }
+    ],
+    "warning": true
+  },
+  "by_app": {
+    "agent-app": {
+      "cost_usd": {
+        "current": 0.11243,
+        "delta": 0.0,
+        "proposed": 0.11243
+      },
+      "cost_usd_both_routed": {
+        "current": 0.11243,
+        "delta": 0.0,
+        "proposed": 0.11243
+      },
+      "latency_ms": {
+        "p50": {
+          "current": 120.0,
+          "delta": 0.0,
+          "proposed": 120.0
+        },
+        "p95": {
+          "current": 120.0,
+          "delta": 0.0,
+          "proposed": 120.0
+        }
+      },
+      "newly_rejected": 0,
+      "newly_served": 0,
+      "onprem_share": {
+        "current": 1.0,
+        "proposed": 1.0
+      },
+      "overflow_hops": {
+        "current": 0,
+        "proposed": 0
+      },
+      "quality_mean": {
+        "current": 0.5,
+        "delta": 0.0,
+        "proposed": 0.5
+      },
+      "requests": 14,
+      "route_changed": 0
+    }
+  },
+  "by_workload": {
+    "(untagged)": {
+      "cost_usd": {
+        "current": 0.11243,
+        "delta": 0.0,
+        "proposed": 0.11243
+      },
+      "cost_usd_both_routed": {
+        "current": 0.11243,
+        "delta": 0.0,
+        "proposed": 0.11243
+      },
+      "latency_ms": {
+        "p50": {
+          "current": 120.0,
+          "delta": 0.0,
+          "proposed": 120.0
+        },
+        "p95": {
+          "current": 120.0,
+          "delta": 0.0,
+          "proposed": 120.0
+        }
+      },
+      "newly_rejected": 0,
+      "newly_served": 0,
+      "onprem_share": {
+        "current": 1.0,
+        "proposed": 1.0
+      },
+      "overflow_hops": {
+        "current": 0,
+        "proposed": 0
+      },
+      "quality_mean": {
+        "current": 0.5,
+        "delta": 0.0,
+        "proposed": 0.5
+      },
+      "requests": 14,
+      "route_changed": 0
+    }
+  },
+  "edits": {},
+  "inputs": {
+    "export_sha256": "4c9e281326d6a01028c980e81697e02c5bf3b77081b8e8bb01c8b5b32fb8e3db",
+    "proposal_sha256": "b8f78327a15c73ca010d97ef110a76e7e2900c52ca338941e6c3175dd7aac94a",
+    "proposal_title": null,
+    "registry_version": "test",
+    "routing_policy_version": "34e96a9a666b",
+    "serving_policy": {
+      "allow_app_passthrough": true,
+      "allow_app_pii_downgrade": true,
+      "default_policy_mode": "enforced",
+      "pii_detection": "presidio"
+    },
+    "since": null,
+    "snapshot_generated_at": "2026-12-27T00:00:00Z",
+    "snapshot_sha256": "ac5856beba1ef5a84133c580fca6537ba79e8dcdb04d6a096a6932d8ff91d32a",
+    "window": {
+      "end": "2026-12-27T14:00:05+00:00",
+      "start": "2026-12-27T10:00:00+00:00"
+    }
+  },
+  "moves": [],
+  "new_rejections": {
+    "by_app": {},
+    "by_code": {},
+    "by_core": {}
+  },
+  "per_day": null,
+  "rows": {
+    "estimated_tokens": 0,
+    "excluded": {
+      "before_since": 0,
+      "cache_hit": 0,
+      "missing_features": 0,
+      "missing_routing_tokens": 0,
+      "unknown_app": 0,
+      "unknown_status": 0
+    },
+    "simulated": 14
+  },
+  "schema": "routeforge.simulation/v1",
+  "simulation_id": "cb96efd4a53d7496",
+  "sources": {
+    "current": {
+      "latency": {
+        "observed": 14
+      },
+      "quality": {
+        "tier_default": 14
+      }
+    },
+    "proposed": {
+      "latency": {
+        "observed": 14
+      },
+      "quality": {
+        "tier_default": 14
+      }
+    }
+  },
+  "totals": {
+    "cost_usd": {
+      "current": 0.11243,
+      "delta": 0.0,
+      "proposed": 0.11243
+    },
+    "cost_usd_both_routed": {
+      "current": 0.11243,
+      "delta": 0.0,
+      "proposed": 0.11243
+    },
+    "latency_ms": {
+      "p50": {
+        "current": 120.0,
+        "delta": 0.0,
+        "proposed": 120.0
+      },
+      "p95": {
+        "current": 120.0,
+        "delta": 0.0,
+        "proposed": 120.0
+      }
+    },
+    "newly_rejected": 0,
+    "newly_served": 0,
+    "onprem_share": {
+      "current": 1.0,
+      "proposed": 1.0
+    },
+    "overflow_hops": {
+      "current": 0,
+      "proposed": 0
+    },
+    "quality_mean": {
+      "current": 0.5,
+      "delta": 0.0,
+      "proposed": 0.5
+    },
+    "requests": 14,
+    "route_changed": 0
+  }
+}

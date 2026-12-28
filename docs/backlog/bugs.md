@@ -2671,7 +2671,24 @@ provenance note says so, but the numbers are not Artificial Analysis numbers.
 **Scope guard:** nothing here fetches from Artificial Analysis at runtime — deployments are
 often air-gapped, and routing on a live third-party leaderboard is already declined in the external-router feature analysis.
 
-## B72 — FEATURE: trajectory identity and a trajectory-scoped policy envelope (then task-level cost and switch-aware routing)  🟡 STEPS 1–5 BUILT
+## B72 — FEATURE: trajectory identity and a trajectory-scoped policy envelope (then task-level cost and switch-aware routing)  🟡 STEPS 1–5 BUILT, STEP 6 OFFLINE
+
+*Built 2026-12-27 (feat/b72-step6-switch-cost-replay): step 6, offline only.*
+`scripts/policy_simulate.py --switch-cost [--switch-lambda X]` groups an export into
+sequences (trajectory key, else session), prices each endpoint switch as the re-processed
+prefix on the new endpoint (`measured` from `cached_prompt_tokens`, else
+`estimated_from_growth`, else `unknown`; no cached-input price = no discount, USD 0, flagged)
+and compares per-call ranking with a switch-aware pick (`λ_S × switch` on the cost term's
+scale) among each call's recorded eligible candidates. Invariants pinned: only reorders inside
+the recorded eligible set; a call whose floor is not certain from the row (an escalation,
+including one recorded under `failover`; an enforced quality floor; a served model off the
+floor tier) is held, not replayed; a replayed call never goes below the floor tier or to a
+rejected or failed candidate; a one-candidate call never changes. Exit `5` = not evaluable. **Replay only: no
+change to live routing, scoring, the serving path or the schema; the live and shadow versions
+are parked (owner decision).** On the 2026-12-27 lab export: `not evaluable` (no sequence
+key, 98.7% one eligible candidate, no cache report). Still not built: the switch term in live
+or shadow scoring, the feasible trajectory oracle (step 6's second half / research step 7).
+See `docs/reference/policy-simulator.md` §14.
 
 *Built 2026-12-27 (feat/b72-trajectory-reporting): step 4 and pruning of expired rows.*
 `GET /admin/applications/{app_id}/trajectories[/{key}]` (admin, or a service credential for
