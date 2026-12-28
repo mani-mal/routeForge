@@ -22,6 +22,20 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   unreadable to the holder). A 401 logs one content-free line. Not throttled; each call
   reads the database and stamps `last_used_at`. See `docs/reference/api-reference.md` (`GET /v1/token`).
 
+## Unreleased - B153
+
+### Fixed
+
+- **`PUT /admin/infra/models/{slug}` no longer drops an env-sourced key when the body omits
+  `api_key_env` (B153).** An omitted `api_key_env` now keeps the stored env-var name, as an
+  omitted `api_key` already kept the stored encrypted key; only an explicit `null` clears it
+  (detected with `model_fields_set`). Before, an edit that copied a `GET` row minus the key
+  fields cleared the name, the re-probe got 401 and the model was saved disabled. Switching
+  env -> stored and stored -> env, and `api_key: null`, work as before. A preserved env name
+  also never follows the endpoint to a new scheme/host/port (`422`), like a stored key. The
+  console form always sends `api_key_env` explicitly, so it is unaffected. Tests:
+  `tests/test_b153_edit_keeps_key_env.py`.
+
 ## Unreleased - B72 step 6 (offline)
 
 **Replay only.** No change to live routing, scoring, the serving path or the schema; no

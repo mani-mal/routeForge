@@ -1,6 +1,6 @@
 # Switchyard vs cheap-only — evaluation protocol (B121)
 
-**Status:** draft, 2026-12-28. Owner approved the budget on 2026-12-28. Not yet
+**Status:** Reviewed by DevFoundry 2026-12-28; schedule awaits the owner's confirmation. Draft, 2026-12-28. Owner approved the budget on 2026-12-28. Not yet
 pre-registered: the task set is not frozen and no arm has run. The gates in §4 and the
 analysis plan in §7 are fixed when this file is committed with the frozen task list.
 After that, any change is recorded here, with the date and the reason, before the result
@@ -179,6 +179,10 @@ checks in §6.1, so they never touch a study cap.
   - DevFoundry records the generator seed and the model sampling settings. They are the
     same for every arm.
 - **One attempt per spec per arm.** The power calculation assumes one paired run per spec.
+- **Budgets and timeouts.** DevFoundry sends the exact per-task budgets and timeouts from
+  the B109 runner config when it binds the arms, identical across arms. If calibration
+  shows timeouts dominating arm A's failures, the wall-clock timeout is raised for all arms
+  together before the freeze, never per arm, and the change is recorded here.
 - **Blind scoring.** Success = DevFoundry validation passed **and** the hidden-test check
   passed. Manual verdicts are blind, as in B109 §5a: patches renamed to random ids, the
   id→arm key sealed until every manual verdict is recorded. DevFoundry scores; RouteForge
@@ -315,7 +319,9 @@ token counts.
    DevFoundry ping. If approved, it happens **before** calibration. If not, or if it comes
    later, it waits until the full run ends: a model server is never restarted mid-study.
    The protocol works either way (§5.2).
-7. **Ping DevFoundry: done** with the setup.
+7. **B154 live.** `GET /v1/token` (backlog B154) must be deployed to the lab before the
+   trial slice, or the §6.7 fallback applies.
+8. **Ping DevFoundry: done** with the setup.
 
 ### 6.2 Trial slice
 
@@ -346,7 +352,19 @@ The first **10 specs** of the frozen order, all three arms, on the study tokens.
 - Each spec runs all three arms back to back, in its own random arm order.
 - Scheduled in windows around DevFoundry, 20–30 h of lab time in total. Each window opens
   with **go** and **starting now** and closes with **done**.
-- **No deploys** of RouteForge or DevFoundry during the run, including between windows.
+- **No RouteForge deploys** during the run, including between windows.
+- **DevFoundry's attempt path is frozen.** At the freeze, the run record holds the digests
+  of the worker image, the harness and agent pack, and the workspace image, plus the
+  runner's commit. Console and API deploys of DevFoundry between windows are allowed only
+  when a pre-window check shows all of those unchanged. Any change to the attempt path
+  voids pooling the trial specs with the full run, as §6.2 already says.
+- **During a window:** no DevFoundry deploys and no task submissions other than the
+  study's.
+- **Cross-traffic allowed.** DevFoundry's opencode acceptance batches may keep running
+  during windows. They are read-only console views on inkling-2-mini, submit no tasks, and
+  never touch the qwen or glm models the study arms use. All other DevFoundry task
+  submissions and deploys are frozen during windows. The opencode traffic is recorded in
+  the §5g cross-traffic report.
 - **No probe traffic.** RouteForge sends no smoke, probe or test request to the lab while a
   window is open (B109 §5g). Admin reads (`GET`) are allowed: they call no model.
 - If a crash or pause runs longer than one window, the next window still starts with
@@ -393,10 +411,13 @@ training data).
 
 ### 6.7 Budget caps: what happens when one is hit
 
-- **Before each spec,** the runner (or, failing that, the RouteForge operator between
-  windows) reads each token's `spent_usd` and `reserved_usd`. If any arm's remaining cap is
-  below **twice its largest per-task cost so far, and at least $10**, the run pauses at the
-  spec boundary and goes back to the owner. A capped token refuses a request whose worst
+- **Before each spec,** the runner reads the arm's own token with `GET /v1/token` (B154).
+  An application token can read its own `max_spend_usd`, `spent_usd`, `reserved_usd` and
+  `remaining_usd`. If `remaining_usd` is below that spec's worst-case reservation, the
+  runner stops the arm cleanly at the spec boundary and the run goes back to the owner.
+  Until B154 is deployed to the lab, the fallback is the RouteForge operator checking each
+  token's `spent_usd` and `reserved_usd` between windows, with the same rule: pause if any
+  arm's remaining cap is below **twice its largest per-task cost so far, and at least $10**. A capped token refuses a request whose worst
   case (up to about $5 for B on a large prompt) exceeds what is left, so it must never get
   that close mid-task.
 - **If a lifetime cap is hit mid-task anyway,** the request gets 429
@@ -494,9 +515,11 @@ stops at once, and it is reported and fixed before anything resumes.
   queue and concurrent production traffic can slow sessions. §5g reports it.
 - **The capable model's runaway repetition** (`output_truncated`) is treated as part of the
   capable model wherever it serves, as in B109.
-- **Mid-run changes would invalidate the run:** a deploy, a model-server restart (including
+- **Mid-run changes would invalidate the run:** a RouteForge deploy, a change to
+  DevFoundry's attempt path (§6.3), a model-server restart (including
   the glm flag), a price change, or an app policy edit. Any one of them voids the affected
   windows.
+- **A forged hidden-test result.** A patch runs in-process with the hidden-test runner, so it could in principle write its own pass. The check.py name scan only trips on suspicious code; it is not a boundary. Item 3a (DevFoundry F-1230) isolates the result before any scoring, and blind manual review remains the backstop.
 - **Budget truncation.** A run stopped on a cap may be underpowered.
 - **One attempt per spec,** and model output is not deterministic. The bootstrap covers
   spec-to-spec variation, not run-to-run.
@@ -507,25 +530,60 @@ stops at once, and it is reported and fixed before anything resumes.
 
 ## 9. Open items for DevFoundry
 
+Reviewed by DevFoundry 2026-12-28. Items 1, 3, 4, 6 (including the §6.7 amendment), 8, 9,
+12 and 13 are accepted.
+
 1. Bind arms A, D and B in the runner and export to the new B121 tokens; confirm the export
-   is unchanged apart from the arm list.
+   is unchanged apart from the arm list. **Accepted.**
 2. Supply about 100 harder specs with hidden tests, and run calibration to A ≈ 50–70%,
-   adjusting the generator and never selecting single specs.
-3. Confirm both check.py false-positive fixes are in before calibration.
+   adjusting the generator and never selecting single specs. **Answer:** specs come from
+   DevFoundry's generator. Calibration rounds need lab time, so they wait for the owner's
+   schedule confirmation.
+3. Confirm both check.py false-positive fixes are in before calibration. **Accepted, and
+   done** in DevFoundry commits 9439c4fc6 and fb1a5c9f3. `tests/` is restored to the base
+   commit before the hidden run, and the scan reads file content after the patch is
+   applied. Hardened further in 7322a9ed1: changed files outside the package are restored
+   to the base before the hidden run, and every changed `.py` file must be UTF-8, free of
+   control characters, parse, and use no risky name more often than its base does. All
+   71 check tests pass.
+3a. **Isolate the hidden-test result (DevFoundry F-1230). A precondition for calibration
+   scoring.** The scan is a tripwire, not a boundary: a patch's code runs in the same process
+   as the hidden-test runner, so it could in principle forge `result.json`. F-1230 runs the
+   hidden tests where the patch cannot reach the result (a trusted parent with a sandboxed
+   child). No calibration round or trial-slice spec is scored until F-1230 is in. Until
+   then, blind manual review (item 9) is the backstop.
 4. Send a unique `x-routeforge-session` per spec × arm attempt and `model: "auto"` on every
-   call, with no aliases.
+   call, with no aliases. **Accepted.**
 5. Confirm one attempt per spec, and identical task budgets and timeouts across arms; send
-   the values.
+   the values. **Revised (§3):** DevFoundry sends the exact per-task budgets and timeouts
+   from the B109 runner config when it binds the arms, identical across arms. If
+   calibration shows timeouts dominating arm A's failures, the wall-clock timeout is raised
+   for all arms together before the freeze, never per arm, and the change is recorded.
 6. Confirm the §5a failure-class mapping is unchanged from B109, and accept the §6.7
    amendment (budget `no_eligible` = agent; a credential-cap 429 = infra and pause).
+   **Accepted, including the amendment.**
 7. Say whether the runner can read each token's remaining cap before every spec (§6.7). If
-   not, the operator checks between windows.
+   not, the operator checks between windows. **Revised (§6.7):** RouteForge adds
+   `GET /v1/token` (B154). The runner reads it before each spec and stops the arm cleanly
+   when `remaining_usd` is below that spec's worst-case reservation. B154 must be live in
+   the lab before the trial slice, or the operator-between-windows fallback applies.
 8. Report only A's success and per-arm cost after the trial slice; keep D's and B's verdicts
-   sealed.
+   sealed. **Accepted.**
 9. Provide reviewer time for blind manual verdicts, with the sealed-key procedure.
+   **Accepted.**
 10. Agree the lab windows (20–30 h in total) and the go / starting now / done pings, and
-    say whether other DevFoundry lab traffic runs during windows.
+    say whether other DevFoundry lab traffic runs during windows. **Revised (§6.3):**
+    DevFoundry's opencode acceptance batches may keep running during windows (read-only
+    console views on inkling-2-mini, no task submissions, never the qwen or glm models the
+    arms use). All other DevFoundry task submissions and deploys are frozen during windows.
+    The opencode traffic is recorded in the §5g cross-traffic report. The windows
+    themselves await the owner's schedule confirmation.
 11. Approve or decline the glm `--enable-prompt-tokens-details` restart (it also needs the
-    owner), and confirm whether the cheap qwen server reports cached tokens.
+    owner), and confirm whether the cheap qwen server reports cached tokens. **Answer:**
+    the glm restart is the owner's call, and DevFoundry has no objection if it happens
+    before calibration. Whether the cheap qwen server reports cached tokens is checked at
+    setup by reading `cached_prompt_tokens` on one call.
 12. Record and send the generator seed and the model sampling settings for every arm.
+    **Accepted.**
 13. Include per-session start and end times in the export, for the §5g report.
+    **Accepted.**
