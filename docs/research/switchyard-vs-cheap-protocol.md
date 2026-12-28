@@ -309,7 +309,7 @@ token counts.
    each back (`GET /admin/applications/{id}` and `…/privacy`) and record the compiled
    policy and `app_policy_version`.
 4. **Issue the tokens** in §2.4 and hand them to DevFoundry by their usual secure channel.
-5. **Setup checks**, on the setup tokens, session label `b121-setup` (never analysed):
+5. **Setup checks**, on the setup tokens, session label `s0` (never analysed):
    - one short request per arm, served by the expected model;
    - one code-like request with names and dates per arm: `risk_class: low`, entities still
      in `detected_entity_types`;
@@ -327,7 +327,8 @@ token counts.
 
 The first **10 specs** of the frozen order, all three arms, on the study tokens.
 
-1. **Ping DevFoundry: go?** Then **starting now**, with the label `b121-trial`.
+1. **Ping DevFoundry: go?** Then **starting now**, with the label `t1`. Run labels are
+   neutral because DevFoundry appends them to the task title the agent sees.
 2. DevFoundry runs the 10 specs and reports **A's success and every arm's cost only.**
    D's and B's verdicts are scored but stay sealed, so nobody sees D − A before the run.
 3. **Ping: done**, with the end time and the spend per token.
@@ -354,7 +355,7 @@ The first **10 specs** of the frozen order, all three arms, on the study tokens.
 
 ### 6.3 Full run
 
-- Specs 11 onward, in the frozen order, label `b121-run1`.
+- Specs 11 onward, in the frozen order, label `r1`.
 - Each spec runs all three arms back to back, in its own random arm order.
 - Scheduled in windows around DevFoundry, 20–30 h of lab time in total. Each window opens
   with **go** and **starting now** and closes with **done**.
@@ -424,7 +425,7 @@ training data).
 - **RouteForge state is durable too.** Outcome rows, usage and the token ledger live in
   Postgres. A reservation held by a replica that died is settled at its full amount when
   its 60 s lease lapses, so a crash can over-count a cap, never under-count it.
-- **Labels never change on resume.** A resumed window keeps `b121-run1`.
+- **Labels never change on resume.** A resumed window keeps `r1`.
 
 ### 6.7 Budget caps: what happens when one is hit
 
@@ -499,7 +500,8 @@ NDJSON. Its thresholds are this file's. It is offline and deterministic. Other i
   `--token-spend` (JSON, each study token's `spent_usd`): the §5.1 cross-check. A gap above
   max($0.01, 0.1%) is reported. Without them, the report says the check was not done.
 - `--advisor-latency`, the frozen `--policy-yaml` / `--routing-yaml`, and
-  `--expect-plan-sha256` (fails unless the export's `plan_sha256` matches).
+  `--expect-plan-sha256` (fails unless the export's `plan_sha256` matches), and
+  `--trial-label` / `--run-label` (default `t1` / `r1`; other labels are ignored and counted).
 
 Outcome rows of the study apps that join no analysed attempt are counted and costed per
 app, never dropped; in-window orphan cost above $0.01 is flagged.
@@ -589,6 +591,9 @@ stops at once, and it is reported and fixed before anything resumes.
   windows.
 - **A forged hidden-test result.** A patch runs in-process with the hidden-test runner, so it could in principle write its own pass. The check.py name scan only trips on suspicious code; it is not a boundary. Item 3a (DevFoundry F-1230) isolates the result before any scoring, and blind manual review remains the backstop.
 - **Budget truncation.** A run stopped on a cap may be underpowered.
+- **Other CI branches are visible.** An agent that runs `git branch -a` sees the remote's
+  other `ci/*` branches. That reveals that other CI tasks exist, but not the study, its arms,
+  or any fix. B109 was the same.
 - **One attempt per spec,** and model output is not deterministic. The bootstrap covers
   spec-to-spec variation, not run-to-run.
 - **Scope.** One coding agent, one harness, Switchyard alpha. The verdict covers this

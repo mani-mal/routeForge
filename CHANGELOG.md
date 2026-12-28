@@ -44,6 +44,9 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
     nothing sealed.
   - Outcome rows that join no attempt are counted and costed, never dropped. Optional
     `--usage-export` / `--token-spend` run the §5.1 cross-check.
+  - Run labels default to the neutral `t1` (trial) and `r1` (full run), and can be changed
+    with `--trial-label` / `--run-label`. DevFoundry appends the label to the task title
+    the agent sees.
   - Tests: `tests/eval/test_b121_analysis.py`. Trial output is checked byte for byte
     against many encodings of D's and B's verdicts, and the gates against an independent
     paired bootstrap. Fixtures: `tests/eval/fixtures/b121/`.

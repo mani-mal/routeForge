@@ -81,7 +81,7 @@ REQUIRED_COLUMNS = (
     "failure_class",                   # CLASS_VALUES (B109 §5a + the §6.7 amendment)
     "failure_class_platform",          # CLASS_VALUES, the view without gateway infra (§5e)
     "started_at", "ended_at",          # UTC ISO-8601 (§5g, lab time)
-    "run_label",                       # b121-trial | b121-run1 (others, e.g. calibration, ignored)
+    "run_label",                       # t1 (trial) | r1 (full run); others, e.g. calibration, ignored
     "seed",                            # an integer; NOT assumed to be the plan seed (see --seed)
     "plan_sha256",                     # one value across analysed rows
     "study",                           # "b121"
@@ -106,8 +106,10 @@ MANUAL_VERDICT_VALUES = frozenset({"passed", "failed", ""})  # on a FLAGGED row;
 # =====================================================================================
 
 STUDY = "b121"
-TRIAL_LABEL = "b121-trial"
-RUN_LABEL = "b121-run1"
+# Run labels are neutral because DevFoundry appends them to the task title the agent sees
+# (protocol §6.2). Overridable with --trial-label / --run-label.
+TRIAL_LABEL = "t1"
+RUN_LABEL = "r1"
 ARMS = ("A", "D", "B")
 APP = {"A": "b121-a-cheap", "D": "b121-d-switchyard", "B": "b121-b-capable"}
 CHEAP_MODELS = frozenset({"qwen38-cheap-b109", "qwen38-cheap-b121"})  # §2.1: either id
@@ -1237,7 +1239,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--calibration-spent", type=float, default=0.0,
                    help="USD already spent on calibration tokens (trial projection)")
     p.add_argument("--exclude-trial", action="store_true",
-                   help="full mode: do not pool b121-trial (the trial was void, §6.2)")
+                   help="full mode: do not pool the trial label (the trial was void, §6.2)")
+    p.add_argument("--trial-label", default=TRIAL_LABEL, help=f"trial run label (default {TRIAL_LABEL})")
+    p.add_argument("--run-label", default=RUN_LABEL, help=f"full-run label (default {RUN_LABEL})")
     p.add_argument("--stopped-early-on-budget", action="store_true",
                    help="full mode: the owner stopped the run on budget; analyse as partial")
     p.add_argument("--mechanical-rule", choices=MECHANICAL_RULES, default="all-sessions",
@@ -1255,8 +1259,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         rows = load_devfoundry(args.devfoundry)
         info = validate_rows(rows, allow_missing_isolation=args.allow_missing_isolation, mode=args.mode)
-        labels = (TRIAL_LABEL,) if args.mode == "trial" else (
-            (RUN_LABEL,) if args.exclude_trial else (TRIAL_LABEL, RUN_LABEL))
+        labels = (args.trial_label,) if args.mode == "trial" else (
+            (args.run_label,) if args.exclude_trial else (args.trial_label, args.run_label))
         all_rows = rows
         rows, ignored = select_rows(rows, labels, mode=args.mode)
         if args.expect_plan_sha256 and rows[0]["plan_sha256"] != args.expect_plan_sha256:

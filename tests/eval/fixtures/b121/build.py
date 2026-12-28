@@ -50,7 +50,7 @@ def _cost(model: str, p: int, c: int) -> float:
 def scenario(n: int, a_pass: set[int], d_pass: set[int], b_pass: set[int], *,
              trial: int = 10, arm_minutes: int = 5) -> tuple[list[dict], list[dict]]:
     """`(devfoundry_rows, outcome_records)` for specs 0..n-1. The first `trial` specs
-    carry `b121-trial`, the rest `b121-run1`."""
+    carry the trial label `t1`, the rest the full-run label `r1`."""
     rows, recs = [], []
     passes = {"A": a_pass, "D": d_pass, "B": b_pass}
     rid = 0
@@ -76,7 +76,7 @@ def scenario(n: int, a_pass: set[int], d_pass: set[int], b_pass: set[int], *,
                 "final_state": "awaiting_review" if ok else "failed",
                 "kind": "issue-resolver" if i % 2 == 0 else "ci-repair",
                 "started_at": start.isoformat(), "ended_at": end.isoformat(),
-                "run_label": "b121-trial" if i < trial else "b121-run1",
+                "run_label": "t1" if i < trial else "r1",
                 "seed": SEED, "plan_sha256": PLAN, "study": "b121",
                 "scripted_check_isolation": "bwrap", "manual_review": "", "manual_verdict": ""})
             for k, prompt in enumerate((100_000, 150_000, 200_000)):
@@ -136,7 +136,7 @@ SCENARIOS = {
 }
 
 
-# The committed trial slice (10 specs, all `b121-trial`): A 6/10 (60%), inside the band;
+# The committed trial slice (10 specs, all `t1`): A 6/10 (60%), inside the band;
 # D 9/10 and B 8/10 are the sealed values a trial run must never reveal.
 TRIAL = ({0, 2, 3, 5, 7, 8}, {0, 1, 2, 3, 4, 5, 6, 7, 8}, {0, 1, 2, 3, 5, 6, 7, 8})
 

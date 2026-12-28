@@ -595,7 +595,7 @@ def test_spec_under_two_labels_fails_unless_trial_excluded(tmp_path, capsys):
     rows, recs = scen("null")
     dup = copy.deepcopy([r for r in rows if r["spec_id"] == "S000"])
     for r in dup:
-        r.update(run_label="b121-run1", attempt_ids=r["attempt_ids"] + "-rerun",
+        r.update(run_label="r1", attempt_ids=r["attempt_ids"] + "-rerun",
                  attempt1_id=r["attempt1_id"] + "-rerun")
     rows += dup
     code, _ = run(tmp_path, "full", rows, recs, "--seed", PLAN_SEED, name="a")
@@ -838,7 +838,10 @@ def test_trial_refusal_reveals_no_sealed_value_or_location(tmp_path, capsys, def
                 r.update(defect)
         code, err = _trial_stderr(tmp_path, rs, recs, str(which), capsys)
         assert code == 1
-        for leak in ("S00", "/D", "D/", "'D'", *[str(v) for v in defect.values()], "b121-trial"):
+        # Neither the old study-naming label nor the run label may appear ("'t1'" quoted:
+        # a bare "t1" substring would false-positive).
+        for leak in ("S00", "/D", "D/", "'D'", *[str(v) for v in defect.values()], "b121-trial", "'t1'",
+                     "run_label=t1"):
             assert leak not in err
         errs.append(err)
     assert errs[0] == errs[1]
@@ -936,3 +939,22 @@ def test_isolation_is_never_validated_against_a_set(tmp_path):
     row(rows, "S010", "B")["scripted_check_isolation"] = "in-process: any free text at all"
     code, rep_ = full(tmp_path, rows, recs, *FAST)
     assert code == 0 and rep_["isolation_excluded_specs"] == ["S010"]
+
+
+def test_labels_default_to_neutral_names_and_are_overridable(tmp_path, capsys):
+    rows, recs = trial_inputs()
+    assert {r["run_label"] for r in rows} == {"t1"}
+    assert all("b121" not in r["run_label"] for r in scen("null")[0])
+    code, _ = run(tmp_path, "trial", rows, recs, name="default")
+    assert code == 0
+    for r in rows:
+        r["run_label"] = "x9"
+    code, _ = run(tmp_path, "trial", rows, recs, name="nolabel")
+    assert code == 1 and "run_label in ['t1']" in capsys.readouterr().err
+    code, out = run(tmp_path, "trial", rows, recs, "--trial-label", "x9", name="override")
+    assert code == 0 and json.loads((out / "trial.json").read_text())["A_success"]["n"] == 10
+    rows2, recs2 = scen("null")
+    for r in rows2:
+        r["run_label"] = {"t1": "tA", "r1": "rB"}[r["run_label"]]
+    code, rep_ = full(tmp_path, rows2, recs2, *FAST, "--trial-label", "tA", "--run-label", "rB", name="full")
+    assert code == 0 and rep_["labels"] == ["tA", "rB"] and rep_["specs"] == 40
