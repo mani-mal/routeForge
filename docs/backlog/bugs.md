@@ -492,7 +492,9 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
-## B153 — Editing an onboarded model without `api_key_env` drops an env-sourced key and disables the model  🔴 OPEN
+## B153 — Editing an onboarded model without `api_key_env` drops an env-sourced key and disables the model  ✅ FIXED
+
+**Fixed:** an omitted `api_key_env` now keeps the stored name; explicit `null` clears it (`_resolved_api_key`). Tests: `tests/test_b153_edit_keeps_key_env.py`. No PATCH route added. The original report follows.
 
 **Found 2026-12-28 (lab).** `PUT /admin/infra/models/{slug}` with a body that copies every field of `GET /admin/infra/models` except the key fields (the GET never returns the key, only `api_key_env` / `api_key_source` / a hint) cleared `api_key_env` on an env-sourced row. The re-probe then got 401 and the model was saved `enabled: false` (qwen3.8-27b, disabled for about a minute; no request failed, since no app was routed to it then).
 
