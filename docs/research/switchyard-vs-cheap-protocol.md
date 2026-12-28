@@ -519,6 +519,7 @@ stops at once, and it is reported and fixed before anything resumes.
   DevFoundry's attempt path (§6.3), a model-server restart (including
   the glm flag), a price change, or an app policy edit. Any one of them voids the affected
   windows.
+- **A forged hidden-test result.** A patch runs in-process with the hidden-test runner, so it could in principle write its own pass. The check.py name scan only trips on suspicious code; it is not a boundary. Item 3a (DevFoundry F-1230) isolates the result before any scoring, and blind manual review remains the backstop.
 - **Budget truncation.** A run stopped on a cap may be underpowered.
 - **One attempt per spec,** and model output is not deterministic. The bootstrap covers
   spec-to-spec variation, not run-to-run.
@@ -541,7 +542,16 @@ Reviewed by DevFoundry 2026-12-28. Items 1, 3, 4, 6 (including the §6.7 amendme
 3. Confirm both check.py false-positive fixes are in before calibration. **Accepted, and
    done** in DevFoundry commits 9439c4fc6 and fb1a5c9f3. `tests/` is restored to the base
    commit before the hidden run, and the scan reads file content after the patch is
-   applied.
+   applied. Hardened further in 7322a9ed1: changed files outside the package are restored
+   to the base before the hidden run, and every changed `.py` file must be UTF-8, free of
+   control characters, parse, and use no risky name more often than its base does. All
+   71 check tests pass.
+3a. **Isolate the hidden-test result (DevFoundry F-1230). A precondition for calibration
+   scoring.** The scan is a tripwire, not a boundary: a patch's code runs in the same process
+   as the hidden-test runner, so it could in principle forge `result.json`. F-1230 runs the
+   hidden tests where the patch cannot reach the result (a trusted parent with a sandboxed
+   child). No calibration round or trial-slice spec is scored until F-1230 is in. Until
+   then, blind manual review (item 9) is the backstop.
 4. Send a unique `x-routeforge-session` per spec × arm attempt and `model: "auto"` on every
    call, with no aliases. **Accepted.**
 5. Confirm one attempt per spec, and identical task budgets and timeouts across arms; send
