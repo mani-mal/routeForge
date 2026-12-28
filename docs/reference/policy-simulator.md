@@ -2610,7 +2610,9 @@ Invariants, each pinned in `tests/eval/test_switch_cost.py`: (b) only reorders i
 recorded eligible set; on a replayed call it never picks a candidate below the floor tier,
 rejected with a code, or failed on that call; a call whose floor is not certain (above) is
 held, never replayed — including a call that escalated and then failed over; a call with one
-eligible candidate is never changed.
+eligible candidate is never changed. One case is replayed: a call whose escalation attempt
+itself failed, so that the first answer was served. Its floor is the tier it was served at, and
+the replay stays within that tier; it never claims the higher tier the failed attempt targeted.
 
 ### 14.4 Output
 
