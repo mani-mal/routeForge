@@ -32,7 +32,7 @@ from app.api.openai_errors import (
     CODE_NO_ELIGIBLE_MODEL, CODE_POLICY_UNAVAILABLE, CODE_RATE_LIMIT_EXCEEDED,
     CODE_RESPONSE_FAILED_VERIFICATION, CODE_STREAMING_NOT_SUPPORTED, CODE_UNKNOWN_MODEL_ALIAS, TYPE_INSUFFICIENT_QUOTA,
     CODE_MODEL_NOT_ALLOWED, CODE_WORKLOAD_MISMATCH, CODE_ADMISSION_UNAVAILABLE,
-    CODE_ENDPOINT_CAPACITY_EXHAUSTED,
+    CODE_ENDPOINT_CAPACITY_EXHAUSTED, CODE_SERVICE_CREDENTIAL_NOT_A_TOKEN,
     CODE_GOVERNANCE_HINT_NOT_PERMITTED, CODE_INVALID_GOVERNANCE_HINT,
     ApiError,
 )
@@ -50,6 +50,7 @@ from app.apps.admission import (
     AdmissionUnavailable, release_shielded,
 )
 from app.apps.auth_cache import AuthCache, AuthEntry
+from app.apps.models import AppToken
 from app.apps.langfuse_provision import load_app_langfuse
 from app.apps.tokens import hash_token
 from app.apps.secret_box import scrub_secrets, scrubbed_exception
@@ -387,6 +388,83 @@ async def list_models(request: Request) -> dict:
         entry["alias_of"] = target.name
         data.append(entry)
     return {"object": "list", "data": data}
+
+
+@router.get("/v1/token")
+async def token_self(request: Request) -> dict:
+    """B154: the calling token's own identity and B82 lifetime spend, for a
+    client that holds only its `rf_live_…` token (no admin session) and needs
+    to stop before the cap refuses a request mid-task.
+
+    Authenticated exactly like /v1/chat/completions (`_authenticate`: same
+    revocation, expiry, session-binding and disabled-application rules, fail
+    closed) and every failure is the same 401 envelope. It is NOT a model
+    request: no policy gate (there is no content), no admission ticket, no
+    rate-limit charge, no usage or routing_outcomes row, no credential
+    reservation. It describes the calling token only: never another token,
+    never the secret or its hash, never another application's data.
+
+    Spend comes from the same ledger read the admin view uses
+    (`CredentialLedger.spend`): `spent_usd` is settled spend plus lapsed
+    reservations, `reserved_usd` the live in-flight reservations. An uncapped
+    token never touches the ledger and reports nulls for the cap and the
+    remainder (`spent_usd`/`reserved_usd` 0: B82 only meters capped tokens).
+    A ledger error is a 503 (fail closed: never a guessed remainder).
+
+    A service credential (`rf_svc_…`) is not an inference token: it gets 403
+    `service_credential_not_a_token`, with nothing about it echoed back."""
+    auth = await _authenticate(request)
+    if auth is None:
+        if await _is_service_credential(request):
+            raise ApiError(403, "a service credential is not an API token; call this "
+                           "endpoint with the application token it issued",
+                           code=CODE_SERVICE_CREDENTIAL_NOT_A_TOKEN)
+        raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
+    tenant, _app_policy, _, scope = auth
+    if scope.token_id is None:
+        raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
+    async with request.app.state.db.session() as session:
+        token = await session.get(AppToken, scope.token_id)
+        if token is None or token.application_id != tenant or token.status != "active":
+            raise ApiError(401, "invalid or missing API token", code=CODE_INVALID_API_KEY)
+        name = token.name
+    cap = scope.max_spend_usd
+    spent, reserved = 0.0, 0.0
+    if cap is not None:
+        try:
+            spend = await request.app.state.credential_ledger.spend([scope.token_id])
+        except Exception as e:
+            logging.getLogger("serving.api").warning(
+                "credential spend read failed for /v1/token (%s): refusing",
+                type(e).__name__)
+            raise ApiError(503, "the API token's spend could not be read",
+                           code=CODE_ADMISSION_UNAVAILABLE,
+                           headers={"Retry-After": str(UNAVAILABLE_RETRY_AFTER_S)})
+        spent, reserved = spend.get(scope.token_id, (0.0, 0.0))
+    remaining = None if cap is None else max(0.0, float(cap) - spent - reserved)
+    return {"object": "token", "token_id": scope.token_id, "application_id": tenant,
+            "name": name, "workload": scope.workload,
+            "allowed_aliases": (list(scope.allowed_aliases)
+                                if scope.allowed_aliases is not None else None),
+            "max_spend_usd": cap, "spent_usd": spent, "reserved_usd": reserved,
+            "remaining_usd": remaining,
+            "as_of": dt.datetime.now(dt.timezone.utc).isoformat()}
+
+
+async def _is_service_credential(request: Request) -> bool:
+    """Whether the bearer is a live service credential (B154's 403). Read
+    only: the `last_used_at` stamp `resolve_service_credential` sets is never
+    committed. Any error answers False (the caller's 401)."""
+    raw = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    if not raw.startswith("rf_svc_"):
+        return False
+    try:
+        async with request.app.state.db.session() as session:
+            cred = await store.resolve_service_credential(session, raw)
+            await session.rollback()
+            return cred is not None
+    except Exception:
+        return False
 
 
 def _model_entry(model_id: str, c, owned_by: str) -> dict:

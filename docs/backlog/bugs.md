@@ -492,6 +492,23 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
+## B154 — FEATURE: a token can read its own spend cap (`GET /v1/token`)  ✅ RESOLVED (unreleased, feat/b154-token-self-read)
+
+**Why:** a harness holding only an application token (`rf_live_…`, no admin session) could
+not see how much of its B82 `max_spend_usd` was left, so it could not stop cleanly before
+the cap refused a request mid-task (needed by the B121 study runner).
+
+**Fixed:** `GET /v1/token` returns the calling token's `token_id`, `application_id`,
+`name`, B143 scope (`workload`, `allowed_aliases`), `max_spend_usd`, `spent_usd`,
+`reserved_usd`, `remaining_usd` (cap − spent − reserved, floored at 0; `null` with no cap)
+and `as_of`. Spend comes from `CredentialLedger.spend`, the read the admin view uses.
+Authenticated through `_authenticate`, so every failure is `/v1/chat/completions`'s 401;
+a service credential gets `403 service_credential_not_a_token`; a ledger error for a capped
+token is `503 admission_unavailable`. No gate, no admission charge, no usage or
+`routing_outcomes` row, no schema change. Docs: `docs/reference/api-reference.md`
+(`GET /v1/token`), `docs/reference/per-app-config.md` (per-credential spend cap). Tests:
+`tests/test_token_self_read.py`.
+
 ## B153 — Editing an onboarded model without `api_key_env` drops an env-sourced key and disables the model  🔴 OPEN
 
 **Found 2026-12-28 (lab).** `PUT /admin/infra/models/{slug}` with a body that copies every field of `GET /admin/infra/models` except the key fields (the GET never returns the key, only `api_key_env` / `api_key_source` / a hint) cleared `api_key_env` on an env-sourced row. The re-probe then got 401 and the model was saved `enabled: false` (qwen3.8-27b, disabled for about a minute; no request failed, since no app was routed to it then).

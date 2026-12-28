@@ -590,6 +590,48 @@ captured and kept current.
 
 ---
 
+## `GET /v1/token` (B154)
+
+App-token authenticated, exactly like `/v1/chat/completions`: the same
+`Authorization: Bearer rf_live_…` (and `x-routeforge-session` for a
+session-bound token). Describes **the calling token only** — its identity and
+its B82 lifetime spend — so a client holding nothing but its token can stop
+cleanly before the cap refuses a request mid-task.
+
+```json
+{"object": "token", "token_id": "tok_…", "application_id": "my-app", "name": "attempt-1",
+ "workload": null, "allowed_aliases": null,
+ "max_spend_usd": 5.0, "spent_usd": 1.2345, "reserved_usd": 0.02,
+ "remaining_usd": 3.7455, "as_of": "2026-12-28T08:00:00.123456+00:00"}
+```
+
+- `spent_usd` and `reserved_usd` are the figures the admin view shows for the
+  token, read from the same credential ledger: `spent_usd` is settled spend
+  (plus any lapsed reservation, which is already owed), `reserved_usd` the
+  worst cases of the token's requests still in flight.
+- `remaining_usd` = `max_spend_usd − spent_usd − reserved_usd`, floored at `0`.
+  It is a snapshot (`as_of`): a request admitted after it can still be refused
+  with `429 insufficient_quota` if its own worst case does not fit.
+- **Uncapped token:** `max_spend_usd` and `remaining_usd` are `null`;
+  `spent_usd` and `reserved_usd` are `0` (B82 meters only capped tokens — the
+  app's usage rows still record its spend).
+- **Scoped token (B143):** `workload` and `allowed_aliases` echo the token's own
+  scope (`null` when unscoped). The call takes no model and no workload, so a
+  scoped token needs no `x-routeforge-workload` header here.
+- **Service credential (`rf_svc_…`):** `403 service_credential_not_a_token`. It
+  is not an inference token and has no spend; nothing about it is returned.
+- **Errors:** a missing, unknown, revoked or expired token, a session mismatch
+  or a disabled application is the same `401 invalid_api_key` envelope
+  `/v1/chat/completions` returns. A ledger read failure for a capped token is
+  `503 admission_unavailable` with `Retry-After: 5` (never a guessed figure).
+- **Not a model request.** No policy gate (there is no content), no admission
+  ticket or `max_rpm`/`max_tpm` charge, no usage row, no `routing_outcomes`
+  row, no credential reservation. The response never carries the token's
+  secret or hash, another token, or another application's data; nothing in
+  the query string or headers selects a different token.
+
+---
+
 ## `POST /v1/feedback`
 
 App-token authenticated (same `Authorization: Bearer rf_live_…` as inference).
@@ -741,7 +783,8 @@ Optional `max_spend_usd` (finite, `> 0`, `≤ 1 000 000`, else 422) caps what th
 ever spend; see [per-app-config](per-app-config.md#per-credential-spend-cap----max_spend_usd-on-a-token-b82).
 The response and every token in `GET /admin/applications[/{id}]` carry `max_spend_usd`,
 `spent_usd` (settled) and `reserved_usd` (in-flight worst cases); the last two are `null`
-for an uncapped token.
+for an uncapped token. The token itself reads the same figures with
+[`GET /v1/token`](#get-v1token-b154) (B154).
 
 ## `POST`/`PUT`/`GET /admin/infra/models` — `max_concurrent` (B82)
 
