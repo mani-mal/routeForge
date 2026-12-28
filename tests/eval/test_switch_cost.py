@@ -224,7 +224,8 @@ def test_never_picks_a_candidate_that_failed_on_the_call():
 def test_never_picks_below_the_recorded_floor():
     """Rule 8: a candidate whose tier is below the recorded floor is not
     pickable, even when it is in the recorded eligible set."""
-    rows = [_row("r0", 0, 10000, {"ep-low": 0.6, "ep-mid": 0.5}, tier="mid"),
+    rows = [_row("r0", 0, 10000, {"ep-low": 0.6, "ep-mid": 0.5}, tier="mid",
+                 chosen="ep-mid"),
             _row("r1", 1, 12000, {"ep-mid": 0.6, "ep-low": 0.5}, tier="mid")]
     rep = replay_sequence(rows, price_book(_snap()), lam=1e6,
                           tiers=["cheap", "mid", "frontier"])
@@ -241,7 +242,7 @@ def test_tier_downgrade_sets_the_floor():
 
 
 def test_unknown_tier_is_not_pickable():
-    row = _row("r0", 0, 10000, {"ghost": 0.9, "ep-a": 0.5})
+    row = _row("r0", 0, 10000, {"ghost": 0.9, "ep-a": 0.5}, chosen="ep-a")
     c, _ = pickable(row, price_book(_snap()), ["cheap", "mid", "frontier"])
     assert [x["name"] for x in c] == ["ep-a"]
 
@@ -293,3 +294,119 @@ def test_not_evaluable_reasons():
 def test_negative_lambda_is_refused():
     with pytest.raises(ValueError):
         switch_cost_report([], _snap(), lam=-1.0, inputs={})
+
+
+# ---------------------------------------------------------------- fix round 1 (review I1, M1-M5)
+
+TIERS = ["cheap", "mid", "frontier"]
+
+
+def test_escalated_then_failed_over_never_picks_below_the_escalated_tier():
+    """Review I1: the first hop served cheap ep-b with low confidence, the
+    request escalated to mid, mid endpoint X timed out and ep-mid served. The
+    row is labelled `failover` and its eligible/scoring/tier_target describe
+    the FIRST (cheap) decision. Neither strategy may pick a cheap endpoint."""
+    rows = _alternating(2)
+    rows[1].update(route_reason="failover", attempts=["ep-b", "X", "ep-mid"],
+                   chosen="ep-mid",
+                   backend_errors=[{"model": "X", "type": "Timeout", "kind": "timeout"}])
+    for lam in (0.0, 1.0, 1e6):
+        rep = replay_sequence(copy.deepcopy(rows), price_book(_snap()), lam=lam, tiers=TIERS)
+        assert rep["a"]["picks"][1] == "ep-mid" == rep["b"]["picks"][1]
+        assert rep["fixed"]["escalation"] == 1
+
+
+def test_served_model_above_the_recorded_floor_is_held():
+    """An escalation that left no extra attempt (e.g. a re-select to the same
+    name is impossible, but the served tier still differs): the served tier is
+    not the recorded floor tier, so the floor is uncertain -- held."""
+    rows = _alternating(2)
+    rows[1].update(chosen="ep-mid", attempts=["ep-mid"])
+    rows[1]["scoring"]["candidates"].append(
+        {"name": "ep-mid", "score": 0.1, "cost": {"est_usd": 0.1}})
+    rep = replay_sequence(rows, price_book(_snap()), lam=1e6, tiers=TIERS)
+    assert rep["b"]["picks"][1] == "ep-mid" and rep["fixed"]["floor_uncertain"] == 1
+
+
+@pytest.mark.parametrize("mutate", [
+    # Served model not in the scored set (it came from a later decision).
+    lambda r: r.update(chosen="ep-nc", attempts=["ep-nc"]),
+    # Served model's tier unknown to the snapshot.
+    lambda r: (r.update(chosen="ghost", attempts=["ghost"]),
+               r["scoring"]["candidates"].append({"name": "ghost", "score": 0.0})),
+    # A pre-B117 failover row: failed hops and escalation hops look alike.
+    lambda r: r.update(route_reason="failover", attempts=["ep-a", "ep-b"],
+                       chosen="ep-b", backend_errors=None),
+    # Budget fallback: served below tier_target with no recorded downgrade.
+    lambda r: r.update(tier_target="mid"),
+])
+def test_ambiguous_floor_is_held_not_replayed(mutate):
+    rows = _alternating(2)
+    mutate(rows[1])
+    rep = replay_sequence(rows, price_book(_snap()), lam=1e6, tiers=TIERS)
+    assert rep["a"]["picks"][1] == rows[1]["chosen"] == rep["b"]["picks"][1]
+    assert rep["fixed"]["floor_uncertain"] == 1
+    assert rep["changed"] == []
+
+
+def test_enforced_quality_floor_is_held_shadow_is_not():
+    rows = _alternating(2)
+    rows[1]["scoring"]["quality_floor"] = {"floor": 0.8, "mode": "enforce", "status": "met"}
+    rep = replay_sequence(copy.deepcopy(rows), price_book(_snap()), lam=1e6, tiers=TIERS)
+    assert rep["fixed"]["quality_floor"] == 1 and rep["changed"] == []
+    rows[1]["scoring"]["quality_floor"]["mode"] = "shadow"
+    rep = replay_sequence(rows, price_book(_snap()), lam=1e6, tiers=TIERS)
+    assert rep["fixed"]["quality_floor"] == 0 and rep["changed"] == ["r1"]
+    rows[1]["route_reason"] = "quality_floor"
+    rep = replay_sequence(rows, price_book(_snap()), lam=1e6, tiers=TIERS)
+    assert rep["fixed"]["quality_floor"] == 1
+
+
+def test_governance_ceiling_and_onprem_only_filter_candidates():
+    snap = _snap()
+    book = price_book(snap)
+    row = _row("r0", 0, 1000, {"ep-mid": 0.6, "ep-a": 0.5}, chosen="ep-a",
+               governance_narrowing=["max_tier=cheap"])
+    book["ep-a"]["tier"] = "cheap"
+    c, _ = pickable(row, book, TIERS)
+    assert [x["name"] for x in c] == ["ep-a"]
+    row = _row("r0", 0, 1000, {"ep-a": 0.5, "azure-gpt-mid": 0.6}, chosen="ep-a",
+               onprem_only=True)
+    book["azure-gpt-mid"]["tier"] = "cheap"   # same tier, so only placement excludes it
+    c, _ = pickable(row, book, TIERS)
+    assert [x["name"] for x in c] == ["ep-a"]
+
+
+def test_effort_resend_failure_does_not_make_the_served_model_unpickable():
+    """Review M1: a failed B81 effort-first re-send is recorded in
+    `backend_errors` under the model that served."""
+    rows = _alternating(2)
+    rows[1]["backend_errors"] = [{"model": "ep-b", "type": "Timeout", "kind": "timeout"}]
+    rows[1]["attempts"] = ["ep-b", "ep-b"]
+    rep = replay_sequence(rows, price_book(_snap()), lam=0.0, tiers=TIERS)
+    assert rep["a"]["picks"][1] == "ep-b"
+
+
+def test_exact_tie_follows_recorded_order():
+    """Review M2: on an exact (score, est) tie the recorded best-first order wins."""
+    row = _row("r0", 0, 1000, {"ep-b": 0.5, "ep-a": 0.5}, chosen="ep-b")
+    row["scoring"]["candidates"] = sorted(row["scoring"]["candidates"],
+                                          key=lambda c: c["name"] != "ep-b")
+    rep = replay_sequence([row], price_book(_snap()), lam=1.0, tiers=TIERS)
+    assert rep["a"]["picks"] == ["ep-b"]
+
+
+def test_switch_term_normalises_over_the_whole_scored_set():
+    """Review M3: a failed candidate leaves the pickable set but stays in the
+    router's cost normaliser."""
+    from app.eval.switch_cost import _switch_term
+    row = _row("r0", 0, 1000, {"ep-a": 0.5, "ep-b": 0.4})
+    row["scoring"]["candidates"].append({"name": "dear", "score": 0.1,
+                                         "cost": {"est_usd": 1.0}})
+    assert _switch_term(row, 0.5, 1.0) == pytest.approx(0.6 * 0.5 / 1.0)
+
+
+@pytest.mark.parametrize("lam", [float("inf"), float("nan")])
+def test_non_finite_lambda_is_refused(lam):
+    with pytest.raises(ValueError):
+        switch_cost_report([], _snap(), lam=lam, inputs={})

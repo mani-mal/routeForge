@@ -29,6 +29,7 @@ counted and not evaluated.
 from __future__ import annotations
 
 import datetime as dt
+import math
 from collections import Counter
 
 from app.eval.outcomes import _round6
@@ -47,8 +48,21 @@ EXIT_NOT_EVALUABLE = 5
 PREFIX_SOURCES: tuple[str, ...] = ("measured", "estimated_from_growth", "unknown")
 
 #: Why a call keeps its recorded `chosen` under both strategies.
+#: The floor a call's candidates must clear is read from everything the row
+#: records; when it cannot be read with certainty the call is HELD, never
+#: replayed:
+#:   escalation      -- more than one served hop: a `route_reason` of
+#:                      `escalation`, or an attempt that neither failed nor
+#:                      served (an escalation hidden under `failover`);
+#:   quality_floor   -- an enforced B80 floor decided the pick;
+#:   no_floor        -- no tier target in the canonical tiers;
+#:   floor_uncertain -- the served model is not in the scored set, its tier is
+#:                      unknown or differs from the recorded floor tier, or a
+#:                      `failover` row has no `backend_errors` (failed hops and
+#:                      escalation hops cannot be told apart).
 FIXED_REASONS: tuple[str, ...] = (
-    "one_eligible_candidate", "no_scoring", "no_floor", "escalation", "nothing_pickable")
+    "one_eligible_candidate", "no_scoring", "escalation", "quality_floor", "no_floor",
+    "floor_uncertain", "nothing_pickable")
 
 SWITCH_COST_CAVEAT = (
     "Replay only. Both strategies pick among each recorded call's recorded, scored "
@@ -56,7 +70,10 @@ SWITCH_COST_CAVEAT = (
     "routing does or would do. The switch-aware pick is greedy (one call ahead), the "
     "prefix is the recorded client prompt size (measured from the endpoint's cache "
     "report where it gave one, else an upper-bound estimate from prompt growth), and "
-    "the quality, latency and failures of a different pick are not modelled.")
+    "the quality, latency and failures of a different pick are not modelled. "
+    "Per-call agreement with the recorded choice is expected by construction (the "
+    "router serves its first-ranked candidate); it checks the replay's filtering and "
+    "ordering, not an independent model.")
 
 
 # ------------------------------------------------------------------ inputs
@@ -80,11 +97,14 @@ def price_book(snapshot: dict) -> dict[str, dict]:
                   for m in ((settings.get("routing") or {}).get("model_pool") or [])}
     for name, p in ((settings.get("pricing") or {}).get("models") or {}).items():
         book[name] = {"tier": p.get("tier") or pool_tiers.get(name),
+                      "provider": p.get("provider"),
                       "input": p.get("input"), "cached_input": p.get("cached_input")}
     for name, tier in pool_tiers.items():
-        book.setdefault(name, {"tier": tier, "input": None, "cached_input": None})
+        book.setdefault(name, {"tier": tier, "provider": None, "input": None,
+                               "cached_input": None})
     for o in snapshot.get("onboarded") or []:
-        book[o["slug"]] = {"tier": o.get("tier"), "input": o.get("price_input"),
+        book[o["slug"]] = {"tier": o.get("tier"), "provider": o.get("provider"),
+                           "input": o.get("price_input"),
                            "cached_input": o.get("price_cached_input")}
     return book
 
@@ -191,33 +211,86 @@ def _floor_tier(row: dict) -> str | None:
 
 
 def _failed_here(row: dict) -> set[str]:
+    """Endpoints that failed on this call. Never the served one: a failed
+    B81 effort-first re-send is recorded under the model that then served."""
     errs = row.get("backend_errors")
     if isinstance(errs, list) and errs:
-        return {e.get("model") for e in errs if isinstance(e, dict)}
-    if row.get("route_reason") == "failover":
-        return {a for a in (row.get("attempts") or []) if a != row.get("chosen")}
-    return set()
+        failed = {e.get("model") for e in errs if isinstance(e, dict)}
+    elif row.get("route_reason") == "failover":
+        failed = set(row.get("attempts") or [])
+    else:
+        failed = set()
+    return failed - {row.get("chosen")}
+
+
+def _quality_floor_enforced(row: dict) -> bool:
+    if row.get("route_reason") == "quality_floor":
+        return True
+    qf = (row.get("scoring") or {}).get("quality_floor")
+    # Any recorded floor that is not explicitly shadow is read as enforced.
+    return qf is not None and not (isinstance(qf, dict) and qf.get("mode") == "shadow")
+
+
+def _governance_max_tier(row: dict) -> str | None:
+    for n in row.get("governance_narrowing") or []:
+        if isinstance(n, str) and n.startswith("max_tier="):
+            return n.split("=", 1)[1]
+    return None
+
+
+def _onprem_only(row: dict) -> bool:
+    return bool(row.get("onprem_only")) or \
+        "placement=onprem_only" in (row.get("governance_narrowing") or [])
+
+
+def hold_reason(row: dict, book: dict, tiers: list[str]) -> str | None:
+    """Why `row` keeps its recorded `chosen` under both strategies, or None
+    when its floor is certain and it may be replayed. See `FIXED_REASONS`."""
+    if len(row.get("eligible") or []) < 2:
+        return "one_eligible_candidate"
+    scoring = row.get("scoring")
+    if not isinstance(scoring, dict) or not scoring.get("candidates"):
+        return "no_scoring"
+    chosen = row.get("chosen")
+    failed = _failed_here(row)
+    extra_served = set(row.get("attempts") or []) - failed - {chosen}
+    if row.get("route_reason") == "escalation" or extra_served:
+        return "escalation"
+    if _quality_floor_enforced(row):
+        return "quality_floor"
+    floor = _floor_tier(row)
+    if floor not in tiers:
+        return "no_floor"
+    if row.get("route_reason") == "failover" and not row.get("backend_errors"):
+        return "floor_uncertain"
+    if chosen not in {c.get("name") for c in scoring["candidates"]}:
+        return "floor_uncertain"
+    if (book.get(chosen) or {}).get("tier") != floor:
+        return "floor_uncertain"
+    return None
 
 
 def pickable(row: dict, book: dict, tiers: list[str]) -> tuple[list[dict], str | None]:
     """The candidates either strategy may pick for `row`, and the reason the
     row is fixed to its recorded `chosen` instead (None when replayable).
 
-    Pickable = recorded `eligible` ∩ the scoring record's candidates, minus
-    any the row rejects with a code, any that failed on this call, and any
-    whose tier is unknown or below the recorded floor (rule 8)."""
+    Replayed only when `hold_reason` finds the floor certain: the served
+    model was scored, sits exactly at the recorded floor tier
+    (`scoring.tier_downgrade.to`, else `tier_target`), and no escalation,
+    enforced quality floor or unattributable failover is recorded. Pickable =
+    recorded `eligible` ∩ the scoring record's candidates, minus any the row
+    rejects with a code, any that failed on this call, any whose tier is
+    unknown or below the floor (rule 8) or above a recorded governance
+    `max_tier`, and any non-`onprem` endpoint on an `onprem_only` row."""
+    reason = hold_reason(row, book, tiers)
+    if reason is not None:
+        return [], reason
     eligible = list(row.get("eligible") or [])
-    if len(eligible) < 2:
-        return [], "one_eligible_candidate"
-    scoring = row.get("scoring")
-    if not isinstance(scoring, dict) or not scoring.get("candidates"):
-        return [], "no_scoring"
-    if row.get("route_reason") == "escalation":
-        return [], "escalation"
+    scoring = row["scoring"]
     floor = _floor_tier(row)
-    if floor not in tiers:
-        return [], "no_floor"
     rank = {t: i for i, t in enumerate(tiers)}
+    ceiling = _governance_max_tier(row)
+    onprem = _onprem_only(row)
     rejected = {x.get("name") for x in (row.get("rejected") or [])
                 if isinstance(x, dict) and x.get("code")}
     failed = _failed_here(row)
@@ -227,6 +300,8 @@ def pickable(row: dict, book: dict, tiers: list[str]) -> tuple[list[dict], str |
         tier = (book.get(name) or {}).get("tier")
         if (name not in eligible or name in rejected or name in failed
                 or tier not in rank or rank[tier] < rank[floor]
+                or (ceiling in rank and rank[tier] > rank[ceiling])
+                or (onprem and (book.get(name) or {}).get("provider") != "onprem")
                 or c.get("score") is None):
             continue
         out.append(c)
@@ -239,19 +314,24 @@ def _est(c: dict) -> float:
     return float(((c.get("cost") or {}).get("est_usd")) or 0.0)
 
 
-def _switch_term(row: dict, cands: list[dict], usd: float, lam: float) -> float:
+def _switch_term(row: dict, usd: float, lam: float) -> float:
     """λ_S × switch USD on the score's cost scale: the router's cost term is
-    `w_cost × est_usd / max_est_usd`, so the same divisor and weight apply."""
-    w_cost = float(((row.get("scoring") or {}).get("weights") or {}).get("cost") or 0.0)
-    max_est = max((_est(c) for c in cands), default=0.0)
+    `w_cost × est_usd / max_est_usd` with the max over the WHOLE scored set,
+    so the same divisor and weight apply."""
+    scoring = row.get("scoring") or {}
+    w_cost = float((scoring.get("weights") or {}).get("cost") or 0.0)
+    max_est = max((_est(c) for c in scoring.get("candidates") or []), default=0.0)
     if usd <= 0 or lam <= 0 or w_cost <= 0 or max_est <= 0:
         return 0.0
     return w_cost * lam * usd / max_est
 
 
 def _best(cands: list[dict], adjust) -> dict:
+    """Highest adjusted score, then lower `est_usd`, then the recorded order
+    (the router's sort is stable over its recorded best-first list)."""
+    order = {id(c): i for i, c in enumerate(cands)}
     return min(cands, key=lambda c: (-(float(c["score"]) - adjust(c)), _est(c),
-                                     str(c["name"])))
+                                     order[id(c)]))
 
 
 def replay_sequence(calls: list[dict], book: dict, *, lam: float,
@@ -277,7 +357,7 @@ def replay_sequence(calls: list[dict], book: dict, *, lam: float,
                     if c["name"] == prev_b:
                         return 0.0
                     usd, _ = switch_price(tokens, c["name"], book)
-                    return _switch_term(row, cands, usd, lam)
+                    return _switch_term(row, usd, lam)
                 pb = _best(cands, adjust)["name"]
         out["agree_with_record"] += int(pa == row["chosen"])
         out["a"]["picks"].append(pa)
@@ -314,8 +394,8 @@ def _tally(arm: dict, calls: list[dict], prefixes: list, book: dict) -> None:
 def switch_cost_report(records: list[dict], snapshot: dict, *, lam: float = DEFAULT_SWITCH_LAMBDA,
                        since: dt.datetime | None = None, inputs: dict) -> dict:
     """The deterministic `switch_cost.json` document (content-free)."""
-    if not (lam >= 0.0):  # also refuses NaN
-        raise ValueError("--switch-lambda must be >= 0")
+    if not (math.isfinite(lam) and lam >= 0.0):  # refuses NaN and inf
+        raise ValueError("--switch-lambda must be a finite number >= 0")
     book, tiers = price_book(snapshot), _tiers(snapshot)
     seqs, counts = group_sequences(records, since=since)
 
