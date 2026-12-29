@@ -3,15 +3,17 @@
   {
    "price_cached_input": null,
    "price_input": 0.2,
+   "price_output": 0.8,
    "provider": "onprem",
-   "slug": "qwen38-cheap-b121",
+   "slug": "qwen38-cheap-b109",
    "tier": "cheap"
   },
   {
    "price_cached_input": null,
    "price_input": 1.0,
+   "price_output": 4.0,
    "provider": "onprem",
-   "slug": "glm-5.3-flash",
+   "slug": "inkling-2-mini",
    "tier": "mid"
   }
  ],

@@ -95,8 +95,11 @@ def test_a_rate_outside_band_is_inconclusive(tmp_path):
 def test_sensitivity_views_and_secondary_present(tmp_path):
     _, rep = full(tmp_path, *scen("d_win"), *FAST)
     views = rep["sensitivity"]["views"]
+    # Full mode prices at the pinned §5.1 study prices by default, so the recorded-cost gates
+    # are sensitivity views too.
     assert set(views) == {"warm_prefix", "cold_on_switch", "s5e_gateway_infra_as_failure",
-                          "mechanical_rule_failed-only"}
+                          "mechanical_rule_failed-only", "recorded_cost", "recorded_warm_prefix",
+                          "recorded_cold_on_switch"}
     # Discounts favour D in warm prefix more than in cold-on-switch; recorded is least favourable.
     assert views["warm_prefix"]["gate2"]["V_usd_per_task"] > views["cold_on_switch"]["gate2"]["V_usd_per_task"] \
         > rep["gates"]["gate2"]["V_usd_per_task"]
@@ -159,7 +162,7 @@ def test_failure_class_mapping(category, reason, state, expected):
 
 
 def test_amendment_budget_no_eligible_is_agent():
-    budget = {"status": "no_eligible", "rejected": [{"name": "glm-5.3-flash", "code": None}]}
+    budget = {"status": "no_eligible", "rejected": [{"name": "inkling-2-mini", "code": None}]}
     assert ba.is_budget_no_eligible(budget)
     assert ba.mechanical_class([budget]) == ("agent", "outcome:no_eligible_budget")
 
@@ -958,3 +961,575 @@ def test_labels_default_to_neutral_names_and_are_overridable(tmp_path, capsys):
         r["run_label"] = {"t1": "tA", "r1": "rB"}[r["run_label"]]
     code, rep_ = full(tmp_path, rows2, recs2, *FAST, "--trial-label", "tA", "--run-label", "rB", name="full")
     assert code == 0 and rep_["labels"] == ["tA", "rB"] and rep_["specs"] == 40
+
+
+# ------------------------------------------------------------------ study prices (2026-12-29)
+
+import re  # noqa: E402
+
+CHEAP, CAP = build.CHEAP, build.CAPABLE
+OVR = "--override-study-prices"
+#: The fixture's live prices as study prices: the study basis must reproduce recorded cost.
+SAME = ["--study-price", f"{CHEAP}=0.2,0.8", "--study-price", f"{CAP}=1.0,4.0", OVR]
+#: A price book unlike the pinned one (a stamped deviation).
+STUDY = ["--study-price", f"{CHEAP}=1,1", "--study-price", f"{CAP}=3,15", OVR]
+#: A D task: 100k + 1k on cheap, then 150k + 1k and 200k + 1k on the capable model.
+D_CHEAP_TOK, D_CAP_TOK, A_TOK = 101_000, 352_000, 453_000
+
+
+def test_full_mode_uses_the_pinned_study_prices_by_default(tmp_path):
+    code, rep_ = full(tmp_path, *scen("d_win"), *FAST)
+    assert code == 0 and rep_["verdict_cost_basis"] == "study"
+    assert ba.PINNED_STUDY_PRICES == {
+        "inkling-2-mini": {"input": 10.0, "output": 10.0, "cached_input": None},
+        "qwen38-cheap-b109": {"input": 1.0, "output": 1.0, "cached_input": None}}
+    assert rep_["gates"]["c_A_usd"] == pytest.approx(A_TOK / 1e6)
+    assert rep_["gates"]["c_D_usd"] == pytest.approx((D_CHEAP_TOK + D_CAP_TOK * 10) / 1e6)
+    assert rep_["protocol_deviations"] == [] and rep_["verdict_label"] is None
+    assert rep_["pricing"]["models"][CAP]["study_usd_per_1m"] == ba.PINNED_STUDY_PRICES[CAP]
+    # Giving the pinned values explicitly is no deviation and needs no override.
+    _, same = full(tmp_path, *scen("d_win"), *FAST, "--study-price", f"{CAP}=10,10", name="explicit")
+    assert same["protocol_deviations"] == [] and same["gates"] == rep_["gates"]
+
+
+def test_recorded_cost_primary_is_a_labelled_deviation(tmp_path, capsys):
+    code, rep_ = full(tmp_path, *scen("d_win"), *FAST, "--recorded-cost-primary")
+    assert code == 0 and rep_["verdict_cost_basis"] == "recorded" and rep_["pricing"]["basis"] == "recorded"
+    assert rep_["verdict_label"] == "recorded-cost primary (protocol deviation)"
+    assert rep_["protocol_deviations"] and "recorded_cost" not in rep_["sensitivity"]["views"]
+    assert rep_["gates"]["c_A_usd"] == pytest.approx((450_000 * 0.2 + 3_000 * 0.8) / 1e6)
+    md = (tmp_path / "in-out" / "report.md").read_text()
+    assert "recorded-cost primary (protocol deviation)" in md and "PROTOCOL DEVIATION" in md
+    code, _ = run(tmp_path, "full", *scen("null"), *FAST, "--seed", PLAN_SEED, "--recorded-cost-primary",
+                  "--study-price", f"{CHEAP}=1,1", name="both")
+    assert code == 1
+    code, _ = run(tmp_path, "trial", *trial_inputs(), "--recorded-cost-primary", name="trial")
+    assert code == 1
+
+
+def test_changing_a_pinned_price_needs_the_override_and_is_stamped(tmp_path, capsys):
+    code, _ = run(tmp_path, "full", *scen("d_win"), *FAST, "--seed", PLAN_SEED,
+                  "--study-price", f"{CAP}=3,15", name="refused")
+    err = capsys.readouterr().err
+    assert code == 2 and CAP in err and OVR in err
+    code, rep_ = full(tmp_path, *scen("d_win"), *FAST, "--study-price", f"{CAP}=3,15", OVR, name="ok")
+    assert code == 0 and len(rep_["protocol_deviations"]) == 1 and CAP in rep_["protocol_deviations"][0]
+    assert rep_["pricing"]["protocol_deviations"] == rep_["protocol_deviations"]
+    assert "PROTOCOL DEVIATION" in (tmp_path / "ok-out" / "report.md").read_text()
+    # Recorded cost for a pinned model is a deviation too.
+    code, _ = run(tmp_path, "full", *scen("d_win"), *FAST, "--seed", PLAN_SEED,
+                  "--allow-recorded-price-for", CAP, name="allow")
+    assert code == 2
+    code, rep_ = full(tmp_path, *scen("d_win"), *FAST, "--allow-recorded-price-for", CAP, OVR, name="allow2")
+    assert code == 0 and rep_["pricing"]["models"][CAP]["basis"] == "recorded"
+    assert rep_["pricing"]["models"][CAP]["allowed_by"] == "--allow-recorded-price-for"
+    assert rep_["gates"]["c_D_usd"] == pytest.approx((D_CHEAP_TOK + 350_000 * 1.0 + 2_000 * 4.0) / 1e6)
+    assert any("recorded cost" in d for d in rep_["protocol_deviations"])
+
+
+def test_study_price_recomputes_per_call_cost_from_tokens(tmp_path):
+    code, rep_ = full(tmp_path, *scen("d_win"), *FAST, *STUDY)
+    assert code == 0 and rep_["verdict_cost_basis"] == "study"
+    # Hand-computed, not read back from the script.
+    assert rep_["gates"]["c_A_usd"] == pytest.approx(A_TOK / 1e6)
+    assert rep_["gates"]["c_D_usd"] == pytest.approx((D_CHEAP_TOK + 350_000 * 3 + 2_000 * 15) / 1e6)
+    b = rep_["secondary"]["overall"]["B"]
+    assert b["cost_per_task_usd"] == pytest.approx((450_000 * 3 + 3_000 * 15) / 1e6)
+    assert b["recorded_cost_per_task_usd"] == pytest.approx((450_000 * 1.0 + 3_000 * 4.0) / 1e6)
+    assert rep_["pricing"]["models"][CAP] == {
+        "basis": "study", "calls": 200, "earlier_hop_calls": 0,  # B 40x3 + D 40x2
+        "study_usd_per_1m": {"input": 3.0, "output": 15.0, "cached_input": None},
+        "recorded_usd_per_1m": {"input": 1.0, "output": 4.0, "cached_input": None}}
+
+
+def test_study_price_equal_to_live_price_reproduces_recorded_gates(tmp_path):
+    _, plain = full(tmp_path, *scen("d_win"), *FAST, "--recorded-cost-primary", name="plain")
+    _, same = full(tmp_path, *scen("d_win"), *FAST, *SAME, name="same")
+    for key in ("c_A_usd", "c_D_usd"):
+        assert same["gates"][key] == pytest.approx(plain["gates"][key])
+        # The recorded sensitivity view is the recorded-primary gate, same bootstrap draws.
+        assert same["sensitivity"]["views"]["recorded_cost"][key] == plain["gates"][key]
+    assert same["sensitivity"]["views"]["recorded_cost"]["gate2"] == plain["gates"]["gate2"]
+    assert same["gates"]["gate2"]["ci90_usd"] == pytest.approx(plain["gates"]["gate2"]["ci90_usd"])
+    for v in ("warm_prefix", "cold_on_switch"):
+        assert same["sensitivity"]["views"][v]["gate2"]["V_usd_per_task"] == pytest.approx(
+            plain["sensitivity"]["views"][v]["gate2"]["V_usd_per_task"])
+
+
+def test_study_call_cost_matches_the_pricing_code_with_cached_tokens():
+    sp = {"input": 2.0, "output": 10.0, "cached_input": 0.5}
+    o = {"prompt_tokens": 10_000, "completion_tokens": 300, "cached_prompt_tokens": 8_000,
+         "guard_cost_usd": 0.001}
+    assert ba.study_call_cost(o, sp) == pytest.approx((2_000 * 2 + 8_000 * 0.5 + 300 * 10) / 1e6 + 0.001)
+    assert ba.study_call_cost(o, {**sp, "cached_input": None}) == pytest.approx(
+        (10_000 * 2 + 300 * 10) / 1e6 + 0.001)
+    assert ba.study_call_cost({**o, "cached_prompt_tokens": 99_999}, sp) == pytest.approx(
+        (10_000 * 0.5 + 300 * 10) / 1e6 + 0.001)
+
+
+def test_warm_view_prices_a_measured_prefix_at_ten_percent_of_the_study_input(tmp_path):
+    rows, recs = scen("d_win")
+    for o in recs:
+        if o["application_id"] == "b121-a-cheap":
+            o["cached_prompt_tokens"] = {100_000: None, 150_000: 90_000, 200_000: 140_000}[o["prompt_tokens"]]
+    _, rep_ = full(tmp_path, rows, recs, *FAST)
+    views = rep_["sensitivity"]["views"]
+    # Pinned qwen $1/$1, no cached price: primary bills every prompt token at $1; warm takes
+    # the measured 90k + 140k at 10% of $1.
+    assert rep_["gates"]["c_A_usd"] == pytest.approx(A_TOK / 1e6)
+    assert views["warm_prefix"]["c_A_usd"] == pytest.approx((A_TOK - 230_000 * 0.9) / 1e6)
+    assert rep_["sensitivity"]["cost_views"]["prefix_sources_by_arm"]["A"]["measured"] == 80
+
+
+def test_call_without_chosen_model_keeps_its_recorded_cost():
+    calls = [{"chosen": CHEAP, "prompt_tokens": 1_000_000, "completion_tokens": 0, "cost_usd": 9.0},
+             {"chosen": None, "status": "cancelled", "prompt_tokens": None, "completion_tokens": None,
+              "cost_usd": 0.37}]
+    cells = {("S000", "A"): {"calls": calls, "cost": 9.37}}
+    ba.apply_study_prices(cells, {CHEAP: {"input": 1.0, "output": 1.0, "cached_input": None}}, [], {})
+    assert cells[("S000", "A")]["study_cost"] == pytest.approx(1.0 + 0.37)
+
+
+def test_missing_study_price_refuses_listing_slugs():
+    cells = {("S000", "B"): {"calls": [{"chosen": CAP, "prompt_tokens": 1, "completion_tokens": 1,
+                                        "cost_usd": 0.1}], "cost": 0.1}}
+    with pytest.raises(ba.PricingRefused, match=CAP):
+        ba.apply_study_prices(copy.deepcopy(cells), {CHEAP: ba.PINNED_STUDY_PRICES[CHEAP]}, [], {})
+    ok = copy.deepcopy(cells)
+    ba.apply_study_prices(ok, {CHEAP: ba.PINNED_STUDY_PRICES[CHEAP]}, [CAP], {})
+    assert ok[("S000", "B")]["study_cost"] == 0.1
+
+
+def test_a_model_outside_the_lab_is_a_violation_not_a_pricing_refusal(tmp_path):
+    rows, recs = scen("d_win")
+    a = next(o for o in recs if o["application_id"] == "b121-a-cheap")
+    a["chosen"] = a["attempts"][0] = "openrouter-mid"
+    code, rep_ = full(tmp_path, rows, recs, *FAST)
+    assert code == 4
+    assert rep_["pricing"]["models"]["openrouter-mid"]["basis"] == "recorded"
+    assert "constraint_violation" in rep_["pricing"]["models"]["openrouter-mid"]
+    assert rep_["pricing"]["outside_lab_models_at_recorded_cost"] == ["openrouter-mid"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["--study-price", "nope"], ["--study-price", f"{CHEAP}=1"], ["--study-price", f"{CHEAP}=a,b"],
+    ["--study-price", f"{CHEAP}=-1,1"], ["--recorded-cost-primary", OVR],
+    ["--study-price", f"{CHEAP}=1,1", "--study-price", f"{CHEAP}=2,2"],
+    ["--study-price", f"{CHEAP}=1,1", "--allow-recorded-price-for", CHEAP],
+])
+def test_malformed_study_prices_fail_as_input_errors(tmp_path, argv):
+    code, _ = run(tmp_path, "full", *scen("null"), *FAST, "--seed", PLAN_SEED, *argv)
+    assert code == 1
+
+
+def test_trial_options_without_prices_are_input_errors(tmp_path):
+    for i, argv in enumerate(([OVR], ["--allow-recorded-price-for", CAP])):
+        code, _ = run(tmp_path, "trial", *trial_inputs(), *argv, name=f"t{i}")
+        assert code == 1
+
+
+def test_study_prices_json_equals_the_flags(tmp_path):
+    f = tmp_path / "prices.json"
+    f.write_text(json.dumps({CHEAP: {"input": 1, "output": 1}, CAP: [3, 15]}))
+    _, a = full(tmp_path, *scen("d_win"), *FAST, *STUDY, name="flags")
+    _, b = full(tmp_path, *scen("d_win"), *FAST, "--study-prices", str(f), OVR, name="json")
+    assert a["gates"] == b["gates"] and a["pricing"] == b["pricing"]
+
+
+@pytest.mark.parametrize("mode", ["full", "trial"])
+def test_priced_call_without_tokens_refuses_naming_no_spec_arm_or_count(tmp_path, capsys, mode):
+    rows, recs = trial_inputs() if mode == "trial" else scen("d_win")
+    bad = next(o for o in recs if o["application_id"] == "b121-d-switchyard" and o["chosen"] == CAP)
+    bad["completion_tokens"] = None
+    extra = (*FAST, "--seed", PLAN_SEED) if mode == "full" else ("--study-price", f"{CAP}=10,10")
+    code, _ = run(tmp_path, mode, rows, recs, *extra)
+    err = capsys.readouterr().err
+    assert code == 2 and CAP in err and "prompt_tokens/completion_tokens" in err
+    assert not re.search(r"\d+ call", err)  # review M-3: no count either
+    for leak in ("S0", "'D'", "/D", "D/", "switchyard", bad["request_id"], bad["session"]):
+        assert leak not in err
+    if mode == "trial":  # without study prices nothing is recomputed, so the file still scores
+        code, _ = run(tmp_path, mode, rows, recs, name="plain")
+        assert code == 0
+    else:
+        code, _ = run(tmp_path, mode, rows, recs, *extra, "--recorded-cost-primary", name="plain")
+        assert code == 0
+
+
+def test_recorded_and_study_views_are_both_reported(tmp_path):
+    code, rep_ = full(tmp_path, *scen("d_win"), *FAST)
+    s = rep_["sensitivity"]
+    assert s["view_cost_basis"] == {"warm_prefix": "study", "cold_on_switch": "study",
+                                    "recorded_cost": "recorded", "recorded_warm_prefix": "recorded",
+                                    "recorded_cold_on_switch": "recorded",
+                                    "s5e_gateway_infra_as_failure": "study",
+                                    "mechanical_rule_failed-only": "study"}
+    assert s["cost_views"]["basis"] == "study" and s["cost_views"]["recorded_views"] == "computed"
+    v = {k: s["views"][k]["gate2"]["V_usd_per_task"] for k in ("warm_prefix", "cold_on_switch")}
+    assert v["warm_prefix"] > v["cold_on_switch"] > rep_["gates"]["gate2"]["V_usd_per_task"]
+    assert s["views"]["recorded_cost"]["c_D_usd"] != rep_["gates"]["c_D_usd"]
+    md = (tmp_path / "in-out" / "report.md").read_text()
+    assert "## Gates (study prices)" in md and "| recorded_cost (recorded cost) |" in md
+    assert f"{CAP}: study, in 10.0000, out 10.0000" in md
+
+
+def test_a_wrong_study_price_changes_v(tmp_path):
+    """Mutation check: V must move with the price, by exactly the hand-computed amount."""
+    _, right = full(tmp_path, *scen("d_win"), *FAST, name="right")
+    _, wrong = full(tmp_path, *scen("d_win"), *FAST, "--study-price", f"{CAP}=20,10", OVR, name="wrong")
+    g, w = right["gates"], wrong["gates"]
+    assert g["gate2"]["V_usd_per_task"] == pytest.approx(
+        (g["s_D"] - g["s_A"]) * 20 - (g["c_D_usd"] - g["c_A_usd"]))
+    # Doubling the capable input price adds 350k x $10/1M to each D task, and takes it off V.
+    assert g["gate2"]["V_usd_per_task"] - w["gate2"]["V_usd_per_task"] == pytest.approx(350_000 * 10 / 1e6)
+    assert g["gate2"]["ci90_usd"] != w["gate2"]["ci90_usd"]
+    assert right["sensitivity"]["views"]["recorded_cost"] == wrong["sensitivity"]["views"]["recorded_cost"]
+
+
+def test_reconciliation_stays_on_recorded_cost_under_study_prices(tmp_path):
+    rows, recs = scen("null")
+    totals = {app: sum(o["cost_usd"] for o in recs if o["application_id"] == app) for app in build.APP.values()}
+    usage = tmp_path / "usage.csv"
+    usage.write_text("application_id,cost_usd\n" + "".join(f"{a},{t}\n" for a, t in totals.items()))
+    _, rep_ = full(tmp_path, rows, recs, *FAST, "--usage-export", str(usage))
+    r = rep_["s5_1_reconciliation"]
+    assert r["checked"] and r["mismatched_arms"] == [] and r["cost_basis"] == "recorded"
+
+
+def test_trial_projection_stays_on_recorded_cost(tmp_path):
+    _, plain = trial(tmp_path, *trial_inputs(), name="plain")
+    code, rep_ = trial(tmp_path, *trial_inputs(), "--study-price", f"{CAP}=100,100", OVR, name="study")
+    assert code == 0 and rep_["stop_rules"] == plain["stop_rules"]
+    for a in ba.ARMS:
+        assert rep_["cost"][a]["projected_study_token_usd"] == plain["cost"][a]["projected_study_token_usd"]
+    assert rep_["cost"]["B"]["study_price_projected_usd"] > ba.ARM_CAP_USD["B"]
+    assert "recorded" in rep_["cost_basis"] and rep_["pricing"]["basis"] == "study"
+    assert rep_["pricing"]["protocol_deviations"]
+
+
+@pytest.mark.parametrize("variant", range(6))
+def test_trial_seal_holds_with_study_prices(tmp_path, capsys, variant):
+    rows, recs = _committed_trial()
+    base = _outputs(tmp_path, rows, recs, "base", capsys, *STUDY)
+    other = _outputs(tmp_path, _vary(rows, variant), recs, f"v{variant}", capsys, *STUDY)
+    assert base == other and base[0] == 0
+    for text in (base[1], base[2]["trial.json"].decode()):
+        assert "study price" in text
+        for sealed in ("9/10", "8/10", "s_D", "D_success", "B_success", "success_rate"):
+            assert sealed not in text
+        assert "gate" not in text.lower()
+    # Review M-3: the trial pricing block has prices, no call counts.
+    tj = json.loads(base[2]["trial.json"])["pricing"]
+    assert all("calls" not in m for m in tj["models"].values()) and "multi_hop_calls" not in tj
+    a = _outputs(tmp_path, _vary(rows, 1, arms=("A",)), recs, "a", capsys, *STUDY)
+    assert a[1] != base[1]
+
+
+# ------------------------------------------------------------------ capable model; multi-hop calls
+
+def test_capable_model_is_inkling_and_glm_is_a_violation(tmp_path):
+    assert ba.ARM_MODELS == {"A": {"qwen38-cheap-b109"}, "D": {"qwen38-cheap-b109", "inkling-2-mini"},
+                             "B": {"inkling-2-mini"}}
+    assert ba.LAB_TIERS == {"qwen38-cheap-b109": "cheap", "inkling-2-mini": "mid"}
+    rows, recs = scen("null")
+    b = next(o for o in recs if o["application_id"] == "b121-b-capable")
+    b["chosen"] = b["attempts"][0] = "glm-5.3-flash"
+    code, rep_ = full(tmp_path, rows, recs, *FAST)
+    assert code == 4
+    assert {v["request_id"] for v in rep_["constraint_violations"]["violations"]} == {b["request_id"]}
+
+
+#: The lab: both models metered at $1/$1 live; pinned study qwen $1/$1, inkling $10/$10.
+LAB_LIVE = ["--live-price", f"{CHEAP}=1,1", "--live-price", f"{CAP}=1,1"]
+
+
+def _lab(recs):
+    """Re-meter every study call at the lab's live $1/$1 (cost_usd = tokens / 1e6)."""
+    for o in recs:
+        if o["application_id"] in build.APP.values():
+            o["cost_usd"] = round((o["prompt_tokens"] + o["completion_tokens"]) / 1e6, 6)
+    return recs
+
+
+def _hop(recs, arm, earlier, spec="S030", extra=(40_000, 500), guard=0.0):
+    """Turn `arm`'s capable call on `spec` into a multi-hop call: `earlier` hop models before
+    the served inkling hop, each billed `extra` tokens at the live $1/$1."""
+    app = build.APP[arm]
+    o = next(x for x in recs if x["application_id"] == app and x["session"] == f"att-{spec}-{arm}"
+             and x["chosen"] == CAP)
+    o["attempts"] = [*earlier, CAP]
+    o["cost_usd"] = round(o["cost_usd"] + len(earlier) * sum(extra) / 1e6 + guard, 6)
+    o["guard_cost_usd"] = guard
+    return o
+
+
+def _no_snapshot(tmp_path, rows, recs, *extra, name="ns"):
+    paths = build.write(tmp_path / name, rows, recs)
+    out = tmp_path / f"{name}-out"
+    argv = ["--mode", "full", "--devfoundry", str(paths["devfoundry"]), "--outcomes", str(paths["outcomes"]),
+            "--out", str(out), "--seed", PLAN_SEED, *FAST, *extra]
+    code = ba.main(argv)
+    return code, (json.loads((out / "report.json").read_text()) if code in (0, 4) else None)
+
+
+def _unit(o, live=1.0):
+    """apply_study_prices on one record at the pinned prices and live $live/$live."""
+    cells = {("S030", "X"): {"calls": [o], "cost": o["cost_usd"]}}
+    lp = {"input": live, "output": live, "cached_input": None}
+    info = ba.apply_study_prices(cells, dict(ba.PINNED_STUDY_PRICES), [], {CHEAP: lp, CAP: lp})
+    return cells[("S030", "X")]["study_cost"], info
+
+
+def test_qwen_then_inkling_corrects_the_earlier_hop_at_ratio_one(tmp_path):
+    rows, recs = scen("d_win")
+    recs = _lab(recs)
+    _, single = _no_snapshot(tmp_path, rows, copy.deepcopy(recs), *LAB_LIVE, name="single")
+    o = _hop(recs, "D", [CHEAP])
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE, name="multi")
+    assert code == 0
+    p = rep_["pricing"]
+    assert p["multi_hop_calls"] == 1 and p["multi_hop_calls_corrected"] == 1
+    assert p["live_prices_used"][CHEAP]["study_over_live"] == 1.0
+    assert p["models"][CHEAP]["earlier_hop_calls"] == 1
+    hand = 40_500 / 1e6 + (o["prompt_tokens"] + o["completion_tokens"]) * 10 / 1e6
+    assert _unit(copy.deepcopy(o))[0] == pytest.approx(hand, abs=1e-12)
+    # c_D is rounded to 6 places in the report, so x40 carries up to 2e-5.
+    assert (rep_["gates"]["c_D_usd"] - single["gates"]["c_D_usd"]) * 40 == pytest.approx(40_500 / 1e6, abs=4e-5)
+    assert rep_["gates"]["c_A_usd"] == single["gates"]["c_A_usd"]
+    assert single["pricing"]["multi_hop_calls_corrected"] == 0
+
+
+def test_inkling_reissue_in_b_scales_the_earlier_hop_by_ten_and_counts_guard_once(tmp_path):
+    rows, recs = scen("d_win")
+    recs = _lab(recs)
+    o = _hop(recs, "B", [CAP], extra=(30_000, 400), guard=0.002)
+    hand = 10 * 30_400 / 1e6 + (o["prompt_tokens"] + o["completion_tokens"]) * 10 / 1e6 + 0.002
+    cost, info = _unit(copy.deepcopy(o))
+    assert cost == pytest.approx(hand, abs=1e-12)
+    assert info["earlier_hop_live_cost_usd"] == pytest.approx(30_400 / 1e6, abs=1e-12)
+    assert info["live_prices_used"][CAP]["study_over_live"] == 10.0
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE)
+    assert code == 0 and rep_["pricing"]["multi_hop_calls_corrected"] == 1
+
+
+def test_mixed_ratio_earlier_hops_refuse(tmp_path, capsys):
+    rows, recs = scen("d_win")
+    o = _hop(_lab(recs), "D", [CHEAP, CAP])
+    code, _ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE)
+    err = capsys.readouterr().err
+    assert code == 2 and "different study/live ratios" in err and CHEAP in err and CAP in err
+    for leak in ("S030", "'D'", o["request_id"], o["session"]):
+        assert leak not in err
+
+
+def test_non_uniform_ratio_refuses(tmp_path, capsys):
+    rows, recs = scen("d_win")
+    _hop(_lab(recs), "B", [CAP])
+    code, _ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE, "--study-price", f"{CAP}=10,5", OVR)
+    err = capsys.readouterr().err
+    assert code == 2 and "uniform multiple" in err and CAP in err
+
+
+def test_uniform_ratio_reads_cached_input_as_billed():
+    pinned = ba.PINNED_STUDY_PRICES[CAP]
+    assert ba.uniform_ratio(pinned, {"input": 1, "output": 1, "cached_input": None}) == 10.0
+    assert ba.uniform_ratio(pinned, {"input": 1, "output": 1, "cached_input": 1}) == 10.0  # same as billed
+    assert ba.uniform_ratio({**pinned, "cached_input": 1}, {"input": 1, "output": 1, "cached_input": None}) is None
+    assert ba.uniform_ratio(pinned, {"input": 0, "output": 1, "cached_input": 0}) is None
+
+
+def test_multi_hop_without_a_live_price_refuses(tmp_path, capsys):
+    rows, recs = scen("d_win")
+    _hop(_lab(recs), "D", [CHEAP])
+    code, _ = _no_snapshot(tmp_path, rows, recs)
+    err = capsys.readouterr().err
+    assert code == 2 and "--live-price" in err and CAP in err and "S030" not in err
+
+
+def test_negative_earlier_hop_cost_refuses(tmp_path, capsys):
+    rows, recs = scen("d_win")
+    o = _hop(_lab(recs), "D", [CHEAP])
+    o["cost_usd"] = 0.001  # below the served hop's own live cost
+    code, _ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE)
+    assert code == 2 and "costs less than its live price" in capsys.readouterr().err
+
+
+def test_a_live_price_its_single_hop_calls_contradict(tmp_path, capsys):
+    rows, recs = scen("d_win")
+    recs = _lab(recs)
+    wrong = ["--live-price", f"{CHEAP}=1,1", "--live-price", f"{CAP}=0.5,0.5"]
+    # No multi-hop call: the mismatch is reported, nothing refuses.
+    code, rep_ = _no_snapshot(tmp_path, rows, copy.deepcopy(recs), *wrong, "--study-price", f"{CAP}=5,5",
+                              OVR, name="report")
+    assert code == 0 and rep_["pricing"]["live_price_check"][CAP]["mismatched"] == 200
+    _hop(recs, "D", [CHEAP])
+    code, _ = _no_snapshot(tmp_path, rows, recs, *wrong, name="refuse")
+    assert code == 2 and "does not reproduce the recorded cost" in capsys.readouterr().err
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE, name="right")
+    chk = rep_["pricing"]["live_price_check"]
+    assert chk[CAP]["mismatched"] == 0 and chk[CAP]["single_hop_calls_checked"] == 199
+
+
+def test_snapshot_live_price_wins_and_a_conflict_is_reported(tmp_path):
+    rows, recs = scen("d_win")
+    # Metered at the fixture snapshot's prices: inkling $1/$4, so pinned $10/$10 is not a
+    # uniform multiple; $10/$40 is (r = 10).
+    o = _hop(recs, "B", [CAP], extra=(0, 0))
+    o["cost_usd"] = round(o["cost_usd"] + (30_000 * 1.0 + 400 * 4.0) / 1e6, 6)
+    code, rep_ = full(tmp_path, rows, recs, *FAST, "--study-price", f"{CAP}=10,40", OVR,
+                      "--live-price", f"{CAP}=100,100")
+    assert code == 0
+    p = rep_["pricing"]
+    assert p["live_prices_used"][CAP]["source"] == "--config-snapshot"
+    assert p["live_price_conflicts"] == [CAP]
+    assert p["earlier_hop_study_cost_usd"] == pytest.approx(10 * 31_600 / 1e6, abs=1e-6)
+
+
+def test_failed_hops_are_not_earlier_hops():
+    o = {"chosen": CAP, "attempts": [CHEAP, CAP],
+         "backend_errors": [{"model": CHEAP, "kind": "timeout"}]}
+    assert ba.earlier_served_hops(o) == []
+    assert ba.earlier_served_hops({"chosen": CAP, "attempts": [CHEAP, CAP]}) == [CHEAP]
+    assert ba.earlier_served_hops({"chosen": CAP, "attempts": [CAP, CAP]}) == [CAP]  # a re-issue
+    # B81 effort re-send that failed: the served model twice, the re-send in backend_errors.
+    assert ba.earlier_served_hops({"chosen": CAP, "attempts": [CAP, CAP],
+                                   "backend_errors": [{"model": CAP, "effort_escalation": True}]}) == []
+    assert ba.earlier_served_hops({"chosen": CAP, "attempts": [CAP]}) == []
+
+
+# ------------------------------------------------------------------ review M-2: ambiguous hop cancellation
+
+def _ambiguous(recs, spec="S030", extra_usd=40_500 / 1e6):
+    """D's capable call on `spec`: attempts [qwen, inkling] with a failed qwen hop in
+    backend_errors, so cancelling by name may have removed a SERVED qwen hop that cost
+    `extra_usd` (live $1/$1)."""
+    o = next(x for x in recs if x["session"] == f"att-{spec}-D" and x["chosen"] == CAP)
+    o["attempts"] = [CHEAP, CAP]
+    o["backend_errors"] = [{"model": CHEAP, "kind": "timeout"}]
+    o["cost_usd"] = round(o["cost_usd"] + extra_usd, 6)
+    return o
+
+
+def test_ambiguous_hop_models():
+    assert ba.ambiguous_hop_models({"chosen": CAP, "attempts": [CHEAP, CAP],
+                                    "backend_errors": [{"model": CHEAP}]}) == [CHEAP]
+    assert ba.ambiguous_hop_models({"chosen": CAP, "attempts": [CAP],
+                                    "backend_errors": [{"model": CHEAP}]}) == []
+    assert ba.ambiguous_hop_models({"chosen": CAP, "attempts": [CHEAP, CAP]}) == []
+    # A failed effort re-send is marked, so it is not ambiguous.
+    assert ba.ambiguous_hop_models({"chosen": CAP, "attempts": [CAP, CAP],
+                                    "backend_errors": [{"model": CAP, "effort_escalation": True}]}) == []
+
+
+def test_ambiguous_call_upper_cost_is_the_uncancelled_correction():
+    o = _ambiguous(_lab(scen("d_win")[1]))
+    cost, _ = _unit(copy.deepcopy(o))
+    served = (o["prompt_tokens"] + o["completion_tokens"]) * 10 / 1e6
+    assert cost == pytest.approx(served, abs=1e-12)  # primary: the qwen hop cancelled as failed
+    cells = {("S030", "D"): {"calls": [o], "cost": o["cost_usd"]}}
+    lp = {"input": 1.0, "output": 1.0, "cached_input": None}
+    info = ba.apply_study_prices(cells, dict(ba.PINNED_STUDY_PRICES), [], {CHEAP: lp, CAP: lp})
+    # Upper: the qwen hop read as served, at qwen's r = 1.
+    assert cells[("S030", "D")]["study_cost_upper"] == pytest.approx(served + 40_500 / 1e6, abs=1e-12)
+    assert info["ambiguous_upper_cost_usd_added"] == pytest.approx(40_500 / 1e6, abs=1e-12)
+
+
+def test_ambiguous_upper_falls_back_to_recorded_cost_times_r():
+    # Uncancelled hops [qwen, inkling] mix r = 1 and r = 10: the correction refuses, so the
+    # bound is recorded cost x the failed hop model's r (1), or the primary if larger.
+    o = _ambiguous(_lab(scen("d_win")[1]), extra_usd=5.0)
+    o["attempts"] = [CHEAP, CAP, CAP]
+    cells = {("S030", "D"): {"calls": [o], "cost": o["cost_usd"]}}
+    lp = {"input": 1.0, "output": 1.0, "cached_input": None}
+    ba.apply_study_prices(cells, dict(ba.PINNED_STUDY_PRICES), [], {CHEAP: lp, CAP: lp})
+    c = cells[("S030", "D")]
+    assert c["study_cost_upper"] == pytest.approx(max(o["cost_usd"] * 1.0, c["study_cost"]))
+
+
+def test_ambiguous_calls_are_counted_in_trial_mode_without_arms(tmp_path):
+    rows, recs = trial_inputs()
+    _ambiguous(recs, spec="S003")
+    code, rep_ = trial(tmp_path, rows, recs, "--study-price", f"{CAP}=10,10")
+    assert code == 0 and rep_["pricing"]["ambiguous_hop_calls"] == 1
+    text = json.dumps(rep_["pricing"])
+    assert "S003" not in text and '"D"' not in text and "v_lb" not in json.dumps(rep_)
+
+
+def test_ambiguous_calls_add_a_second_v_bound_and_gate2_needs_both(tmp_path):
+    rows, recs = scen("d_win")
+    recs = _lab(recs)
+    _, clean = _no_snapshot(tmp_path, rows, copy.deepcopy(recs), *LAB_LIVE, name="clean")
+    assert clean["v_lb_ambiguous_upper_cost"] is None and clean["pricing"]["ambiguous_hop_calls"] == 0
+    assert "v_lb_ambiguous_upper_cost" not in clean["gates"]["gate2"]
+    # $5 of possible earlier qwen spend on each of D's 80 capable calls: +$10 a D task in the
+    # upper reading, enough to sink V's lower bound; the primary reading is unchanged.
+    for o in recs:
+        if o["application_id"] == "b121-d-switchyard" and o["chosen"] == CAP:
+            o["attempts"] = [CHEAP, CAP]
+            o["backend_errors"] = [{"model": CHEAP, "kind": "timeout"}]
+            o["cost_usd"] = round(o["cost_usd"] + 5.0, 6)
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE, name="amb")
+    assert code == 0 and rep_["pricing"]["ambiguous_hop_calls"] == 80
+    g2 = rep_["gates"]["gate2"]
+    assert g2["ci90_usd"] == clean["gates"]["gate2"]["ci90_usd"]  # primary bound unchanged
+    assert g2["pass_primary_bound"] is True and g2["pass"] is False
+    assert rep_["v_lb_ambiguous_upper_cost"] == g2["v_lb_ambiguous_upper_cost"] < 0
+    assert rep_["v_lb_ambiguous_upper_cost"] == pytest.approx(g2["ci90_usd"][0] - 10.0, abs=1e-6)
+    assert "ambiguous_hop_upper_cost" not in rep_["sensitivity"]["views"]
+    md = (tmp_path / "amb-out" / "report.md").read_text()
+    assert "only if BOTH V lower bounds are above 0" in md and "80 ambiguous-hop call(s)" in md
+
+
+# ------------------------------------------------------------------ re-review N-1, N-4
+
+def _no_snapshot_mode(tmp_path, mode, rows, recs, *extra, name="nsm"):
+    paths = build.write(tmp_path / name, rows, recs)
+    out = tmp_path / f"{name}-out"
+    argv = ["--mode", mode, "--devfoundry", str(paths["devfoundry"]), "--outcomes", str(paths["outcomes"]),
+            "--out", str(out), *extra]
+    if mode == "full":
+        argv += ["--seed", PLAN_SEED, *FAST]
+    code = ba.main(argv)
+    f = out / ("report.json" if mode == "full" else "trial.json")
+    return code, (json.loads(f.read_text()) if f.exists() else None)
+
+
+@pytest.mark.parametrize("mode", ["full", "trial"])
+def test_ambiguous_call_beside_an_ordinary_escalation_does_not_refuse(tmp_path, capsys, mode):
+    """The reviewer's probe2: one M-2 ambiguous call and one ordinary qwen->inkling D
+    escalation. The ambiguous call's cost_usd holds a served qwen hop, so it must not be
+    read as a single-hop call contradicting inkling's live price."""
+    rows, recs = trial_inputs() if mode == "trial" else scen("d_win")
+    recs = _lab(recs)
+    _ambiguous(recs, spec="S003")
+    _hop(recs, "D", [CHEAP], spec="S005")
+    extra = (*LAB_LIVE,) if mode == "full" else (*LAB_LIVE, "--study-price", f"{CAP}=10,10")
+    code, rep_ = _no_snapshot_mode(tmp_path, mode, rows, recs, *extra)
+    err = capsys.readouterr().err
+    if mode == "trial":
+        # Re-metered at $1/$1, A's projection is over its $40 cap: a stop rule (exit 3), not a
+        # pricing refusal (exit 2).
+        assert code == 3 and rep_["stop_rules_fired"] == ["arm_projection_over_cap"], err
+    else:
+        assert code == 0, err
+    p = rep_["pricing"]
+    assert p["ambiguous_hop_calls"] == 1
+    if mode == "full":
+        assert p["multi_hop_calls_corrected"] == 1
+        assert p["live_price_check"][CAP]["mismatched"] == 0
+        n_cap = 2 * 40 + 3 * 40  # D's and B's inkling calls
+        assert p["live_price_check"][CAP]["single_hop_calls_checked"] == n_cap - 2
+        assert rep_["v_lb_ambiguous_upper_cost"] is not None
+
+
+def test_override_deviation_is_stamped_beside_the_verdict(tmp_path):
+    _, clean = full(tmp_path, *scen("d_win"), *FAST, name="clean")
+    assert clean["verdict_protocol_deviation"] is None
+    assert "PROTOCOL DEVIATION" not in (tmp_path / "clean-out" / "report.md").read_text()
+    for name, argv in (("ovr", ["--study-price", f"{CAP}=3,15", OVR]), ("rec", ["--recorded-cost-primary"])):
+        _, rep_ = full(tmp_path, *scen("d_win"), *FAST, *argv, name=name)
+        assert rep_["verdict_protocol_deviation"] and rep_["verdict_protocol_deviation"] == "; ".join(
+            rep_["protocol_deviations"])
+        line = next(l for l in (tmp_path / f"{name}-out" / "report.md").read_text().splitlines()
+                    if l.startswith("**Verdict:"))
+        assert "PROTOCOL DEVIATION" in line
