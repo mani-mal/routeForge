@@ -219,7 +219,7 @@ D disagree), one-sided α 0.05, 80% power. 100 specs leave room for up to 8 excl
 **Definitions** (over the analysed specs, paired):
 
 - `s_A`, `s_D`: success rates.
-- `c_A`, `c_D`: mean recorded cost per task, failures included.
+- `c_A`, `c_D`: mean cost per task at the pinned study prices (§5.1), failures included.
 - All intervals: paired bootstrap over specs (each resample draws whole specs, all three
   arms together), percentile, **B = 20 000**, seed = the plan seed. Pre-registered here,
   unlike B109.
@@ -286,8 +286,11 @@ V's 90% interval is above 0. The $20 per failed task is the owner's figure.
   Cached input follows §5.2, both ways. The cost views, V, k and every cost gate use these
   study prices. The same gates at recorded cost are reported as a sensitivity view. The
   trial's budget projection and the §5.1 cross-check stay on **recorded** cost, because the
-  caps enforce recorded cost. `scripts/b121_analysis.py --study-price` implements this,
-  and it refuses a served model with no study price.
+  caps enforce recorded cost. `scripts/b121_analysis.py` pins these prices and uses them
+  by default in full mode. Changing a price needs `--override-study-prices`, and a
+  recorded-cost verdict needs `--recorded-cost-primary`. Either one is stamped as a
+  protocol deviation next to the verdict. A served model outside the arm sets is a
+  constraint violation.
 
 ### 5.2 Two ways to count cached input
 
@@ -615,7 +618,8 @@ runs**.
 3. Compute gates 1 and 2 at the pinned study prices (§5.1). That is the verdict. If any
    call's hops are ambiguous (`ambiguous_hop_calls` > 0), gate 2 passes only if V's lower
    bound passes both with and without the larger plausible cost of those calls.
-4. Compute the sensitivity views: §5e gateway-infra as failure; warm prefix; cold on switch.
+4. Compute the sensitivity views: recorded (lab) cost; §5e gateway-infra as failure; warm
+   prefix; cold on switch.
    If a view would change the verdict, say so. It does not change the verdict.
 5. Secondary measures (§4).
 6. An independent recomputation from scratch, without seeing the first numbers, as in
