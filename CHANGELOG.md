@@ -3,6 +3,35 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
+## Unreleased - B121 study prices
+
+Offline analysis only; no serving-plane, schema or config change.
+
+### Added
+
+- **`scripts/b121_analysis.py --study-price MODEL=IN,OUT[,CACHED]`** (repeatable, USD per
+  1M tokens) and **`--study-prices prices.json`** (owner decision, 2026-12-29). The capable
+  model is now `inkling-2-mini`, whose live lab price equals the cheap model's, so recorded
+  cost cannot separate the arms. With study prices given, every per-call cost the cost
+  views and the gates use is recomputed from the record's tokens and its `chosen` model,
+  with RouteForge's own rule (`app/routing/pricing.py::price_call`: `cached_prompt_tokens`
+  at CACHED when declared, otherwise at IN), plus the call's recorded `guard_cost_usd`. A
+  call with no chosen model keeps its recorded `cost_usd`.
+- **Refusals (exit 2).** A served model with no study price refuses scoring and lists the
+  missing slugs, unless `--allow-recorded-price-for MODEL` keeps its recorded cost; a
+  study-priced call without `prompt_tokens`/`completion_tokens` refuses, naming no spec,
+  arm or request. Malformed or contradictory prices are input errors (exit 1).
+- **Reports.** Both modes carry a `pricing` block: the basis used and each served model's
+  study and live price, with call counts. In full mode the verdict uses study prices
+  (`verdict_cost_basis`); the warm-prefix and cold-on-switch views are recomputed at study
+  prices, and the same gates at recorded cost are labelled sensitivity views
+  (`recorded_cost`, `recorded_warm_prefix`, `recorded_cold_on_switch`). Without study
+  prices nothing changes.
+- **Trial mode** keeps the projection and every stop rule on recorded cost, labelled so,
+  because caps are enforced on recorded cost; study-price cost per arm is reported beside it
+  as informational. The seal is unchanged. The §5.1 cross-check still compares recorded
+  cost.
+
 ## Unreleased - B155 token self-read log
 
 **Schema change: a new table.** `token_self_reads` is created by `create_all` at boot

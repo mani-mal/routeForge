@@ -12,6 +12,10 @@ switch prefix, price book, and the `--switch-cost` report as a cross-check, §5.
         --devfoundry run-export.csv --outcomes outcomes.ndjson \\
         --config-snapshot snapshot.json --seed <plan seed> [--advisor-latency advisor_latency.csv] \
         [--usage-export usage.csv] [--token-spend spend.json] --out results/run1
+    # Study prices (owner decision 2026-12-29), either mode, repeatable, USD per 1M tokens:
+    uv run python scripts/b121_analysis.py --mode full ... \
+        --study-price qwen38-cheap-b121=0.2,0.8 --study-price inkling-2-mini=1.0,4.0,0.1 \
+        [--study-prices prices.json] [--allow-recorded-price-for MODEL]
 
 Modes:
   trial  §6.2. Prints ONLY A's success rate, each arm's cost and projected full-run cost,
@@ -22,9 +26,35 @@ Modes:
          and the §5g cross-traffic summary. Writes report.json and report.md.
 
 Exit codes: 0 ok; 1 input or schema error (a missing column, a value outside its set,
-a spec under two labels, a session shared by two attempts, no --seed in full mode);
-2 isolation column missing (refused unless --allow-missing-isolation); 3 a trial stop
-rule fired; 4 full mode found a constraint violation (§7.3: the study stops).
+a spec under two labels, a session shared by two attempts, no --seed in full mode, a
+malformed or contradictory study price); 2 scoring refused: the isolation column is
+missing (unless --allow-missing-isolation), or study prices cannot be applied (a served
+model has no study price, or a priced call lacks its token counts); 3 a trial stop rule
+fired; 4 full mode found a constraint violation (§7.3: the study stops).
+
+Study prices (owner decision, 2026-12-29). The lab's live price for the capable model
+equals the cheap model's, so recorded cost cannot separate the arms. `--study-price
+MODEL=IN,OUT[,CACHED]` (repeatable) and/or `--study-prices prices.json` (`{"MODEL":
+{"input": IN, "output": OUT, "cached_input": CACHED}}` or `{"MODEL": [IN, OUT, CACHED?]}`)
+declare USD-per-1M prices. With any given:
+  - each call's cost is recomputed from its recorded tokens, keyed on the record's
+    `chosen`, with RouteForge's own rule (`app/routing/pricing.py::price_call`):
+    `cached_prompt_tokens` billed at CACHED when declared, otherwise every prompt token at
+    IN; plus the call's recorded `guard_cost_usd` (guard spend is not a chosen-model
+    price). A call with no `chosen` (refused, failed) keeps its recorded `cost_usd`;
+  - every served model needs a study price: otherwise exit 2, listing the slugs.
+    `--allow-recorded-price-for MODEL` (repeatable) keeps that model's recorded `cost_usd`;
+  - a priced call with no `prompt_tokens` / `completion_tokens` refuses (exit 2), naming
+    no spec, arm or request;
+  - full mode: the verdict uses study prices; the warm-prefix and cold-on-switch views
+    (§5.2, at the 10% ratio of the study input price) also use them; the same gates at
+    recorded cost are a labelled sensitivity view (`recorded_cost`, and the recorded warm
+    and cold views when --config-snapshot is given);
+  - trial mode: the projection and the stop rules stay on RECORDED cost (caps are
+    enforced on recorded cost); study-price cost per arm is reported beside it. The seal
+    is unchanged: no cost figure reads a D or B verdict field;
+  - the §5.1 cross-check always compares RECORDED cost.
+Both reports carry a `pricing` block: the basis used and each served model's price.
 
 Full mode requires --seed, the pre-registered plan seed (§3). Deterministic: no clock is
 read, JSON keys are sorted, and report.json records the Python version (random.Random's
@@ -58,6 +88,8 @@ from app.eval.roster_advice import wilson  # noqa: E402
 from app.eval.switch_cost import (  # noqa: E402
     group_sequences, prefix_for, price_book, switch_cost_report)
 from app.eval.uncertainty import interval_of  # noqa: E402
+from app.config.schema import PriceCfg  # noqa: E402
+from app.routing.pricing import price_call  # noqa: E402
 
 # =====================================================================================
 # INPUT SCHEMA -- DevFoundry attempt export (one row per spec x arm x run label).
@@ -168,6 +200,10 @@ class InputError(ValueError):
 
 class IsolationMissing(InputError):
     pass
+
+
+class PricingRefused(InputError):
+    """Study prices were given but cannot be applied to the input (exit 2)."""
 
 
 # ------------------------------------------------------------------------- loading
@@ -508,17 +544,21 @@ def exclusions(cells: dict, specs: list[str], *, view: str = "primary",
 
 # ------------------------------------------------------------------------- §5.2 cost views
 
-def cost_views(cells: dict, book: dict, included: list[str]) -> dict:
-    """Per (spec, arm): recorded, warm-prefix and cold-on-switch cost, and the source
+def cost_views(cells: dict, book: dict, included: list[str], prices: dict | None = None) -> dict:
+    """Per (spec, arm): base, warm-prefix and cold-on-switch cost, and the source
     counts of the discounted prefix (measured / estimated / unknown), over included specs.
-    Warm ignores switch cost (§5.2): on a call that switched endpoint, the new server's
-    measured cache (about 0) is not used; the prefix is estimated from growth instead."""
+    Base is recorded cost, or the study-price cost when `prices` is given. Warm ignores
+    switch cost (§5.2): on a call that switched endpoint, the new server's measured cache
+    (about 0) is not used; the prefix is estimated from growth instead. A study-priced
+    call's discounted prefix is priced at CACHED_INPUT_RATIO of its study input price; a
+    call is never dearer in a discounted view than in the base."""
     out, sources = {}, {a: Counter() for a in ARMS}
     inc = set(included)
     for key, c in cells.items():
         arm = key[1]
         if key[0] not in inc:
             continue
+        base = c["study_cost"] if prices else c["cost"]
         seqs, _ = group_sequences(c["calls"])
         warm = cold = 0.0
         for seq in seqs:
@@ -536,19 +576,185 @@ def cost_views(cells: dict, book: dict, included: list[str]) -> dict:
                 else:
                     prefix, src = 0, "unknown"
                 sources[arm][src] += 1
-                price = (book.get(cur.get("chosen")) or {}).get("input")
-                if price is None:
-                    sources[arm]["unpriced"] += 1
-                    continue
-                disc = min(prefix * float(price) * (1 - CACHED_INPUT_RATIO) / 1e6,
-                           float(cur.get("cost_usd") or 0))
+                if prices and cur.get("chosen") in prices:
+                    sp = prices[cur["chosen"]]
+                    full = study_call_cost(cur, sp)
+                    x = min(prefix, p_cur)
+                    warm_call = (_price(sp, cached_rate=sp["input"] * CACHED_INPUT_RATIO, prompt=p_cur,
+                                        completion=int(cur["completion_tokens"]), cached=x)
+                                 + float(cur.get("guard_cost_usd") or 0))
+                    disc = max(0.0, full - warm_call)
+                else:
+                    price = (book.get(cur.get("chosen")) or {}).get("input")
+                    if price is None:
+                        sources[arm]["unpriced"] += 1
+                        continue
+                    disc = min(prefix * float(price) * (1 - CACHED_INPUT_RATIO) / 1e6,
+                               float(cur.get("cost_usd") or 0))
                 warm += disc
                 if switched:
                     sources[arm]["cold_after_switch"] += 1
                 else:
                     cold += disc
-        out[key] = {"recorded": c["cost"], "warm": c["cost"] - warm, "cold": c["cost"] - cold}
+        out[key] = {"base": base, "warm": base - warm, "cold": base - cold}
     return {"cells": out, "prefix_sources": {a: dict(sorted(v.items())) for a, v in sources.items()}}
+
+
+# ------------------------------------------------------------------------- study prices
+
+STUDY_PRICE_RULE = ("study price: prompt_tokens x IN + completion_tokens x OUT per 1M, "
+                    "cached_prompt_tokens at CACHED when declared (else at IN), plus the call's "
+                    "recorded guard_cost_usd (app/routing/pricing.py::price_call); a call with no "
+                    "chosen model keeps its recorded cost_usd")
+RECORDED_BASIS_NOTE = ("recorded cost_usd: budget caps are enforced on recorded cost (§2.4), so the "
+                       "trial projection and stop rules never use study prices")
+
+
+def _price_values(model: str, vals) -> dict:
+    if not model or not isinstance(vals, (list, tuple)) or len(vals) not in (2, 3):
+        raise InputError(f"study price for {model!r}: expected IN,OUT[,CACHED] (USD per 1M tokens)")
+    try:
+        nums = [float(v) for v in vals]
+    except (TypeError, ValueError):
+        raise InputError(f"study price for {model!r}: not a number") from None
+    if any(not math.isfinite(v) or v < 0 for v in nums):
+        raise InputError(f"study price for {model!r}: prices must be finite and >= 0")
+    return {"input": nums[0], "output": nums[1], "cached_input": nums[2] if len(nums) == 3 else None}
+
+
+def parse_study_price(text: str) -> tuple[str, dict]:
+    """`MODEL=IN,OUT[,CACHED]` (USD per 1M tokens)."""
+    model, sep, nums = text.partition("=")
+    if not sep:
+        raise InputError(f"--study-price {text!r}: expected MODEL=IN,OUT[,CACHED]")
+    return model.strip(), _price_values(model.strip(), [x.strip() for x in nums.split(",")])
+
+
+def load_study_prices(args) -> tuple[dict | None, list[str]]:
+    """`(prices or None, allowed_recorded)`. A model given twice must have one value; a
+    model may not be both priced and allowed its recorded cost."""
+    prices: dict[str, dict] = {}
+
+    def add(model: str, p: dict) -> None:
+        if model in prices and prices[model] != p:
+            raise InputError(f"study price for {model!r} given twice with different values")
+        prices[model] = p
+
+    if args.study_prices:
+        raw = json.loads(Path(args.study_prices).read_text())
+        if not isinstance(raw, dict) or not raw:
+            raise InputError("--study-prices: expected a non-empty JSON object {model: price}")
+        for m, v in raw.items():
+            if isinstance(v, dict):
+                extra = set(v) - {"input", "output", "cached_input"}
+                if extra or not {"input", "output"} <= set(v):
+                    raise InputError(f"--study-prices {m!r}: keys must be input, output[, cached_input]")
+                v = [v["input"], v["output"]] + ([v["cached_input"]] if v.get("cached_input") is not None else [])
+            add(str(m), _price_values(str(m), v))
+    for text in args.study_price or []:
+        add(*parse_study_price(text))
+    allow = sorted(set(args.allow_recorded_price_for or []))
+    if not prices:
+        if allow:
+            raise InputError("--allow-recorded-price-for needs --study-price or --study-prices")
+        return None, []
+    both = sorted(set(allow) & set(prices))
+    if both:
+        raise InputError(f"model(s) both study-priced and allowed recorded cost: {', '.join(both)}")
+    return dict(sorted(prices.items())), allow
+
+
+def _price(sp: dict, *, cached_rate: float | None, prompt: int, completion: int, cached: int | None) -> float:
+    cfg = PriceCfg(input=sp["input"], output=sp["output"], tier="study", provider="study",
+                   cached_input=cached_rate)
+    return price_call(cfg, prompt_tokens=prompt, completion_tokens=completion, cached_prompt_tokens=cached)
+
+
+def study_call_cost(o: dict, sp: dict) -> float:
+    """One call at its study price (STUDY_PRICE_RULE)."""
+    return (_price(sp, cached_rate=sp["cached_input"], prompt=int(o["prompt_tokens"]),
+                   completion=int(o["completion_tokens"]), cached=o.get("cached_prompt_tokens"))
+            + float(o.get("guard_cost_usd") or 0))
+
+
+def _has_tokens(o: dict) -> bool:
+    try:
+        return int(o["prompt_tokens"]) >= 0 and int(o["completion_tokens"]) >= 0
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def apply_study_prices(cells: dict, prices: dict | None, allow: list[str]) -> None:
+    """Refuse (PricingRefused, exit 2) when a served model has no study price and is not
+    allowed its recorded cost, or a priced call lacks token counts; otherwise set each
+    cell's `study_cost`. Messages carry model slugs and counts only: never a spec, an arm
+    or a request id (trial mode seals D and B)."""
+    if not prices:
+        return
+    calls = [o for c in cells.values() for o in c["calls"]]
+    missing = sorted({o["chosen"] for o in calls if o.get("chosen")} - set(prices) - set(allow))
+    if missing:
+        raise PricingRefused(
+            f"study prices were given, but served model(s) have none: {', '.join(missing)}. Give "
+            "each a --study-price, or pass --allow-recorded-price-for MODEL to keep its recorded "
+            "cost_usd (stated in the report)")
+    bad = [o for o in calls if o.get("chosen") in prices and not _has_tokens(o)]
+    if bad:
+        models = sorted({o["chosen"] for o in bad})
+        raise PricingRefused(
+            f"{len(bad)} call(s) served by study-priced model(s) {', '.join(models)} have no "
+            "prompt_tokens/completion_tokens: their study cost cannot be computed; refused")
+    for c in cells.values():
+        c["study_cost"] = sum(study_call_cost(o, prices[o["chosen"]]) if o.get("chosen") in prices
+                              else float(o.get("cost_usd") or 0) for o in c["calls"])
+
+
+def recorded_prices(snapshot: dict | None) -> dict:
+    """Live per-model prices from the config snapshot, for the report only (recorded cost
+    is what RouteForge metered; this says at what price)."""
+    out = {}
+    if not snapshot:
+        return out
+    for name, p in (((snapshot.get("settings") or {}).get("pricing") or {}).get("models") or {}).items():
+        out[name] = {"input": p.get("input"), "output": p.get("output"), "cached_input": p.get("cached_input")}
+    for o in snapshot.get("onboarded") or []:
+        out[o["slug"]] = {"input": o.get("price_input"), "output": o.get("price_output"),
+                          "cached_input": o.get("price_cached_input")}
+    return out
+
+
+def pricing_report(cells: dict, prices: dict | None, allow: list[str], snapshot: dict | None) -> dict:
+    """Which prices were used, with each served model's price (content-free: slugs and
+    counts over every analysed call, no arm split)."""
+    calls = [o for c in cells.values() for o in c["calls"]]
+    served = Counter(o["chosen"] for o in calls if o.get("chosen"))
+    live = recorded_prices(snapshot)
+    models = {}
+    for m, n in sorted(served.items()):
+        if prices and m in prices:
+            models[m] = {"basis": "study", "calls": n, "study_usd_per_1m": prices[m],
+                         "recorded_usd_per_1m": live.get(m)}
+        else:
+            models[m] = {"basis": "recorded", "calls": n, "recorded_usd_per_1m": live.get(m)}
+            if prices:
+                models[m]["allowed_by"] = "--allow-recorded-price-for"
+    no_model = [o for o in calls if not o.get("chosen")]
+    out = {"basis": "study" if prices else "recorded",
+           "rule": STUDY_PRICE_RULE if prices else "recorded cost_usd, as RouteForge metered it",
+           "models": models,
+           "calls_without_chosen_model": {"calls": len(no_model),
+                                          "recorded_cost_usd": sum(float(o.get("cost_usd") or 0)
+                                                                   for o in no_model)},
+           "multi_hop_calls": sum(len(set(o.get("attempts") or [])) > 1 for o in calls),
+           "recorded_prices_source": "--config-snapshot" if snapshot else "none given"}
+    if prices:
+        out["study_prices_unused"] = sorted(set(prices) - set(served))
+        out["allowed_recorded_price_for"] = allow
+        out["guard_cost_usd_kept_recorded"] = sum(float(o.get("guard_cost_usd") or 0) for o in calls
+                                                  if o.get("chosen") in prices)
+        out["note"] = ("multi_hop_calls are priced on the record's tokens (the served hop's); their "
+                       "recorded cost_usd covers every hop")
+    return out
 
 
 # ------------------------------------------------------------------------- gates
@@ -694,12 +900,12 @@ def _pct(xs, q):
     return xs[lo] + (xs[hi] - xs[lo]) * (i - lo)
 
 
-def per_arm(cells: dict, specs: list[str]) -> dict:
+def per_arm(cells: dict, specs: list[str], cost_key: str = "cost") -> dict:
     res = {}
     for a in ARMS:
         cs = [cells[(s, a)] for s in specs]
         k, n = sum(c["success"] for c in cs), len(cs)
-        cost = sum(c["cost"] for c in cs)
+        cost = sum(c[cost_key] for c in cs)
         cats = Counter(c["row"]["failure_category"] for c in cs if not c["success"])
         res[a] = {
             "n": n, "successes": k, "success_rate": k / n if n else None,
@@ -710,6 +916,11 @@ def per_arm(cells: dict, specs: list[str]) -> dict:
             "tokens_per_task": statistics.mean(c["tokens"] for c in cs) if n else None,
             "timeouts": cats.get("timeout", 0), "output_truncated": cats.get("output_truncated", 0),
         }
+        if cost_key != "cost":
+            rec = sum(c["cost"] for c in cs)
+            res[a].update({"cost_basis": "study", "recorded_total_cost_usd": rec,
+                           "recorded_cost_per_task_usd": rec / n if n else None,
+                           "recorded_cost_per_success_usd": rec / k if k else None})
     if res["A"]["n"]:
         res["B_lead_over_A_pp"] = 100 * (res["B"]["success_rate"] - res["A"]["success_rate"])
         a_fail = [s for s in specs if not cells[(s, "A")]["success"]]
@@ -721,7 +932,7 @@ def per_arm(cells: dict, specs: list[str]) -> dict:
     return res
 
 
-def secondary(cells, specs, tiers, snapshot, adv_rows) -> dict:
+def secondary(cells, specs, tiers, snapshot, adv_rows, cost_key: str = "cost") -> dict:
     by_kind = defaultdict(list)
     for s in specs:
         by_kind[cells[(s, "A")]["row"]["kind"]].append(s)
@@ -761,8 +972,8 @@ def secondary(cells, specs, tiers, snapshot, adv_rows) -> dict:
             isinstance(x, dict) and x.get("code") is None and x.get("name") in CAPABLE_MODELS
             for x in (o.get("rejected") or [])))
     return {
-        "overall": per_arm(cells, specs),
-        "by_workload": {k: per_arm(cells, v) for k, v in sorted(by_kind.items())},
+        "overall": per_arm(cells, specs, cost_key),
+        "by_workload": {k: per_arm(cells, v, cost_key) for k, v in sorted(by_kind.items())},
         "D_mid_share_by_switchyard_role": {
             r: {"calls": n, "mid": m, "mid_share": m / n if n else None}
             for r, (n, m) in sorted(by_role.items())},
@@ -900,10 +1111,11 @@ def reconcile(records: list[dict], usage: dict | None, spend: dict | None) -> di
                 entry[name.replace("_usd", "_agrees")] = _within(rec, entry[name])
         out[arm] = entry
     mism = sorted(a for a, e in out.items() if not all(v for k, v in e.items() if k.endswith("_agrees")))
-    return {"checked": True, "by_arm": out, "mismatched_arms": mism,
+    return {"checked": True, "by_arm": out, "mismatched_arms": mism, "cost_basis": "recorded",
             "tolerance": f"max(${RECONCILE_ABS_USD}, {RECONCILE_REL:.1%})",
             "note": "outcome rows = every row of the app in the outcome export given (the run "
-                    "window); a gap is reported, never corrected"}
+                    "window), at RECORDED cost_usd (study prices never enter this check); a gap "
+                    "is reported, never corrected"}
 
 
 def _window(rows: list[dict]) -> tuple:
@@ -924,6 +1136,8 @@ def run_trial(args, rows, records, meta) -> tuple[dict, int]:
     rows = seal(rows)  # first, before anything reads a D or B row
     idx = index_outcomes(records)
     cells = build_cells(rows, idx, mode="trial")
+    prices, allow = meta["study_prices"], meta["allow_recorded"]
+    apply_study_prices(cells, prices, allow)  # reads RouteForge rows only: no sealed field
     specs = sorted({r["spec_id"] for r in rows})
     excl = exclusions(cells, specs, rule="all-sessions")  # never --mechanical-rule (I1, seal)
     included = [s for s in specs if s not in excl]
@@ -935,6 +1149,10 @@ def run_trial(args, rows, records, meta) -> tuple[dict, int]:
         mean = spent / len(specs)
         cost[a] = {"trial_cost_usd": spent, "mean_cost_per_spec_usd": mean,
                    "projected_study_token_usd": mean * args.n_specs, "cap_usd": ARM_CAP_USD[a]}
+        if prices:  # reported beside the recorded projection; no stop rule reads it
+            sp = sum(cells[(s, a)]["study_cost"] for s in specs if (s, a) in cells)
+            cost[a].update({"study_price_cost_usd": sp, "study_price_mean_cost_per_spec_usd": sp / len(specs),
+                            "study_price_projected_usd": sp / len(specs) * args.n_specs})
     total = sum(c["projected_study_token_usd"] for c in cost.values()) + args.calibration_spent
     spans = []
     for s in specs:
@@ -969,7 +1187,9 @@ def run_trial(args, rows, records, meta) -> tuple[dict, int]:
         "plan_sha256": meta["plan_sha256"], "trial_specs": len(specs),
         # Only an unlabelled total: an arm or spec id would reveal D's and B's flags.
         "excluded_specs_total": len(excl), "A_success": {"successes": a_succ, "n": len(included), "rate": a_rate},
-        "cost": cost, "calibration_spent_usd": args.calibration_spent,
+        "cost": cost, "cost_basis": RECORDED_BASIS_NOTE,
+        "pricing": pricing_report(cells, prices, allow, load_snapshot(args)),
+        "calibration_spent_usd": args.calibration_spent,
         "projected_total_usd": total, "n_specs_projected": args.n_specs,
         "projected_lab_hours": lab_h, "constraint_violations": viol["violations"],
         "stop_rules": stops, "stop_rules_fired": fired,
@@ -997,6 +1217,10 @@ def load_book(args) -> dict:
 def run_full(args, rows, records, meta) -> tuple[dict, int]:
     idx = index_outcomes(records)
     cells = build_cells(rows, idx, mode="full")
+    prices, allow = meta["study_prices"], meta["allow_recorded"]
+    apply_study_prices(cells, prices, allow)
+    ck = "study_cost" if prices else "cost"  # the verdict's cost basis
+    primary_key = "primary_study_price" if prices else "primary_recorded"
     specs = sorted({r["spec_id"] for r in rows})
     rule = args.mechanical_rule
     other_rule = next(x for x in MECHANICAL_RULES if x != rule)
@@ -1014,14 +1238,22 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
     a_rate = (sum(cells[(s, "A")]["success"] for s in included) / len(included)) if included else None
     excl_share = len(excl) / len(specs)
 
-    units = {"primary_recorded": [(cells[(s, "A")]["success"], cells[(s, "D")]["success"],
-                                   cells[(s, "A")]["cost"], cells[(s, "D")]["cost"]) for s in included]}
-    cv = cost_views(cells, book, included) if book else None
+    def unit(cost_of):
+        return [(cells[(s, "A")]["success"], cells[(s, "D")]["success"], cost_of(s, "A"), cost_of(s, "D"))
+                for s in included]
+
+    units = {primary_key: unit(lambda s, a: cells[(s, a)][ck])}
+    cv = cost_views(cells, book, included, prices) if (book or prices) else None
     if cv:
         for name, view in (("warm_prefix", "warm"), ("cold_on_switch", "cold")):
-            units[name] = [(cells[(s, "A")]["success"], cells[(s, "D")]["success"],
-                            cv["cells"][(s, "A")][view], cv["cells"][(s, "D")][view])
-                           for s in included]
+            units[name] = unit(lambda s, a, v=view: cv["cells"][(s, a)][v])
+    cv_rec = None
+    if prices:  # the same gates at recorded cost, a labelled sensitivity view (same draws)
+        units["recorded_cost"] = unit(lambda s, a: cells[(s, a)]["cost"])
+        cv_rec = cost_views(cells, book, included) if book else None
+        if cv_rec:
+            for name, view in (("recorded_warm_prefix", "warm"), ("recorded_cold_on_switch", "cold")):
+                units[name] = unit(lambda s, a, v=view: cv_rec["cells"][(s, a)][v])
     g = gates(units, seed, args.replicates)
     excl_e = exclusions(cells, specs, view="s5e")
     inc_e = [s for s in specs if s not in excl_e]
@@ -1030,15 +1262,15 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         c = cells[(s, a)]
         return False if is_infra(c, rule) else c["success"]
     g_e = gates({"s5e_gateway_infra_as_failure": [
-        (s5e_success(s, "A"), s5e_success(s, "D"), cells[(s, "A")]["cost"], cells[(s, "D")]["cost"])
+        (s5e_success(s, "A"), s5e_success(s, "D"), cells[(s, "A")][ck], cells[(s, "D")][ck])
         for s in inc_e]}, seed, args.replicates)
     # I1: the other mechanical-rule variant as a sensitivity view, built like §5e: a second
     # exclusions pass and its own gates() call with the same seed (its specs differ).
     excl_m = exclusions(cells, specs, rule=other_rule)
     inc_m = [s for s in specs if s not in excl_m]
     g_m = gates({f"mechanical_rule_{other_rule}": [
-        (cells[(s, "A")]["success"], cells[(s, "D")]["success"], cells[(s, "A")]["cost"],
-         cells[(s, "D")]["cost"]) for s in inc_m]}, seed, args.replicates)
+        (cells[(s, "A")]["success"], cells[(s, "D")]["success"], cells[(s, "A")][ck],
+         cells[(s, "D")][ck]) for s in inc_m]}, seed, args.replicates)
 
     lo, hi = A_RATE_BAND
     validity = []
@@ -1060,13 +1292,13 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         validity.append(f"one-attempt rule broken (§3): {len(multi)} row(s) with attempt_count > 1")
     if args.replicates != B_REPLICATES:
         validity.append(f"bootstrap B={args.replicates}, not the pre-registered {B_REPLICATES}")
-    primary = g["primary_recorded"]
+    primary = g[primary_key]
     verdict = verdict_of(primary, validity)
     if not validity and verdict == "INCONCLUSIVE":
         validity_note = "the gates fall in neither the pass nor the fail region (§4)"
     else:
         validity_note = None
-    sens = {k: v for k, v in g.items() if k != "primary_recorded"}
+    sens = {k: v for k, v in g.items() if k != primary_key}
     sens.update(g_e)
     sens.update(g_m)
     changes = {k: verdict_of(v, validity) for k, v in sens.items()}
@@ -1101,14 +1333,20 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         "D_timeout_error_fallback_share": d_fb_share,
         "validity_rules_fired": validity,
         "verdict": verdict, "verdict_note": validity_note,
-        "gates": primary,
+        "gates": primary, "verdict_cost_basis": "study" if prices else "recorded",
+        "pricing": pricing_report(cells, prices, allow, load_snapshot(args)),
         "sensitivity": {"views": sens, "verdict_if_used": changes,
                         "would_change_verdict": sorted(k for k, v in changes.items() if v != verdict),
                         "s5e_still_excluded": excl_e,
                         "cost_views": "not computed (no --config-snapshot)" if not cv else {
                             "cached_input_ratio": CACHED_INPUT_RATIO,
-                            "prefix_sources_by_arm": cv["prefix_sources"]}},
-        "secondary": secondary(cells, included, tiers, load_snapshot(args), load_adv(args)),
+                            "basis": "study" if prices else "recorded",
+                            "prefix_sources_by_arm": cv["prefix_sources"],
+                            **({"recorded_views": "computed" if cv_rec else
+                                "not computed (no --config-snapshot)"} if prices else {})},
+                        "view_cost_basis": {k: ("recorded" if k.startswith("recorded_") or not prices
+                                                else "study") for k in sens}},
+        "secondary": secondary(cells, included, tiers, load_snapshot(args), load_adv(args), ck),
         "counterfactual_production_floors": counterfactual_floors(cells, included, rules, floors, tiers),
         "s5g_cross_traffic": cross_traffic(rows, records, cells),
         "ignored_rows": meta["ignored"],
@@ -1142,10 +1380,15 @@ def _f(x, nd=4):
 def render_trial(r: dict) -> str:
     lines = [f"B121 trial slice ({r['trial_specs']} specs) -- D and B verdicts sealed",
              f"A success: {r['A_success']['successes']}/{r['A_success']['n']} = {_f(r['A_success']['rate'])}"]
+    lines.append(f"costs and projection: {r['cost_basis']}")
     for a in ARMS:
         c = r["cost"][a]
-        lines.append(f"arm {a}: trial cost ${_f(c['trial_cost_usd'])}, projected "
-                     f"${_f(c['projected_study_token_usd'], 2)} (cap ${c['cap_usd']:.0f})")
+        lines.append(f"arm {a}: recorded trial cost ${_f(c['trial_cost_usd'])}, projected "
+                     f"${_f(c['projected_study_token_usd'], 2)} (cap ${c['cap_usd']:.0f})"
+                     + (f"; at study prices ${_f(c['study_price_cost_usd'])}, projected "
+                        f"${_f(c['study_price_projected_usd'], 2)} (informational)"
+                        if "study_price_cost_usd" in c else ""))
+    lines += _render_prices(r["pricing"])
     lines.append(f"projected total ${_f(r['projected_total_usd'], 2)}; projected lab time "
                  f"{_f(r['projected_lab_hours'], 1)} h")
     for k, v in r["stop_rules"].items():
@@ -1154,6 +1397,17 @@ def render_trial(r: dict) -> str:
         lines.append(f"** {r['stamp']} **")
     lines.append(r["decision"])
     return "\n".join(lines) + "\n"
+
+
+def _render_prices(p: dict) -> list[str]:
+    out = [f"prices used: {p['basis']} ({p['rule']})"]
+    for m, x in p["models"].items():
+        pr = x.get("study_usd_per_1m") if x["basis"] == "study" else x.get("recorded_usd_per_1m")
+        txt = (f"in {_f(pr['input'])}, out {_f(pr['output'])}, cached {_f(pr['cached_input'])} USD/1M"
+               if pr else "price not in the inputs (recorded cost_usd as metered)")
+        out.append(f"  {m}: {x['basis']}, {txt}; {x['calls']} call(s)"
+                   + (" [--allow-recorded-price-for]" if x.get("allowed_by") else ""))
+    return out
 
 
 def render_full(r: dict) -> str:
@@ -1179,7 +1433,8 @@ def render_full(r: dict) -> str:
                                   if r['s5_1_reconciliation']['checked'] else "not done (no input given)") + ".",
           f"- Validity rules fired: {', '.join(r['validity_rules_fired']) or 'none'}.",
           f"- Constraint violations: {len(r['constraint_violations']['violations'])}.", "",
-          "## Gates (recorded cost)", "",
+          "## Prices used", "", "```", *_render_prices(r["pricing"]), "```", "",
+          f"## Gates ({'study prices' if r['verdict_cost_basis'] == 'study' else 'recorded cost'})", "",
           "| | point | 90% interval | pass |", "|---|---|---|---|"]
     if g.get("specs"):
         L += [f"| Gate 1: s_D - s_A (pp) | {_f(g['gate1']['D_minus_A_pp'], 2)} | "
@@ -1193,7 +1448,8 @@ def render_full(r: dict) -> str:
           "| view | s_D - s_A (pp) | V lower | verdict if used |", "|---|---|---|---|"]
     for k, v in r["sensitivity"]["views"].items():
         if v.get("specs"):
-            L.append(f"| {k} | {_f(v['gate1']['D_minus_A_pp'], 2)} | {_f(v['gate2']['ci90_usd'][0])} | "
+            L.append(f"| {k} ({r['sensitivity']['view_cost_basis'][k]} cost) | "
+                     f"{_f(v['gate1']['D_minus_A_pp'], 2)} | {_f(v['gate2']['ci90_usd'][0])} | "
                      f"{r['sensitivity']['verdict_if_used'][k]} |")
     if r["sensitivity"]["would_change_verdict"]:
         L.append(f"\nWould change the verdict: {', '.join(r['sensitivity']['would_change_verdict'])}.")
@@ -1250,6 +1506,14 @@ def _parser() -> argparse.ArgumentParser:
                         "the owner chose all-sessions, the default). The chosen rule gives the verdict; the other is a "
                         "sensitivity view. IGNORED in trial mode, which always uses all-sessions: "
                         "failed-only would let D's and B's outcomes move the excluded total.")
+    p.add_argument("--study-price", action="append", metavar="MODEL=IN,OUT[,CACHED]",
+                   help="declared study price, USD per 1M tokens (repeatable); with any given, every "
+                        "cost the views and gates use is recomputed from recorded tokens")
+    p.add_argument("--study-prices", metavar="prices.json",
+                   help='study prices as JSON {"MODEL": {"input": IN, "output": OUT, "cached_input": C}}')
+    p.add_argument("--allow-recorded-price-for", action="append", metavar="MODEL",
+                   help="keep this served model's recorded cost_usd when study prices are given "
+                        "(repeatable); without it an unpriced served model refuses (exit 2)")
     p.add_argument("--allow-missing-isolation", action="store_true",
                    help=f"score without the {ISOLATION_COLUMN} column; stamps the report")
     return p
@@ -1273,6 +1537,7 @@ def main(argv: list[str] | None = None) -> int:
         records, warnings = load_export(args.outcomes)
         usage = load_usage(args.usage_export) if args.usage_export else None
         spend = load_token_spend(args.token_spend) if args.token_spend else None
+        study_prices, allow_recorded = load_study_prices(args)
     except IsolationMissing as exc:
         print(f"b121_analysis: {exc}", file=sys.stderr)
         return 2
@@ -1284,7 +1549,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     meta = {"plan_sha256": rows[0]["plan_sha256"], "seed": rows[0]["seed"], "ignored": ignored,
             "labels": list(labels), "all_rows": all_rows, "usage": usage, "spend": spend,
-            "manual_columns": info["manual_columns"]}
+            "manual_columns": info["manual_columns"],
+            "study_prices": study_prices, "allow_recorded": allow_recorded}
     if args.seed is not None and str(args.seed) != str(rows[0]["seed"]):
         meta["seed_note"] = (f"--seed {args.seed} differs from the export's seed column "
                              f"{rows[0]['seed']} (which may be DevFoundry's generator seed)")
@@ -1299,6 +1565,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             report, code = run_full(args, rows, records, meta)
             text = render_full(report)
+    except PricingRefused as exc:
+        print(f"b121_analysis: {exc}", file=sys.stderr)
+        return 2
     except (InputError, KeyError, ValueError) as exc:
         print(f"b121_analysis: {exc}", file=sys.stderr)
         return 1

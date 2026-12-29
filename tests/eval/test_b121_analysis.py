@@ -958,3 +958,192 @@ def test_labels_default_to_neutral_names_and_are_overridable(tmp_path, capsys):
         r["run_label"] = {"t1": "tA", "r1": "rB"}[r["run_label"]]
     code, rep_ = full(tmp_path, rows2, recs2, *FAST, "--trial-label", "tA", "--run-label", "rB", name="full")
     assert code == 0 and rep_["labels"] == ["tA", "rB"] and rep_["specs"] == 40
+
+
+# ------------------------------------------------------------------ study prices (2026-12-29)
+
+CHEAP, CAP = build.CHEAP, build.CAPABLE
+#: The fixture's live prices as study prices: the study basis must reproduce recorded cost.
+SAME = ["--study-price", f"{CHEAP}=0.2,0.8", "--study-price", f"{CAP}=1.0,4.0"]
+#: A study price book that separates the arms where the live one cannot.
+STUDY = ["--study-price", f"{CHEAP}=1,1", "--study-price", f"{CAP}=3,15"]
+
+
+def test_study_price_recomputes_per_call_cost_from_tokens(tmp_path):
+    code, rep_ = full(tmp_path, *scen("d_win"), *FAST, *STUDY)
+    assert code == 0 and rep_["verdict_cost_basis"] == "study"
+    # Every A task: 450k prompt + 3k completion at $1/$1. D: 100k + 1k on cheap, 350k + 2k
+    # on the capable model at $3/$15. Hand-computed, not read back from the script.
+    assert rep_["gates"]["c_A_usd"] == pytest.approx((450_000 + 3_000) / 1e6)
+    assert rep_["gates"]["c_D_usd"] == pytest.approx((101_000 + 350_000 * 3 + 2_000 * 15) / 1e6)
+    b = rep_["secondary"]["overall"]["B"]
+    assert b["cost_per_task_usd"] == pytest.approx((450_000 * 3 + 3_000 * 15) / 1e6)
+    assert b["recorded_cost_per_task_usd"] == pytest.approx((450_000 * 1.0 + 3_000 * 4.0) / 1e6)
+    models = rep_["pricing"]["models"]
+    assert models[CAP] == {"basis": "study", "calls": 200,  # B 40x3 + D 40x2
+                           "study_usd_per_1m": {"input": 3.0, "output": 15.0, "cached_input": None},
+                           "recorded_usd_per_1m": {"input": 1.0, "output": None, "cached_input": None}}
+
+
+def test_study_price_equal_to_live_price_reproduces_recorded_gates(tmp_path):
+    _, plain = full(tmp_path, *scen("d_win"), *FAST, name="plain")
+    _, same = full(tmp_path, *scen("d_win"), *FAST, *SAME, name="same")
+    assert plain["verdict_cost_basis"] == "recorded" and plain["pricing"]["basis"] == "recorded"
+    assert "recorded_cost" not in plain["sensitivity"]["views"]
+    for key in ("c_A_usd", "c_D_usd"):
+        assert same["gates"][key] == pytest.approx(plain["gates"][key])
+        # The recorded sensitivity view is the no-study-price primary, same bootstrap draws.
+        assert same["sensitivity"]["views"]["recorded_cost"][key] == plain["gates"][key]
+    assert same["sensitivity"]["views"]["recorded_cost"]["gate2"] == plain["gates"]["gate2"]
+    assert same["gates"]["gate2"]["ci90_usd"] == pytest.approx(plain["gates"]["gate2"]["ci90_usd"])
+    for v in ("warm_prefix", "cold_on_switch"):
+        assert same["sensitivity"]["views"][v]["gate2"]["V_usd_per_task"] == pytest.approx(
+            plain["sensitivity"]["views"][v]["gate2"]["V_usd_per_task"])
+
+
+def test_study_call_cost_matches_the_pricing_code_with_cached_tokens():
+    sp = {"input": 2.0, "output": 10.0, "cached_input": 0.5}
+    o = {"prompt_tokens": 10_000, "completion_tokens": 300, "cached_prompt_tokens": 8_000,
+         "guard_cost_usd": 0.001}
+    assert ba.study_call_cost(o, sp) == pytest.approx((2_000 * 2 + 8_000 * 0.5 + 300 * 10) / 1e6 + 0.001)
+    # No declared cached price: every prompt token at the input rate (the pricing code's rule).
+    assert ba.study_call_cost(o, {**sp, "cached_input": None}) == pytest.approx(
+        (10_000 * 2 + 300 * 10) / 1e6 + 0.001)
+    # Over-reported cache is clamped to the prompt, as price_call does.
+    assert ba.study_call_cost({**o, "cached_prompt_tokens": 99_999}, sp) == pytest.approx(
+        (10_000 * 0.5 + 300 * 10) / 1e6 + 0.001)
+
+
+def test_call_without_chosen_model_keeps_its_recorded_cost():
+    calls = [{"chosen": CHEAP, "prompt_tokens": 1_000_000, "completion_tokens": 0, "cost_usd": 9.0},
+             {"chosen": None, "status": "cancelled", "prompt_tokens": None, "completion_tokens": None,
+              "cost_usd": 0.37}]
+    cells = {("S000", "A"): {"calls": calls, "cost": 9.37}}
+    ba.apply_study_prices(cells, {CHEAP: {"input": 1.0, "output": 1.0, "cached_input": None}}, [])
+    assert cells[("S000", "A")]["study_cost"] == pytest.approx(1.0 + 0.37)
+
+
+def test_missing_study_price_refuses_listing_slugs_then_override(tmp_path, capsys):
+    rows, recs = scen("d_win")
+    code, _ = run(tmp_path, "full", rows, recs, *FAST, "--seed", PLAN_SEED,
+                  "--study-price", f"{CHEAP}=1,1", name="refuse")
+    err = capsys.readouterr().err
+    assert code == 2 and CAP in err and "--allow-recorded-price-for" in err
+    assert CHEAP not in err.split("have none:")[1]  # only the unpriced slug is listed
+    code, rep_ = full(tmp_path, rows, recs, *FAST, "--study-price", f"{CHEAP}=1,1",
+                      "--allow-recorded-price-for", CAP, name="allow")
+    assert code == 0
+    m = rep_["pricing"]["models"][CAP]
+    assert m["basis"] == "recorded" and m["allowed_by"] == "--allow-recorded-price-for"
+    assert rep_["pricing"]["allowed_recorded_price_for"] == [CAP]
+    # The capable model kept its recorded cost: 350k + 2k at $1/$4 per D task.
+    assert rep_["gates"]["c_D_usd"] == pytest.approx((101_000 + 350_000 + 8_000) / 1e6)
+    md = (tmp_path / "allow-out" / "report.md").read_text()
+    assert "## Prices used" in md and "[--allow-recorded-price-for]" in md
+
+
+@pytest.mark.parametrize("argv", [
+    ["--study-price", "nope"], ["--study-price", f"{CHEAP}=1"], ["--study-price", f"{CHEAP}=a,b"],
+    ["--study-price", f"{CHEAP}=-1,1"], ["--allow-recorded-price-for", CAP],
+    ["--study-price", f"{CHEAP}=1,1", "--study-price", f"{CHEAP}=2,2"],
+    ["--study-price", f"{CHEAP}=1,1", "--allow-recorded-price-for", CHEAP],
+])
+def test_malformed_study_prices_fail_as_input_errors(tmp_path, argv):
+    code, _ = run(tmp_path, "full", *scen("null"), *FAST, "--seed", PLAN_SEED, *argv)
+    assert code == 1
+
+
+def test_study_prices_json_equals_the_flags(tmp_path):
+    f = tmp_path / "prices.json"
+    f.write_text(json.dumps({CHEAP: {"input": 1, "output": 1}, CAP: [3, 15]}))
+    _, a = full(tmp_path, *scen("d_win"), *FAST, *STUDY, name="flags")
+    _, b = full(tmp_path, *scen("d_win"), *FAST, "--study-prices", str(f), name="json")
+    assert a["gates"] == b["gates"] and a["pricing"] == b["pricing"]
+
+
+@pytest.mark.parametrize("mode", ["full", "trial"])
+def test_priced_call_without_tokens_refuses_naming_no_spec_or_arm(tmp_path, capsys, mode):
+    rows, recs = trial_inputs() if mode == "trial" else scen("d_win")
+    bad = next(o for o in recs if o["application_id"] == "b121-d-switchyard" and o["chosen"] == CAP)
+    bad["completion_tokens"] = None
+    extra = (*FAST, "--seed", PLAN_SEED) if mode == "full" else ()
+    code, _ = run(tmp_path, mode, rows, recs, *extra, *STUDY)
+    err = capsys.readouterr().err
+    assert code == 2 and "1 call(s)" in err and CAP in err
+    for leak in ("S0", "'D'", "/D", "D/", "switchyard", bad["request_id"], bad["session"]):
+        assert leak not in err
+    # Without study prices nothing is recomputed, so the same file still scores.
+    code, _ = run(tmp_path, mode, rows, recs, *extra, name="plain")
+    assert code == 0
+
+
+def test_recorded_and_study_views_are_both_reported(tmp_path):
+    code, rep_ = full(tmp_path, *scen("d_win"), *FAST, *STUDY)
+    s = rep_["sensitivity"]
+    assert set(s["views"]) == {"warm_prefix", "cold_on_switch", "recorded_cost", "recorded_warm_prefix",
+                               "recorded_cold_on_switch", "s5e_gateway_infra_as_failure",
+                               "mechanical_rule_failed-only"}
+    assert s["view_cost_basis"] == {"warm_prefix": "study", "cold_on_switch": "study",
+                                    "recorded_cost": "recorded", "recorded_warm_prefix": "recorded",
+                                    "recorded_cold_on_switch": "recorded",
+                                    "s5e_gateway_infra_as_failure": "study",
+                                    "mechanical_rule_failed-only": "study"}
+    assert s["cost_views"]["basis"] == "study" and s["cost_views"]["recorded_views"] == "computed"
+    v = {k: s["views"][k]["gate2"]["V_usd_per_task"] for k in ("warm_prefix", "cold_on_switch")}
+    assert v["warm_prefix"] > v["cold_on_switch"] > rep_["gates"]["gate2"]["V_usd_per_task"]
+    assert s["views"]["recorded_cost"]["c_D_usd"] != rep_["gates"]["c_D_usd"]
+    md = (tmp_path / "in-out" / "report.md").read_text()
+    assert "## Gates (study prices)" in md and "| recorded_cost (recorded cost) |" in md
+    assert f"{CAP}: study, in 3.0000, out 15.0000" in md
+
+
+def test_a_wrong_study_price_changes_v(tmp_path):
+    """Mutation check: V must move with the price, by exactly the hand-computed amount."""
+    _, right = full(tmp_path, *scen("d_win"), *FAST, *STUDY, name="right")
+    _, wrong = full(tmp_path, *scen("d_win"), *FAST, "--study-price", f"{CHEAP}=1,1",
+                    "--study-price", f"{CAP}=6,15", name="wrong")
+    g, w = right["gates"], wrong["gates"]
+    assert g["gate2"]["V_usd_per_task"] == pytest.approx(
+        (g["s_D"] - g["s_A"]) * 20 - (g["c_D_usd"] - g["c_A_usd"]))
+    # Doubling the capable input price adds 350k x $3/1M to each D task, and takes it off V.
+    assert g["gate2"]["V_usd_per_task"] - w["gate2"]["V_usd_per_task"] == pytest.approx(350_000 * 3 / 1e6)
+    assert g["gate2"]["ci90_usd"] != w["gate2"]["ci90_usd"]
+    assert right["sensitivity"]["views"]["recorded_cost"] == wrong["sensitivity"]["views"]["recorded_cost"]
+
+
+def test_reconciliation_stays_on_recorded_cost_under_study_prices(tmp_path):
+    rows, recs = scen("null")
+    totals = {app: sum(o["cost_usd"] for o in recs if o["application_id"] == app) for app in build.APP.values()}
+    usage = tmp_path / "usage.csv"
+    usage.write_text("application_id,cost_usd\n" + "".join(f"{a},{t}\n" for a, t in totals.items()))
+    _, rep_ = full(tmp_path, rows, recs, *FAST, *STUDY, "--usage-export", str(usage))
+    r = rep_["s5_1_reconciliation"]
+    assert r["checked"] and r["mismatched_arms"] == [] and r["cost_basis"] == "recorded"
+
+
+def test_trial_projection_stays_on_recorded_cost(tmp_path):
+    _, plain = trial(tmp_path, *trial_inputs(), name="plain")
+    # A capable price so high that a study-price projection would blow B's cap.
+    code, rep_ = trial(tmp_path, *trial_inputs(), "--study-price", f"{CHEAP}=1,1",
+                       "--study-price", f"{CAP}=100,100", name="study")
+    assert code == 0 and rep_["stop_rules"] == plain["stop_rules"]
+    for a in ba.ARMS:
+        assert rep_["cost"][a]["projected_study_token_usd"] == plain["cost"][a]["projected_study_token_usd"]
+    assert rep_["cost"]["B"]["study_price_projected_usd"] > ba.ARM_CAP_USD["B"]
+    assert "recorded" in rep_["cost_basis"] and rep_["pricing"]["basis"] == "study"
+
+
+@pytest.mark.parametrize("variant", range(6))
+def test_trial_seal_holds_with_study_prices(tmp_path, capsys, variant):
+    rows, recs = _committed_trial()
+    base = _outputs(tmp_path, rows, recs, "base", capsys, *STUDY)
+    other = _outputs(tmp_path, _vary(rows, variant), recs, f"v{variant}", capsys, *STUDY)
+    assert base == other and base[0] == 0
+    for text in (base[1], base[2]["trial.json"].decode()):
+        assert "study price" in text
+        for sealed in ("9/10", "8/10", "s_D", "D_success", "B_success", "success_rate"):
+            assert sealed not in text
+        assert "gate" not in text.lower()
+    # The trial still sees A: varying A changes the study-price output.
+    a = _outputs(tmp_path, _vary(rows, 1, arms=("A",)), recs, "a", capsys, *STUDY)
+    assert a[1] != base[1]
