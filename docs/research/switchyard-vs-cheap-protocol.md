@@ -263,7 +263,10 @@ V's 90% interval is above 0. The $20 per failed task is the owner's figure.
   `prompt_tokens`, `completion_tokens`, `cached_prompt_tokens`, `chosen`.
 - **Per task:** the sum over the attempt's calls, joined by the `session` column. DevFoundry
   sends a unique `x-routeforge-session` label per spec × arm attempt (for ci-repair, both
-  steps share the label).
+  steps share the label). Every RouteForge call carrying the attempt's session counts, including
+  opencode's session-title call. DevFoundry's `model_calls` and token totals count agent
+  steps only, so they run one call short (seen at s0: 8 vs 7 on D, 7 vs 6 on B). RouteForge's
+  rows are the cost and token source.
 - **Cross-check:** `usage_records` per app over the run window, and each token's
   `spent_usd` from `GET /admin/applications/{id}`. The three must agree within rounding;
   a gap is reported.
