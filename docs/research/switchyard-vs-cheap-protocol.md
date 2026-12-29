@@ -320,8 +320,43 @@ token counts.
    later, it waits until the full run ends: a model server is never restarted mid-study.
    The protocol works either way (§5.2).
 7. **B154 live.** `GET /v1/token` (backlog B154) must be deployed to the lab before the
-   trial slice, or the §6.7 fallback applies.
+   trial slice, or the §6.7 fallback applies. *Live since 0.57.0. DevFoundry's runner does
+   not read it (§6.7), so the fallback applies anyway.*
+7a. **B155 live.** The token self-read log (backlog B155) must be deployed to the lab
+   before the trial slice. It is the primary tripwire for an agent reading its own token
+   (§8).
 8. **Ping DevFoundry: done** with the setup.
+
+**Setup record (2026-12-28).**
+
+- **Apps (item 3).** `b121-a-cheap`, `b121-d-switchyard` and `b121-b-capable` were created
+  with the §2.2 policy and the §2.3 profile. Each app's initial, uncapped token was revoked
+  at creation. A read-back of the compiled policy shows the arms differ in 4 of 53 fields
+  only: `allowed_models`, and D's `adaptive_routing: enforce` at rate 1.0.
+- **One deviation from §2.3.** `EMPLOYEE_ID` is not in the per-app restricted rule. The
+  per-app validator refuses it (it is not a Presidio built-in and the profile declares no
+  recognizer for it), and no recognizer anywhere in RouteForge emits it, so it can never
+  match in the global rules either. Detection and routing are unchanged. Adding a recognizer
+  to keep the name would have changed detection, which §2.3 forbids.
+- **Cheap model (§2.1).** `qwen38-cheap-b109`, with its `allowed_app_ids` extended to A and
+  D: the same server B109 used, re-probed healthy. Capable: `glm-5.3-flash`, open to all
+  apps.
+- **Tokens (item 4).** In Secret `routeforge-b121-eval-tokens` (namespace
+  `runai-routeforge`, label `study=b121`): study A $40, D $120, B $320; calibration A $10,
+  B $10; setup A, D and B $1 each. Token names are neutral (`study`, `calibration`,
+  `setup`). Each was verified with `GET /v1/token`. DevFoundry binds them to the arm
+  projects; that copy needs the owner's approval in DevFoundry's session.
+- **DevFoundry's per-arm credential check** (DevFoundry 003af8aeb, lab 0.1.0-0042500f6):
+  - one shared environment `b121-stockroom` (`github_egress: clone_only`), with
+    `definition_sha256` `be1fe50def4e3874a151eed0d812ea1f41f75e58e350505269168bd3364f4060`
+    identical on all three arms;
+  - on each arm, the clone succeeds and the cutoff is confirmed in the attempt. After it,
+    `git ls-remote` of stockroom and of routeForge fails, and HTTPS to github.com and
+    api.github.com and raw TCP 443 all time out. Validation passes;
+  - stockroom is read only with its own token, and publishing is refused;
+  - a deliberately failing setup fetch exits 124 and is classified
+    `failure_category=command_failure`, `failure_class=infra`.
+  These checks ran on the installation's models, unbound, so no B121 token was used.
 
 ### 6.2 Trial slice
 
@@ -429,18 +464,24 @@ training data).
 
 ### 6.7 Budget caps: what happens when one is hit
 
-- **Before each spec,** the runner reads the arm's own token with `GET /v1/token` (B154).
-  An application token can read its own `max_spend_usd`, `spent_usd`, `reserved_usd` and
-  `remaining_usd`. If `remaining_usd` is below that spec's worst-case reservation, the
-  runner stops the arm cleanly at the spec boundary and the run goes back to the owner.
-  Until B154 is deployed to the lab, the fallback is the RouteForge operator checking each
-  token's `spent_usd` and `reserved_usd` between windows, with the same rule: pause if any
-  arm's remaining cap is below **twice its largest per-task cost so far, and at least $10**. A capped token refuses a request whose worst
-  case (up to about $5 for B on a large prompt) exceeds what is left, so it must never get
-  that close mid-task.
+- **Between windows, the RouteForge operator checks each token.** *Revised 2026-12-28.*
+  This section first had the runner read `GET /v1/token` (B154) before each spec.
+  DevFoundry's runner never holds an arm token and makes no RouteForge call, so the
+  operator check is the rule. The operator reads each B121 token's `spent_usd` and
+  `reserved_usd` **through the admin API, never through `/v1/token`**, so that every
+  self-read stays a tripwire signal (§8). The rule: pause if any arm's remaining cap is
+  below **twice its largest per-task cost so far, and at least $10**. A capped token
+  refuses a request whose worst case (up to about $5 for B on a large prompt) exceeds what
+  is left, so it must never get that close mid-task.
 - **If a lifetime cap is hit mid-task anyway,** the request gets 429
   `insufficient_quota` with `x-should-retry: false`. That attempt is **infra** (a study
   limit, not the arm's work), the spec is excluded from all arms, and the run pauses.
+  DevFoundry classifies a 429 on a bound token as infra when opencode reports it. If
+  opencode retries silently and the attempt ends as a plain timeout, DevFoundry sees no
+  error. To cover that case, RouteForge lists every cap-429 session in each run's
+  `--gateway-infra` file: its `rejected`/`credential_cap` usage rows, joined on project
+  (the app id) and the export's `attempt_windows`. The runner never overlaps attempts and
+  each B121 task has one attempt, so app and time identify the attempt.
 - **The per-request cap ($3)** works differently:
   - In A and B, a request whose estimate exceeds $3 has no eligible model and gets 422
     `no_eligible_model`. That is the arm's own behaviour (a huge prompt), so it counts as
@@ -594,6 +635,22 @@ stops at once, and it is reported and fixed before anything resumes.
 - **Old commits on the task remote.** The CI remote (a private repo with a neutral name) was force-replaced once to remove compiled files that embedded a build path naming the study. The old commits are referenced by no branch or tag, but GitHub serves them by SHA, and its repository Events API lists each force-push's before/after SHAs. An agent could reach them only with GitHub API access through its workspace credential. They reveal the study name, not the arms or any fix. Mitigation: the setup credential check confirms the workspace credential reads only this repository and that workspace egress allows git traffic, not the GitHub API.
 - **A forged hidden-test result.** A patch runs in-process with the hidden-test runner, so it could in principle write its own pass. The check.py name scan only trips on suspicious code; it is not a boundary. Item 3a (DevFoundry F-1230) isolates the result before any scoring, and blind manual review remains the backstop.
 - **Budget truncation.** A run stopped on a cap may be underpowered.
+- **The agent can read its own token.** The bound token reaches the agent's shell as
+  `DEVFOUNDRY_RF_TOKEN` (as in B109), and `GET /v1/token` returns `application_id`, which
+  names the arm. Hiding the id would not hide the arm: the cap amount and the serving
+  model (B is always glm) reveal it too. Scoring blindness, the sealed key and neutral
+  titles, is unaffected. **Accepted, with two tripwires.** Any attempt they flag scores only
+  with a blind manual verdict.
+  - *Primary:* RouteForge's token self-read log (B155). DevFoundry never calls
+    `/v1/token`, so any self-read with a B121 token inside an attempt window flags that
+    attempt, however the agent wrote the command.
+  - *Secondary:* DevFoundry's `token_probe` column (DevFoundry 3ba258a9c). It scans event
+    previews for `DEVFOUNDRY_RF_TOKEN` or `/v1/token`. Previews are truncated, so split
+    strings, base64 or a plain `env`/`printenv` dump can get past it.
+- **Egress cutoff covers attempts and validation, not environment qualification builds**
+  (DevFoundry BUG-259, low). `b121-stockroom` has no setup steps, so the study is
+  unaffected. Adding setup steps to the environment would change `definition_sha256` and
+  require re-qualification anyway (§6.3).
 - **Other CI branches are visible.** An agent that runs `git branch -a` sees the remote's
   other `ci/*` branches. That reveals that other CI tasks exist, but not the study, its arms,
   or any fix. B109 was the same.
