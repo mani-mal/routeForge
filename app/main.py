@@ -175,6 +175,19 @@ async def _observation_loop(app: FastAPI) -> None:
                 except Exception:
                     logging.getLogger("serving.routing").warning(
                         "routing outcomes prune failed", exc_info=True)
+            # B155: the token self-read log is study substrate like the
+            # outcomes, so it keeps the same `outcomes.retention_days`. Its
+            # writes are not gated by `outcomes.enabled`, so neither is this.
+            try:
+                async with app.state.db.session() as s:
+                    n = await apps_store.prune_token_self_reads(
+                        s, older_than_days=outcomes_cfg.retention_days)
+                    await s.commit()
+                logging.getLogger("serving.api").info(
+                    "token self-reads pruned rows=%d", n)
+            except Exception:
+                logging.getLogger("serving.api").warning(
+                    "token self-read prune failed", exc_info=True)
 
 
 async def prune_trajectory_envelopes(app: FastAPI) -> int:

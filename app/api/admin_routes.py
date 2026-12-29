@@ -2917,6 +2917,59 @@ async def export_outcomes(
         media_type="application/x-ndjson")
 
 
+# --- token self-read log (B155) ----------------------------------------------
+#
+# GET /admin/token-self-reads lists the content-free `token_self_reads` rows
+# (one per successful GET /v1/token), so a study can flag a read stamped inside
+# an attempt's window. Admin session only: a service credential may issue the
+# tokens being audited, so it does not read this log.
+
+_SELF_READS_DEFAULT_LIMIT = 10_000
+_SELF_READS_MAX_LIMIT = 100_000
+
+
+@admin_router.get("/token-self-reads")
+async def list_token_self_reads(
+        request: Request, application_id: list[str] | None = Query(None),
+        since: str | None = None, until: str | None = None,
+        limit: int = _SELF_READS_DEFAULT_LIMIT,
+        after_at: str | None = None, after_id: int | None = None,
+        _: str = Depends(require_admin)) -> dict:
+    """Ordered by (`at`, `id`). `application_id` may repeat or be
+    comma-separated; `since`/`until` are ISO-8601 (naive = UTC; 422 when
+    unparseable or reversed). `limit` defaults to 10000; above 100000 is a
+    422, never a silent clamp. `has_more` says rows were left out; pass the
+    response's `next_after_at` / `next_after_id` back as `after_at` /
+    `after_id` (with the same filters) for the next page -- keyset paging,
+    so a paged export returns every row exactly once."""
+    if limit < 1 or limit > _SELF_READS_MAX_LIMIT:
+        raise HTTPException(422, f"limit must be between 1 and {_SELF_READS_MAX_LIMIT}")
+    since_dt, until_dt = _parse_export_dt(since), _parse_export_dt(until)
+    if since_dt is not None and until_dt is not None and since_dt > until_dt:
+        raise HTTPException(422, "since must not be after until")
+    if (after_at is None) != (after_id is None):
+        raise HTTPException(422, "after_at and after_id go together")
+    after = None
+    if after_at is not None:
+        after = (_parse_export_dt(after_at), after_id)
+    app_ids = sorted({a.strip() for raw in application_id or () for a in raw.split(",")
+                      if a.strip()}) or None
+    async with request.app.state.db.session() as session:
+        rows = await store.list_token_self_reads(
+            session, application_ids=app_ids, since=since_dt, until=until_dt,
+            limit=limit + 1, after=after)
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    last = rows[-1] if has_more else None
+    return {"object": "list", "data": [
+        {"token_id": r.token_id, "application_id": r.application_id,
+         "at": _export_iso(r.at), "user_agent": r.user_agent, "session": r.session}
+        for r in rows],
+        "has_more": has_more,
+        "next_after_at": _export_iso(last.at) if last else None,
+        "next_after_id": last.id if last else None}
+
+
 # --- policy simulator snapshot (P3a) -----------------------------------------
 
 @admin_router.get("/config-snapshot")

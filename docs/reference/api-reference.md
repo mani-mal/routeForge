@@ -628,6 +628,19 @@ cleanly before the cap refuses a request mid-task.
   (`event: token_self_read_unauthorized`, `request_id`, `reason`), never the
   bearer; it is not counted in `routeforge_requests`. A ledger read failure for a capped token is
   `503 admission_unavailable` with `Retry-After: 5` (never a guessed figure).
+- **Self-read log (B155).** Each `200` writes one row to the `token_self_reads`
+  table: `token_id`, `application_id`, `at` (UTC), and the `User-Agent` and
+  `x-routeforge-session` header values (each cut to 200 characters, `null` when
+  absent). Any credential-shaped text in either (`rf_<env>_…`, and the caller's
+  own secret even without its prefix) is stored as `[token]`. No IP, no other header, never the token or its hash. A refusal
+  (401, 403, 503) writes nothing. The write is best effort: if it fails the
+  response is the same `200` and one WARNING line
+  (`event: token_self_read_record_failed`) is logged with `token_id`,
+  `application_id`, the `at` the row would have had, a fresh `request_id` and
+  the error class, so a lost read can still be placed on an attempt. Never the
+  token or the header text.
+  Rows are pruned after `serving.yaml` `outcomes.retention_days` (default 90).
+  Read them with [`GET /admin/token-self-reads`](#get-admintoken-self-reads-admin-b155).
 - **Not a model request.** No policy gate (there is no content), no admission
   ticket or `max_rpm`/`max_tpm` charge, no usage row, no `routing_outcomes`
   row, no credential reservation. The response never carries the token's
@@ -694,6 +707,45 @@ Errors use FastAPI's `{"detail": ...}` shape, like the rest of `/admin/*`. The r
 hold ids, enum values, numbers, entity types and version hashes only, never request or
 response text. Line format, columns and an example:
 [`routing-outcomes.md`](./routing-outcomes.md) §7.
+
+---
+
+## `GET /admin/token-self-reads` (admin) (B155)
+
+Admin session only (`401` without it; an app token or a service credential is
+also `401`). Lists the `token_self_reads` rows, one per successful
+[`GET /v1/token`](#get-v1token-b154), ordered by `at` — so a study can tell its
+runner's reads (between attempts) from a read made during an attempt by
+anything else holding the token.
+
+| Parameter | Default | Notes |
+|---|---|---|
+| `application_id` | all | repeat it or comma-separate it (`?application_id=a,b`) |
+| `since`, `until` | unbounded | ISO-8601, inclusive; no offset means UTC; unparseable or `since` > `until` is `422` |
+| `limit` | `10000` | 1 to 100 000; outside that is `422` (never silently lowered) |
+| `after_at`, `after_id` | none | the previous page's `next_after_at` / `next_after_id`; give both or neither (`422`) |
+
+```json
+{"object": "list", "data": [
+  {"token_id": "tok_…", "application_id": "my-app",
+   "at": "2026-12-28T08:00:00.123456+00:00",
+   "user_agent": "study-runner/1.0", "session": "attempt-7"}],
+ "has_more": true, "next_after_at": "2026-12-28T08:00:00.123456+00:00",
+ "next_after_id": 4812}
+```
+
+Content-free: ids, an instant, and two header values cut to 200 characters.
+
+**Paging.** `has_more: true` means rows matched that this page left out. To get
+the next page, repeat the call with the same filters plus
+`after_at=<next_after_at>&after_id=<next_after_id>`; stop when `has_more` is
+`false` (both `next_*` are then `null`). The cursor is a keyset on (`at`, `id`),
+so a paged export returns every row exactly once, in order. **An export is
+complete only when the last page says `has_more: false`.**
+
+A read still being committed when the cursor passes its `at` can be missed by that
+export (a window of milliseconds; the next export includes it). For a complete
+audit, set `until` a few seconds in the past.
 
 ---
 

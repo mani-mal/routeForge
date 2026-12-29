@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import os
+import re
 import uuid
 
 from sqlalchemy import (
@@ -20,7 +21,8 @@ from app.apps.db import AUTH_STAMP_OPTION
 from app.apps.models import (
     Application, AppPolicy, AppRecognizer, AppSensitivityRule, AppToken,
     EndpointObservation, ModelQuality, ModelQualityBound, OnboardedModel, OutcomeFeedback,
-    RequestSnapshot, RoutingOutcome, ServiceCredential, USAGE_REASONS, UsageRecord, utcnow,
+    RequestSnapshot, RoutingOutcome, ServiceCredential, TOKEN_SELF_READ_TEXT_MAX, TokenSelfRead,
+    USAGE_REASONS, UsageRecord, utcnow,
 )
 from app.api.history import _LOCAL_PROVIDERS
 from app.apps.privacy import AppPrivacyProfile, SensitivityRuleView
@@ -390,6 +392,83 @@ async def prune_observations(session: AsyncSession, *,
     cutoff = utcnow() - dt.timedelta(hours=older_than_hours)
     result = await session.execute(
         delete(EndpointObservation).where(EndpointObservation.ts < cutoff))
+    return result.rowcount
+
+
+# --- token self-reads (B155: token_self_reads) -------------------------------
+#
+# Content-free: token id, application id, instant, and the caller's
+# User-Agent / x-routeforge-session values cut to TOKEN_SELF_READ_TEXT_MAX.
+# Never the token value or hash, never an IP.
+
+
+# Any RouteForge credential (app token or service credential), not only the
+# caller's own: a header must never carry one into the table.
+_CREDENTIAL_RE = re.compile(r"rf_[a-z]+_[A-Za-z0-9_-]{16,}")
+
+
+def _self_read_text(value: str | None, bearer: str | None) -> str | None:
+    """A header value as stored: the caller's own bearer (whole, and its
+    secret part without the `rf_<env>_` prefix) and any other
+    `rf_<env>_…`-shaped credential replaced by `[token]`, then cut to
+    TOKEN_SELF_READ_TEXT_MAX. Empty -> NULL."""
+    if not value:
+        return None
+    if bearer:
+        value = value.replace(bearer, "[token]")
+        parts = bearer.split("_", 2)
+        if len(parts) == 3 and parts[0] == "rf" and len(parts[2]) >= 16:
+            value = value.replace(parts[2], "[token]")
+    value = _CREDENTIAL_RE.sub("[token]", value)
+    return value[:TOKEN_SELF_READ_TEXT_MAX]
+
+
+async def record_token_self_read(session: AsyncSession, *, token_id: str,
+                                 application_id: str, user_agent: str | None,
+                                 session_header: str | None,
+                                 bearer: str | None = None,
+                                 at: dt.datetime | None = None) -> None:
+    """Add one `token_self_reads` row (caller commits). `bearer` is used
+    only to scrub itself from the header values; it is never stored."""
+    session.add(TokenSelfRead(
+        token_id=token_id, application_id=application_id, at=at or utcnow(),
+        user_agent=_self_read_text(user_agent, bearer),
+        session=_self_read_text(session_header, bearer)))
+
+
+async def list_token_self_reads(session: AsyncSession, *,
+                                application_ids: list[str] | None,
+                                since: dt.datetime | None, until: dt.datetime | None,
+                                limit: int,
+                                after: tuple[dt.datetime, int] | None = None
+                                ) -> list[TokenSelfRead]:
+    """Self-reads in [since, until] (either bound optional), optionally for
+    these applications only, ordered by (at, id), at most `limit` rows.
+    `after` is the last (at, id) of the previous page: keyset paging, so
+    every row is returned exactly once across pages."""
+    stmt = select(TokenSelfRead)
+    if application_ids:
+        stmt = stmt.where(TokenSelfRead.application_id.in_(application_ids))
+    if since is not None:
+        stmt = stmt.where(TokenSelfRead.at >= since)
+    if until is not None:
+        stmt = stmt.where(TokenSelfRead.at <= until)
+    if after is not None:
+        after_at, after_id = after
+        stmt = stmt.where(or_(
+            TokenSelfRead.at > after_at,
+            and_(TokenSelfRead.at == after_at, TokenSelfRead.id > after_id)))
+    stmt = stmt.order_by(TokenSelfRead.at, TokenSelfRead.id).limit(limit)
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def prune_token_self_reads(session: AsyncSession, *,
+                                 older_than_days: float) -> int:
+    """Delete self-read rows older than the retention window (caller
+    commits). Returns the number of rows deleted."""
+    cutoff = utcnow() - dt.timedelta(days=older_than_days)
+    result = await session.execute(
+        delete(TokenSelfRead).where(TokenSelfRead.at < cutoff))
     return result.rowcount
 
 

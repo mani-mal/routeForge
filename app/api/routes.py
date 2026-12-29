@@ -402,7 +402,8 @@ async def token_self(request: Request) -> dict:
     request: no policy gate (there is no content), no admission ticket, no
     rate-limit charge, no usage or routing_outcomes row, no credential
     reservation. It describes the calling token only: never another token,
-    never the secret or its hash, never another application's data.
+    never the secret or its hash, never another application's data. B155:
+    each 200 writes one content-free `token_self_reads` row (best effort).
 
     Spend comes from the same ledger read the admin view uses
     (`CredentialLedger.spend`): `spent_usd` is settled spend plus lapsed
@@ -451,10 +452,39 @@ async def token_self(request: Request) -> dict:
     remaining = None if cap is None else max(0.0, float(cap) - spent - reserved)
     # Exactly these fields. Not the token's workload or alias scope: an
     # operator label (e.g. a study arm) must not be readable by the holder.
-    return {"object": "token", "token_id": scope.token_id, "application_id": tenant,
+    body = {"object": "token", "token_id": scope.token_id, "application_id": tenant,
             "name": name, "max_spend_usd": cap, "spent_usd": spent,
             "reserved_usd": reserved, "remaining_usd": remaining,
             "as_of": dt.datetime.now(dt.timezone.utc).isoformat()}
+    await _record_token_self_read(request, scope.token_id, tenant)
+    return body
+
+
+async def _record_token_self_read(request: Request, token_id: str,
+                                  application_id: str) -> None:
+    """B155: one `token_self_reads` row per successful `GET /v1/token`, so a
+    study can tell a read made between attempts (its runner) from one made
+    during an attempt (whatever else holds the token). Best effort: any
+    failure never changes the 200, and is logged with what a study needs to
+    place the lost read -- `token_id`, `application_id`, the instant the row
+    would have carried, a fresh `request_id` (this route has no other) and
+    the error class -- but never the token value or the header text.
+    Only the success path calls this; every refusal above raises first."""
+    at = dt.datetime.now(dt.timezone.utc)
+    try:
+        async with request.app.state.db.session() as session:
+            await store.record_token_self_read(
+                session, token_id=token_id, application_id=application_id,
+                user_agent=request.headers.get("user-agent"),
+                session_header=request.headers.get("x-routeforge-session"),
+                bearer=_bearer(request) or None, at=at)
+            await session.commit()
+    except Exception as e:
+        logging.getLogger("serving.api").warning(json.dumps(
+            {"event": "token_self_read_record_failed", "route": "/v1/token",
+             "request_id": f"req-{uuid.uuid4().hex}", "token_id": token_id,
+             "application_id": application_id, "at": at.isoformat(),
+             "error": type(e).__name__}, sort_keys=True))
 
 
 def _bearer(request: Request) -> str:
