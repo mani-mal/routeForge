@@ -53,9 +53,9 @@ Three arms. C (the plain router) is dropped: B109 already settled D against C.
   `onprem_only`, and `allowed_models` names on-prem endpoints only. A cloud candidate is
   filtered out before scoring (CLAUDE.md rule 3).
 - **Cheap:** the same Qwen3.8-27B server B109 used as its cheap tier
-  (`qwen38-cheap-b109`, tier `cheap`). Its `allowed_app_ids` is extended to the three B121
-  apps, or the server is onboarded once more as `qwen38-cheap-b121`. Either way it is the
-  same server, and the choice is recorded at setup.
+  (`qwen38-cheap-b109`, tier `cheap`). Its `allowed_app_ids` is extended to A and D. It is
+  not onboarded again under another slug: the analysis treats any other cheap slug as a
+  constraint violation.
 - **Capable:** `inkling-2-mini`, tier `mid`. *Amended 2026-12-29 (owner).* The protocol
   first named `glm-5.3-flash`, B109's capable model. Its server no longer runs anywhere in
   the cluster (last served 2026-11-30), and no GPU is free to bring it back. Inkling is the
@@ -296,11 +296,12 @@ of that from cache. A single-model arm keeps a warm prefix all session. D pays a
 prefix on the first call after each tier switch, because the other server has never seen
 that history.
 
-- **Recorded cost (primary).** What RouteForge metered. The lab rows declare no cached-input
-  price, so every input token is billed at the full input rate (the pricing code's rule:
-  no cached price, no discount). Warm and cold cost the same. This is the figure the
-  budget is measured in, and the gates use it. It is also the least favourable to D in V,
-  because discounts shrink every cost difference.
+- **Full input rate (primary).** No cached-input price is declared, so every input token is
+  billed at the full input rate (the pricing code's rule: no cached price, no discount).
+  Warm and cold cost the same. The gates use this view **at study prices (§5.1)**. It is
+  the least favourable to D in V, because discounts shrink every cost difference. The same
+  view at *recorded* (lab) prices is the figure the budget is measured in, and it is
+  reported as a sensitivity view.
 - **Warm prefix (sensitivity).** Cached input priced at 10% of the input price (the ratio
   `config/pricing.yaml` uses for its one cached-input price). Every call after the first in
   a session is discounted on its cached prefix, in every arm, including D across switches.
@@ -593,8 +594,9 @@ app, never dropped; in-window orphan cost above $0.01 is flagged.
   their verdicts are never computed. It exits 3 if any rule fires.
 - `--mode full` (§7.2): applies the §5a/§6.7 exclusions (the §5a mechanical rule on every
   session, whatever its outcome), the §9 item 3a isolation exclusion and the manual-review
-  exclusion, checks the validity rules, and gives the verdict on recorded cost, the
-  sensitivity views (§5e, warm prefix, cold on switch), the secondary measures and the
+  exclusion, checks the validity rules, and gives the verdict at the pinned study prices
+  (§5.1), with the sensitivity views (recorded cost, §5e, warm prefix, cold on switch),
+  the secondary measures and the
   §5g summary, in `report.json` and `report.md`. It exits 4 on a constraint violation.
 - If the export has no `scripted_check_isolation` column, it refuses to score (exit 2).
   The exception is `--allow-missing-isolation`, which stamps the report "NOT ISOLATED, not
@@ -610,7 +612,9 @@ runs**.
 
 1. Apply §5a exclusions. Count them.
 2. Check the validity rules (§7.3).
-3. Compute gates 1 and 2 on recorded cost. That is the verdict.
+3. Compute gates 1 and 2 at the pinned study prices (§5.1). That is the verdict. If any
+   call's hops are ambiguous (`ambiguous_hop_calls` > 0), gate 2 passes only if V's lower
+   bound passes both with and without the larger plausible cost of those calls.
 4. Compute the sensitivity views: §5e gateway-infra as failure; warm prefix; cold on switch.
    If a view would change the verdict, say so. It does not change the verdict.
 5. Secondary measures (§4).
