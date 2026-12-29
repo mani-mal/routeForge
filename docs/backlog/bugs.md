@@ -504,11 +504,13 @@ a dead endpoint without sending a request.
 `model_liveness.enabled` is false) sends each enabled onboarded model one
 `GET {endpoint}/models` every `interval_s` (default 300 s + up to 10% jitter), with the key
 resolved as `probe_endpoint` does, a `timeout_s` (5 s) timeout and at most
-`max_concurrency` (4) at once. A `nemoguard_jailbreak_detect` guard row falls back to
+`max_concurrency` (4) at once, under a hard total deadline per check and a 1 MiB body
+cap. A `nemoguard_jailbreak_detect` guard row falls back to a status-only
 `GET .../v1/health/ready` on a 404; other guard rows are checked like chat rows. It never
 sends a chat completion. The state is in memory per replica (`up | down | unknown`,
 `last_ok_at`, `last_checked_at`, `consecutive_failures`, and `last_error_kind` from a closed
-set, never an error string). Shown as `liveness` on each `GET /admin/infra/models` row (and
+set, never an error string), held as an immutable copy-on-write map so `/health`'s
+threadpool reads never race the loop. Shown as `liveness` on each `GET /admin/infra/models` row (and
 a console badge), as `models_unreachable` + `model_liveness` on `/health` (a count only;
 `status` and the HTTP code unchanged), and as the `routeforge_model_liveness_models{state}`
 gauge. **Observational only:** it never writes the DB, `enabled`, `probe_status`, the

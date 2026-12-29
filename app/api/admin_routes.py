@@ -2759,11 +2759,13 @@ async def list_content_guard_presets(request: Request,
             "presets": presets}
 
 
-def _liveness_dict(request: Request, slug: str) -> dict | None:
+def _liveness_dict(request: Request, slug: str, enabled: bool) -> dict | None:
+    """A disabled row is never checked, so it reads `unknown` even if this
+    replica's tracker still holds an entry from before it was disabled."""
     if getattr(request.app.state, "model_liveness_checker", None) is None:
         return None
     tracker = getattr(request.app.state, "model_liveness", None)
-    entry = tracker.get(slug) if tracker is not None else None
+    entry = tracker.get(slug) if (tracker is not None and enabled) else None
     if entry is None:
         from app.apps.liveness import LivenessEntry
         entry = LivenessEntry()
@@ -2798,7 +2800,7 @@ async def list_onboarded_models(request: Request,
             # B156: THIS replica's observational liveness (null when the
             # check is off). `unknown` = not checked yet, or disabled rows,
             # which are never checked. Never feeds `enabled`/`probe_status`.
-            d["liveness"] = _liveness_dict(request, m.slug)
+            d["liveness"] = _liveness_dict(request, m.slug, bool(m.enabled))
             rows.append(d)
         return rows
 

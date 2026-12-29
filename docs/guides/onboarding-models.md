@@ -360,21 +360,24 @@ The **liveness check** covers that gap. Every `model_liveness.interval_s` (defau
 plus up to 10% jitter), each replica sends each *enabled* onboarded model one
 `GET {endpoint}/models`, with the key resolved the way the probe resolves it (stored key,
 else the value of `api_key_env`). It never sends a chat completion or anything else that
-runs inference. Checks are bounded by `timeout_s` (default 5 s) and `max_concurrency`
-(default 4). A guard row with protocol `nemoguard_jailbreak_detect` falls back to
-`GET .../v1/health/ready` on a 404, as the probe does; every other guard row is checked like
+runs inference. Each check has a hard total deadline of `timeout_s` (default 5 s), reads
+at most 1 MiB of the `/models` body (more is `bad_response`), and at most
+`max_concurrency` (default 4) run at once. A guard row with protocol `nemoguard_jailbreak_detect` falls back to
+`GET .../v1/health/ready` on a 404, as the probe does (status code only; the body is never
+read); every other guard row is checked like
 a chat row. YAML cloud-pool models are not checked.
 
 The result is kept **in memory, per replica**:
 `{state: up | down | unknown, last_ok_at, last_checked_at, consecutive_failures,
 last_error_kind}`. `last_error_kind` is one of `timeout`, `connect`, `http_4xx`,
 `http_5xx`, `auth`, `bad_response`, `model_not_served` (the server answered but no longer
-lists the slug), never an error message. A model is `down` after one failed check and `up`
-again after one good one. It is shown on:
+lists the slug), never an error message. A newly enabled model is `unknown` until its first
+check. A model is `down` after one failed check and `up` again after one good one. It is shown on:
 
 - `GET /admin/infra/models`, as each row's `liveness` (a red "not answering" badge on the
   console's Infrastructure page);
-- `/health`, as a count only: `models_unreachable` and `model_liveness: "degraded"`.
+- `/health`, as a count only: `models_unreachable` and `model_liveness: "degraded"`
+  (`"pending"` before this replica's first sweep finishes).
   `status` and the HTTP code are unchanged, so a dead backend never restarts the API pod;
 - `/metrics`, as `routeforge_model_liveness_models{state}`.
 

@@ -268,29 +268,52 @@ def test_enabled_config_starts_the_loop(monkeypatch):
     assert not ch.running     # stopped at shutdown
 
 
+def _wired_transport(monkeypatch, answer) -> "_Recorder":
+    """Inject a fake transport into the checker the APP builds and starts
+    (`app.main._start_model_liveness`), and park its loop (huge first delay)
+    so the test drives sweeps itself on the real wired instance."""
+    rec = _Recorder(answer)
+    real = httpx.AsyncClient
+    monkeypatch.setattr("app.apps.liveness.httpx.AsyncClient",
+                        lambda **kw: real(**{**kw, "transport": rec.transport}))
+    monkeypatch.setattr("app.apps.liveness.random.uniform", lambda a, b: 10_000.0)
+    return rec
+
+
+def test_checker_holds_only_registry_and_tracker():
+    import inspect
+    params = list(inspect.signature(LivenessChecker.__init__).parameters)
+    assert params == ["self", "registry", "tracker", "interval_s", "timeout_s",
+                      "max_concurrency", "transport"]
+
+
 def test_down_model_is_observational_only(monkeypatch):
-    async def _no_sweep(self):
-        return None
-    real_sweep = LivenessChecker.sweep
-    monkeypatch.setattr(LivenessChecker, "sweep", _no_sweep)
+    rec = _wired_transport(monkeypatch, lambda r: httpx.Response(503))
     with _app_client(monkeypatch, enabled=True) as client:
         _onboard(client)
         state = client.app.state
         reg, breaker = state.registry, state.breaker
+        ch = state.model_liveness_checker
+        assert ch is not None and ch.running
+        # The wired checker references nothing that routing or the DB owns.
+        held = [v for v in vars(ch).values()]
+        for owned in (state.db, breaker, getattr(state, "gate", None),
+                      getattr(state, "gateway", None)):
+            if owned is not None:
+                assert all(v is not owned for v in held)
         before_pool = [c.name for c in reg.effective_pool()]
         before_onprem = reg.has_healthy_onprem()
         before_health = client.get("/health")
         assert before_health.json()["models_unreachable"] == 0
-        assert before_health.json()["model_liveness"] == "ok"
+        assert before_health.json()["model_liveness"] == "pending"
 
         # Only the newly onboarded model is down; the seeded test models answer.
         others = [r.slug for r in reg.enabled_onboarded_rows() if r.slug != "live-m"]
-        rec = _Recorder(lambda r: httpx.Response(503) if r.url.host == "live-m.test"
-                        else _models(*others))
-        ch = LivenessChecker(reg, state.model_liveness, transport=rec.transport)
-        asyncio.run(real_sweep(ch))
+        rec.answer = (lambda r: httpx.Response(503) if r.url.host == "live-m.test"
+                      else _models(*others))
+        asyncio.run(ch.sweep())
         assert state.model_liveness.get("live-m").state == "down"
-        assert all(q.method == "GET" for q in rec.requests)
+        assert rec.requests and all(q.method == "GET" for q in rec.requests)
         assert "live-m.test" in {q.url.host for q in rec.requests}
 
         # Nothing that routing reads moved.
@@ -321,6 +344,162 @@ def test_down_model_is_observational_only(monkeypatch):
         assert body["model_liveness"] == "degraded"
         assert "live-m" in body["models"]          # routing view unchanged
         assert body["unavailable"] == before_health.json()["unavailable"]
+
+        # M1: disabling the model takes it out of the count and the badge at
+        # once, before any further sweep.
+        from dataclasses import replace as _replace
+        reg._rows["live-m"] = _replace(reg._rows["live-m"], enabled=False)
+        assert client.get("/health").json()["models_unreachable"] == 0
+        assert state.model_liveness.get("live-m").state == "down"   # not yet swept
+
+
+def test_disabled_row_reads_unknown_in_admin_list(monkeypatch):
+    _wired_transport(monkeypatch, lambda r: httpx.Response(503))
+    with _app_client(monkeypatch, enabled=True) as client:
+        _onboard(client)
+        asyncio.run(client.app.state.model_liveness_checker.sweep())
+        from app.apps.probe import ProbeResult
+        import app.api.admin_routes as ar
+
+        async def _ok(*a, **k):
+            return ProbeResult(True, "ok")
+        monkeypatch.setattr(ar, "probe_endpoint", _ok)
+        r = client.put("/admin/infra/models/live-m", json={
+            "slug": "live-m", "display_name": "L", "tier": "cheap",
+            "endpoint": "http://live-m.test/v1", "price_input": 0.1,
+            "price_output": 0.1, "enabled": False})
+        assert r.status_code == 200, r.text
+        row = next(x for x in client.get("/admin/infra/models").json()
+                   if x["slug"] == "live-m")
+        assert row["enabled"] is False
+        assert row["liveness"]["state"] == "unknown"
+
+
+def test_health_survives_a_tracker_that_raises(monkeypatch):
+    _wired_transport(monkeypatch, lambda r: _models())
+    with _app_client(monkeypatch, enabled=True) as client:
+        def _boom(*a, **k):
+            raise RuntimeError("dictionary changed size during iteration")
+        monkeypatch.setattr(client.app.state.model_liveness, "count", _boom)
+        r = client.get("/health")
+        assert r.status_code == 200
+        assert r.json()["status"] == "ok"
+        assert r.json()["models_unreachable"] is None
+        assert r.json()["model_liveness"] == "unavailable"
+
+
+def test_tracker_reads_are_safe_under_concurrent_writes(monkeypatch):
+    """I1: readers on other threads (as /health is, in the threadpool) while
+    the writer adds and removes slugs and flips states."""
+    import threading
+    import time
+    # Transition warnings are not under test; keep the writer fast.
+    monkeypatch.setattr("app.apps.liveness._log.warning", lambda *a, **k: None)
+    t = LivenessTracker()
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def reader():
+        while not stop.is_set():
+            try:
+                t.count("down")
+                t.count("down", among=[f"s{i}" for i in range(0, 50, 3)])
+                t.counts()
+                t.snapshot()
+                t.get("s7")
+                _ = t.sweeps_completed
+                time.sleep(0)
+            except BaseException as e:   # pragma: no cover - the failure case
+                errors.append(e)
+                return
+
+    threads = [threading.Thread(target=reader) for _ in range(6)]
+    for th in threads:
+        th.start()
+    try:
+        for n in range(400):
+            live = [f"s{i}" for i in range(n % 50)]
+            t.retain(live)
+            for slug in live[:10]:
+                t.record(slug, None if n % 2 else "connect")
+            t.forget_except(live[::2])
+            t.mark_sweep_completed()
+    finally:
+        stop.set()
+        for th in threads:
+            th.join()
+    assert errors == []
+
+
+def test_new_targets_read_unknown_until_checked_and_gauge_counts_them():
+    seen_unknown = []
+
+    async def handler(request):
+        seen_unknown.append(ch.tracker.count("unknown"))
+        return _models("m1")
+    ch = LivenessChecker(_Registry([_Row("m1")]), LivenessTracker(),
+                         transport=httpx.MockTransport(handler))
+    assert ch.tracker.sweeps_completed == 0
+    asyncio.run(ch.sweep())
+    assert seen_unknown == [1]                 # seeded as unknown before the check
+    assert ch.tracker.get("m1").state == "up"
+    assert ch.tracker.sweeps_completed == 1
+
+
+# --- security hardening (fix round 1) ---------------------------------------
+
+
+def _drip_stream(chunks: int, delay: float, size: int = 8):
+    class _S(httpx.AsyncByteStream):
+        def __init__(self):
+            self.sent = 0
+
+        async def __aiter__(self):
+            for _ in range(chunks):
+                await asyncio.sleep(delay)
+                self.sent += 1
+                yield b" " * size
+    return _S()
+
+
+def test_slow_drip_body_hits_the_total_deadline():
+    stream = _drip_stream(chunks=1000, delay=0.05)
+    rec = _Recorder(lambda r: httpx.Response(200, stream=stream))
+    ch = _checker([_Row("m1")], rec, timeout_s=0.3)
+    import time as _t
+    t0 = _t.monotonic()
+    asyncio.run(ch.sweep())
+    assert _t.monotonic() - t0 < 2.0
+    assert ch.tracker.get("m1").last_error_kind == "timeout"
+    assert stream.sent < 1000
+
+
+def test_oversized_body_is_bad_response_without_reading_it_all():
+    from app.apps.liveness import MAX_BODY_BYTES
+    chunk = 64 * 1024
+    total_chunks = (4 * MAX_BODY_BYTES) // chunk
+    stream = _drip_stream(chunks=total_chunks, delay=0, size=chunk)
+    rec = _Recorder(lambda r: httpx.Response(200, stream=stream))
+    ch = _checker([_Row("m1")], rec)
+    asyncio.run(ch.sweep())
+    assert ch.tracker.get("m1").last_error_kind == "bad_response"
+    assert stream.sent * chunk <= MAX_BODY_BYTES + chunk
+    assert stream.sent < total_chunks
+
+
+def test_guard_fallback_reads_no_body():
+    ready_stream = _drip_stream(chunks=5, delay=0)
+
+    def answer(r):
+        if r.url.path.endswith("/models"):
+            return httpx.Response(404)
+        return httpx.Response(200, stream=ready_stream)
+    rec = _Recorder(answer)
+    ch = _checker([_Row("g", role="guard",
+                        guard_protocol="nemoguard_jailbreak_detect")], rec)
+    asyncio.run(ch.sweep())
+    assert ch.tracker.get("g").state == "up"
+    assert ready_stream.sent == 0
 
 
 def test_admin_liveness_is_null_when_check_is_off(monkeypatch):
@@ -380,7 +559,16 @@ def test_lint_names_bad_model_liveness(block, needle):
 def test_default_config_lints_clean_and_is_owned_by_serving():
     from app.config.lint import OWNED_KEYS, _model_liveness_errors
     from app.config.loader import load_settings
-    s = load_settings()
+    # M3: the conftest sets SP_MODEL_LIVENESS_ENABLED=false for every test;
+    # drop it so the SHIPPED serving.yaml value is what is checked.
+    import os
+    saved = os.environ.pop("SP_MODEL_LIVENESS_ENABLED", None)
+    try:
+        s = load_settings()
+    finally:
+        if saved is not None:
+            os.environ["SP_MODEL_LIVENESS_ENABLED"] = saved
+    assert s.serving.model_liveness.enabled is True
     assert _model_liveness_errors(s.serving.model_liveness) == []
     assert s.serving.model_liveness.interval_s == 300
     assert s.serving.model_liveness.timeout_s == 5

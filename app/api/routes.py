@@ -338,17 +338,28 @@ def health(request: Request) -> dict:
     # slugs are on GET /admin/infra/models). Observational: `status` and the
     # HTTP status stay as they are, so a dead backend never fails a k8s
     # liveness/readiness probe. null when the check is off.
+    # Counted only among models enabled NOW (a model disabled since the last
+    # sweep is not counted). `pending` until the first sweep has finished.
+    # Any error here degrades to null -- this read must never fail /health.
     liveness_on = getattr(request.app.state, "model_liveness_checker", None) is not None
     tracker = getattr(request.app.state, "model_liveness", None)
-    unreachable = tracker.count("down") if (liveness_on and tracker) else None
+    unreachable, liveness_status = None, "disabled"
+    if liveness_on and tracker is not None:
+        try:
+            enabled = ([r.slug for r in registry.enabled_onboarded_rows()]
+                       if registry is not None else [])
+            unreachable = tracker.count("down", among=enabled)
+            liveness_status = ("pending" if tracker.sweeps_completed == 0
+                               else "degraded" if unreachable else "ok")
+        except Exception:
+            unreachable, liveness_status = None, "unavailable"
     body = {"status": "ok", "backend": "litellm",
             "models": models, "unavailable": unavailable,
             "schema_missing": schema_missing,
             "schema_too_narrow": schema_too_narrow,
             "content_guard_presets_missing": None if pm is None else list(pm),
             "models_unreachable": unreachable,
-            "model_liveness": ("disabled" if unreachable is None
-                               else "degraded" if unreachable else "ok")}
+            "model_liveness": liveness_status}
     # B148: the running release (`version`, and `commit` only when passed
     # explicitly), read once at startup; a key is omitted when not given.
     body.update(getattr(request.app.state, "release", None) or {})
