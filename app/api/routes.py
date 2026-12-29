@@ -465,19 +465,25 @@ async def _record_token_self_read(request: Request, token_id: str,
     """B155: one `token_self_reads` row per successful `GET /v1/token`, so a
     study can tell a read made between attempts (its runner) from one made
     during an attempt (whatever else holds the token). Best effort: any
-    failure is logged without the token value and never changes the 200.
+    failure never changes the 200, and is logged with what a study needs to
+    place the lost read -- `token_id`, `application_id`, the instant the row
+    would have carried, a fresh `request_id` (this route has no other) and
+    the error class -- but never the token value or the header text.
     Only the success path calls this; every refusal above raises first."""
+    at = dt.datetime.now(dt.timezone.utc)
     try:
         async with request.app.state.db.session() as session:
             await store.record_token_self_read(
                 session, token_id=token_id, application_id=application_id,
                 user_agent=request.headers.get("user-agent"),
                 session_header=request.headers.get("x-routeforge-session"),
-                bearer=_bearer(request) or None)
+                bearer=_bearer(request) or None, at=at)
             await session.commit()
     except Exception as e:
         logging.getLogger("serving.api").warning(json.dumps(
             {"event": "token_self_read_record_failed", "route": "/v1/token",
+             "request_id": f"req-{uuid.uuid4().hex}", "token_id": token_id,
+             "application_id": application_id, "at": at.isoformat(),
              "error": type(e).__name__}, sort_keys=True))
 
 

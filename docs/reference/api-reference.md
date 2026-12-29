@@ -631,11 +631,14 @@ cleanly before the cap refuses a request mid-task.
 - **Self-read log (B155).** Each `200` writes one row to the `token_self_reads`
   table: `token_id`, `application_id`, `at` (UTC), and the `User-Agent` and
   `x-routeforge-session` header values (each cut to 200 characters, `null` when
-  absent; the caller's own bearer, if echoed into either, is stored as
-  `[token]`). No IP, no other header, never the token or its hash. A refusal
+  absent). Any credential-shaped text in either (`rf_<env>_…`, and the caller's
+  own secret even without its prefix) is stored as `[token]`. No IP, no other header, never the token or its hash. A refusal
   (401, 403, 503) writes nothing. The write is best effort: if it fails the
   response is the same `200` and one WARNING line
-  (`event: token_self_read_record_failed`, the error class only) is logged.
+  (`event: token_self_read_record_failed`) is logged with `token_id`,
+  `application_id`, the `at` the row would have had, a fresh `request_id` and
+  the error class, so a lost read can still be placed on an attempt. Never the
+  token or the header text.
   Rows are pruned after `serving.yaml` `outcomes.retention_days` (default 90).
   Read them with [`GET /admin/token-self-reads`](#get-admintoken-self-reads-admin-b155).
 - **Not a model request.** No policy gate (there is no content), no admission
@@ -719,17 +722,26 @@ anything else holding the token.
 |---|---|---|
 | `application_id` | all | repeat it or comma-separate it (`?application_id=a,b`) |
 | `since`, `until` | unbounded | ISO-8601, inclusive; no offset means UTC; unparseable or `since` > `until` is `422` |
-| `limit` | `10000` | capped at 100 000; below 1 is `422` |
+| `limit` | `10000` | 1 to 100 000; outside that is `422` (never silently lowered) |
+| `after_at`, `after_id` | none | the previous page's `next_after_at` / `next_after_id`; give both or neither (`422`) |
 
 ```json
 {"object": "list", "data": [
   {"token_id": "tok_…", "application_id": "my-app",
    "at": "2026-12-28T08:00:00.123456+00:00",
-   "user_agent": "study-runner/1.0", "session": "attempt-7"}]}
+   "user_agent": "study-runner/1.0", "session": "attempt-7"}],
+ "has_more": true, "next_after_at": "2026-12-28T08:00:00.123456+00:00",
+ "next_after_id": 4812}
 ```
 
 Content-free: ids, an instant, and two header values cut to 200 characters.
-No pagination: narrow the window or raise `limit` to see more.
+
+**Paging.** `has_more: true` means rows matched that this page left out. To get
+the next page, repeat the call with the same filters plus
+`after_at=<next_after_at>&after_id=<next_after_id>`; stop when `has_more` is
+`false` (both `next_*` are then `null`). The cursor is a keyset on (`at`, `id`),
+so a paged export returns every row exactly once, in order. **An export is
+complete only when the last page says `has_more: false`.**
 
 ---
 

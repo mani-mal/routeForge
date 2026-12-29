@@ -15,12 +15,16 @@ image starts.
 - **Every successful `GET /v1/token` is logged (B155).** One content-free
   `token_self_reads` row per `200`: `token_id`, `application_id`, `at` (UTC), and the
   `User-Agent` and `x-routeforge-session` values cut to 200 characters (`null` when
-  absent; an echoed bearer is stored as `[token]`). No IP, never the token or its hash.
-  Refusals write nothing. A failed write keeps the same `200` and logs
-  `token_self_read_record_failed`. Rows are pruned after `outcomes.retention_days`.
+  absent; any `rf_<env>_…` credential, and the caller's own secret, is stored as
+  `[token]`). No IP, never the token or its hash. Refusals write nothing. A failed write
+  keeps the same `200` and logs `token_self_read_record_failed` with `token_id`,
+  `application_id`, `at`, a `request_id` and the error class (never the token or header
+  text). Rows are pruned after `outcomes.retention_days`.
 - **`GET /admin/token-self-reads` (admin only).** Lists those rows ordered by `at`, with
   `application_id` (repeated or comma-separated), `since`/`until` (ISO-8601) and `limit`
-  (default 10 000, capped at 100 000). See `docs/reference/api-reference.md`.
+  (default 10 000; above 100 000 is a `422`). `has_more` flags a truncated page, and
+  `next_after_at`/`next_after_id`, passed back as `after_at`/`after_id`, page through
+  the rest exactly once. See `docs/reference/api-reference.md`.
 
 ## Unreleased - B121 analysis script
 

@@ -501,13 +501,15 @@ application id (its study arm). Only refusals were logged
 
 **Fixed:** each `200` from `GET /v1/token` writes one content-free row to a new
 `token_self_reads` table (`id`, `token_id`, `application_id`, `at`, `user_agent`,
-`session`; the two header values cut to 200 characters, `null` when absent, the
-caller's own bearer replaced by `[token]`). No IP, no token value or hash. Refusals
-write nothing. The write is best effort: a failure keeps the same `200` and logs
-`token_self_read_record_failed` (error class only). `GET /admin/token-self-reads`
+`session`; the two header values cut to 200 characters, `null` when absent, any
+`rf_<env>_…` credential and the caller's own secret replaced by `[token]`). No IP, no
+token value or hash. Refusals write nothing. The write is best effort: a failure keeps
+the same `200` and logs `token_self_read_record_failed` with `token_id`,
+`application_id`, `at`, a `request_id` and the error class. `GET /admin/token-self-reads`
 (admin session only) lists rows by `at`, filtered by `application_id` (repeated or
 comma-separated), `since`/`until` (ISO-8601, `422` when bad) and `limit` (default
-10 000, capped at 100 000). Rows are pruned hourly after `outcomes.retention_days`.
+10 000; above 100 000 is a `422`), with `has_more` and a keyset cursor
+(`after_at`/`after_id`) for a complete paged export. Rows are pruned hourly after `outcomes.retention_days`.
 The table is new, so `create_all` builds it at boot; no ALTER. No export-script option:
 `scripts/outcome_report.py` reads an NDJSON file and does not call the API. Docs:
 `docs/reference/api-reference.md` (`GET /v1/token`, `GET /admin/token-self-reads`).

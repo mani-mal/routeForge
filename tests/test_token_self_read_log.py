@@ -10,6 +10,7 @@ id, app, instant, and cut User-Agent / session values -- never the token.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 
 from fastapi.testclient import TestClient
@@ -52,6 +53,15 @@ def _seed(c: TestClient, rows: list[tuple[str, str, dt.datetime]]) -> None:
                 await store.record_token_self_read(
                     s, token_id=token_id, application_id=app_id,
                     user_agent="seed", session_header=None, at=at)
+            await s.commit()
+    c.portal.call(go)
+
+
+def _wipe(c: TestClient) -> None:
+    async def go():
+        from sqlalchemy import delete
+        async with c.app.state.db.session() as s:
+            await s.execute(delete(TokenSelfRead))
             await s.commit()
     c.portal.call(go)
 
@@ -122,6 +132,12 @@ def test_refusals_write_nothing():
         c.app.state.credential_ledger._db = Broken()
         assert _self(c, token, **{"x-routeforge-session": "run-1"}).status_code == 503
         c.app.state.credential_ledger._db = real
+        # M3: the bound token's matching-session read is the one row.
+        ok = _self(c, token, **{"x-routeforge-session": "run-1"})
+        assert ok.status_code == 200, ok.text
+        bound = _reads(c)
+        assert [(r.token_id, r.session) for r in bound] == [(tid, "run-1")]
+        _wipe(c)
         # A revoked token: 401.
         _login(c)
         assert c.post(f"/admin/tokens/{tid}/revoke").status_code == 200
@@ -134,7 +150,7 @@ def test_refusals_write_nothing():
 def test_a_write_failure_still_returns_the_same_200(monkeypatch, caplog):
     with conformance_client() as c:
         onboard(c, "log-fail")
-        token, _ = _issue(c, "log-fail", 3.0)
+        token, tid = _issue(c, "log-fail", 3.0)
         c.cookies.clear()
         ok = _self(c, token).json()
 
@@ -142,7 +158,8 @@ def test_a_write_failure_still_returns_the_same_200(monkeypatch, caplog):
             raise RuntimeError("insert failed")
         monkeypatch.setattr(store, "record_token_self_read", boom)
         with caplog.at_level(logging.WARNING, logger="serving.api"):
-            r = _self(c, token)
+            r = _self(c, token, **{"User-Agent": "ua-text-marker",
+                                   "x-routeforge-session": "session-text-marker"})
         rows = _reads(c)
     assert r.status_code == 200, r.text
     body = r.json()
@@ -152,7 +169,17 @@ def test_a_write_failure_still_returns_the_same_200(monkeypatch, caplog):
     failed = [rec for rec in caplog.records
               if "token_self_read_record_failed" in rec.getMessage()]
     assert len(failed) == 1 and failed[0].levelno == logging.WARNING
+    # I1: enough to place the lost read on an attempt, nothing more.
+    line = json.loads(failed[0].getMessage())
+    assert set(line) == {"event", "route", "request_id", "token_id",
+                         "application_id", "at", "error"}
+    assert line["token_id"] == tid and line["application_id"] == "log-fail"
+    assert line["error"] == "RuntimeError" and line["request_id"].startswith("req-")
+    assert dt.datetime.fromisoformat(line["at"]).tzinfo is not None
     assert token not in caplog.text
+    assert token.removeprefix("rf_live_") not in caplog.text
+    assert "ua-text-marker" not in caplog.text
+    assert "session-text-marker" not in caplog.text
 
 
 def test_user_agent_and_session_are_cut_to_200_chars():
@@ -265,11 +292,17 @@ def test_the_export_filters_by_since_until_and_limit():
         reversed_ = c.get("/admin/token-self-reads",
                           params={"since": until, "until": since})
         zero = c.get("/admin/token-self-reads?limit=0")
+        over = c.get("/admin/token-self-reads?limit=100001")
+        cap = c.get("/admin/token-self-reads?limit=100000")
+        half_cursor = c.get("/admin/token-self-reads?after_id=3")
     assert [d["token_id"] for d in window] == ["tok-b1", "tok-a1"]
     assert [d["token_id"] for d in naive] == ["tok-c1"]  # naive = UTC
     assert [d["token_id"] for d in lim] == ["tok-a1", "tok-b1"]
     assert bad.status_code == 422 and bad_until.status_code == 422
     assert reversed_.status_code == 422 and zero.status_code == 422
+    assert over.status_code == 422  # refused, never silently clamped
+    assert cap.status_code == 200 and cap.json()["has_more"] is False
+    assert half_cursor.status_code == 422
 
 
 def test_a_live_read_shows_up_in_the_export():
@@ -302,3 +335,109 @@ def test_prune_drops_rows_past_retention_only():
         rows = _reads(c)
     assert n == 1
     assert [r.token_id for r in rows] == ["new"]
+
+
+def test_has_more_is_set_exactly_at_the_limit_boundary():
+    with conformance_client() as c:
+        _seeded_client(c)   # 4 rows
+        _login(c)
+        under = c.get("/admin/token-self-reads?limit=5").json()
+        exact = c.get("/admin/token-self-reads?limit=4").json()
+        short = c.get("/admin/token-self-reads?limit=3").json()
+    assert under["has_more"] is False and len(under["data"]) == 4
+    assert under["next_after_at"] is None and under["next_after_id"] is None
+    assert exact["has_more"] is False and len(exact["data"]) == 4
+    assert short["has_more"] is True and len(short["data"]) == 3
+    assert short["next_after_id"] is not None
+    assert dt.datetime.fromisoformat(short["next_after_at"]) == _T0 + dt.timedelta(hours=2)
+
+
+def test_paging_returns_every_row_exactly_once():
+    with conformance_client() as c:
+        # Ties on `at` straddle page boundaries: the cursor breaks them by id.
+        rows = [(f"tok-{i:02d}", "page-a" if i % 3 else "page-b",
+                 _T0 + dt.timedelta(minutes=i // 3)) for i in range(17)]
+        _seed(c, rows)
+        _login(c)
+        seen, params, pages = [], {"limit": 4}, 0
+        while True:
+            body = c.get("/admin/token-self-reads", params=params).json()
+            seen += [d["token_id"] for d in body["data"]]
+            pages += 1
+            if not body["has_more"]:
+                break
+            params = {"limit": 4, "after_at": body["next_after_at"],
+                      "after_id": body["next_after_id"]}
+        # The same paging, filtered to one application.
+        only_b, params = [], {"limit": 2, "application_id": "page-b"}
+        while True:
+            body = c.get("/admin/token-self-reads", params=params).json()
+            only_b += [d["token_id"] for d in body["data"]]
+            if not body["has_more"]:
+                break
+            params = {**params, "after_at": body["next_after_at"],
+                      "after_id": body["next_after_id"]}
+    assert seen == [t for t, _, _ in rows]  # all, once, in (at, id) order
+    assert pages == 5
+    assert only_b == [t for t, a, _ in rows if a == "page-b"]
+
+
+def test_other_credentials_and_the_bare_secret_are_scrubbed_too():
+    with conformance_client() as c:
+        onboard(c, "log-scrub")
+        token, _ = _issue(c, "log-scrub")
+        c.cookies.clear()
+        other = "rf_live_" + "A" * 32
+        svc = "rf_svc_" + "b-c_" * 8
+        bare = token.removeprefix("rf_live_")
+        assert _self(c, token, **{"User-Agent": f"harness key={other} {svc}",
+                                  "x-routeforge-session": f"s-{bare}"}).status_code == 200
+        rows = _reads(c)
+    assert rows[0].user_agent == "harness key=[token] [token]"
+    assert rows[0].session == "s-[token]"
+
+
+def test_the_hourly_beat_prunes_self_reads_even_with_outcomes_off():
+    """M2: the loop wiring itself, with `outcomes.enabled: false`."""
+    import asyncio
+
+    from app import main
+    from app.routing.observations import ObservationSink
+    from tests.routing.test_signal_wiring import _WAIT_S, _flusher_app, _fresh_db, _until
+
+    async def go():
+        db = _fresh_db()
+        now = dt.datetime.now(dt.timezone.utc)
+        async with db.session() as s:
+            await store.record_token_self_read(
+                s, token_id="old", application_id="ret", user_agent=None,
+                session_header=None, at=now - dt.timedelta(days=50))
+            await store.record_token_self_read(
+                s, token_id="new", application_id="ret", user_agent=None,
+                session_header=None, at=now - dt.timedelta(days=1))
+            await s.commit()
+
+        async def left():
+            from sqlalchemy import select
+            async with db.session() as s:
+                return [r.token_id for r in (await s.execute(
+                    select(TokenSelfRead))).scalars().all()]
+
+        app = _flusher_app(db, ObservationSink(10), outcomes_enabled=False,
+                           outcomes_retention_days=30.0)
+        remaining: list[str] = ["old", "new"]
+
+        async def poll():
+            nonlocal remaining
+            remaining = await left()
+            return remaining == ["new"]
+
+        main.start_observations(app)
+        for _ in range(int(_WAIT_S / 0.02)):
+            if await poll():
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.wait_for(main.stop_observations(app), _WAIT_S + 6)
+        return remaining
+
+    assert asyncio.run(go()) == ["new"]
