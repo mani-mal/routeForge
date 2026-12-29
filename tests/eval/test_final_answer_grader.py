@@ -3,8 +3,16 @@ so a reply may show its working. Deterministic, no model judge."""
 import pytest
 
 from app.eval.cases import Case
-from app.eval.graders import (GraderSpec, compile_grader, final_answer_text, grade,
-                              normalize_answer)
+from app.eval.graders import (
+    TRUNCATED_OUTPUT,
+    TRUNCATED_REASONING,
+    GraderSpec,
+    compile_grader,
+    final_answer_text,
+    grade,
+    grade_reply,
+    normalize_answer,
+)
 from app.eval.simulated import _expected_answer
 
 
@@ -85,3 +93,63 @@ def test_simulated_backend_answers_with_the_expected_value():
                 grader={"kind": "final_answer", "expected": "2027-03-14"})
     compile_grader(case.grader)
     assert grade(case.grader, _expected_answer(case)) == 1.0
+
+
+# --- review fix round 1 ------------------------------------------------------------------
+
+
+def test_unclosed_think_with_a_draft_answer_never_passes():
+    """I1: a reply cut off inside its reasoning commits to nothing, even when a draft
+    ANSWER line inside the reasoning is right."""
+    spec = _spec("142")
+    for reply in ("<think>\nlet me try\nAnswer: 142\nhmm ...",
+                  "<think>first pass</think>\n<think>ANSWER: 142",
+                  "ANSWER: 142\n<think>rechecking"):
+        assert grade_reply(spec, reply) == (0.0, TRUNCATED_REASONING), reply
+        assert grade(spec, reply) == 0.0, reply
+
+
+def test_closed_think_followed_by_the_answer_passes():
+    spec = _spec("142")
+    assert grade_reply(spec, "<think>maybe 150\nANSWER: 150</think>\nANSWER: 142") == (1.0, None)
+    # a chat template that drops the opening tag: only what follows </think> counts
+    assert grade_reply(spec, "maybe ANSWER: 150\nANSWER: 150</think>\nANSWER: 142") == (1.0, None)
+    assert grade_reply(spec, "ANSWER: 142\n</think>\nANSWER: 150") == (0.0, None)
+
+
+def test_no_think_block_is_graded_normally():
+    spec = _spec("142")
+    assert grade_reply(spec, "Working.\nANSWER: 142") == (1.0, None)
+    assert grade_reply(spec, "Working.\nANSWER: 143") == (0.0, None)
+
+
+def test_finish_reason_length_fails_whatever_the_text():
+    spec = _spec("142")
+    assert grade_reply(spec, "ANSWER: 142", finish_reason="length") == (0.0, TRUNCATED_OUTPUT)
+    assert grade_reply(spec, "ANSWER: 142", finish_reason="stop") == (1.0, None)
+
+
+@pytest.mark.parametrize("reply", [
+    "ANSWER: 142 is wrong", "ANSWER: 14,2", "ANSWER: 1,42", "ANSWER: 1, 42",
+    "ANSWER: 142 crates or so",
+])
+def test_loose_numbers_no_longer_pass(reply):
+    """M1: one trailing unit word at most, and commas only in groups of three."""
+    assert grade(_spec("142"), reply) == 0.0
+    assert grade(_spec("1250"), "ANSWER: 12,50") == 0.0
+    assert grade(_spec("1250"), "ANSWER: 1,25,0") == 0.0
+    assert grade(_spec("1250"), "ANSWER: 1,250") == 1.0
+
+
+@pytest.mark.parametrize("reply", [
+    "ANSWER:\n142", "Final answer:\n**142**", "ANSWER: \\boxed{\\text{142}}",
+    "ANSWER: \\boxed{100} then \\boxed{142}", "ANSWER: 142 kg",
+])
+def test_formatting_that_now_passes(reply):
+    """M2: value on the next line, \\text inside \\boxed, the last of several boxes."""
+    assert grade(_spec("142"), reply) == 1.0
+
+
+def test_unicode_minus():
+    assert grade(_spec("-5"), "ANSWER: \u22125") == 1.0
+    assert grade(_spec("-5"), "ANSWER: 5") == 0.0

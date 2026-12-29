@@ -30,14 +30,21 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   - Built, not yet run: running it needs lab time coordinated with DevFoundry, outside the
     B121 windows.
 - **Grader kind `final_answer`** (`app/eval/graders.py`). It scores the answer on the
-  reply's last `ANSWER:` line, or else on its last non-empty line, ignoring `<think>`
-  blocks. The comparison ignores case, spacing, markdown emphasis, quotes, `\boxed{}`
-  and a trailing full stop. When the expected answer is a number, the comparison is
-  numeric and accepts thousands separators and a trailing unit word. It is deterministic,
-  with no model judge. `numeric` reads the *first* number, so it would score a correct
+  reply's last `ANSWER:` line (or the line after an empty one), or else on its last
+  non-empty line, ignoring closed `<think>` blocks. The comparison ignores case, spacing,
+  markdown emphasis, quotes, `\boxed{}`/`\text{}`, a unicode minus and a trailing full
+  stop. When the expected answer is a number, the comparison is numeric and accepts
+  thousands separators in groups of three and one trailing unit word. A reply that ends
+  inside an unclosed `<think>` block always fails (`truncated_reasoning`), so a draft
+  answer in cut-off reasoning is never scored. `grade_reply(spec, text, finish_reason)`
+  returns the score and that reason, and also fails `finish_reason: "length"`
+  (`truncated_output`). It is deterministic, with no model judge. `numeric` reads the *first* number, so it would score a correct
   reply that shows its working as wrong. The simulated backend answers it with
   `expected`, as it does for `exact`, `contains` and `numeric`.
 - Tests: `tests/eval/test_hard_effort_suite.py`, `tests/eval/test_final_answer_grader.py`.
+  The suite tests recompute every answer key from the prompt text with code separate
+  from the generator (word problems, multi-hop, table queries, all calendar tiers,
+  constraint puzzles and programs), so a wrong key fails even after regeneration.
 
 ## Unreleased - B121 analysis script
 

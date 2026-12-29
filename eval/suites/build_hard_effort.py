@@ -41,10 +41,10 @@ How difficulty is tuned. Each family's tier parameters sit in one dict near its 
 Change a parameter, or `--seed` / `--per-cell`, and rerun. **Cases are never selected
 by how a model scores on them.** The only cases dropped are ones the generator's own
 solver finds ill-posed: more than one solution (constraint puzzles), a non-integer or
-negative intermediate (word problems), a zero count, or an answer large enough to look
-like an account number to the PII detector. A dropped draw is replaced by the next draw
-from the same seeded stream, so the result is a function of the seed and parameters
-alone.
+negative intermediate (word problems), a zero answer or empty list, or an answer large
+enough to look like an account number to the PII detector. A dropped draw is replaced
+by the next draw from the same seeded stream, so the result is a function of the seed
+and parameters alone.
 
 Answers are computed by each family's solver at generation time; the algorithmic family
 executes the very program text shown in the prompt.
@@ -603,8 +603,8 @@ def algorithmic(rng: random.Random, p: dict) -> tuple[str, str, dict]:
     name = rng.choice(p["templates"])
     src, call = CODE_TEMPLATES[name](rng)
     value = run_program(src, call)
-    if isinstance(value, list) and not value:
-        raise IllPosed("empty list")
+    if (isinstance(value, list) and not value) or value == 0:
+        raise IllPosed("empty or zero answer")
     body = f"```python\n{src}```\n\nWhat does `{call}` return?"
     hint = ("the returned value exactly as Python would print it (a list in square "
             "brackets, a string without quotes)")
@@ -640,8 +640,11 @@ def table_query(rng: random.Random, p: dict) -> tuple[str, str]:
         question = f"What is the total quantity of all shipments to the {region} region?"
         answer = sum(r["qty"] for r in rows if r["region"] == region)
     elif q == "multi_count":
-        question = (f"How many shipments to the {region} region have status \"{status}\" or "
-                    f"weigh more than {w} kilograms?")
+        # The region filter is stated first and alone, so only one reading is
+        # natural: region AND (status OR weight), with an inclusive "or".
+        question = (f"Consider only the shipments to the {region} region. How many of them "
+                    f"either have status \"{status}\" or weigh more than {w} kilograms "
+                    "(or both)?")
         answer = sum(1 for r in rows if r["region"] == region
                      and (r["status"] == status or r["weight"] > w))
     elif q == "value_sum":

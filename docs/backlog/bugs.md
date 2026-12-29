@@ -1943,7 +1943,9 @@ regex detector flags nothing (Presidio would tag the calendar family's ISO dates
   (Jan 9/10/16/17/23/24 2027, 09:00-18:00 CT).
 - When it is run: send each case's `tags.workload` as the workload tag (the pilot driver
   sent none), and raise `max_tokens` above the driver's 2048 default so a high-effort
-  reply is not cut off and scored as a loss.
+  reply is not cut off and scored as a loss. Grade with `grade_reply(spec, text,
+  finish_reason)` so a truncated reply is failed as `truncated_output` /
+  `truncated_reasoning` and counted apart from a wrong answer.
 
 **Owner decision 2026-12-28:** the shadow pilot on opencode is ended. In about 24 hours, 95.2% of its requests abstained under the high-risk hard abstain (owner decision 3, which stays absolute), so more opencode days add almost nothing. The pilot moves to a new non-opencode lab test app with low- and medium-risk traffic, on-prem only. RouteForge's session drives that traffic itself, after a DevFoundry ping each time. Step 2b's per-pair work also needs mimo-v2.6-flash and inkling-2-small reachable for an `--efforts` sweep.
 

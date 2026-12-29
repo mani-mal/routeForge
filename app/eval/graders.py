@@ -117,58 +117,115 @@ def grade(spec: GraderSpec, text: str) -> float:
         value = float(match.group())
         return 1.0 if abs(value - float(spec.expected)) <= spec.tol else 0.0
     if spec.kind == "final_answer":
-        return 1.0 if _answers_match(final_answer_text(text), spec.expected) else 0.0
+        return grade_reply(spec, text)[0]
     raise ValueError(f"unknown grader kind: {spec.kind}")
 
 
 # --- final_answer ----------------------------------------------------------
 
+#: Why `grade_reply` failed a reply without comparing it: the reply stops inside
+#: an unclosed `<think>` block, or the backend said it stopped at the token limit.
+#: Either way any `ANSWER:` line in it is a draft, never a committed answer --
+#: and truncation correlates with high effort, so a draft scored as an answer
+#: would bias exactly the arm an effort sweep measures.
+TRUNCATED_REASONING = "truncated_reasoning"
+TRUNCATED_OUTPUT = "truncated_output"
+
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_OPEN_RE = re.compile(r"<think>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
 # "ANSWER: x", optionally bolded ("**ANSWER:** x", "**Final answer**: x").
 _ANSWER_LINE_RE = re.compile(r"^[ \t>*_#-]*(?:final[ \t]+)?answer[ \t*_]*:[ \t*_]*(.*?)[ \t]*$",
                              re.IGNORECASE | re.MULTILINE)
-_BOXED_RE = re.compile(r"\\boxed\{(.*)\}")
-# A number, optionally with a currency sign, thousands separators and a
-# trailing unit word or two ("42 crates", "$1,250").
-_NUMBER_ANSWER_RE = re.compile(r"^\$?([-+]?\d[\d,]*(?:\.\d+)?)(?:\s+[a-z][a-z ]*)?$")
+_TEXT_WRAP_RE = re.compile(r"\\(?:text|mathrm|textbf)\{([^{}]*)\}")
+# A number, optionally with a currency sign, thousands separators in groups of
+# three, and at most one trailing unit word ("42 crates", "$1,250").
+_NUMBER_ANSWER_RE = re.compile(
+    r"^\$?([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?: [a-z]+)?$")
 _PLAIN_NUMBER_RE = re.compile(r"^[-+]?\d+(?:\.\d+)?$")
+
+
+def _strip_reasoning(text: str) -> str | None:
+    """`text` without its reasoning, or None when the reply ends inside an
+    unclosed `<think>` block. A reply whose template dropped the opening tag
+    (`reasoning...</think>answer`) keeps only what follows the last
+    `</think>`."""
+    body = _THINK_RE.sub("", text)
+    if _THINK_OPEN_RE.search(body):
+        return None
+    closes = list(_THINK_CLOSE_RE.finditer(body))
+    return body[closes[-1].end():] if closes else body
 
 
 def final_answer_text(text: str) -> str:
     """The answer a reply commits to: the content of its last `ANSWER:` line
-    (reasoning inside `<think>...</think>` ignored), else its last non-empty
-    line, else ''. Deterministic; no model involved."""
-    body = _THINK_RE.sub("", text)
-    found = _ANSWER_LINE_RE.findall(body)
+    (or, when that line is empty, the next non-empty line), else its last
+    non-empty line, else ''. Reasoning in `<think>...</think>` is ignored; a
+    reply that ends inside an unclosed `<think>` commits to nothing ('').
+    Deterministic; no model involved."""
+    body = _strip_reasoning(text)
+    if body is None:
+        return ""
+    found = list(_ANSWER_LINE_RE.finditer(body))
     if found:
-        return found[-1]
+        last = found[-1]
+        if last.group(1).strip(" \t*_`"):
+            return last.group(1)
+        after = [ln for ln in body[last.end():].splitlines() if ln.strip()]
+        return after[0] if after else ""
     lines = [ln for ln in body.splitlines() if ln.strip()]
     return lines[-1] if lines else ""
 
 
+def grade_reply(spec: GraderSpec, text: str,
+                finish_reason: str | None = None) -> tuple[float, str | None]:
+    """`(score, reason)` for a `final_answer` grader. `reason` is None when the
+    answer was compared, else `truncated_reasoning` (an unclosed `<think>`)
+    or `truncated_output` (`finish_reason == "length"`): both score 0.0
+    whatever the text holds. Callers that know the backend's
+    `finish_reason` should pass it; `grade` cannot."""
+    if finish_reason == "length":
+        return 0.0, TRUNCATED_OUTPUT
+    if _strip_reasoning(text) is None:
+        return 0.0, TRUNCATED_REASONING
+    return (1.0 if _answers_match(final_answer_text(text), spec.expected) else 0.0), None
+
+
+def _unbox(s: str) -> str:
+    """The content of the last `\\boxed{...}`, braces balanced; `s` if none."""
+    start = s.rfind("\\boxed{")
+    if start < 0:
+        return s
+    i, depth = start + len("\\boxed{"), 1
+    for j in range(i, len(s)):
+        depth += {"{": 1, "}": -1}.get(s[j], 0)
+        if depth == 0:
+            return s[i:j]
+    return s
+
+
+def _clean(answer: str) -> str:
+    s = _TEXT_WRAP_RE.sub(r"\1", _unbox(answer.strip()))
+    s = s.replace("\u2212", "-")
+    s = s.strip().strip("*_`\"'<> ").rstrip(".").strip().strip("*_`\"'<> ")
+    return re.sub(r"\s+", " ", s.lower())
+
+
 def normalize_answer(answer: str) -> str:
     """Case, spacing and wrapping are not part of an answer: lower-case,
-    unwrap `\\boxed{}`, strip markdown emphasis, code ticks, quotes, angle
-    brackets and a
-    trailing full stop, collapse whitespace, and drop spaces next to commas
-    (so "Alder, Birch" == "alder,birch" and "[3, 8]" == "[3,8]")."""
-    s = answer.strip()
-    boxed = _BOXED_RE.search(s)
-    if boxed:
-        s = boxed.group(1)
-    s = s.strip().strip("*_`\"'<> ").rstrip(".").strip().strip("*_`\"'<> ")
-    s = re.sub(r"\s+", " ", s.lower())
-    return re.sub(r"\s*,\s*", ",", s)
+    unwrap `\\boxed{}` and `\\text{}`, strip markdown emphasis, code ticks,
+    quotes, angle brackets and a trailing full stop, read a unicode minus as
+    `-`, collapse whitespace, and drop spaces next to commas (so
+    "Alder, Birch" == "alder,birch" and "[3, 8]" == "[3,8]")."""
+    return re.sub(r"\s*,\s*", ",", _clean(answer))
 
 
 def _answers_match(answer: str, expected: str) -> bool:
-    got, want = normalize_answer(answer), normalize_answer(expected)
+    want = normalize_answer(expected)
     if _PLAIN_NUMBER_RE.match(want):
-        m = _NUMBER_ANSWER_RE.match(got)
+        # Numeric: comma spacing is kept, so "1, 250" is not read as 1250.
+        m = _NUMBER_ANSWER_RE.match(_clean(answer))
         if m is None:
             return False
-        try:
-            return float(m.group(1).replace(",", "")) == float(want)
-        except ValueError:
-            return False
-    return got == want
+        return float(m.group(1).replace(",", "")) == float(want)
+    return normalize_answer(answer) == want
