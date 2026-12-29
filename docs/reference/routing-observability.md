@@ -67,7 +67,7 @@ job).
   `observe_*` call is a no-op, and `/metrics` returns **503**
   (`metrics unavailable: install the observability extra`).
 
-### The eleven metric families
+### The twelve metric families
 
 Source of truth: `app/obs/metrics.py`.
 
@@ -84,6 +84,7 @@ Source of truth: `app/obs/metrics.py`.
 | `routeforge_content_guard_circuit_transitions_total` | Counter | `to_state` (`open`\|`half_open`\|`closed`) |
 | `routeforge_content_guard_total` | Counter | `layer` (`deterministic`\|`classifier`\|`judge`), `outcome` (`allow`\|`block`\|`error`\|`oversize`), `mode` (`monitor`\|`enforce`) |
 | `routeforge_admission_rejected_total` | Counter | `limit` (`rpm`\|`tpm`\|`concurrency`\|`unavailable`) -- B59 admission refusals; never the tenant |
+| `routeforge_model_liveness_models` | Gauge | `state` (`up`\|`down`\|`unknown`) -- B156: enabled onboarded models by this replica's last liveness check; no `model` label |
 
 - `status` values you'll see: `ok`, `unauthorized`, `rate_limited`,
   `budget_exceeded`, `unknown_model_alias`, `rejected`, `forbidden`, `error`. For pre-routing rejects `model` is `-`.
@@ -95,6 +96,10 @@ Source of truth: `app/obs/metrics.py`.
   attempt — i.e. a fallback/escalation, not the first-choice candidate.
 - `routeforge_routing_overhead_seconds` times `Router.select()` only — router
   wall-time, not end-to-end latency.
+- `routeforge_model_liveness_models` (B156) is set after each liveness sweep
+  ([onboarding-models §(c1)](../guides/onboarding-models.md#c1-liveness-vs-probe_status-b156)).
+  It is a count by state, not a per-model series, so a removed model leaves no stale
+  series; which model is down is on `GET /admin/infra/models` (`liveness`).
 - `routeforge_breaker_transitions_total` counts step-7 circuit-breaker transitions by the
   state entered (§5). It deliberately has **no `model` label**: which model is open is on
   the admin models list and in the transition log line, not in label cardinality.
@@ -936,7 +941,7 @@ escalation, the served answer's).
 ## Quick verification checklist
 
 ```bash
-# ① metrics render with the eleven families
+# ① metrics render with the twelve families
 curl -s http://<api>/metrics | grep -E '^# TYPE routeforge_'
 
 # ② open any Langfuse trace: root span has sp.routing_policy_version and

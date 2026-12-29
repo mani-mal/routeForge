@@ -350,6 +350,49 @@ model ids. The persisted `enabled` is the requested `enabled`
   unreachable model can never end up enabled, regardless of what `enabled`
   was requested as.
 
+## (c1) Liveness vs `probe_status` (B156)
+
+`probe_status` is the result of the probe above, stored when the model was **onboarded or
+last edited**. Nothing re-runs it, so a model whose server is deleted later keeps
+`probe_status: "healthy"` until someone edits it.
+
+The **liveness check** covers that gap. Every `model_liveness.interval_s` (default 300 s,
+plus up to 10% jitter), each replica sends each *enabled* onboarded model one
+`GET {endpoint}/models`, with the key resolved the way the probe resolves it (stored key,
+else the value of `api_key_env`). It never sends a chat completion or anything else that
+runs inference. Checks are bounded by `timeout_s` (default 5 s) and `max_concurrency`
+(default 4). A guard row with protocol `nemoguard_jailbreak_detect` falls back to
+`GET .../v1/health/ready` on a 404, as the probe does; every other guard row is checked like
+a chat row. YAML cloud-pool models are not checked.
+
+The result is kept **in memory, per replica**:
+`{state: up | down | unknown, last_ok_at, last_checked_at, consecutive_failures,
+last_error_kind}`. `last_error_kind` is one of `timeout`, `connect`, `http_4xx`,
+`http_5xx`, `auth`, `bad_response`, `model_not_served` (the server answered but no longer
+lists the slug), never an error message. A model is `down` after one failed check and `up`
+again after one good one. It is shown on:
+
+- `GET /admin/infra/models`, as each row's `liveness` (a red "not answering" badge on the
+  console's Infrastructure page);
+- `/health`, as a count only: `models_unreachable` and `model_liveness: "degraded"`.
+  `status` and the HTTP code are unchanged, so a dead backend never restarts the API pod;
+- `/metrics`, as `routeforge_model_liveness_models{state}`.
+
+**It is observational.** It never changes `enabled`, `probe_status`/`probe_error`, the
+circuit breaker, `has_healthy_onprem`, eligibility or scoring. A `down` model is still
+routed to until an operator disables or fixes it, or the circuit breaker opens on real
+failures. To take it out of routing, disable it; to refresh `probe_status`, edit it (`PUT`
+re-probes).
+
+```yaml
+# config/serving.yaml
+model_liveness:
+  enabled: true        # false = no loop; env override SP_MODEL_LIVENESS_ENABLED
+  interval_s: 300      # 10-86400
+  timeout_s: 5         # >0, <= 60, below interval_s
+  max_concurrency: 4   # 1-64
+```
+
 ## (d) App scoping
 
 `allowed_app_ids` restricts which applications may route to this model.

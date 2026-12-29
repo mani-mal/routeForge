@@ -375,6 +375,13 @@ class ModelRegistry:
             return os.environ.get(r.api_key_env) or NO_AUTH_KEY
         return None
 
+    def enabled_onboarded_rows(self) -> tuple[_OnboardedRow, ...]:
+        """Every onboarded row that is enabled on this replica, chat and
+        guard alike, sorted by slug. Read ONLY by the B156 liveness checker
+        (app/apps/liveness.py), which is observational: never an
+        eligibility input. YAML cloud-pool models are not included."""
+        return tuple(r for _, r in sorted(self._onboarded().items()) if r.enabled)
+
     def disabled_onboarded(self) -> tuple[str, ...]:
         """Sorted slugs of onboarded rows the admin has disabled. They are
         absent from `effective_pool()`; this exists ONLY so an explanation

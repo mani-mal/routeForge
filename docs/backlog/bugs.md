@@ -492,6 +492,31 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
+## B156 — FEATURE: periodic liveness check of onboarded models  ✅ RESOLVED (unreleased, feat/b156-model-liveness)
+
+**Why:** an onboarded model is probed only when it is onboarded or edited. On the lab, a
+model's server was deleted about a month after its last probe; RouteForge still showed
+`probe_status: healthy`, and the deletion was noticed only when live requests failed with
+HTTP 500, just before a planned run would have depended on it. Operators had no way to see
+a dead endpoint without sending a request.
+
+**Fixed:** a background loop (`app/apps/liveness.py`, started at boot unless
+`model_liveness.enabled` is false) sends each enabled onboarded model one
+`GET {endpoint}/models` every `interval_s` (default 300 s + up to 10% jitter), with the key
+resolved as `probe_endpoint` does, a `timeout_s` (5 s) timeout and at most
+`max_concurrency` (4) at once. A `nemoguard_jailbreak_detect` guard row falls back to
+`GET .../v1/health/ready` on a 404; other guard rows are checked like chat rows. It never
+sends a chat completion. The state is in memory per replica (`up | down | unknown`,
+`last_ok_at`, `last_checked_at`, `consecutive_failures`, and `last_error_kind` from a closed
+set, never an error string). Shown as `liveness` on each `GET /admin/infra/models` row (and
+a console badge), as `models_unreachable` + `model_liveness` on `/health` (a count only;
+`status` and the HTTP code unchanged), and as the `routeforge_model_liveness_models{state}`
+gauge. **Observational only:** it never writes the DB, `enabled`, `probe_status`, the
+circuit breaker or routing inputs. Config: `serving.yaml` `model_liveness` (lint:
+`MODEL_LIVENESS_INVALID`; env `SP_MODEL_LIVENESS_ENABLED`). No schema change. Docs:
+`docs/guides/onboarding-models.md` §(c1), `docs/reference/api-reference.md`,
+`docs/reference/routing-observability.md`. Tests: `tests/test_model_liveness_b156.py`.
+
 ## B155 — FEATURE: log every successful `GET /v1/token` self-read  ✅ RESOLVED (unreleased, feat/b155-token-self-read-log)
 
 **Why:** in the B121 study the runner reads `GET /v1/token` before each task to budget,

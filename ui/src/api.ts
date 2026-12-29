@@ -1236,6 +1236,17 @@ export type OnboardedModel = {
   // B132: which breaker `circuit` is -- "guard" for a guard-role row (the content
   // guard's own circuit), "routing" for every other row (the step-7 breaker).
   circuit_scope?: "guard" | "routing";
+  // B156: THIS replica's periodic liveness check (GET {endpoint}/models every
+  // model_liveness.interval_s). Observational only -- it never changes
+  // `enabled` or `probe_status`. null when the check is off; "unknown" when not
+  // checked yet (disabled rows are never checked). Listing (GET) only.
+  liveness?: {
+    state: "up" | "down" | "unknown";
+    last_ok_at: string | null;
+    last_checked_at: string | null;
+    consecutive_failures: number;
+    last_error_kind: string | null;
+  } | null;
   // B75: derived from served traffic -- "not_reported" means the endpoint
   // returns no prompt_tokens_details. Listing (GET) only; optional elsewhere.
   cache_reporting?: "reported" | "not_reported" | "unknown";

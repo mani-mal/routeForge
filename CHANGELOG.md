@@ -3,6 +3,28 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
+## Unreleased - B156 model liveness
+
+### Added
+
+- **Periodic liveness check of onboarded models** (`app/apps/liveness.py`). Every
+  `model_liveness.interval_s` (300 s + jitter) each replica sends each enabled onboarded
+  model one `GET {endpoint}/models` with its own key (never inference), bounded by
+  `timeout_s` (5 s) and `max_concurrency` (4). The result is in memory per replica:
+  `state` (`up | down | unknown`), `last_ok_at`, `last_checked_at`, `consecutive_failures`,
+  `last_error_kind` (closed set: `timeout`, `connect`, `http_4xx`, `http_5xx`, `auth`,
+  `bad_response`, `model_not_served`). Observational only: `enabled`, `probe_status`, the
+  circuit breaker and routing are untouched.
+- `GET /admin/infra/models`: `liveness` on each row (`null` when the check is off); the
+  console's Infrastructure page shows a "not answering" badge for a `down` model.
+- `/health`: `models_unreachable` (a count, never slugs) and `model_liveness`
+  (`ok | degraded | disabled`). `status` and the HTTP status are unchanged.
+- `/metrics`: `routeforge_model_liveness_models{state}` gauge.
+- `config/serving.yaml`: `model_liveness: {enabled: true, interval_s: 300, timeout_s: 5,
+  max_concurrency: 4}`, linted as `MODEL_LIVENESS_INVALID`; env override
+  `SP_MODEL_LIVENESS_ENABLED`. An older `serving.yaml` without the block gets these
+  defaults. No schema change.
+
 ## Unreleased - B121 study prices
 
 Offline analysis only; no serving-plane, schema or config change.

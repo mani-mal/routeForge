@@ -92,6 +92,21 @@ detector_executor:
   max_queued: 64                 # 1-4096, waiting jobs per engine executor
   stream_lane: false             # opt-in; see the memory cost above
 
+# B156 — periodic, OBSERVATIONAL liveness check of onboarded on-prem models
+# (app/apps/liveness.py). Every `interval_s` (+ up to 10% jitter) each enabled
+# onboarded model gets one `GET {endpoint}/models` with its own key -- never a
+# chat completion -- at most `max_concurrency` at once, each `timeout_s` long.
+# The result is in memory per replica and is shown on GET /admin/infra/models
+# (`liveness`), as a count on /health (`models_unreachable`) and on /metrics.
+# It never changes `enabled`, `probe_status`, the circuit breaker or routing.
+# `enabled: false` starts no loop. Env override: SP_MODEL_LIVENESS_ENABLED.
+# See docs/guides/onboarding-models.md (c1).
+model_liveness:
+  enabled: true
+  interval_s: 300                # 10-86400
+  timeout_s: 5                   # >0, <= 60, below interval_s
+  max_concurrency: 4             # 1-64
+
 policy:
   pii_detection: presidio        # presidio | regex | off
   allow_app_pii_downgrade: true  # false = locked-down deployment: no app may weaken PII detection

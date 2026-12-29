@@ -90,6 +90,23 @@ function CircuitBadge({
   );
 }
 
+// B156: a red badge when this replica's periodic liveness check last found the
+// endpoint not answering, even though the stored onboarding `probe_status` may
+// still say "healthy". Silent for "up" and "unknown", like CircuitBadge.
+function LivenessBadge({ liveness }: { liveness: OnboardedModel["liveness"] }) {
+  if (!liveness || liveness.state !== "down") return null;
+  const since = liveness.last_ok_at ? `last answered ${liveness.last_ok_at}` : "never answered since this replica started";
+  return (
+    <span
+      className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-xs text-alert"
+      title={`liveness check: ${liveness.last_error_kind ?? "error"}, ${liveness.consecutive_failures} consecutive failures; ${since}. Observational only: routing is unchanged.`}
+    >
+      <span aria-hidden="true">●</span>
+      not answering
+    </span>
+  );
+}
+
 // B75: amber badge when served traffic shows the endpoint never reports
 // prompt_tokens_details (so cached tokens are billed at full price). Silent
 // for "reported" and "unknown" (too little traffic to say).
@@ -790,6 +807,7 @@ function ModelRow({
           <div className="flex flex-col gap-1">
             <HealthBadge status={model.probe_status} error={model.probe_error} />
             <CircuitBadge circuit={model.circuit} scope={model.circuit_scope} />
+            <LivenessBadge liveness={model.liveness} />
             <CacheBadge status={model.cache_reporting} />
           </div>
         </td>
