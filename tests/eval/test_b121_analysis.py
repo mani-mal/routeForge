@@ -1478,3 +1478,58 @@ def test_ambiguous_calls_add_a_second_v_bound_and_gate2_needs_both(tmp_path):
     assert "ambiguous_hop_upper_cost" not in rep_["sensitivity"]["views"]
     md = (tmp_path / "amb-out" / "report.md").read_text()
     assert "only if BOTH V lower bounds are above 0" in md and "80 ambiguous-hop call(s)" in md
+
+
+# ------------------------------------------------------------------ re-review N-1, N-4
+
+def _no_snapshot_mode(tmp_path, mode, rows, recs, *extra, name="nsm"):
+    paths = build.write(tmp_path / name, rows, recs)
+    out = tmp_path / f"{name}-out"
+    argv = ["--mode", mode, "--devfoundry", str(paths["devfoundry"]), "--outcomes", str(paths["outcomes"]),
+            "--out", str(out), *extra]
+    if mode == "full":
+        argv += ["--seed", PLAN_SEED, *FAST]
+    code = ba.main(argv)
+    f = out / ("report.json" if mode == "full" else "trial.json")
+    return code, (json.loads(f.read_text()) if f.exists() else None)
+
+
+@pytest.mark.parametrize("mode", ["full", "trial"])
+def test_ambiguous_call_beside_an_ordinary_escalation_does_not_refuse(tmp_path, capsys, mode):
+    """The reviewer's probe2: one M-2 ambiguous call and one ordinary qwen->inkling D
+    escalation. The ambiguous call's cost_usd holds a served qwen hop, so it must not be
+    read as a single-hop call contradicting inkling's live price."""
+    rows, recs = trial_inputs() if mode == "trial" else scen("d_win")
+    recs = _lab(recs)
+    _ambiguous(recs, spec="S003")
+    _hop(recs, "D", [CHEAP], spec="S005")
+    extra = (*LAB_LIVE,) if mode == "full" else (*LAB_LIVE, "--study-price", f"{CAP}=10,10")
+    code, rep_ = _no_snapshot_mode(tmp_path, mode, rows, recs, *extra)
+    err = capsys.readouterr().err
+    if mode == "trial":
+        # Re-metered at $1/$1, A's projection is over its $40 cap: a stop rule (exit 3), not a
+        # pricing refusal (exit 2).
+        assert code == 3 and rep_["stop_rules_fired"] == ["arm_projection_over_cap"], err
+    else:
+        assert code == 0, err
+    p = rep_["pricing"]
+    assert p["ambiguous_hop_calls"] == 1
+    if mode == "full":
+        assert p["multi_hop_calls_corrected"] == 1
+        assert p["live_price_check"][CAP]["mismatched"] == 0
+        n_cap = 2 * 40 + 3 * 40  # D's and B's inkling calls
+        assert p["live_price_check"][CAP]["single_hop_calls_checked"] == n_cap - 2
+        assert rep_["v_lb_ambiguous_upper_cost"] is not None
+
+
+def test_override_deviation_is_stamped_beside_the_verdict(tmp_path):
+    _, clean = full(tmp_path, *scen("d_win"), *FAST, name="clean")
+    assert clean["verdict_protocol_deviation"] is None
+    assert "PROTOCOL DEVIATION" not in (tmp_path / "clean-out" / "report.md").read_text()
+    for name, argv in (("ovr", ["--study-price", f"{CAP}=3,15", OVR]), ("rec", ["--recorded-cost-primary"])):
+        _, rep_ = full(tmp_path, *scen("d_win"), *FAST, *argv, name=name)
+        assert rep_["verdict_protocol_deviation"] and rep_["verdict_protocol_deviation"] == "; ".join(
+            rep_["protocol_deviations"])
+        line = next(l for l in (tmp_path / f"{name}-out" / "report.md").read_text().splitlines()
+                    if l.startswith("**Verdict:"))
+        assert "PROTOCOL DEVIATION" in line

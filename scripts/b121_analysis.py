@@ -896,11 +896,14 @@ def apply_study_prices(cells: dict, prices: dict | None, allow: list[str], live:
             f"multi-hop call(s) need the live price of {', '.join(no_live)} to correct their "
             "recorded cost: give --config-snapshot (with input and output prices) or "
             "--live-price MODEL=IN,OUT[,CACHED]")
-    # M-1: a live price must reproduce its model's single-hop calls exactly.
+    # M-1: a live price must reproduce its model's single-hop calls exactly. Review N-1: only
+    # calls single-hop without doubt are checked (one attempt, no backend error, so never an
+    # M-2 ambiguous call, whose cost_usd may hold a served hop that name-cancelling dropped).
     checked, off = Counter(), Counter()
     for o in calls:
         m = o.get("chosen")
-        if m in prices and m in live and not earlier_served_hops(o):
+        if (m in prices and m in live and len(o.get("attempts") or []) <= 1
+                and not o.get("backend_errors") and not ambiguous_hop_models(o)):
             checked[m] += 1
             off[m] += not _live_matches(o, live[m])
     info["live_price_check"] = {m: {"single_hop_calls_checked": checked[m], "mismatched": off[m]}
@@ -1648,6 +1651,9 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         "protocol_deviations": ps["deviations"],
         "v_lb_ambiguous_upper_cost": v_lb_upper,
         "verdict_label": None if prices else RECORDED_PRIMARY_LABEL,
+        # Review N-4: any deviation (--override-study-prices, --recorded-cost-primary) sits
+        # beside the verdict, not only under the prices.
+        "verdict_protocol_deviation": "; ".join(ps["deviations"]) or None,
         "sensitivity": {"views": sens, "verdict_if_used": changes,
                         "would_change_verdict": sorted(k for k, v in changes.items() if v != verdict),
                         "s5e_still_excluded": excl_e,
@@ -1732,6 +1738,8 @@ def render_full(r: dict) -> str:
     if r.get("stamp"):
         L += [f"**{r['stamp']}**", ""]
     L += [f"**Verdict: {r['verdict']}**" + (f" -- {r['verdict_label']}" if r.get("verdict_label") else "")
+          + (f" -- PROTOCOL DEVIATION: {r['verdict_protocol_deviation']}"
+             if r.get("verdict_protocol_deviation") else "")
           + (f" ({r['verdict_note']})" if r["verdict_note"] else ""), "",
           f"- Plan sha256: `{r['plan_sha256']}`; bootstrap B={r['bootstrap']['B']}, seed "
           f"{r['bootstrap']['seed']}, {int(CI_LEVEL * 100)}% percentile intervals.",
