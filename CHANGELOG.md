@@ -3,6 +3,39 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
+## Unreleased - B156 model liveness
+
+### Added
+
+- **Periodic liveness check of onboarded models** (`app/apps/liveness.py`). Every
+  `model_liveness.interval_s` (300 s + jitter) each replica sends each enabled onboarded
+  model one `GET {endpoint}/models` with its own key (never inference), bounded by
+  `timeout_s` (5 s) and `max_concurrency` (4). The result is in memory per replica:
+  `state` (`up | down | unknown`), `last_ok_at`, `last_checked_at`, `consecutive_failures`,
+  `last_error_kind` (closed set: `timeout`, `connect`, `http_4xx`, `http_5xx`, `auth`,
+  `bad_response`, `model_not_served`). Each check has a hard total deadline of `timeout_s`
+  and reads at most 1 MiB of raw body (`Accept-Encoding: identity`; a compressed response is
+  `bad_response`, never decoded); the guard `/health/ready` fallback is status-only.
+  Observational only: `enabled`, `probe_status`, the circuit breaker and routing are
+  untouched.
+- `GET /admin/infra/models`: `liveness` on each row (`null` when the check is off); the
+  console's Infrastructure page shows a "not answering" badge for a `down` model.
+- `/health`: `models_unreachable` (a count, never slugs) and `model_liveness`
+  (`pending | ok | degraded | disabled | unavailable`). `status` and the HTTP status are
+  unchanged, and a failing liveness read degrades to `null`, never a 500.
+- `/metrics`: `routeforge_model_liveness_models{state}` gauge.
+- `config/serving.yaml`: `model_liveness: {enabled: true, interval_s: 300, timeout_s: 5,
+  max_concurrency: 4}`, linted as `MODEL_LIVENESS_INVALID`; env override
+  `SP_MODEL_LIVENESS_ENABLED`. An older `serving.yaml` without the block gets these
+  defaults. No schema change.
+
+### Deploy note
+
+- The check is **on by default**: after the roll, every replica sends one `GET /models` per
+  enabled onboarded endpoint about every 5 minutes. On a deployment whose endpoints are
+  shared with other teams, agree on that traffic first, or set
+  `SP_MODEL_LIVENESS_ENABLED=false` until it is agreed.
+
 ## Unreleased - B121 study prices
 
 Offline analysis only; no serving-plane, schema or config change.

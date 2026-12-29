@@ -373,6 +373,12 @@ def create_app() -> FastAPI:
     from app.apps.registry import ModelRegistry
     registry = ModelRegistry(settings)
     app.state.registry = registry
+    # B156: per-replica, in-memory liveness of onboarded models. Always
+    # present (empty when the check is off) so readers need no None check;
+    # `model_liveness_checker` is None when `model_liveness.enabled` is false.
+    from app.apps.liveness import LivenessTracker
+    app.state.model_liveness = LivenessTracker()
+    app.state.model_liveness_checker = None
     gate = Gate(settings, detector, registry=registry)
     app.state.gate = gate
     # Single LiteLLM egress backend, registry-injected so onboarded on-prem
@@ -707,6 +713,35 @@ def create_app() -> FastAPI:
         except (Exception, asyncio.CancelledError):
             logging.getLogger("serving.routing").warning(
                 "quality refresher did not stop cleanly", exc_info=True)
+
+    @app.on_event("startup")
+    async def _start_model_liveness() -> None:
+        """B156: start the observational liveness loop
+        (app/apps/liveness.py) unless `model_liveness.enabled` is false. It
+        sends only `GET {endpoint}/models` and writes only the in-memory
+        tracker -- never the DB, `enabled`, `probe_status` or the breaker.
+        A failure to start never stops the app from serving."""
+        cfg = settings.serving.model_liveness
+        if cfg.enabled is not True:
+            return
+        try:
+            from app.apps.liveness import LivenessChecker
+            await app.state.registry.ensure_loaded(app.state.db)
+            checker = LivenessChecker(
+                app.state.registry, app.state.model_liveness,
+                interval_s=cfg.interval_s, timeout_s=cfg.timeout_s,
+                max_concurrency=cfg.max_concurrency)
+            checker.start()
+            app.state.model_liveness_checker = checker
+        except Exception:
+            logging.getLogger("serving.routing").warning(
+                "model liveness loop did not start; continuing", exc_info=True)
+
+    @app.on_event("shutdown")
+    async def _stop_model_liveness() -> None:
+        checker = getattr(app.state, "model_liveness_checker", None)
+        if checker is not None:
+            await checker.stop()
 
     @app.on_event("shutdown")
     async def _stop_observations() -> None:

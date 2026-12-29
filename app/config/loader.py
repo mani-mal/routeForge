@@ -8,6 +8,7 @@ import yaml
 
 from app.config.schema import (
     BypassCfg, CCRCfg, ContextOptimizationCfg, DetectorExecutorCfg, LangfuseCfg, MemoryCfg,
+    ModelLivenessCfg,
     ObservabilityCfg, PolicyCfg, PricingCfg, RoutingCfg, SemanticCacheCfg,
     ServingCfg, Settings,
 )
@@ -29,6 +30,25 @@ def _detector_executor_cfg(raw) -> DetectorExecutorCfg:
     cfg = DetectorExecutorCfg(**raw)   # unknown keys kept for the lint
     return cfg.model_copy(update={"max_queued": _env_or_raw(
         "SP_DETECTOR_MAX_QUEUED", cfg.max_queued)})
+
+
+def _model_liveness_cfg(raw) -> ModelLivenessCfg:
+    """serving.yaml `model_liveness` (B156). A missing block keeps the
+    defaults; a non-mapping block is passed through as `enabled` so the lint
+    names it rather than the boot silently ignoring it.
+    SP_MODEL_LIVENESS_ENABLED (`true | false`) overrides `enabled`."""
+    if raw is None:
+        cfg = ModelLivenessCfg()
+    elif not isinstance(raw, dict):
+        cfg = ModelLivenessCfg(enabled=raw)
+    else:
+        cfg = ModelLivenessCfg(**raw)   # unknown keys kept for the lint
+    env = os.environ.get("SP_MODEL_LIVENESS_ENABLED")
+    if env is not None:
+        flag = env.strip().lower()
+        cfg = cfg.model_copy(update={"enabled": {"true": True, "false": False}.get(
+            flag, env)})   # garbage stays raw for the lint to name
+    return cfg
 
 
 def _env_or_raw(name: str, yaml_value):
@@ -303,6 +323,8 @@ def load_settings(config_dir: str = "config") -> Settings:
         # overrides the bound, garbage stays raw for the lint to name.
         detector_executor=_detector_executor_cfg(
             serving_raw.get("detector_executor")),
+        # B156: absent block => schema defaults; values stay raw for the lint.
+        model_liveness=_model_liveness_cfg(serving_raw.get("model_liveness")),
         observability=observability,
     )
     routing = RoutingCfg(**routing_raw)

@@ -543,6 +543,21 @@ class OutcomesCfg(BaseModel):
     retention_days: float = 90.0
 
 
+class ModelLivenessCfg(BaseModel):
+    """B156: the periodic, observational liveness check of onboarded on-prem
+    models (app/apps/liveness.py). Infra, so serving.yaml owns it.
+    `enabled: false` starts no loop. Typed Any and `extra="allow"` like
+    `DetectorExecutorCfg`: a bad value or an unknown key must reach the lint
+    to be named (MODEL_LIVENESS_INVALID), not fail pydantic at load.
+    Defaulted so an older serving.yaml without the block boots."""
+    model_config = ConfigDict(extra="allow")   # unknown keys reach the lint
+
+    enabled: Any = True
+    interval_s: Any = 300
+    timeout_s: Any = 5
+    max_concurrency: Any = 4
+
+
 class ServingCfg(BaseModel):
     providers: dict[str, ProviderCfg]
     pii_detection: str
@@ -646,6 +661,9 @@ class ServingCfg(BaseModel):
     # B119: the detector executor's admission bound and stream lane.
     # Defaulted like `outcomes`: an older serving.yaml has no such block.
     detector_executor: DetectorExecutorCfg = DetectorExecutorCfg()
+    # B156: model liveness. Defaulted like `outcomes`: an older serving.yaml
+    # has no such block.
+    model_liveness: ModelLivenessCfg = ModelLivenessCfg()
     observability: ObservabilityCfg
 
     @field_validator("content_guard_breaker", mode="before")

@@ -849,6 +849,17 @@ The response and every token in `GET /admin/applications[/{id}]` carry `max_spen
 for an uncapped token. The token itself reads the same figures with
 [`GET /v1/token`](#get-v1token-b154) (B154).
 
+## `GET /admin/infra/models` — `liveness` (B156)
+
+Each row carries `liveness`: this replica's periodic liveness check of the endpoint,
+`{ "state": "up" | "down" | "unknown", "last_ok_at", "last_checked_at",
+"consecutive_failures", "last_error_kind" }` (timestamps ISO-8601 or `null`).
+`last_error_kind` is one of `timeout`, `connect`, `http_4xx`, `http_5xx`, `auth`,
+`bad_response`, `model_not_served`, or `null`. `unknown` means not checked yet; a disabled
+row is never checked. `liveness` is `null` when `model_liveness.enabled` is false. It is
+observational: it never changes `enabled`, `probe_status`, `circuit` or routing. See
+[onboarding-models §(c1)](../guides/onboarding-models.md#c1-liveness-vs-probe_status-b156).
+
 ## `POST`/`PUT`/`GET /admin/infra/models` — `max_concurrent` (B82)
 
 Optional `max_concurrent` (whole number 1–100 000, `null` = no limit; full-replace on PUT
@@ -988,7 +999,7 @@ isn't installed). Bounded labels only — no tenant or PII. See
 
 ## `GET /health`
 
-No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null, "content_guard_presets_missing": [...] | null, "version"?, "commit"? }`.
+No auth. `{ "status", "backend", "models": [...], "unavailable": [{"model", "reason"}], "schema_missing": [...] | null, "schema_too_narrow": [...] | null, "content_guard_presets_missing": [...] | null, "models_unreachable": N | null, "model_liveness": "pending" | "ok" | "degraded" | "disabled" | "unavailable", "version"?, "commit"? }`.
 `status` is API liveness; `models` excludes known-down models (open circuit or
 non-healthy probe), which appear under `unavailable`. `schema_missing` lists DB
 columns the code expects but the live DB lacks; `null` means the boot-time
@@ -1002,6 +1013,15 @@ means `scripts/migrate_app_policies.py` has not been run.
 stored app references but `serving.yaml` no longer defines. Those apps fail closed, with a
 `503` on every request. The app ids appear only in the startup log line
 `CONTENT_GUARD_PRESET_MISSING`. A `null` value means the startup check did not run.
+
+`models_unreachable` (B156) is how many enabled onboarded models this replica's liveness
+check last found not answering, with `model_liveness: "degraded"` when it is above 0
+(`"pending"` until this replica's first sweep has finished; a model disabled since the last
+sweep is not counted). If the read itself fails, the value is `null` with
+`"unavailable"`, and the call still returns 200. It is
+a count only, never slugs (the slugs are on `GET /admin/infra/models`), and `null`
+(`model_liveness: "disabled"`) when the check is off. It never changes `status`, the HTTP
+status code or `models`, so a dead backend never fails a liveness or readiness probe.
 
 The call has no side effects on
 breaker state.

@@ -14,6 +14,9 @@ os.environ.setdefault("SP_PII_DETECTION", "regex")
 # never a real network call.
 os.environ.setdefault("SP_SEED_TEST_MODELS", "1")
 os.environ.setdefault("SP_SKIP_BACKEND_HEALTHCHECK", "1")
+# B156: no background liveness GETs to seeded test endpoints; the liveness
+# tests turn it on explicitly.
+os.environ.setdefault("SP_MODEL_LIVENESS_ENABLED", "false")
 # Each create_app() gets its own in-memory SQLite (StaticPool → one connection
 # per engine → isolated DB), so the application/token/usage store never leaks
 # state across tests and no DB server is needed.

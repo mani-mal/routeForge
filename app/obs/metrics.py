@@ -13,7 +13,7 @@ import time
 
 try:
     from prometheus_client import (
-        CONTENT_TYPE_LATEST, REGISTRY, Counter, Histogram, generate_latest,
+        CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, generate_latest,
     )
     AVAILABLE = True
 except ImportError:  # observability extra not installed
@@ -74,6 +74,14 @@ if AVAILABLE:
         "routeforge_admission_rejected_total",
         "Requests refused at admission, by the limit that refused them.",
         ["limit"])
+    # B156: onboarded models by THIS replica's liveness state (`up | down |
+    # unknown`), set after each liveness sweep. A count by state, never a
+    # per-slug series: a removed model leaves no stale series behind, and the
+    # slugs are on GET /admin/infra/models.
+    _model_liveness = Gauge(
+        "routeforge_model_liveness_models",
+        "Enabled onboarded models by this replica's last liveness check state.",
+        ["state"])
     _content_guard = Counter(
         "routeforge_content_guard_total",
         "Content guard layer results, by layer, outcome, compiled mode and stage.",
@@ -153,6 +161,14 @@ def observe_content_guard(layer: str, outcome: str, mode: str,
     if AVAILABLE:
         _content_guard.labels(layer=layer, outcome=outcome, mode=mode,
                                stage=stage).inc()
+
+
+def set_model_liveness(counts: dict[str, int]) -> None:
+    """B156: set the per-state model count. `counts` keys are the closed
+    `app.apps.liveness.STATES` set."""
+    if AVAILABLE:
+        for state, n in counts.items():
+            _model_liveness.labels(state=state).set(max(0, int(n)))
 
 
 def render() -> tuple[bytes, str]:

@@ -173,6 +173,40 @@ _SERVING_FLATTENED = frozenset({
     # Not read from serving.yaml at all: SP_SNAPSHOT_FLUSH_S (env) only.
     "snapshot_flush_s",
 })
+def _model_liveness_errors(ml) -> list[str]:
+    """B156: serving.yaml `model_liveness`. A wrong type or a value out of
+    range would either hammer endpoints or check nothing, silently, so each
+    is a named boot failure (MODEL_LIVENESS_INVALID)."""
+    errs: list[str] = []
+    pre = "MODEL_LIVENESS_INVALID serving.yaml model_liveness"
+    if not isinstance(ml.enabled, bool):
+        errs.append(f"{pre}.enabled must be true or false; got {ml.enabled!r}")
+
+    def _num(v) -> float | None:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        return float(v)
+    iv = _num(ml.interval_s)
+    if iv is None or not 10 <= iv <= 86400:
+        errs.append(f"{pre}.interval_s must be a number from 10 to 86400; "
+                    f"got {ml.interval_s!r}")
+    to = _num(ml.timeout_s)
+    if to is None or not 0 < to <= 60:
+        errs.append(f"{pre}.timeout_s must be a number above 0 and at most 60; "
+                    f"got {ml.timeout_s!r}")
+    elif iv is not None and to >= iv:
+        errs.append(f"{pre}.timeout_s ({ml.timeout_s!r}) must be below "
+                    f"interval_s ({ml.interval_s!r})")
+    mc = ml.max_concurrency
+    if isinstance(mc, bool) or not isinstance(mc, int) or not 1 <= mc <= 64:
+        errs.append(f"{pre}.max_concurrency must be an integer from 1 to 64; "
+                    f"got {mc!r}")
+    for key in sorted(ml.model_extra or {}):
+        errs.append(f"{pre}.{key} is not a known key (known: "
+                    f"{', '.join(sorted(type(ml).model_fields))})")
+    return errs
+
+
 OWNED_KEYS: dict[str, frozenset[str]] = {
     "serving": (frozenset(ServingCfg.model_fields) - _SERVING_FLATTENED) | {"policy", "server"},
     "policy": frozenset(PolicyCfg.model_fields),
@@ -569,6 +603,7 @@ def lint_settings(s: Settings) -> list[str]:
         errs.append(
             "DETECTOR_EXECUTOR_INVALID serving.yaml detector_executor.stream_lane "
             f"must be true or false; got {de.stream_lane!r}")
+    errs.extend(_model_liveness_errors(s.serving.model_liveness))
     errs.extend(_content_guard_v2_errors(s.serving))
     # B69: the types the bar applies to. Each a non-empty string; never a
     # PROTECTED type -- the list can never put US_SSN under the bar (the bar
