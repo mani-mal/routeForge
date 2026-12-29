@@ -15,53 +15,65 @@ switch prefix, price book, and the `--switch-cost` report as a cross-check, §5.
     # Study prices (owner decision 2026-12-29), either mode, repeatable, USD per 1M tokens:
     uv run python scripts/b121_analysis.py --mode full ... \
         --study-price qwen38-cheap-b109=1,1 --study-price inkling-2-mini=IN,OUT[,CACHED] \
-        [--study-prices prices.json] [--allow-recorded-price-for MODEL] [--live-price MODEL=IN,OUT[,CACHED]]
+        [--study-prices prices.json] [--override-study-prices] [--allow-recorded-price-for MODEL] \\
+        [--live-price MODEL=IN,OUT[,CACHED]] [--recorded-cost-primary]
 
 Modes:
   trial  §6.2. Prints ONLY A's success rate, each arm's cost and projected full-run cost,
          projected lab time, and every stop rule. D's and B's verdicts are dropped at load
          and never computed (sealed). Exit 3 if any stop rule fires.
-  full   §7. Verdict (gates 1 and 2 on recorded cost), validity rules, sensitivity views
-         (§5e gateway-infra as failure, warm prefix, cold on switch), secondary measures (§4)
+  full   §7. Verdict (gates 1 and 2 at the §5.1 study prices), validity rules, sensitivity
+         views (recorded cost, §5e gateway-infra as failure, warm prefix, cold on switch),
+         secondary measures (§4)
          and the §5g cross-traffic summary. Writes report.json and report.md.
 
 Exit codes: 0 ok; 1 input or schema error (a missing column, a value outside its set,
 a spec under two labels, a session shared by two attempts, no --seed in full mode, a
-malformed or contradictory study price); 2 scoring refused: the isolation column is
-missing (unless --allow-missing-isolation), or study prices cannot be applied (a served
-model has no study price, or a priced call lacks its token counts); 3 a trial stop rule
-fired; 4 full mode found a constraint violation (§7.3: the study stops).
+malformed or contradictory price option); 2 scoring refused: the isolation column is
+missing (unless --allow-missing-isolation), a pinned study price is changed without
+--override-study-prices, or study prices cannot be applied (see below); 3 a trial stop
+rule fired; 4 full mode found a constraint violation (§7.3: the study stops).
 
-Study prices (owner decision, 2026-12-29). The lab's live price for the capable model
-equals the cheap model's, so recorded cost cannot separate the arms. `--study-price
-MODEL=IN,OUT[,CACHED]` (repeatable) and/or `--study-prices prices.json` (`{"MODEL":
-{"input": IN, "output": OUT, "cached_input": CACHED}}` or `{"MODEL": [IN, OUT, CACHED?]}`)
-declare USD-per-1M prices. With any given:
+Study prices (protocol §5.1, owner decision 2026-12-29). The lab's live price for the
+capable model equals the cheap model's, so recorded cost cannot separate the arms. The
+protocol's study prices are pinned in PINNED_STUDY_PRICES (inkling-2-mini $10/$10,
+qwen38-cheap-b109 $1/$1 per 1M; no cached-input price, so cached input follows §5.2):
+  - full mode uses them by default. `--recorded-cost-primary` gives the verdict on recorded
+    cost instead, labelled "recorded-cost primary (protocol deviation)";
+  - `--study-price MODEL=IN,OUT[,CACHED]` (repeatable) and/or `--study-prices prices.json`
+    (`{"MODEL": {"input": IN, "output": OUT, "cached_input": CACHED}}` or
+    `{"MODEL": [IN, OUT, CACHED?]}`) add prices; changing a pinned one needs
+    `--override-study-prices` and is stamped as a protocol deviation. Trial mode prices
+    only when one of these is given (the figure is informational there);
   - each call's cost is recomputed from its recorded tokens, keyed on the record's
     `chosen`, with RouteForge's own rule (`app/routing/pricing.py::price_call`):
     `cached_prompt_tokens` billed at CACHED when declared, otherwise every prompt token at
     IN; plus the call's recorded `guard_cost_usd` (guard spend is not a chosen-model
     price). A call with no `chosen` (refused, failed) keeps its recorded `cost_usd`;
-  - a multi-hop call (an escalation: `cost_usd` covers every hop, the tokens only the
-    served hop) is corrected exactly: cost_usd - live(served tokens) + study(served
-    tokens). Live prices come from --config-snapshot, else `--live-price
-    MODEL=IN,OUT[,CACHED]` (required then). Exact only if every earlier hop's model (from
-    `attempts`, less failed hops in `backend_errors`) has study == live price: otherwise
-    exit 2, naming the slugs. `pricing.multi_hop_calls_corrected` counts them;
+  - a multi-hop call (an escalation, a same-model re-issue included: `cost_usd` covers
+    every hop, the tokens only the served hop) is corrected exactly as
+    r x (cost_usd - guard - live(served tokens)) + study(served tokens) + guard, where r is
+    the earlier hops' study/live ratio. Earlier hops come from `attempts`, less failed hops
+    in `backend_errors`. Live prices come from --config-snapshot, else `--live-price
+    MODEL=IN,OUT[,CACHED]` (required then). Exit 2, naming slugs only, when an earlier-hop
+    model's study price is not one uniform multiple of its live price, when earlier hops
+    mix models with different ratios, or when a live price does not reproduce the
+    recorded cost;
   - every served model, earlier hops included, needs a study price: otherwise exit 2,
-    listing the slugs.
-    `--allow-recorded-price-for MODEL` (repeatable) keeps that model's recorded `cost_usd`;
+    listing the slugs. `--allow-recorded-price-for MODEL` (repeatable) keeps that model's
+    recorded `cost_usd` (on a pinned model, a deviation needing --override-study-prices);
   - a priced call with no `prompt_tokens` / `completion_tokens` refuses (exit 2), naming
-    no spec, arm or request;
-  - full mode: the verdict uses study prices; the warm-prefix and cold-on-switch views
-    (§5.2, at the 10% ratio of the study input price) also use them; the same gates at
-    recorded cost are a labelled sensitivity view (`recorded_cost`, and the recorded warm
-    and cold views when --config-snapshot is given);
+    the model slug only;
+  - full mode: the warm-prefix and cold-on-switch views (§5.2, at the 10% ratio of the
+    study input price) also use study prices; the same gates at recorded cost are a
+    labelled sensitivity view (`recorded_cost`, and the recorded warm and cold views when
+    --config-snapshot is given);
   - trial mode: the projection and the stop rules stay on RECORDED cost (caps are
     enforced on recorded cost); study-price cost per arm is reported beside it. The seal
-    is unchanged: no cost figure reads a D or B verdict field;
+    is unchanged: no cost figure reads a D or B verdict field, and the trial's `pricing`
+    block carries prices only, no call counts;
   - the §5.1 cross-check always compares RECORDED cost.
-Both reports carry a `pricing` block: the basis used and each served model's price.
+Both reports carry a `pricing` block: the basis used, each model's price and any deviation.
 
 Full mode requires --seed, the pre-registered plan seed (§3). Deterministic: no clock is
 read, JSON keys are sorted, and report.json records the Python version (random.Random's
@@ -617,6 +629,15 @@ STUDY_PRICE_RULE = ("study price: prompt_tokens x IN + completion_tokens x OUT p
                     "chosen model keeps its recorded cost_usd")
 RECORDED_BASIS_NOTE = ("recorded cost_usd: budget caps are enforced on recorded cost (§2.4), so the "
                        "trial projection and stop rules never use study prices")
+#: Protocol §5.1 study prices (owner, 2026-12-29), USD per 1M tokens. Pre-registered like the
+#: $20 and B = 20 000: full mode applies them by default. No cached-input price is declared,
+#: so cached input follows §5.2: billed at the input rate in the primary view, at
+#: CACHED_INPUT_RATIO of it in the warm-prefix and cold-on-switch views.
+PINNED_STUDY_PRICES = {
+    "inkling-2-mini": {"input": 10.0, "output": 10.0, "cached_input": None},
+    "qwen38-cheap-b109": {"input": 1.0, "output": 1.0, "cached_input": None},
+}
+RECORDED_PRIMARY_LABEL = "recorded-cost primary (protocol deviation)"
 
 
 def _price_values(model: str, vals) -> dict:
@@ -639,9 +660,7 @@ def parse_study_price(text: str, flag: str = "--study-price") -> tuple[str, dict
     return model.strip(), _price_values(model.strip(), [x.strip() for x in nums.split(",")])
 
 
-def load_study_prices(args) -> tuple[dict | None, list[str]]:
-    """`(prices or None, allowed_recorded)`. A model given twice must have one value; a
-    model may not be both priced and allowed its recorded cost."""
+def _given_study_prices(args) -> dict:
     prices: dict[str, dict] = {}
 
     def add(model: str, p: dict) -> None:
@@ -662,15 +681,49 @@ def load_study_prices(args) -> tuple[dict | None, list[str]]:
             add(str(m), _price_values(str(m), v))
     for text in args.study_price or []:
         add(*parse_study_price(text))
+    return prices
+
+
+def load_study_prices(args) -> dict:
+    """`{"prices", "allow", "deviations", "added"}`.
+
+    Full mode prices at PINNED_STUDY_PRICES unless `--recorded-cost-primary` (a stamped
+    deviation). Trial mode prices only when a price is given (the figure is informational).
+    A given price that differs from a pinned one, or `--allow-recorded-price-for` on a
+    pinned model, needs `--override-study-prices` and is a stamped deviation; otherwise
+    exit 2. A price for a model outside the pinned book is noted (`added`)."""
+    given = _given_study_prices(args)
     allow = sorted(set(args.allow_recorded_price_for or []))
-    if not prices:
-        if allow:
-            raise InputError("--allow-recorded-price-for needs --study-price or --study-prices")
-        return None, []
-    both = sorted(set(allow) & set(prices))
+    if args.recorded_cost_primary:
+        if args.mode != "full":
+            raise InputError("--recorded-cost-primary applies to full mode only")
+        if given or allow or args.override_study_prices:
+            raise InputError("--recorded-cost-primary cannot be combined with study-price options")
+        return {"prices": None, "allow": [], "added": [],
+                "deviations": [f"{RECORDED_PRIMARY_LABEL}: the verdict is on recorded cost, not the "
+                               "§5.1 study prices"]}
+    if args.mode != "full" and not given:
+        if allow or args.override_study_prices:
+            raise InputError("--allow-recorded-price-for / --override-study-prices need study prices "
+                             "in trial mode (--study-price or --study-prices)")
+        return {"prices": None, "allow": [], "added": [], "deviations": []}
+    both = sorted(set(allow) & set(given))
     if both:
         raise InputError(f"model(s) both study-priced and allowed recorded cost: {', '.join(both)}")
-    return dict(sorted(prices.items())), allow
+    changed = sorted(m for m in given if m in PINNED_STUDY_PRICES and given[m] != PINNED_STUDY_PRICES[m])
+    unpinned = sorted(m for m in allow if m in PINNED_STUDY_PRICES)
+    if (changed or unpinned) and not args.override_study_prices:
+        raise PricingRefused(
+            "the protocol pins the study price of: " + ", ".join(changed + unpinned)
+            + " (§5.1). Pass --override-study-prices to run with a different price or with its "
+            "recorded cost; the report is then stamped as a protocol deviation")
+    deviations = [f"study price of {m} overridden: {given[m]} (pinned {PINNED_STUDY_PRICES[m]})"
+                  for m in changed]
+    deviations += [f"{m} at recorded cost (pinned study price {PINNED_STUDY_PRICES[m]} dropped)"
+                   for m in unpinned]
+    prices = {**{m: p for m, p in PINNED_STUDY_PRICES.items() if m not in allow}, **given}
+    return {"prices": dict(sorted(prices.items())), "allow": allow, "deviations": deviations,
+            "added": sorted(set(given) - set(PINNED_STUDY_PRICES))}
 
 
 def _price(sp: dict, *, cached_rate: float | None, prompt: int, completion: int, cached: int | None) -> float:
@@ -694,7 +747,8 @@ def earlier_served_hops(o: dict) -> list[str]:
     """Models of the hops before the served one whose cost is inside `cost_usd` but whose
     tokens are not on the record. From `attempts` (hop order, failed hops included): drop
     one occurrence of `chosen` (the served hop) and one per `backend_errors` entry (a failed
-    hop bills nothing). An empty list is a single-hop call."""
+    hop bills nothing). An empty list is a single-hop call. A same-model re-issue (an
+    escalation clamped to the arm's one model) is `[M]`."""
     hops = [str(m) for m in (o.get("attempts") or []) if m]
     if o.get("chosen") in hops:
         del hops[len(hops) - 1 - hops[::-1].index(o["chosen"])]
@@ -711,14 +765,34 @@ def _effective(p: dict) -> tuple:
             float(p["input"] if p.get("cached_input") is None else p["cached_input"]))
 
 
-def live_prices(snapshot: dict | None, flags: dict) -> dict:
-    """`{model: {"input", "output", "cached_input", "source"}}`: the config snapshot's price
-    when it is complete (input and output), else `--live-price`."""
+def uniform_ratio(study: dict, live: dict) -> float | None:
+    """`r` when study = r x live for input, output and cached input (as billed), else None.
+    A zero live rate admits only a zero study rate; all-zero is r = 1."""
+    ratios = []
+    for s, lv in zip(_effective(study), _effective(live)):
+        if lv == 0:
+            if s != 0:
+                return None
+            continue
+        ratios.append(s / lv)
+    if not ratios:
+        return 1.0
+    r = ratios[0]
+    return r if all(math.isclose(x, r, rel_tol=1e-9) for x in ratios) else None
+
+
+def live_prices(snapshot: dict | None, flags: dict) -> tuple[dict, list[str]]:
+    """`({model: {"input", "output", "cached_input", "source"}}, conflicts)`: the config
+    snapshot's price when complete (input and output), else `--live-price`. A `--live-price`
+    the snapshot overrides with a different value is returned in `conflicts` (reported)."""
     out = {m: {**v, "source": "--live-price"} for m, v in flags.items()}
+    conflicts = []
     for m, v in recorded_prices(snapshot).items():
         if v.get("input") is not None and v.get("output") is not None:
+            if m in flags and _effective(flags[m]) != _effective(v):
+                conflicts.append(m)
             out[m] = {**v, "source": "--config-snapshot"}
-    return dict(sorted(out.items()))
+    return dict(sorted(out.items())), sorted(conflicts)
 
 
 def _has_tokens(o: dict) -> bool:
@@ -728,9 +802,16 @@ def _has_tokens(o: dict) -> bool:
         return False
 
 
-#: A multi-hop correction whose earlier-hop residual is below this is refused: the live
-#: price does not reproduce the recorded cost (rounding of cost_usd is 1e-6 per call).
+#: A multi-hop correction whose earlier-hop live cost is below -this is refused: the live
+#: price does not reproduce the recorded cost (cost_usd is rounded to 1e-6 per call).
 RESIDUAL_TOLERANCE_USD = 1e-5
+
+
+def _live_matches(o: dict, lp: dict) -> bool:
+    """Single-hop identity: cost_usd == live(tokens) + guard, within rounding."""
+    want = float(o.get("cost_usd") or 0)
+    got = study_token_cost(o, lp) + float(o.get("guard_cost_usd") or 0)
+    return abs(want - got) <= max(RESIDUAL_TOLERANCE_USD, 1e-3 * abs(want))
 
 
 def apply_study_prices(cells: dict, prices: dict | None, allow: list[str], live: dict) -> dict:
@@ -739,30 +820,39 @@ def apply_study_prices(cells: dict, prices: dict | None, allow: list[str], live:
     cell's `study_cost` (and `study_call_cost`, by id of the record).
 
     Multi-hop calls (`earlier_served_hops` non-empty): `cost_usd` covers every hop but the
-    tokens are the served hop's, so the study cost is the exact correction
-    `cost_usd - live(served tokens) + study(served tokens)`: earlier hops (and guard spend,
-    already inside cost_usd, counted once) stay at their recorded cost. That is exact only
-    if every earlier hop's model has study price == live price, so anything else refuses,
-    as does a missing live price. Messages carry model slugs and counts only: never a spec,
-    an arm or a request id (trial mode seals D and B). Returns the multi-hop summary."""
-    info = {"multi_hop_calls_corrected": 0, "earlier_hop_cost_usd_kept_recorded": 0.0,
-            "live_prices_used": {}}
+    tokens are the served hop's. With guard spend g and the served hop's live cost L:
+    earlier-hop live cost E = cost_usd - g - L, and the study cost is
+    `r x E + study(served tokens) + g`, where r is the study/live ratio of the earlier hops'
+    model(s). That is exact when every earlier-hop model's study price is one uniform
+    multiple r of its live price (input, output and cached input) and all of them share r;
+    a model at recorded cost has r = 1. Anything else refuses, as does a missing live price,
+    E below -RESIDUAL_TOLERANCE_USD, or a live price its own single-hop calls contradict.
+    Messages carry model slugs only: never a count, a spec, an arm or a request id (trial
+    mode seals D and B). Returns the summary for the report."""
+    info = {"multi_hop_calls_corrected": 0, "earlier_hop_live_cost_usd": 0.0,
+            "outside_lab_models_at_recorded_cost": [],
+            "earlier_hop_study_cost_usd": 0.0, "live_prices_used": {}, "earlier_hop_models": [],
+            "live_price_check": {}}
     if not prices:
         return info
     calls = [o for c in cells.values() for o in c["calls"]]
     served_models = {o["chosen"] for o in calls if o.get("chosen")}
-    served_models |= {m for o in calls if o.get("chosen") for m in earlier_served_hops(o)}
-    missing = sorted(served_models - set(prices) - set(allow))
+    earlier_models = {m for o in calls if o.get("chosen") for m in earlier_served_hops(o)}
+    # A model outside the lab's endpoints is a constraint violation (§7.3), which outranks a
+    # pricing refusal: it keeps its recorded cost so the violation is reported (exit 4 / stop).
+    outside = sorted((served_models | earlier_models) - set(LAB_TIERS) - set(prices))
+    info["outside_lab_models_at_recorded_cost"] = outside
+    allow = sorted(set(allow) | set(outside))
+    missing = sorted((served_models | earlier_models) - set(prices) - set(allow))
     if missing:
         raise PricingRefused(
-            f"study prices were given, but served model(s) have none: {', '.join(missing)}. Give "
+            f"study prices are in use, but served model(s) have none: {', '.join(missing)}. Give "
             "each a --study-price, or pass --allow-recorded-price-for MODEL to keep its recorded "
             "cost_usd (stated in the report)")
-    bad = [o for o in calls if o.get("chosen") in prices and not _has_tokens(o)]
+    bad = sorted({o["chosen"] for o in calls if o.get("chosen") in prices and not _has_tokens(o)})
     if bad:
-        models = sorted({o["chosen"] for o in bad})
         raise PricingRefused(
-            f"{len(bad)} call(s) served by study-priced model(s) {', '.join(models)} have no "
+            f"call(s) served by study-priced model(s) {', '.join(bad)} have no "
             "prompt_tokens/completion_tokens: their study cost cannot be computed; refused")
     multi = [o for o in calls if o.get("chosen") in prices and earlier_served_hops(o)]
     need = sorted({o["chosen"] for o in multi} | {m for o in multi for m in earlier_served_hops(o)
@@ -770,41 +860,71 @@ def apply_study_prices(cells: dict, prices: dict | None, allow: list[str], live:
     no_live = [m for m in need if m not in live]
     if no_live:
         raise PricingRefused(
-            f"{len(multi)} multi-hop call(s) need the live price of {', '.join(no_live)} to correct "
-            "their recorded cost: give --config-snapshot (with input and output prices) or "
+            f"multi-hop call(s) need the live price of {', '.join(no_live)} to correct their "
+            "recorded cost: give --config-snapshot (with input and output prices) or "
             "--live-price MODEL=IN,OUT[,CACHED]")
-    differ = sorted({m for o in multi for m in earlier_served_hops(o)
-                     if m in prices and _effective(prices[m]) != _effective(live[m])})
-    if differ:
+    # M-1: a live price must reproduce its model's single-hop calls exactly.
+    checked, off = Counter(), Counter()
+    for o in calls:
+        m = o.get("chosen")
+        if m in prices and m in live and not earlier_served_hops(o):
+            checked[m] += 1
+            off[m] += not _live_matches(o, live[m])
+    info["live_price_check"] = {m: {"single_hop_calls_checked": checked[m], "mismatched": off[m]}
+                                for m in sorted(checked)}
+    contradicted = sorted(m for m in need if off[m])
+    if contradicted:
         raise PricingRefused(
-            f"multi-hop call(s) have an earlier hop on model(s) whose study price differs from the "
-            f"live price: {', '.join(differ)}. The served-hop correction is exact only when every "
-            "earlier hop's study price equals its live price; refused")
+            f"the live price of {', '.join(contradicted)} does not reproduce the recorded cost of "
+            "its single-hop calls, so multi-hop calls cannot be corrected with it; refused")
+    ratio = {m: uniform_ratio(prices[m], live[m]) for m in need if m in prices}
+    ratio.update({m: 1.0 for m in earlier_models if m not in prices})  # recorded cost: r = 1
+    nonuniform = sorted({m for o in multi for m in earlier_served_hops(o) if ratio[m] is None})
+    if nonuniform:
+        raise PricingRefused(
+            f"multi-hop call(s) have an earlier hop on model(s) whose study price is not one "
+            f"uniform multiple of the live price (input, output, cached input): "
+            f"{', '.join(nonuniform)}; the earlier-hop cost cannot be repriced exactly; refused")
+    mixed = set()
+    for o in multi:
+        hops = set(earlier_served_hops(o))
+        if len({ratio[m] for m in hops}) > 1:
+            mixed |= hops
+    if mixed:
+        raise PricingRefused(
+            f"multi-hop call(s) have earlier hops on models with different study/live ratios: "
+            f"{', '.join(sorted(mixed))}; their recorded cost cannot be split by model; refused")
     per_call: dict[int, float] = {}
     for o in calls:
         if o.get("chosen") not in prices:
             per_call[id(o)] = float(o.get("cost_usd") or 0)
-        elif earlier_served_hops(o):
-            residual = float(o.get("cost_usd") or 0) - study_token_cost(o, live[o["chosen"]])
-            if residual < -RESIDUAL_TOLERANCE_USD:
-                raise PricingRefused(
-                    f"a multi-hop call served by {o['chosen']} costs less than its live price on its "
-                    "own tokens: the live price does not reproduce the recorded cost; refused")
-            per_call[id(o)] = residual + study_token_cost(o, prices[o["chosen"]])
-            info["multi_hop_calls_corrected"] += 1
-            info["earlier_hop_cost_usd_kept_recorded"] += residual
-        else:
+            continue
+        hops = earlier_served_hops(o)
+        if not hops:
             per_call[id(o)] = study_call_cost(o, prices[o["chosen"]])
+            continue
+        guard = float(o.get("guard_cost_usd") or 0)
+        earlier_live = float(o.get("cost_usd") or 0) - guard - study_token_cost(o, live[o["chosen"]])
+        if earlier_live < -RESIDUAL_TOLERANCE_USD:
+            raise PricingRefused(
+                f"a multi-hop call served by {o['chosen']} costs less than its live price on its "
+                "own tokens: the live price does not reproduce the recorded cost; refused")
+        earlier_study = ratio[hops[0]] * earlier_live
+        per_call[id(o)] = earlier_study + study_token_cost(o, prices[o["chosen"]]) + guard
+        info["multi_hop_calls_corrected"] += 1
+        info["earlier_hop_live_cost_usd"] += earlier_live
+        info["earlier_hop_study_cost_usd"] += earlier_study
     for c in cells.values():
         c["study_call_cost"] = {id(o): per_call[id(o)] for o in c["calls"]}
         c["study_cost"] = sum(c["study_call_cost"].values())
-    info["live_prices_used"] = {m: live[m] for m in need}
+    info["live_prices_used"] = {m: {**live[m], "study_over_live": ratio.get(m)} for m in need}
+    info["earlier_hop_models"] = sorted(earlier_models)
     return info
 
 
 def recorded_prices(snapshot: dict | None) -> dict:
-    """Live per-model prices from the config snapshot, for the report only (recorded cost
-    is what RouteForge metered; this says at what price)."""
+    """Live per-model prices from the config snapshot (recorded cost is what RouteForge
+    metered; this says at what price)."""
     out = {}
     if not snapshot:
         return out
@@ -816,40 +936,52 @@ def recorded_prices(snapshot: dict | None) -> dict:
     return out
 
 
-def pricing_report(cells: dict, prices: dict | None, allow: list[str], snapshot: dict | None,
-                   multi: dict | None = None) -> dict:
-    """Which prices were used, with each served model's price (content-free: slugs and
-    counts over every analysed call, no arm split)."""
+def pricing_report(cells: dict, ps: dict, snapshot: dict | None, hop_info: dict, live_conflicts: list,
+                   *, trial: bool = False) -> dict:
+    """Which prices were used, with each model's price. Content-free: slugs, prices and (full
+    mode only) counts over every analysed call, no arm split. Trial mode (review M-3) gives
+    only the basis, the rule, the prices and the deviations: no call counts, which in a
+    trial could approximate D's escalations."""
+    prices, allow = ps["prices"], ps["allow"]
     calls = [o for c in cells.values() for o in c["calls"]]
     served = Counter(o["chosen"] for o in calls if o.get("chosen"))
+    earlier = Counter(m for o in calls if o.get("chosen") for m in earlier_served_hops(o))
     live = recorded_prices(snapshot)
     models = {}
-    for m, n in sorted(served.items()):
+    for m in sorted(set(served) | set(earlier)):
         if prices and m in prices:
-            models[m] = {"basis": "study", "calls": n, "study_usd_per_1m": prices[m],
-                         "recorded_usd_per_1m": live.get(m)}
+            models[m] = {"basis": "study", "study_usd_per_1m": prices[m], "recorded_usd_per_1m": live.get(m)}
         else:
-            models[m] = {"basis": "recorded", "calls": n, "recorded_usd_per_1m": live.get(m)}
-            if prices:
+            models[m] = {"basis": "recorded", "recorded_usd_per_1m": live.get(m)}
+            if m in (hop_info.get("outside_lab_models_at_recorded_cost") or []):
+                models[m]["constraint_violation"] = "not a lab endpoint (§7.3); kept at recorded cost"
+            elif prices:
                 models[m]["allowed_by"] = "--allow-recorded-price-for"
-    no_model = [o for o in calls if not o.get("chosen")]
+        if not trial:
+            models[m].update({"calls": served[m], "earlier_hop_calls": earlier[m]})
     out = {"basis": "study" if prices else "recorded",
            "rule": STUDY_PRICE_RULE if prices else "recorded cost_usd, as RouteForge metered it",
-           "models": models,
-           "calls_without_chosen_model": {"calls": len(no_model),
-                                          "recorded_cost_usd": sum(float(o.get("cost_usd") or 0)
-                                                                   for o in no_model)},
-           "multi_hop_calls": sum(bool(earlier_served_hops(o)) for o in calls if o.get("chosen")),
+           "models": models, "pinned_study_prices": PINNED_STUDY_PRICES,
+           "protocol_deviations": ps["deviations"],
            "recorded_prices_source": "--config-snapshot" if snapshot else "none given"}
     if prices:
-        out["study_prices_unused"] = sorted(set(prices) - set(served))
+        out["study_prices_added"] = ps["added"]
+        out["study_prices_unused"] = sorted(set(prices) - set(served) - set(earlier))
         out["allowed_recorded_price_for"] = allow
+        out["multi_hop_rule"] = ("study = r x (cost_usd - guard - live(served model, served tokens)) "
+                                 "+ study(served model, served tokens) + guard, r = the earlier hops' "
+                                 "uniform study/live ratio (1 at recorded cost)")
+        out["live_price_conflicts"] = live_conflicts
+    if trial:
+        return out
+    no_model = [o for o in calls if not o.get("chosen")]
+    out["calls_without_chosen_model"] = {"calls": len(no_model), "recorded_cost_usd": sum(
+        float(o.get("cost_usd") or 0) for o in no_model)}
+    out["multi_hop_calls"] = sum(bool(earlier_served_hops(o)) for o in calls if o.get("chosen"))
+    if prices:
         out["guard_cost_usd_kept_recorded"] = sum(float(o.get("guard_cost_usd") or 0) for o in calls
                                                   if o.get("chosen") in prices)
-        out.update(multi or {})
-        out["multi_hop_rule"] = ("cost_usd - live(served model, served tokens) + study(served model, "
-                                 "served tokens): earlier hops and guard spend keep their recorded "
-                                 "cost (exact: every earlier hop's study price equals its live price)")
+        out.update(hop_info)
     return out
 
 
@@ -1232,10 +1364,11 @@ def run_trial(args, rows, records, meta) -> tuple[dict, int]:
     rows = seal(rows)  # first, before anything reads a D or B row
     idx = index_outcomes(records)
     cells = build_cells(rows, idx, mode="trial")
-    prices, allow = meta["study_prices"], meta["allow_recorded"]
+    ps = meta["pricing"]
+    prices, allow = ps["prices"], ps["allow"]
     snap = load_snapshot(args)
-    # Reads RouteForge rows only: no sealed field.
-    hop_info = apply_study_prices(cells, prices, allow, live_prices(snap, meta["live_flags"]))
+    live, conflicts = live_prices(snap, meta["live_flags"])
+    hop_info = apply_study_prices(cells, prices, allow, live)  # RouteForge rows only: no sealed field
     specs = sorted({r["spec_id"] for r in rows})
     excl = exclusions(cells, specs, rule="all-sessions")  # never --mechanical-rule (I1, seal)
     included = [s for s in specs if s not in excl]
@@ -1286,7 +1419,7 @@ def run_trial(args, rows, records, meta) -> tuple[dict, int]:
         # Only an unlabelled total: an arm or spec id would reveal D's and B's flags.
         "excluded_specs_total": len(excl), "A_success": {"successes": a_succ, "n": len(included), "rate": a_rate},
         "cost": cost, "cost_basis": RECORDED_BASIS_NOTE,
-        "pricing": pricing_report(cells, prices, allow, load_snapshot(args), hop_info),
+        "pricing": pricing_report(cells, ps, snap, hop_info, conflicts, trial=True),
         "calibration_spent_usd": args.calibration_spent,
         "projected_total_usd": total, "n_specs_projected": args.n_specs,
         "projected_lab_hours": lab_h, "constraint_violations": viol["violations"],
@@ -1315,8 +1448,10 @@ def load_book(args) -> dict:
 def run_full(args, rows, records, meta) -> tuple[dict, int]:
     idx = index_outcomes(records)
     cells = build_cells(rows, idx, mode="full")
-    prices, allow = meta["study_prices"], meta["allow_recorded"]
-    hop_info = apply_study_prices(cells, prices, allow, live_prices(load_snapshot(args), meta["live_flags"]))
+    ps = meta["pricing"]
+    prices, allow = ps["prices"], ps["allow"]
+    live, conflicts = live_prices(load_snapshot(args), meta["live_flags"])
+    hop_info = apply_study_prices(cells, prices, allow, live)
     ck = "study_cost" if prices else "cost"  # the verdict's cost basis
     primary_key = "primary_study_price" if prices else "primary_recorded"
     specs = sorted({r["spec_id"] for r in rows})
@@ -1432,7 +1567,9 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         "validity_rules_fired": validity,
         "verdict": verdict, "verdict_note": validity_note,
         "gates": primary, "verdict_cost_basis": "study" if prices else "recorded",
-        "pricing": pricing_report(cells, prices, allow, load_snapshot(args), hop_info),
+        "pricing": pricing_report(cells, ps, load_snapshot(args), hop_info, conflicts),
+        "protocol_deviations": ps["deviations"],
+        "verdict_label": None if prices else RECORDED_PRIMARY_LABEL,
         "sensitivity": {"views": sens, "verdict_if_used": changes,
                         "would_change_verdict": sorted(k for k, v in changes.items() if v != verdict),
                         "s5e_still_excluded": excl_e,
@@ -1503,8 +1640,11 @@ def _render_prices(p: dict) -> list[str]:
         pr = x.get("study_usd_per_1m") if x["basis"] == "study" else x.get("recorded_usd_per_1m")
         txt = (f"in {_f(pr['input'])}, out {_f(pr['output'])}, cached {_f(pr['cached_input'])} USD/1M"
                if pr else "price not in the inputs (recorded cost_usd as metered)")
-        out.append(f"  {m}: {x['basis']}, {txt}; {x['calls']} call(s)"
+        out.append(f"  {m}: {x['basis']}, {txt}"
+                   + (f"; {x['calls']} call(s), {x['earlier_hop_calls']} earlier hop(s)" if "calls" in x else "")
                    + (" [--allow-recorded-price-for]" if x.get("allowed_by") else ""))
+    for d in p.get("protocol_deviations") or []:
+        out.append(f"  PROTOCOL DEVIATION: {d}")
     return out
 
 
@@ -1513,7 +1653,8 @@ def render_full(r: dict) -> str:
     L = ["# B121 analysis report", ""]
     if r.get("stamp"):
         L += [f"**{r['stamp']}**", ""]
-    L += [f"**Verdict: {r['verdict']}**" + (f" ({r['verdict_note']})" if r["verdict_note"] else ""), "",
+    L += [f"**Verdict: {r['verdict']}**" + (f" -- {r['verdict_label']}" if r.get("verdict_label") else "")
+          + (f" ({r['verdict_note']})" if r["verdict_note"] else ""), "",
           f"- Plan sha256: `{r['plan_sha256']}`; bootstrap B={r['bootstrap']['B']}, seed "
           f"{r['bootstrap']['seed']}, {int(CI_LEVEL * 100)}% percentile intervals.",
           f"- Specs: {r['specs']}; included {r['included_specs']}; excluded {len(r['excluded_specs'])} "
@@ -1612,6 +1753,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-recorded-price-for", action="append", metavar="MODEL",
                    help="keep this served model's recorded cost_usd when study prices are given "
                         "(repeatable); without it an unpriced served model refuses (exit 2)")
+    p.add_argument("--override-study-prices", action="store_true",
+                   help="allow a --study-price (or --allow-recorded-price-for) that departs from the "
+                        "protocol's pinned price; stamped as a protocol deviation")
+    p.add_argument("--recorded-cost-primary", action="store_true",
+                   help="full mode: give the verdict on recorded cost instead of the pinned study "
+                        f"prices; the report labels it {RECORDED_PRIMARY_LABEL!r}")
     p.add_argument("--live-price", action="append", metavar="MODEL=IN,OUT[,CACHED]",
                    help="the live price a model was metered at, USD per 1M (repeatable); used for the "
                         "multi-hop correction where --config-snapshot lacks a complete price, and "
@@ -1639,14 +1786,14 @@ def main(argv: list[str] | None = None) -> int:
         records, warnings = load_export(args.outcomes)
         usage = load_usage(args.usage_export) if args.usage_export else None
         spend = load_token_spend(args.token_spend) if args.token_spend else None
-        study_prices, allow_recorded = load_study_prices(args)
+        pricing = load_study_prices(args)
         live_flags: dict[str, dict] = {}
         for text in args.live_price or []:
             m, lp = parse_study_price(text, flag="--live-price")
             if m in live_flags and live_flags[m] != lp:
                 raise InputError(f"live price for {m!r} given twice with different values")
             live_flags[m] = lp
-    except IsolationMissing as exc:
+    except (IsolationMissing, PricingRefused) as exc:
         print(f"b121_analysis: {exc}", file=sys.stderr)
         return 2
     except InputError as exc:
@@ -1658,7 +1805,7 @@ def main(argv: list[str] | None = None) -> int:
     meta = {"plan_sha256": rows[0]["plan_sha256"], "seed": rows[0]["seed"], "ignored": ignored,
             "labels": list(labels), "all_rows": all_rows, "usage": usage, "spend": spend,
             "manual_columns": info["manual_columns"],
-            "study_prices": study_prices, "allow_recorded": allow_recorded, "live_flags": live_flags}
+            "pricing": pricing, "live_flags": live_flags}
     if args.seed is not None and str(args.seed) != str(rows[0]["seed"]):
         meta["seed_note"] = (f"--seed {args.seed} differs from the export's seed column "
                              f"{rows[0]['seed']} (which may be DevFoundry's generator seed)")

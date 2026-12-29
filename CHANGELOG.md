@@ -35,12 +35,25 @@ Offline analysis only; no serving-plane, schema or config change.
   (`recorded_cost`, `recorded_warm_prefix`, `recorded_cold_on_switch`). Without study
   prices nothing changes.
 - **Multi-hop calls** (an escalation: `cost_usd` covers every hop, the tokens only the
-  served hop) are corrected exactly: `cost_usd − live(served) + study(served)`, so earlier
-  hops and guard spend keep their recorded cost. Live prices come from `--config-snapshot`,
+  served hop) are corrected exactly from the served hop's tokens; guard spend is counted
+  once. Live prices come from `--config-snapshot`,
   else the new `--live-price MODEL=IN,OUT[,CACHED]` (required then). Earlier hops are read
-  from `attempts`, less failed hops in `backend_errors`; if any earlier hop's model has a
-  study price different from its live price, scoring is refused (exit 2, slugs only).
+  from `attempts`, less failed hops in `backend_errors`.
   `pricing.multi_hop_calls_corrected` counts them.
+- **Pinned study prices (protocol §5.1).** `inkling-2-mini` $10/$10 and
+  `qwen38-cheap-b109` $1/$1 per 1M, no cached-input price (cached input per §5.2). Full mode
+  uses them by default. `--recorded-cost-primary` gives the verdict on recorded cost instead,
+  labelled "recorded-cost primary (protocol deviation)". Changing a pinned price, or keeping
+  a pinned model at recorded cost, needs `--override-study-prices` and is stamped as a
+  protocol deviation (otherwise exit 2).
+- **Same-model re-issues** (an escalation clamped to the arm's one model, e.g. inkling then
+  inkling in B) no longer refuse. An earlier hop is repriced at its model's uniform
+  study/live ratio r: `r × (cost_usd − guard − live(served)) + study(served) + guard`.
+  Refused (exit 2, slugs only) only when earlier hops mix models with different ratios, a
+  model's study price is not one uniform multiple of its live price, or a live price does
+  not reproduce its model's single-hop calls. A served model outside the lab's endpoints is
+  kept at recorded cost, so it is reported as a constraint violation (exit 4), not as a
+  pricing refusal.
 - **Trial mode** keeps the projection and every stop rule on recorded cost, labelled so,
   because caps are enforced on recorded cost; study-price cost per arm is reported beside it
   as informational. The seal is unchanged. The §5.1 cross-check still compares recorded
