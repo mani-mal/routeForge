@@ -54,6 +54,11 @@ Offline analysis only; no serving-plane, schema or config change.
   not reproduce its model's single-hop calls. A served model outside the lab's endpoints is
   kept at recorded cost, so it is reported as a constraint violation (exit 4), not as a
   pricing refusal.
+- **Ambiguous hop cancellation is flagged.** A call where a failed hop's model also appears
+  as a served hop is counted in `pricing.ambiguous_hop_calls` (a count only, in trial mode
+  too). In full mode, V's lower bound is computed again with each such call at its larger
+  plausible study cost (`v_lb_ambiguous_upper_cost`), and gate 2 passes only if both bounds
+  pass.
 - **Trial mode** keeps the projection and every stop rule on recorded cost, labelled so,
   because caps are enforced on recorded cost; study-price cost per arm is reported beside it
   as informational. The seal is unchanged. The §5.1 cross-check still compares recorded

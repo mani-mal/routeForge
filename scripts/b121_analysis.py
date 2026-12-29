@@ -73,6 +73,11 @@ qwen38-cheap-b109 $1/$1 per 1M; no cached-input price, so cached input follows �
     is unchanged: no cost figure reads a D or B verdict field, and the trial's `pricing`
     block carries prices only, no call counts;
   - the §5.1 cross-check always compares RECORDED cost.
+  - ambiguous-hop calls (a failed hop's model also served on the call; the record has no
+    hop index, so name-cancelling may drop a served hop) are counted in
+    `pricing.ambiguous_hop_calls` (a count only, never per arm). In full mode, if any
+    exist, V's lower bound is computed again with each at its larger plausible study cost
+    (`v_lb_ambiguous_upper_cost`); gate 2 passes only if both bounds pass.
 Both reports carry a `pricing` block: the basis used, each model's price and any deviation.
 
 Full mode requires --seed, the pre-registered plan seed (§3). Deterministic: no clock is
@@ -638,6 +643,7 @@ PINNED_STUDY_PRICES = {
     "qwen38-cheap-b109": {"input": 1.0, "output": 1.0, "cached_input": None},
 }
 RECORDED_PRIMARY_LABEL = "recorded-cost primary (protocol deviation)"
+AMBIGUOUS_VIEW = "ambiguous_hop_upper_cost"  # review M-2: part of gate 2, not a sensitivity view
 
 
 def _price_values(model: str, vals) -> dict:
@@ -759,6 +765,29 @@ def earlier_served_hops(o: dict) -> list[str]:
     return hops
 
 
+def ambiguous_hop_models(o: dict) -> list[str]:
+    """Review M-2. The record lists a failed hop in `attempts` only when it carried scoring,
+    but in `backend_errors` always, and carries no hop index; so when a failed hop's model
+    also appears as a served hop (in `attempts` other than the one `chosen` occurrence),
+    cancelling by name may remove a SERVED hop instead. Returns those models (an effort
+    re-send entry, marked `effort_escalation`, is unambiguous and skipped)."""
+    hops = [str(m) for m in (o.get("attempts") or []) if m]
+    if o.get("chosen") in hops:
+        del hops[len(hops) - 1 - hops[::-1].index(o["chosen"])]
+    failed = {e.get("model") for e in (o.get("backend_errors") or [])
+              if isinstance(e, dict) and not e.get("effort_escalation")}
+    return sorted(m for m in failed if m in hops)
+
+
+def _uncancelled_hops(o: dict) -> list[str]:
+    """`attempts` less the served `chosen` only: every listed hop read as served (the larger
+    plausible cost of an ambiguous call)."""
+    hops = [str(m) for m in (o.get("attempts") or []) if m]
+    if o.get("chosen") in hops:
+        del hops[len(hops) - 1 - hops[::-1].index(o["chosen"])]
+    return hops
+
+
 def _effective(p: dict) -> tuple:
     """A price as billed: an undeclared cached rate bills at the input rate (price_call)."""
     return (float(p["input"]), float(p["output"]),
@@ -814,7 +843,8 @@ def _live_matches(o: dict, lp: dict) -> bool:
     return abs(want - got) <= max(RESIDUAL_TOLERANCE_USD, 1e-3 * abs(want))
 
 
-def apply_study_prices(cells: dict, prices: dict | None, allow: list[str], live: dict) -> dict:
+def apply_study_prices(cells: dict, prices: dict | None, allow: list[str], live: dict, *,
+                       bound_ambiguous: bool = True) -> dict:
     """Refuse (PricingRefused, exit 2) when a served model has no study price and is not
     allowed its recorded cost, or a priced call lacks token counts; otherwise set each
     cell's `study_cost` (and `study_call_cost`, by id of the record).
@@ -828,9 +858,12 @@ def apply_study_prices(cells: dict, prices: dict | None, allow: list[str], live:
     a model at recorded cost has r = 1. Anything else refuses, as does a missing live price,
     E below -RESIDUAL_TOLERANCE_USD, or a live price its own single-hop calls contradict.
     Messages carry model slugs only: never a count, a spec, an arm or a request id (trial
-    mode seals D and B). Returns the summary for the report."""
+    mode seals D and B). With `bound_ambiguous` (full mode), each ambiguous-hop call
+    (`ambiguous_hop_models`, review M-2) also gets `study_cost_upper`: the correction with
+    every listed hop read as served, else recorded cost x the failed hop model's r, never
+    below the primary figure. Returns the summary for the report."""
     info = {"multi_hop_calls_corrected": 0, "earlier_hop_live_cost_usd": 0.0,
-            "outside_lab_models_at_recorded_cost": [],
+            "outside_lab_models_at_recorded_cost": [], "ambiguous_upper_cost_usd_added": 0.0,
             "earlier_hop_study_cost_usd": 0.0, "live_prices_used": {}, "earlier_hop_models": [],
             "live_price_check": {}}
     if not prices:
@@ -914,9 +947,39 @@ def apply_study_prices(cells: dict, prices: dict | None, allow: list[str], live:
         info["multi_hop_calls_corrected"] += 1
         info["earlier_hop_live_cost_usd"] += earlier_live
         info["earlier_hop_study_cost_usd"] += earlier_study
+    # Review M-2: each ambiguous call at its larger plausible study cost, for a second V bound.
+    def r_of(m: str) -> float | None:
+        if m not in prices:
+            return 1.0
+        return uniform_ratio(prices[m], live[m]) if m in live else None
+
+    upper: dict[int, float] = {}
+    for o in calls:
+        amb = ambiguous_hop_models(o) if bound_ambiguous and o.get("chosen") in prices else []
+        if not amb:
+            continue
+        hops = _uncancelled_hops(o)
+        rs = {r_of(m) for m in hops}
+        guard = float(o.get("guard_cost_usd") or 0)
+        cand = None
+        if None not in rs and len(rs) == 1 and o["chosen"] in live:
+            e = float(o.get("cost_usd") or 0) - guard - study_token_cost(o, live[o["chosen"]])
+            if e >= -RESIDUAL_TOLERANCE_USD:
+                cand = rs.pop() * e + study_token_cost(o, prices[o["chosen"]]) + guard
+        if cand is None:  # the correction refuses: recorded cost x the failed hop's model's r
+            ramb = [r_of(m) for m in amb]
+            if None in ramb:
+                raise PricingRefused(
+                    f"ambiguous multi-hop call(s) (a failed hop's model also served) need a uniform "
+                    f"study/live ratio for {', '.join(m for m, r in zip(amb, ramb) if r is None)} to "
+                    "bound their cost: give its live price; refused")
+            cand = float(o.get("cost_usd") or 0) * max(ramb)
+        upper[id(o)] = max(cand, per_call[id(o)])
+        info["ambiguous_upper_cost_usd_added"] += upper[id(o)] - per_call[id(o)]
     for c in cells.values():
         c["study_call_cost"] = {id(o): per_call[id(o)] for o in c["calls"]}
         c["study_cost"] = sum(c["study_call_cost"].values())
+        c["study_cost_upper"] = sum(upper.get(id(o), per_call[id(o)]) for o in c["calls"])
     info["live_prices_used"] = {m: {**live[m], "study_over_live": ratio.get(m)} for m in need}
     info["earlier_hop_models"] = sorted(earlier_models)
     return info
@@ -972,6 +1035,8 @@ def pricing_report(cells: dict, ps: dict, snapshot: dict | None, hop_info: dict,
                                  "+ study(served model, served tokens) + guard, r = the earlier hops' "
                                  "uniform study/live ratio (1 at recorded cost)")
         out["live_price_conflicts"] = live_conflicts
+    # Review M-2: a count only, never per arm (trial mode included).
+    out["ambiguous_hop_calls"] = sum(bool(ambiguous_hop_models(o)) for o in calls if o.get("chosen"))
     if trial:
         return out
     no_model = [o for o in calls if not o.get("chosen")]
@@ -1368,7 +1433,9 @@ def run_trial(args, rows, records, meta) -> tuple[dict, int]:
     prices, allow = ps["prices"], ps["allow"]
     snap = load_snapshot(args)
     live, conflicts = live_prices(snap, meta["live_flags"])
-    hop_info = apply_study_prices(cells, prices, allow, live)  # RouteForge rows only: no sealed field
+    # RouteForge rows only: no sealed field. The trial only counts ambiguous-hop calls (M-2);
+    # their second V bound is a full-mode figure.
+    hop_info = apply_study_prices(cells, prices, allow, live, bound_ambiguous=False)
     specs = sorted({r["spec_id"] for r in rows})
     excl = exclusions(cells, specs, rule="all-sessions")  # never --mechanical-rule (I1, seal)
     included = [s for s in specs if s not in excl]
@@ -1483,6 +1550,10 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
     cv_rec = None
     if prices:  # the same gates at recorded cost, a labelled sensitivity view (same draws)
         units["recorded_cost"] = unit(lambda s, a: cells[(s, a)]["cost"])
+        n_amb = sum(bool(ambiguous_hop_models(o)) for c in cells.values() for o in c["calls"]
+                    if o.get("chosen") in prices)
+        if n_amb:  # review M-2: the same draws, each ambiguous call at its larger plausible cost
+            units[AMBIGUOUS_VIEW] = unit(lambda s, a: cells[(s, a)]["study_cost_upper"])
         cv_rec = cost_views(cells, book, included) if book else None
         if cv_rec:
             for name, view in (("recorded_warm_prefix", "warm"), ("recorded_cold_on_switch", "cold")):
@@ -1526,6 +1597,12 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
     if args.replicates != B_REPLICATES:
         validity.append(f"bootstrap B={args.replicates}, not the pre-registered {B_REPLICATES}")
     primary = g[primary_key]
+    amb_view = g.pop(AMBIGUOUS_VIEW, None)
+    v_lb_upper = amb_view["gate2"]["ci90_usd"][0] if amb_view and amb_view.get("specs") else None
+    if amb_view:  # gate 2 passes only if both lower bounds pass
+        primary["gate2"]["pass_primary_bound"] = primary["gate2"]["pass"]
+        primary["gate2"]["v_lb_ambiguous_upper_cost"] = v_lb_upper
+        primary["gate2"]["pass"] = bool(primary["gate2"]["pass"] and v_lb_upper is not None and v_lb_upper > 0)
     verdict = verdict_of(primary, validity)
     if not validity and verdict == "INCONCLUSIVE":
         validity_note = "the gates fall in neither the pass nor the fail region (§4)"
@@ -1569,6 +1646,7 @@ def run_full(args, rows, records, meta) -> tuple[dict, int]:
         "gates": primary, "verdict_cost_basis": "study" if prices else "recorded",
         "pricing": pricing_report(cells, ps, load_snapshot(args), hop_info, conflicts),
         "protocol_deviations": ps["deviations"],
+        "v_lb_ambiguous_upper_cost": v_lb_upper,
         "verdict_label": None if prices else RECORDED_PRIMARY_LABEL,
         "sensitivity": {"views": sens, "verdict_if_used": changes,
                         "would_change_verdict": sorted(k for k, v in changes.items() if v != verdict),
@@ -1683,6 +1761,11 @@ def render_full(r: dict) -> str:
               f"| implied k | {_f(g['implied_k']['point'])} | {_f(g['implied_k']['ci90'][0])} .. "
               f"{_f(g['implied_k']['ci90'][1])} | reported |",
               "", f"Break-even value of a success: {_f(g['break_even_value_usd'])} USD."]
+        if r.get("v_lb_ambiguous_upper_cost") is not None or "v_lb_ambiguous_upper_cost" in g["gate2"]:
+            L += ["", f"Gate 2 counts as passed only if BOTH V lower bounds are above 0: primary "
+                  f"{_f(g['gate2']['ci90_usd'][0])}, and {_f(r['v_lb_ambiguous_upper_cost'])} with each of the "
+                  f"{r['pricing']['ambiguous_hop_calls']} ambiguous-hop call(s) (a failed hop's model also "
+                  "served; review M-2) at its larger plausible study cost."]
     L += ["", "## Sensitivity views (do not change the verdict)", "",
           "| view | s_D - s_A (pp) | V lower | verdict if used |", "|---|---|---|---|"]
     for k, v in r["sensitivity"]["views"].items():

@@ -1395,3 +1395,86 @@ def test_failed_hops_are_not_earlier_hops():
     assert ba.earlier_served_hops({"chosen": CAP, "attempts": [CAP, CAP],
                                    "backend_errors": [{"model": CAP, "effort_escalation": True}]}) == []
     assert ba.earlier_served_hops({"chosen": CAP, "attempts": [CAP]}) == []
+
+
+# ------------------------------------------------------------------ review M-2: ambiguous hop cancellation
+
+def _ambiguous(recs, spec="S030", extra_usd=40_500 / 1e6):
+    """D's capable call on `spec`: attempts [qwen, inkling] with a failed qwen hop in
+    backend_errors, so cancelling by name may have removed a SERVED qwen hop that cost
+    `extra_usd` (live $1/$1)."""
+    o = next(x for x in recs if x["session"] == f"att-{spec}-D" and x["chosen"] == CAP)
+    o["attempts"] = [CHEAP, CAP]
+    o["backend_errors"] = [{"model": CHEAP, "kind": "timeout"}]
+    o["cost_usd"] = round(o["cost_usd"] + extra_usd, 6)
+    return o
+
+
+def test_ambiguous_hop_models():
+    assert ba.ambiguous_hop_models({"chosen": CAP, "attempts": [CHEAP, CAP],
+                                    "backend_errors": [{"model": CHEAP}]}) == [CHEAP]
+    assert ba.ambiguous_hop_models({"chosen": CAP, "attempts": [CAP],
+                                    "backend_errors": [{"model": CHEAP}]}) == []
+    assert ba.ambiguous_hop_models({"chosen": CAP, "attempts": [CHEAP, CAP]}) == []
+    # A failed effort re-send is marked, so it is not ambiguous.
+    assert ba.ambiguous_hop_models({"chosen": CAP, "attempts": [CAP, CAP],
+                                    "backend_errors": [{"model": CAP, "effort_escalation": True}]}) == []
+
+
+def test_ambiguous_call_upper_cost_is_the_uncancelled_correction():
+    o = _ambiguous(_lab(scen("d_win")[1]))
+    cost, _ = _unit(copy.deepcopy(o))
+    served = (o["prompt_tokens"] + o["completion_tokens"]) * 10 / 1e6
+    assert cost == pytest.approx(served, abs=1e-12)  # primary: the qwen hop cancelled as failed
+    cells = {("S030", "D"): {"calls": [o], "cost": o["cost_usd"]}}
+    lp = {"input": 1.0, "output": 1.0, "cached_input": None}
+    info = ba.apply_study_prices(cells, dict(ba.PINNED_STUDY_PRICES), [], {CHEAP: lp, CAP: lp})
+    # Upper: the qwen hop read as served, at qwen's r = 1.
+    assert cells[("S030", "D")]["study_cost_upper"] == pytest.approx(served + 40_500 / 1e6, abs=1e-12)
+    assert info["ambiguous_upper_cost_usd_added"] == pytest.approx(40_500 / 1e6, abs=1e-12)
+
+
+def test_ambiguous_upper_falls_back_to_recorded_cost_times_r():
+    # Uncancelled hops [qwen, inkling] mix r = 1 and r = 10: the correction refuses, so the
+    # bound is recorded cost x the failed hop model's r (1), or the primary if larger.
+    o = _ambiguous(_lab(scen("d_win")[1]), extra_usd=5.0)
+    o["attempts"] = [CHEAP, CAP, CAP]
+    cells = {("S030", "D"): {"calls": [o], "cost": o["cost_usd"]}}
+    lp = {"input": 1.0, "output": 1.0, "cached_input": None}
+    ba.apply_study_prices(cells, dict(ba.PINNED_STUDY_PRICES), [], {CHEAP: lp, CAP: lp})
+    c = cells[("S030", "D")]
+    assert c["study_cost_upper"] == pytest.approx(max(o["cost_usd"] * 1.0, c["study_cost"]))
+
+
+def test_ambiguous_calls_are_counted_in_trial_mode_without_arms(tmp_path):
+    rows, recs = trial_inputs()
+    _ambiguous(recs, spec="S003")
+    code, rep_ = trial(tmp_path, rows, recs, "--study-price", f"{CAP}=10,10")
+    assert code == 0 and rep_["pricing"]["ambiguous_hop_calls"] == 1
+    text = json.dumps(rep_["pricing"])
+    assert "S003" not in text and '"D"' not in text and "v_lb" not in json.dumps(rep_)
+
+
+def test_ambiguous_calls_add_a_second_v_bound_and_gate2_needs_both(tmp_path):
+    rows, recs = scen("d_win")
+    recs = _lab(recs)
+    _, clean = _no_snapshot(tmp_path, rows, copy.deepcopy(recs), *LAB_LIVE, name="clean")
+    assert clean["v_lb_ambiguous_upper_cost"] is None and clean["pricing"]["ambiguous_hop_calls"] == 0
+    assert "v_lb_ambiguous_upper_cost" not in clean["gates"]["gate2"]
+    # $5 of possible earlier qwen spend on each of D's 80 capable calls: +$10 a D task in the
+    # upper reading, enough to sink V's lower bound; the primary reading is unchanged.
+    for o in recs:
+        if o["application_id"] == "b121-d-switchyard" and o["chosen"] == CAP:
+            o["attempts"] = [CHEAP, CAP]
+            o["backend_errors"] = [{"model": CHEAP, "kind": "timeout"}]
+            o["cost_usd"] = round(o["cost_usd"] + 5.0, 6)
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE, name="amb")
+    assert code == 0 and rep_["pricing"]["ambiguous_hop_calls"] == 80
+    g2 = rep_["gates"]["gate2"]
+    assert g2["ci90_usd"] == clean["gates"]["gate2"]["ci90_usd"]  # primary bound unchanged
+    assert g2["pass_primary_bound"] is True and g2["pass"] is False
+    assert rep_["v_lb_ambiguous_upper_cost"] == g2["v_lb_ambiguous_upper_cost"] < 0
+    assert rep_["v_lb_ambiguous_upper_cost"] == pytest.approx(g2["ci90_usd"][0] - 10.0, abs=1e-6)
+    assert "ambiguous_hop_upper_cost" not in rep_["sensitivity"]["views"]
+    md = (tmp_path / "amb-out" / "report.md").read_text()
+    assert "only if BOTH V lower bounds are above 0" in md and "80 ambiguous-hop call(s)" in md
