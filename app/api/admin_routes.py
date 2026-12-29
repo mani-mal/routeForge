@@ -2917,6 +2917,44 @@ async def export_outcomes(
         media_type="application/x-ndjson")
 
 
+# --- token self-read log (B155) ----------------------------------------------
+#
+# GET /admin/token-self-reads lists the content-free `token_self_reads` rows
+# (one per successful GET /v1/token), so a study can flag a read stamped inside
+# an attempt's window. Admin session only: a service credential may issue the
+# tokens being audited, so it does not read this log.
+
+_SELF_READS_DEFAULT_LIMIT = 10_000
+_SELF_READS_MAX_LIMIT = 100_000
+
+
+@admin_router.get("/token-self-reads")
+async def list_token_self_reads(
+        request: Request, application_id: list[str] | None = Query(None),
+        since: str | None = None, until: str | None = None,
+        limit: int = _SELF_READS_DEFAULT_LIMIT,
+        _: str = Depends(require_admin)) -> dict:
+    """Ordered by `at`. `application_id` may repeat or be comma-separated;
+    `since`/`until` are ISO-8601 (naive = UTC; 422 when unparseable or
+    reversed). `limit` defaults to 10000 and is capped at 100000."""
+    if limit < 1:
+        raise HTTPException(422, "limit must be >= 1")
+    limit = min(limit, _SELF_READS_MAX_LIMIT)
+    since_dt, until_dt = _parse_export_dt(since), _parse_export_dt(until)
+    if since_dt is not None and until_dt is not None and since_dt > until_dt:
+        raise HTTPException(422, "since must not be after until")
+    app_ids = sorted({a.strip() for raw in application_id or () for a in raw.split(",")
+                      if a.strip()}) or None
+    async with request.app.state.db.session() as session:
+        rows = await store.list_token_self_reads(
+            session, application_ids=app_ids, since=since_dt, until=until_dt,
+            limit=limit)
+    return {"object": "list", "data": [
+        {"token_id": r.token_id, "application_id": r.application_id,
+         "at": _export_iso(r.at), "user_agent": r.user_agent, "session": r.session}
+        for r in rows]}
+
+
 # --- policy simulator snapshot (P3a) -----------------------------------------
 
 @admin_router.get("/config-snapshot")

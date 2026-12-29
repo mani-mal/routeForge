@@ -3,6 +3,25 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
+## Unreleased - B155 token self-read log
+
+**Schema change: a new table.** `token_self_reads` is created by `create_all` at boot
+(the app does this itself). No existing table changes, so `scripts/migrate_app_policies.py`
+adds nothing for it, but the database user must be able to `CREATE TABLE` when the new
+image starts.
+
+### Added
+
+- **Every successful `GET /v1/token` is logged (B155).** One content-free
+  `token_self_reads` row per `200`: `token_id`, `application_id`, `at` (UTC), and the
+  `User-Agent` and `x-routeforge-session` values cut to 200 characters (`null` when
+  absent; an echoed bearer is stored as `[token]`). No IP, never the token or its hash.
+  Refusals write nothing. A failed write keeps the same `200` and logs
+  `token_self_read_record_failed`. Rows are pruned after `outcomes.retention_days`.
+- **`GET /admin/token-self-reads` (admin only).** Lists those rows ordered by `at`, with
+  `application_id` (repeated or comma-separated), `since`/`until` (ISO-8601) and `limit`
+  (default 10 000, capped at 100 000). See `docs/reference/api-reference.md`.
+
 ## Unreleased - B121 analysis script
 
 **Offline only.** No change to serving, routing, the schema or the lab; no migration.

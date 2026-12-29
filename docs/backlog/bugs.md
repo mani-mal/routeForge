@@ -492,6 +492,27 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
+## B155 — FEATURE: log every successful `GET /v1/token` self-read  ✅ RESOLVED (unreleased, feat/b155-token-self-read-log)
+
+**Why:** in the B121 study the runner reads `GET /v1/token` before each task to budget,
+but the agent inside the task holds the same token and could call it to learn its
+application id (its study arm). Only refusals were logged
+(`token_self_read_unauthorized`), so a read made during an attempt left no trace.
+
+**Fixed:** each `200` from `GET /v1/token` writes one content-free row to a new
+`token_self_reads` table (`id`, `token_id`, `application_id`, `at`, `user_agent`,
+`session`; the two header values cut to 200 characters, `null` when absent, the
+caller's own bearer replaced by `[token]`). No IP, no token value or hash. Refusals
+write nothing. The write is best effort: a failure keeps the same `200` and logs
+`token_self_read_record_failed` (error class only). `GET /admin/token-self-reads`
+(admin session only) lists rows by `at`, filtered by `application_id` (repeated or
+comma-separated), `since`/`until` (ISO-8601, `422` when bad) and `limit` (default
+10 000, capped at 100 000). Rows are pruned hourly after `outcomes.retention_days`.
+The table is new, so `create_all` builds it at boot; no ALTER. No export-script option:
+`scripts/outcome_report.py` reads an NDJSON file and does not call the API. Docs:
+`docs/reference/api-reference.md` (`GET /v1/token`, `GET /admin/token-self-reads`).
+Tests: `tests/test_token_self_read_log.py`.
+
 ## B154 — FEATURE: a token can read its own spend cap (`GET /v1/token`)  ✅ RESOLVED (unreleased, feat/b154-token-self-read)
 
 **Why:** a harness holding only an application token (`rf_live_…`, no admin session) could

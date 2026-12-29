@@ -520,6 +520,37 @@ class EndpointObservation(Base):
     completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
+# B155: the widest stored `user_agent` / `session`; longer values are cut.
+TOKEN_SELF_READ_TEXT_MAX = 200
+
+
+class TokenSelfRead(Base):
+    """B155: one successful `GET /v1/token` (B154) -- which token read its own
+    spend, and when. A study's runner reads between attempts; a read stamped
+    inside an attempt's window came from something else holding the token.
+
+    CONTENT-FREE BY CONTRACT: the token's id (never its value or hash), its
+    application, the instant, and the caller's `User-Agent` and
+    `x-routeforge-session` header values (each cut to 200 chars, NULL when
+    absent). No IP, no other header. Not an FK on `application_id` or
+    `token_id`: like `routing_outcomes`, the log outlives a deleted row and is
+    pruned on its own retention. A NEW table -> create_all, no ALTER."""
+
+    __tablename__ = "token_self_reads"
+    __table_args__ = (
+        Index("ix_token_self_reads_app_at", "application_id", "at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    token_id: Mapped[str] = mapped_column(String(64), index=True)
+    application_id: Mapped[str] = mapped_column(String(64))
+    at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), index=True)
+    user_agent: Mapped[str | None] = mapped_column(
+        String(TOKEN_SELF_READ_TEXT_MAX), nullable=True)
+    session: Mapped[str | None] = mapped_column(
+        String(TOKEN_SELF_READ_TEXT_MAX), nullable=True)
+
+
 class RoutingOutcome(Base):
     """One routed request's outcome (P2b-2): what was eligible, what was tried,
     what was served, what it cost, and how it verified -- the substrate P2b-3

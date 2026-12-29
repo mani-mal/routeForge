@@ -628,6 +628,16 @@ cleanly before the cap refuses a request mid-task.
   (`event: token_self_read_unauthorized`, `request_id`, `reason`), never the
   bearer; it is not counted in `routeforge_requests`. A ledger read failure for a capped token is
   `503 admission_unavailable` with `Retry-After: 5` (never a guessed figure).
+- **Self-read log (B155).** Each `200` writes one row to the `token_self_reads`
+  table: `token_id`, `application_id`, `at` (UTC), and the `User-Agent` and
+  `x-routeforge-session` header values (each cut to 200 characters, `null` when
+  absent; the caller's own bearer, if echoed into either, is stored as
+  `[token]`). No IP, no other header, never the token or its hash. A refusal
+  (401, 403, 503) writes nothing. The write is best effort: if it fails the
+  response is the same `200` and one WARNING line
+  (`event: token_self_read_record_failed`, the error class only) is logged.
+  Rows are pruned after `serving.yaml` `outcomes.retention_days` (default 90).
+  Read them with [`GET /admin/token-self-reads`](#get-admintoken-self-reads-admin-b155).
 - **Not a model request.** No policy gate (there is no content), no admission
   ticket or `max_rpm`/`max_tpm` charge, no usage row, no `routing_outcomes`
   row, no credential reservation. The response never carries the token's
@@ -694,6 +704,32 @@ Errors use FastAPI's `{"detail": ...}` shape, like the rest of `/admin/*`. The r
 hold ids, enum values, numbers, entity types and version hashes only, never request or
 response text. Line format, columns and an example:
 [`routing-outcomes.md`](./routing-outcomes.md) §7.
+
+---
+
+## `GET /admin/token-self-reads` (admin) (B155)
+
+Admin session only (`401` without it; an app token or a service credential is
+also `401`). Lists the `token_self_reads` rows, one per successful
+[`GET /v1/token`](#get-v1token-b154), ordered by `at` — so a study can tell its
+runner's reads (between attempts) from a read made during an attempt by
+anything else holding the token.
+
+| Parameter | Default | Notes |
+|---|---|---|
+| `application_id` | all | repeat it or comma-separate it (`?application_id=a,b`) |
+| `since`, `until` | unbounded | ISO-8601, inclusive; no offset means UTC; unparseable or `since` > `until` is `422` |
+| `limit` | `10000` | capped at 100 000; below 1 is `422` |
+
+```json
+{"object": "list", "data": [
+  {"token_id": "tok_…", "application_id": "my-app",
+   "at": "2026-12-28T08:00:00.123456+00:00",
+   "user_agent": "study-runner/1.0", "session": "attempt-7"}]}
+```
+
+Content-free: ids, an instant, and two header values cut to 200 characters.
+No pagination: narrow the window or raise `limit` to see more.
 
 ---
 
