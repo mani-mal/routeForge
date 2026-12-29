@@ -743,6 +743,10 @@ the next page, repeat the call with the same filters plus
 so a paged export returns every row exactly once, in order. **An export is
 complete only when the last page says `has_more: false`.**
 
+A read still being committed when the cursor passes its `at` can be missed by that
+export (a window of milliseconds; the next export includes it). For a complete
+audit, set `until` a few seconds in the past.
+
 ---
 
 ## `GET /admin/applications/{app_id}/cache-report` (admin) (B82)
