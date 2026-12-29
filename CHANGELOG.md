@@ -14,7 +14,8 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   `state` (`up | down | unknown`), `last_ok_at`, `last_checked_at`, `consecutive_failures`,
   `last_error_kind` (closed set: `timeout`, `connect`, `http_4xx`, `http_5xx`, `auth`,
   `bad_response`, `model_not_served`). Each check has a hard total deadline of `timeout_s`
-  and reads at most 1 MiB of body; the guard `/health/ready` fallback is status-only.
+  and reads at most 1 MiB of raw body (`Accept-Encoding: identity`; a compressed response is
+  `bad_response`, never decoded); the guard `/health/ready` fallback is status-only.
   Observational only: `enabled`, `probe_status`, the circuit breaker and routing are
   untouched.
 - `GET /admin/infra/models`: `liveness` on each row (`null` when the check is off); the

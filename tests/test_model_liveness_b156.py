@@ -43,13 +43,31 @@ def _models(*ids: str) -> httpx.Response:
                                      "data": [{"id": i} for i in ids]})
 
 
+def _as_network(resp: httpx.Response) -> httpx.Response:
+    """A Response built with `content=`/`json=` is pre-read, so `aiter_raw()`
+    refuses it (StreamConsumed). A real transport never pre-reads: re-wrap the
+    bytes as an unread stream so tests exercise the same path."""
+    if isinstance(resp.stream, httpx.ByteStream):
+        return httpx.Response(resp.status_code, headers=resp.headers,
+                              stream=httpx.ByteStream(resp.content))
+    return resp
+
+
+def _streaming(handler):
+    if asyncio.iscoroutinefunction(handler):
+        async def _h(request):
+            return _as_network(await handler(request))
+        return httpx.MockTransport(_h)
+    return httpx.MockTransport(lambda request: _as_network(handler(request)))
+
+
 class _Recorder:
     """A MockTransport whose answer can change between sweeps."""
 
     def __init__(self, answer):
         self.answer = answer
         self.requests: list[httpx.Request] = []
-        self.transport = httpx.MockTransport(self._handle)
+        self.transport = _streaming(self._handle)
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -202,7 +220,7 @@ def test_concurrency_is_bounded():
 
     rows = [_Row(f"m{i}", endpoint=f"http://m{i}.test/v1") for i in range(12)]
     ch = LivenessChecker(_Registry(rows), LivenessTracker(), max_concurrency=3,
-                         transport=httpx.MockTransport(handler))
+                         transport=_streaming(handler))
     asyncio.run(ch.sweep())
     assert peak == 3
     assert ch.tracker.count("up") == 12
@@ -438,7 +456,7 @@ def test_new_targets_read_unknown_until_checked_and_gauge_counts_them():
         seen_unknown.append(ch.tracker.count("unknown"))
         return _models("m1")
     ch = LivenessChecker(_Registry([_Row("m1")]), LivenessTracker(),
-                         transport=httpx.MockTransport(handler))
+                         transport=_streaming(handler))
     assert ch.tracker.sweeps_completed == 0
     asyncio.run(ch.sweep())
     assert seen_unknown == [1]                 # seeded as unknown before the check
@@ -586,3 +604,87 @@ def test_env_override(monkeypatch):
     assert load_settings().serving.model_liveness.enabled is False
     monkeypatch.setenv("SP_MODEL_LIVENESS_ENABLED", "maybe")
     assert load_settings().serving.model_liveness.enabled == "maybe"
+
+
+# --- compression (fix round 1, second pass) --------------------------------
+
+
+class _CountingStream(httpx.AsyncByteStream):
+    """Raw bytes handed out, counted; nothing here decodes them."""
+
+    def __init__(self, data: bytes, chunk: int = 4096):
+        self.data, self.chunk, self.sent = data, chunk, 0
+
+    async def __aiter__(self):
+        for i in range(0, len(self.data), self.chunk):
+            self.sent += 1
+            yield self.data[i:i + self.chunk]
+
+
+def _no_decoding(monkeypatch):
+    """Fail the test if any httpx decoder is ever asked to decode."""
+    import httpx._decoders as dec
+    calls = []
+    for name in ("GZipDecoder", "DeflateDecoder", "BrotliDecoder", "ZStandardDecoder"):
+        cls = getattr(dec, name, None)
+        if cls is not None:
+            orig = cls.decode
+            monkeypatch.setattr(cls, "decode",
+                                lambda self, data, _o=orig: calls.append(len(data)) or _o(self, data))
+    return calls
+
+
+def _compressed_answer(body: bytes, encoding: str):
+    stream = _CountingStream(body)
+    return stream, (lambda r: httpx.Response(
+        200, headers={"content-encoding": encoding}, stream=stream))
+
+
+def test_gzip_body_is_bad_response_and_never_decoded(monkeypatch):
+    import gzip
+    import json as _json
+    calls = _no_decoding(monkeypatch)
+    payload = gzip.compress(_json.dumps({"data": [{"id": "m1"}]}).encode())
+    stream, answer = _compressed_answer(payload, "gzip")
+    rec = _Recorder(answer)
+    ch = _checker([_Row("m1")], rec)
+    asyncio.run(ch.sweep())
+    assert ch.tracker.get("m1").last_error_kind == "bad_response"
+    assert stream.sent == 0 and calls == []
+    assert rec.requests[0].headers["accept-encoding"] == "identity"
+
+
+def test_double_gzip_bomb_is_bad_response_with_bounded_memory(monkeypatch):
+    import gzip
+    import tracemalloc
+    calls = _no_decoding(monkeypatch)
+    # ~64 MiB of zeros -> gzip -> gzip: a few KiB on the wire.
+    bomb = gzip.compress(gzip.compress(b"\0" * (64 * 1024 * 1024)))
+    assert len(bomb) < 200 * 1024
+    for enc in ("gzip", "gzip, gzip", "br", "deflate"):
+        stream, answer = _compressed_answer(bomb, enc)
+        ch = _checker([_Row("m1")], _Recorder(answer))
+        tracemalloc.start()
+        try:
+            asyncio.run(ch.sweep())
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert ch.tracker.get("m1").last_error_kind == "bad_response", enc
+        assert stream.sent == 0
+        assert peak < 8 * 1024 * 1024
+    assert calls == []
+
+
+def test_identity_bodies_still_work(monkeypatch):
+    import json as _json
+    calls = _no_decoding(monkeypatch)
+    body = _json.dumps({"data": [{"id": "m1"}]}).encode()
+    for headers in ({}, {"content-encoding": "identity"}, {"content-encoding": " Identity "}):
+        stream = _CountingStream(body, chunk=7)
+        ch = _checker([_Row("m1")], _Recorder(
+            lambda r, h=headers, st=stream: httpx.Response(200, headers=h, stream=st)))
+        asyncio.run(ch.sweep())
+        assert ch.tracker.get("m1").state == "up", headers
+        assert stream.sent > 1
+    assert calls == []

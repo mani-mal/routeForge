@@ -360,8 +360,9 @@ The **liveness check** covers that gap. Every `model_liveness.interval_s` (defau
 plus up to 10% jitter), each replica sends each *enabled* onboarded model one
 `GET {endpoint}/models`, with the key resolved the way the probe resolves it (stored key,
 else the value of `api_key_env`). It never sends a chat completion or anything else that
-runs inference. Each check has a hard total deadline of `timeout_s` (default 5 s), reads
-at most 1 MiB of the `/models` body (more is `bad_response`), and at most
+runs inference. Each check has a hard total deadline of `timeout_s` (default 5 s), asks for
+`Accept-Encoding: identity` and reads at most 1 MiB of the raw `/models` body (more, or a
+compressed body, is `bad_response`, and a compressed body is never decoded), and at most
 `max_concurrency` (default 4) run at once. A guard row with protocol `nemoguard_jailbreak_detect` falls back to
 `GET .../v1/health/ready` on a 404, as the probe does (status code only; the body is never
 read); every other guard row is checked like

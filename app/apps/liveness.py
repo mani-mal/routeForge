@@ -124,7 +124,7 @@ MAX_BODY_BYTES = 1024 * 1024
 
 
 class _TooLarge(Exception):
-    pass
+    """The body is over the cap, or compressed (refused unread)."""
 
 
 async def _status_only(client: httpx.AsyncClient, url: str, headers: dict) -> int:
@@ -137,12 +137,20 @@ async def _capped_body(client: httpx.AsyncClient, url: str,
                        headers: dict) -> tuple[int, bytes | None]:
     """GET `url`, streaming. A non-2xx returns `(status, None)` without
     reading the body; a 2xx body is read up to `MAX_BODY_BYTES` and raises
-    `_TooLarge` past it."""
+    `_TooLarge` past it. Only RAW bytes are read and counted: a body with a
+    `Content-Encoding` other than `identity` raises `_TooLarge` unread."""
     async with client.stream("GET", url, headers=headers) as resp:
         if not 200 <= resp.status_code < 300:
             return resp.status_code, None
+        # A compressed body is refused unread: `aiter_bytes()` would count
+        # DECODED bytes, so one small gzip chunk could inflate to gigabytes
+        # before the cap applied. We asked for identity; anything else is
+        # `bad_response`, and only raw (undecoded) bytes are ever counted.
+        encoding = resp.headers.get("content-encoding", "").strip().lower()
+        if encoding and encoding != "identity":
+            raise _TooLarge()
         buf = bytearray()
-        async for chunk in resp.aiter_bytes():
+        async for chunk in resp.aiter_raw():
             buf += chunk
             if len(buf) > MAX_BODY_BYTES:
                 raise _TooLarge()
@@ -155,7 +163,9 @@ async def check_one(client: httpx.AsyncClient, target: LivenessTarget) -> str | 
     only. The `/models` body is capped at `MAX_BODY_BYTES`; the guard
     `/health/ready` fallback is status-only and its body is never read. The
     caller bounds the whole check with a hard deadline (`LivenessChecker`)."""
-    headers = {"Authorization": f"Bearer {target.api_key}"} if target.api_key else {}
+    headers = {"Accept-Encoding": "identity"}
+    if target.api_key:
+        headers["Authorization"] = f"Bearer {target.api_key}"
     base = target.endpoint.rstrip("/")
     try:
         status, body = await _capped_body(client, base + "/models", headers)
