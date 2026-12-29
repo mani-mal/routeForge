@@ -86,7 +86,10 @@ Only two things differ between arms: `allowed_models`, and Switchyard on D.
 **D's Switchyard setting:** `adaptive_routing: enforce`, `adaptive_routing_sample_rate:
 1.0`. The lab ceiling is already `enforce`, and `switchyard.timeout_ms` stays at 250 (B109
 §5d). D also keeps the router's ordinary confidence escalation (`max_escalations: 1`), as
-production would. A and B have one model each, so neither can escalate.
+production would. A and B have one model each, so neither can escalate to another
+model. A low-confidence answer can still be retried on the same model (the router clamps
+the escalation to the only allowed tier). That retry is a second hop on the same call, and
+§5.1 prices it like any other hop.
 
 ### 2.3 Risk floors off, per app
 
