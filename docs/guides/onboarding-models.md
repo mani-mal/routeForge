@@ -373,7 +373,15 @@ The result is kept **in memory, per replica**:
 last_error_kind}`. `last_error_kind` is one of `timeout`, `connect`, `http_4xx`,
 `http_5xx`, `auth`, `bad_response`, `model_not_served` (the server answered but no longer
 lists the slug), never an error message. A newly enabled model is `unknown` until its first
-check. A model is `down` after one failed check and `up` again after one good one. It is shown on:
+check. A model is `down` after one failed check and `up` again after one good one.
+
+**A `bad_response` on a model that serves requests fine** usually means something in front of
+it (a proxy or ingress) compresses the response even though the check asks for
+`Accept-Encoding: identity`. The check never decodes a compressed body, by design. Turn
+compression off for `GET /models` on that path, or treat the badge as cosmetic for that
+model: liveness never affects routing.
+
+Liveness is shown on:
 
 - `GET /admin/infra/models`, as each row's `liveness` (a red "not answering" badge on the
   console's Infrastructure page);
