@@ -3,6 +3,67 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
+## Unreleased - B121 study prices
+
+Offline analysis only; no serving-plane, schema or config change.
+
+### Changed
+
+- **Capable model is `inkling-2-mini`, tier `mid`** (protocol §2.1 as amended), replacing
+  `glm-5.3-flash` with no alias: arm A = {`qwen38-cheap-b109`}, D = {`qwen38-cheap-b109`,
+  `inkling-2-mini`}, B = {`inkling-2-mini`}. A glm call is now a constraint violation.
+  The `qwen38-cheap-b121` alias is dropped too.
+
+### Added
+
+- **`scripts/b121_analysis.py --study-price MODEL=IN,OUT[,CACHED]`** (repeatable, USD per
+  1M tokens) and **`--study-prices prices.json`** (owner decision, 2026-12-29). The capable
+  model is now `inkling-2-mini`, whose live lab price equals the cheap model's, so recorded
+  cost cannot separate the arms. With study prices given, every per-call cost the cost
+  views and the gates use is recomputed from the record's tokens and its `chosen` model,
+  with RouteForge's own rule (`app/routing/pricing.py::price_call`: `cached_prompt_tokens`
+  at CACHED when declared, otherwise at IN), plus the call's recorded `guard_cost_usd`. A
+  call with no chosen model keeps its recorded `cost_usd`.
+- **Refusals (exit 2).** A served model with no study price refuses scoring and lists the
+  missing slugs, unless `--allow-recorded-price-for MODEL` keeps its recorded cost; a
+  study-priced call without `prompt_tokens`/`completion_tokens` refuses, naming no spec,
+  arm or request. Malformed or contradictory prices are input errors (exit 1).
+- **Reports.** Both modes carry a `pricing` block: the basis used and each served model's
+  study and live price, with call counts. In full mode the verdict uses study prices
+  (`verdict_cost_basis`); the warm-prefix and cold-on-switch views are recomputed at study
+  prices, and the same gates at recorded cost are labelled sensitivity views
+  (`recorded_cost`, `recorded_warm_prefix`, `recorded_cold_on_switch`). Without study
+  prices nothing changes.
+- **Multi-hop calls** (an escalation: `cost_usd` covers every hop, the tokens only the
+  served hop) are corrected exactly from the served hop's tokens; guard spend is counted
+  once. Live prices come from `--config-snapshot`,
+  else the new `--live-price MODEL=IN,OUT[,CACHED]` (required then). Earlier hops are read
+  from `attempts`, less failed hops in `backend_errors`.
+  `pricing.multi_hop_calls_corrected` counts them.
+- **Pinned study prices (protocol §5.1).** `inkling-2-mini` $10/$10 and
+  `qwen38-cheap-b109` $1/$1 per 1M, no cached-input price (cached input per §5.2). Full mode
+  uses them by default. `--recorded-cost-primary` gives the verdict on recorded cost instead,
+  labelled "recorded-cost primary (protocol deviation)". Changing a pinned price, or keeping
+  a pinned model at recorded cost, needs `--override-study-prices` and is stamped as a
+  protocol deviation (otherwise exit 2).
+- **Same-model re-issues** (an escalation clamped to the arm's one model, e.g. inkling then
+  inkling in B) no longer refuse. An earlier hop is repriced at its model's uniform
+  study/live ratio r: `r × (cost_usd − guard − live(served)) + study(served) + guard`.
+  Refused (exit 2, slugs only) only when earlier hops mix models with different ratios, a
+  model's study price is not one uniform multiple of its live price, or a live price does
+  not reproduce its model's single-hop calls. A served model outside the lab's endpoints is
+  kept at recorded cost, so it is reported as a constraint violation (exit 4), not as a
+  pricing refusal.
+- **Ambiguous hop cancellation is flagged.** A call where a failed hop's model also appears
+  as a served hop is counted in `pricing.ambiguous_hop_calls` (a count only, in trial mode
+  too). In full mode, V's lower bound is computed again with each such call at its larger
+  plausible study cost (`v_lb_ambiguous_upper_cost`), and gate 2 passes only if both bounds
+  pass.
+- **Trial mode** keeps the projection and every stop rule on recorded cost, labelled so,
+  because caps are enforced on recorded cost; study-price cost per arm is reported beside it
+  as informational. The seal is unchanged. The §5.1 cross-check still compares recorded
+  cost.
+
 ## Unreleased - B155 token self-read log
 
 **Schema change: a new table.** `token_self_reads` is created by `create_all` at boot
