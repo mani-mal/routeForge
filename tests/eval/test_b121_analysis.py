@@ -159,7 +159,7 @@ def test_failure_class_mapping(category, reason, state, expected):
 
 
 def test_amendment_budget_no_eligible_is_agent():
-    budget = {"status": "no_eligible", "rejected": [{"name": "glm-5.3-flash", "code": None}]}
+    budget = {"status": "no_eligible", "rejected": [{"name": "inkling-2-mini", "code": None}]}
     assert ba.is_budget_no_eligible(budget)
     assert ba.mechanical_class([budget]) == ("agent", "outcome:no_eligible_budget")
 
@@ -982,7 +982,7 @@ def test_study_price_recomputes_per_call_cost_from_tokens(tmp_path):
     models = rep_["pricing"]["models"]
     assert models[CAP] == {"basis": "study", "calls": 200,  # B 40x3 + D 40x2
                            "study_usd_per_1m": {"input": 3.0, "output": 15.0, "cached_input": None},
-                           "recorded_usd_per_1m": {"input": 1.0, "output": None, "cached_input": None}}
+                           "recorded_usd_per_1m": {"input": 1.0, "output": 4.0, "cached_input": None}}
 
 
 def test_study_price_equal_to_live_price_reproduces_recorded_gates(tmp_path):
@@ -1019,7 +1019,7 @@ def test_call_without_chosen_model_keeps_its_recorded_cost():
              {"chosen": None, "status": "cancelled", "prompt_tokens": None, "completion_tokens": None,
               "cost_usd": 0.37}]
     cells = {("S000", "A"): {"calls": calls, "cost": 9.37}}
-    ba.apply_study_prices(cells, {CHEAP: {"input": 1.0, "output": 1.0, "cached_input": None}}, [])
+    ba.apply_study_prices(cells, {CHEAP: {"input": 1.0, "output": 1.0, "cached_input": None}}, [], {})
     assert cells[("S000", "A")]["study_cost"] == pytest.approx(1.0 + 0.37)
 
 
@@ -1147,3 +1147,117 @@ def test_trial_seal_holds_with_study_prices(tmp_path, capsys, variant):
     # The trial still sees A: varying A changes the study-price output.
     a = _outputs(tmp_path, _vary(rows, 1, arms=("A",)), recs, "a", capsys, *STUDY)
     assert a[1] != base[1]
+
+
+# ------------------------------------------------------------------ fix round: capable model, multi-hop
+
+def test_capable_model_is_inkling_and_glm_is_a_violation(tmp_path):
+    assert ba.ARM_MODELS == {"A": {"qwen38-cheap-b109"}, "D": {"qwen38-cheap-b109", "inkling-2-mini"},
+                             "B": {"inkling-2-mini"}}
+    assert ba.LAB_TIERS == {"qwen38-cheap-b109": "cheap", "inkling-2-mini": "mid"}
+    rows, recs = scen("null")
+    b = next(o for o in recs if o["application_id"] == "b121-b-capable")
+    b["chosen"] = b["attempts"][0] = "glm-5.3-flash"
+    code, rep_ = full(tmp_path, rows, recs, *FAST)
+    assert code == 4
+    assert {v["request_id"] for v in rep_["constraint_violations"]["violations"]} == {b["request_id"]}
+
+
+#: Lab-shaped prices: qwen $1/$1 live and study; inkling $1/$1 live, $3/$15 study.
+LAB_LIVE = ["--live-price", f"{CHEAP}=1,1", "--live-price", f"{CAP}=1,1"]
+LAB_STUDY = ["--study-price", f"{CHEAP}=1,1", "--study-price", f"{CAP}=3,15"]
+
+
+def _two_hop(recs, spec="S030"):
+    """Turn D's capable call on `spec` into a two-hop escalation: a qwen hop of 40k prompt +
+    500 completion, then the served inkling hop (its tokens are the record's). The recorded
+    cost is metered at the lab's live $1/$1 for both hops."""
+    o = next(x for x in recs if x["session"] == f"att-{spec}-D" and x["chosen"] == CAP)
+    o["attempts"] = [CHEAP, CAP]
+    o["cost_usd"] = round((40_000 + 500) / 1e6 + (o["prompt_tokens"] + o["completion_tokens"]) / 1e6, 6)
+    return o
+
+
+def _no_snapshot(tmp_path, rows, recs, *extra, name="ns"):
+    paths = build.write(tmp_path / name, rows, recs)
+    out = tmp_path / f"{name}-out"
+    argv = ["--mode", "full", "--devfoundry", str(paths["devfoundry"]), "--outcomes", str(paths["outcomes"]),
+            "--out", str(out), "--seed", PLAN_SEED, *FAST, *extra]
+    code = ba.main(argv)
+    return code, (json.loads((out / "report.json").read_text()) if code in (0, 4) else None)
+
+
+def test_multi_hop_call_is_corrected_exactly(tmp_path):
+    rows, recs = scen("d_win")
+    _, single = _no_snapshot(tmp_path, rows, copy.deepcopy(recs), *LAB_STUDY, *LAB_LIVE, name="single")
+    o = _two_hop(recs)
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *LAB_STUDY, *LAB_LIVE, name="multi")
+    assert code == 0
+    p = rep_["pricing"]
+    assert p["multi_hop_calls"] == 1 and p["multi_hop_calls_corrected"] == 1
+    assert p["earlier_hop_cost_usd_kept_recorded"] == pytest.approx(40_500 / 1e6, abs=1e-6)
+    assert p["live_prices_used"][CAP]["source"] == "--live-price"
+    # Hand-computed: the qwen hop at $1/$1 (study == live) + the served hop at $3/$15.
+    hand = 40_500 / 1e6 + (o["prompt_tokens"] * 3 + o["completion_tokens"] * 15) / 1e6
+    naive = (o["prompt_tokens"] * 3 + o["completion_tokens"] * 15) / 1e6  # the old, undercounting figure
+    delta = rep_["gates"]["c_D_usd"] - single["gates"]["c_D_usd"]
+    # One call in 40 D tasks; the report rounds c_D to 6 places, so x40 carries up to 2e-5.
+    assert delta * 40 == pytest.approx(hand - naive, abs=4e-5)
+    # Unrounded, at the unit level: exactly the hand figure.
+    cells = {("S030", "D"): {"calls": [o], "cost": o["cost_usd"]}}
+    info = ba.apply_study_prices(cells, {CHEAP: {"input": 1.0, "output": 1.0, "cached_input": None},
+                                         CAP: {"input": 3.0, "output": 15.0, "cached_input": None}}, [],
+                                 {CHEAP: {"input": 1.0, "output": 1.0, "cached_input": None},
+                                  CAP: {"input": 1.0, "output": 1.0, "cached_input": None}})
+    assert cells[("S030", "D")]["study_cost"] == pytest.approx(hand, abs=1e-12)
+    assert info["multi_hop_calls_corrected"] == 1
+    # The A side and every single-hop call are untouched.
+    assert rep_["gates"]["c_A_usd"] == single["gates"]["c_A_usd"]
+    assert single["pricing"]["multi_hop_calls_corrected"] == 0
+
+
+def test_multi_hop_correction_prefers_the_snapshot_live_price(tmp_path):
+    rows, recs = scen("d_win")
+    o = _two_hop(recs)
+    # Metered at the fixture snapshot's prices: qwen $0.2/$0.8, inkling $1/$4.
+    o["cost_usd"] = round((40_000 * 0.2 + 500 * 0.8) / 1e6
+                          + (o["prompt_tokens"] * 1.0 + o["completion_tokens"] * 4.0) / 1e6, 6)
+    # A bogus --live-price would make the residual negative (a refusal) if it were used.
+    code, rep_ = full(tmp_path, rows, recs, *FAST, "--study-price", f"{CHEAP}=0.2,0.8",
+                      "--study-price", f"{CAP}=3,15", "--live-price", f"{CAP}=100,100")
+    assert code == 0
+    p = rep_["pricing"]
+    assert p["multi_hop_calls_corrected"] == 1
+    assert p["live_prices_used"][CAP] == {"input": 1.0, "output": 4.0, "cached_input": None,
+                                          "source": "--config-snapshot"}
+    assert p["earlier_hop_cost_usd_kept_recorded"] == pytest.approx(8_400 / 1e6, abs=1e-6)
+
+
+def test_multi_hop_without_a_live_price_refuses(tmp_path, capsys):
+    rows, recs = scen("d_win")
+    _two_hop(recs)
+    code, _ = _no_snapshot(tmp_path, rows, recs, *LAB_STUDY)
+    err = capsys.readouterr().err
+    assert code == 2 and "--live-price" in err and CAP in err and "S030" not in err
+
+
+def test_multi_hop_refuses_when_an_earlier_hop_is_priced_differently(tmp_path, capsys):
+    rows, recs = scen("d_win")
+    o = _two_hop(recs)
+    code, _ = _no_snapshot(tmp_path, rows, recs, "--study-price", f"{CHEAP}=2,1",
+                           "--study-price", f"{CAP}=3,15", *LAB_LIVE)
+    err = capsys.readouterr().err
+    assert code == 2 and "differs from the live price" in err and CHEAP in err.split("price:")[1]
+    for leak in ("S030", "'D'", o["request_id"], o["session"]):
+        assert leak not in err
+
+
+def test_failed_hops_are_not_earlier_hops():
+    o = {"chosen": CAP, "attempts": [CHEAP, CAP],
+         "backend_errors": [{"model": CHEAP, "kind": "timeout"}]}
+    assert ba.earlier_served_hops(o) == []
+    assert ba.earlier_served_hops({"chosen": CAP, "attempts": [CHEAP, CAP]}) == [CHEAP]
+    # B81 effort re-send: the served model twice, the failed re-send in backend_errors.
+    assert ba.earlier_served_hops({"chosen": CAP, "attempts": [CAP, CAP],
+                                   "backend_errors": [{"model": CAP, "effort_escalation": True}]}) == []
+    assert ba.earlier_served_hops({"chosen": CAP, "attempts": [CAP]}) == []

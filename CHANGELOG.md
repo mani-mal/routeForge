@@ -7,6 +7,13 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
 
 Offline analysis only; no serving-plane, schema or config change.
 
+### Changed
+
+- **Capable model is `inkling-2-mini`, tier `mid`** (protocol §2.1 as amended), replacing
+  `glm-5.3-flash` with no alias: arm A = {`qwen38-cheap-b109`}, D = {`qwen38-cheap-b109`,
+  `inkling-2-mini`}, B = {`inkling-2-mini`}. A glm call is now a constraint violation.
+  The `qwen38-cheap-b121` alias is dropped too.
+
 ### Added
 
 - **`scripts/b121_analysis.py --study-price MODEL=IN,OUT[,CACHED]`** (repeatable, USD per
@@ -27,6 +34,13 @@ Offline analysis only; no serving-plane, schema or config change.
   prices, and the same gates at recorded cost are labelled sensitivity views
   (`recorded_cost`, `recorded_warm_prefix`, `recorded_cold_on_switch`). Without study
   prices nothing changes.
+- **Multi-hop calls** (an escalation: `cost_usd` covers every hop, the tokens only the
+  served hop) are corrected exactly: `cost_usd − live(served) + study(served)`, so earlier
+  hops and guard spend keep their recorded cost. Live prices come from `--config-snapshot`,
+  else the new `--live-price MODEL=IN,OUT[,CACHED]` (required then). Earlier hops are read
+  from `attempts`, less failed hops in `backend_errors`; if any earlier hop's model has a
+  study price different from its live price, scoring is refused (exit 2, slugs only).
+  `pricing.multi_hop_calls_corrected` counts them.
 - **Trial mode** keeps the projection and every stop rule on recorded cost, labelled so,
   because caps are enforced on recorded cost; study-price cost per arm is reported beside it
   as informational. The seal is unchanged. The §5.1 cross-check still compares recorded

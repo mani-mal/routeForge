@@ -18,7 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BASE = datetime(2027, 1, 10, 8, 0, tzinfo=timezone.utc)
-CHEAP, CAPABLE = "qwen38-cheap-b121", "glm-5.3-flash"
+CHEAP, CAPABLE = "qwen38-cheap-b109", "inkling-2-mini"
 PRICE = {CHEAP: (0.2, 0.8), CAPABLE: (1.0, 4.0)}  # USD per 1M input, output
 APP = {"A": "b121-a-cheap", "D": "b121-d-switchyard", "B": "b121-b-capable"}
 SEED = "12345"
@@ -34,9 +34,11 @@ COLUMNS = ["spec_id", "kind", "arm", "project", "status", "attempt_ids", "diagno
 SNAPSHOT = {"settings": {"routing": {"tiers": ["cheap", "mid", "frontier"]}},
             "onboarded": [
                 {"slug": CHEAP, "tier": "cheap", "provider": "onprem",
-                 "price_input": PRICE[CHEAP][0], "price_cached_input": None},
+                 "price_input": PRICE[CHEAP][0], "price_output": PRICE[CHEAP][1],
+                 "price_cached_input": None},
                 {"slug": CAPABLE, "tier": "mid", "provider": "onprem",
-                 "price_input": PRICE[CAPABLE][0], "price_cached_input": None}]}
+                 "price_input": PRICE[CAPABLE][0], "price_output": PRICE[CAPABLE][1],
+                 "price_cached_input": None}]}
 
 
 def spec_id(i: int) -> str:
