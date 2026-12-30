@@ -97,7 +97,7 @@ Offline analysis only; no serving-plane, schema or config change.
   as informational. The seal is unchanged. The §5.1 cross-check still compares recorded
   cost.
 
-## Unreleased - B155 token self-read log
+## 0.58.0 - B155 token self-read log
 
 **Schema change: a new table.** `token_self_reads` is created by `create_all` at boot
 (the app does this itself). No existing table changes, so `scripts/migrate_app_policies.py`
@@ -120,7 +120,7 @@ image starts.
   `next_after_at`/`next_after_id`, passed back as `after_at`/`after_id`, page through
   the rest exactly once. See `docs/reference/api-reference.md`.
 
-## Unreleased - B81 hard effort suite
+## 0.58.0 - B81 hard effort suite
 
 **Offline only.** No change to serving, routing, the schema or the lab; no migration.
 
@@ -163,7 +163,7 @@ image starts.
   from the generator (word problems, multi-hop, table queries, all calendar tiers,
   constraint puzzles and programs), so a wrong key fails even after regeneration.
 
-## Unreleased - B121 analysis script
+## 0.58.0 - B121 analysis script
 
 **Offline only.** No change to serving, routing, the schema or the lab; no migration.
 
