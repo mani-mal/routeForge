@@ -64,9 +64,12 @@ Three arms. C (the plain router) is dropped: B109 already settled D against C.
 - **Capable:** `glm-5.3-flash`, tier `mid`. The lab has no frontier model, so `capable`
   clamps to mid. *Amended 2027-01-01 (owner): reverted to GLM.* GLM was redeployed on
   2026-12-31 at the same endpoint: vLLM v0.30.0, FP8, 4× H200, a 262,144-token window. Its
-  recorded lab price is $10 in / $10 out per 1M, and it reports `cached_prompt_tokens` (0 on
-  a cold test call). Its `allowed_app_ids` must hold `b121-d-switchyard` and
-  `b121-b-capable`, and D's and B's `allowed_models` name it again (§6.1). An
+  recorded lab price is $10 in / $10 out per 1M. It does **not** report cached prompt
+  tokens: its record shows `cache_reporting: not_reported`, and RouteForge stores
+  `cached_prompt_tokens` as NULL for it. The `0` a client sees is RouteForge's wire
+  default for an unreported value, not a measurement. Cached input is therefore estimated
+  (§5.2), as it was for inkling. Its record has no `allowed_app_ids` (open to every app),
+  so D and B reach it through their `allowed_models`, which name it again (§6.1). An
   `inkling-2-mini` call, like any model outside the arm sets, is a constraint violation
   (§7.3).
   - **Comparability with B109 on the capable side: same model, different deployment; not
@@ -383,12 +386,17 @@ token counts.
    - one code-like request with names and dates per arm: `risk_class: low`, entities still
      in `detected_entity_types`;
    - on D, a request with repeated test failures shows `switchyard_applied: true`.
-6. **~~glm cached tokens~~** *Still not needed (re-decided 2027-01-01).* The original item
-   (an `--enable-prompt-tokens-details` restart of GLM) was marked obsolete on 2026-12-29
-   because GLM was gone. GLM is back, but its 2026-12-31 redeployment already reports
-   `cached_prompt_tokens`, so no restart is asked for. s0 records whether the value is
-   measured above 0 (§5.2). No model server is restarted for the study. A server is never
-   restarted mid-study.
+6. **GLM cached tokens: open again (2027-01-01), owner's call.** The original item, an
+   `--enable-prompt-tokens-details` restart of GLM, was marked obsolete on 2026-12-29
+   because GLM was gone. GLM is back, and its 2026-12-31 redeployment does **not** report
+   cached tokens (`cache_reporting: not_reported`; NULL in `usage_records`). Two options:
+   - **Restart GLM** with prompt-token details enabled, **before calibration**. RouteForge
+     does not own the deployment; the restart is the owner's, done with whoever runs GLM.
+   - **No restart (the default):** cached input on both models is estimated (§5.2). The
+     warm-prefix and cold-on-switch sensitivity views bound the effect, as they did for
+     inkling.
+
+   Until the owner decides, the default applies. No model server is restarted mid-study.
 7. **B154 live.** `GET /v1/token` (backlog B154) must be deployed to the lab before the
    trial slice, or the §6.7 fallback applies. *Live since 0.57.0. DevFoundry's runner does
    not read it (§6.7), so the fallback applies anyway.*
@@ -425,7 +433,7 @@ token counts.
   - GLM's operator-entered prices are $10/$10 per 1M, and qwen38-cheap-b109's are $1/$1.
     **Neither declares a cached-input price**, so the study prices equal the recorded
     prices and the §5.1 correction is the identity. Both records show `cache_reporting:
-    not_reported`; GLM returned `cached_prompt_tokens: 0` on cold calls.
+    not_reported`: neither model reports cached tokens (NULL in `usage_records`).
 - **s0, first attempt (2026-12-29).** A passed: 6 calls on the cheap model, every one
   `risk_class: low` with its entities still recorded. D and B were refused at their $1
   setup caps. A request's worst-case reservation on a capable-reaching arm was $1.54, and
@@ -446,6 +454,9 @@ token counts.
   - B's short request and its names-and-dates request → `glm-5.3-flash`, risk low, same
     entities.
   - Switchyard kept D on the cheap model even after three failed-test turns in one request.
+  - **Cached-tokens reading (§5.2):** not reported on either model
+    (`cached_prompt_tokens` NULL). Cached input is estimated unless the owner orders the
+    §6.1 item 6 restart.
   **The 2027-01-01 s0 used a client `max_tokens` of 4,096**, so its longer
   calls ended `finish_reason: length`. That is the setup client's own setting, not the
   arms': study attempts run under DevFoundry's output cap (§6.8), 32,000 tokens on both
@@ -585,7 +596,8 @@ training data).
   `reserved_usd` **through the admin API, never through `/v1/token`**, so that every
   self-read stays a tripwire signal (§8). The rule: pause if any arm's remaining cap is
   below **twice its largest per-task cost so far, and at least $10**. A capped token
-  refuses a request whose worst case (up to about $5 for B on a large prompt) exceeds what
+  refuses a request whose worst case (at GLM's $10/$10 with a 262,144-token window and the
+  32,000 output cap: about $2.94 per attempt, about $5.9 with one re-issue) exceeds what
   is left, so it must never get that close mid-task. The worst case counts every failover
   attempt at the highest reachable price and the full output cap; at s0 it was $1.54,
   above the first $1 setup caps. The output cap an attempt runs under is DevFoundry's
@@ -875,9 +887,8 @@ Reviewed by DevFoundry 2026-12-28. Items 1, 3, 4, 6 (including the §6.7 amendme
     D (accepted by the owner). All other DevFoundry task submissions and deploys are frozen
     during windows. Non-study traffic is recorded in the §5g cross-traffic report. The
     windows themselves await the owner's schedule confirmation.
-11. *Obsolete since 2026-12-29 (GLM no longer used); still not needed after the 2027-01-01
-    revert, because GLM's redeployment already reports `cached_prompt_tokens` (§6.1 item
-    6), so no restart is asked for.* Approve or decline the glm
+11. *Obsolete from 2026-12-29 (GLM no longer used); open again after the 2027-01-01 revert:
+    GLM's redeployment does not report cached tokens (§6.1 item 6).* Approve or decline the glm
     `--enable-prompt-tokens-details` restart (it also needs the owner), and confirm whether
     the cheap qwen server reports cached tokens. **Answer:**
     the glm restart is the owner's call, and DevFoundry has no objection if it happens

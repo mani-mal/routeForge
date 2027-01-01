@@ -20,12 +20,17 @@ Offline analysis and protocol only; no serving-plane, schema or config change.
   reproduces recorded cost and the multi-hop correction is an identity (ratio 1); a test
   pins that. The study-price machinery is unchanged and stays covered with a live != study
   model through an explicit `--live-price` override and a synthetic slug.
+- **Constraint-violation check** (`scripts/b121_analysis.py`, review M-3): a model outside
+  the arm set that appears only in a call's `backend_errors` (a failed hop) is now a
+  violation too, and each distinct out-of-set model counts once per call, however often
+  `attempts`, `chosen` and `backend_errors` list it (it was counted once per listing).
 - **Protocol:** s0 reruns on D and B with GLM before the trial (the inkling s0 results are
   superseded); the §8 load note says GLM carries only study traffic for now (opencode runs
   on inkling; an occasional owner-approved opencode GLM batch is announced beforehand and
   logged as a load deviation if it overlaps a window); comparability with B109 is "same
-  model, different deployment; not assumed identical"; the GLM cached-token restart item
-  stays unneeded because the redeployment already reports `cached_prompt_tokens`; the
+  model, different deployment; not assumed identical"; GLM does not report cached tokens
+  (`not_reported`), so the GLM cached-token restart item is open again as an owner decision,
+  with estimated cached input as the default; the
   agent output cap (`min(32,000, window / 4)`, 32,000 on both models) is recorded.
 
 ## 0.59.0 - B156 model liveness

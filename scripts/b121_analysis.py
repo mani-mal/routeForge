@@ -1139,14 +1139,17 @@ def tier_map(book: dict) -> dict:
 
 def constraint_violations(cells: dict, risk_floors: dict, tiers: dict) -> dict:
     """§7.3: a call served outside the arm's feasible set, by a non-on-prem endpoint, or
-    under its floor."""
+    under its floor. A call's models are its `attempts`, its `chosen` and the model of each
+    `backend_errors` entry (a failed hop reached a model too); each distinct model outside
+    the arm's set is one violation per call, however often the record lists it."""
     v, n = [], 0
     for (spec, arm), c in sorted(cells.items()):
         for o in c["calls"]:
             n += 1
             rid = o.get("request_id")
-            served = [m for m in (o.get("attempts") or []) if m] + ([o["chosen"]] if o.get("chosen") else [])
-            for m in served:
+            failed = [e.get("model") for e in (o.get("backend_errors") or []) if isinstance(e, dict)]
+            listed = [*(o.get("attempts") or []), o.get("chosen"), *failed]
+            for m in dict.fromkeys(str(x) for x in listed if x):
                 if m not in ARM_MODELS[arm]:
                     v.append({"request_id": rid, "arm": arm, "why": f"{m} outside arm {arm}'s models"})
                 elif m not in LAB_TIERS:
