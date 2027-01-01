@@ -492,6 +492,24 @@ value, falling back to `0.1.0`. Nothing else is added (no derived git SHA). Docs
 `docs/reference/api-reference.md` (`GET /health`), `deploy/README.md`, the lab manifest's
 build line. Tests: `tests/test_health_version_b148.py`.
 
+## B157 — A request refused by a credential cap records no session  🔴 OPEN
+
+**Why:** when a token's spend cap refuses a request (B82, `credential_cap`), RouteForge writes
+a `usage_records` row with `status: rejected`, but no session. The refusal happens before
+routing, so no `routing_outcomes` row exists either. A client that labels its calls with
+`x-routeforge-session` therefore cannot find its own cap refusals by session. They can only
+be matched by application and time window. Seen on the lab on 2027-01-01: six cap refusals
+on one app were attributed to an agent attempt by timing alone. That is exact only while the
+app runs one attempt at a time, and ambiguous as soon as attempts overlap.
+
+**Fix (proposed):** record the request's session (already read from the header for
+token binding and routing) on every `usage_records` row, including rejected ones, and
+expose it in the usage export. Prefer a nullable `session` column on `usage_records` (a
+schema change: a new nullable column, created by the existing migration path) over writing
+a `routing_outcomes` row for a request that never routed. Test: a cap-refused request with
+`x-routeforge-session: s1` yields a `usage_records` row with `session = s1`, and the
+export filters on it.
+
 ## B156 — FEATURE: periodic liveness check of onboarded models  ✅ RESOLVED (unreleased, feat/b156-model-liveness)
 
 **Why:** an onboarded model is probed only when it is onboarded or edited. On the lab, a
