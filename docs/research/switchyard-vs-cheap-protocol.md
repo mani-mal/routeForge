@@ -353,11 +353,11 @@ that history.
 
 Every table says which source each figure used. Whether GLM and the cheap qwen server
 report cached tokens is checked at setup by reading `cached_prompt_tokens` on one call
-each. GLM's redeployment reports the field (0 on a cold test call, where inkling reported
-null); s0 also reads it on a repeated-prefix GLM call, to see whether it rises above 0
-(prefix caching on) or stays 0 (reported, no prefix cache). Either way a reported value is
-a measurement and is used as one. Where a server does not report them, its figures are
-estimated and labelled so.
+each. **Neither does** (checked 2027-01-01): both records show `cache_reporting:
+not_reported`, and RouteForge stores `cached_prompt_tokens` as NULL for them. A `0` on the
+wire is RouteForge's default for an unreported value, not a measurement. Their figures
+are therefore estimated and labelled so, unless the owner orders the §6.1 item 6 GLM
+restart; a reported value would then be a measurement and used as one.
 
 ### 5.3 Counting switches
 
@@ -760,9 +760,9 @@ stops at once, and it is reported and fixed before anything resumes.
   counterfactual (§2.3) reports how many; the verdict is about escalation, not the floor.
 - **Prices are operator-entered.** The costs, V and k scale with them. The $20 per failed
   task is the owner's figure; the break-even value lets a reader apply their own.
-- **Cached input is estimated** unless GLM (and qwen) report it. GLM's redeployment reports
-  `cached_prompt_tokens` (§5.2); s0 confirms what it measures. Estimates are upper bounds
-  on the prefix and are labelled.
+- **Cached input is estimated.** Neither GLM nor qwen reports cached tokens (§5.2); the
+  §6.1 item 6 GLM restart would change that and is the owner's call. Estimates are upper
+  bounds on the prefix and are labelled.
 - **Cross-arm cache warming.** Arms of one spec run back to back on shared servers, so one
   arm can warm another's prefix cache. It does not move recorded cost; it can move latency
   and measured cached tokens. The random arm order spreads it.
