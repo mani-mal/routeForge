@@ -162,7 +162,7 @@ def test_failure_class_mapping(category, reason, state, expected):
 
 
 def test_amendment_budget_no_eligible_is_agent():
-    budget = {"status": "no_eligible", "rejected": [{"name": "inkling-2-mini", "code": None}]}
+    budget = {"status": "no_eligible", "rejected": [{"name": "glm-5.3-flash", "code": None}]}
     assert ba.is_budget_no_eligible(budget)
     assert ba.mechanical_class([budget]) == ("agent", "outcome:no_eligible_budget")
 
@@ -981,7 +981,7 @@ def test_full_mode_uses_the_pinned_study_prices_by_default(tmp_path):
     code, rep_ = full(tmp_path, *scen("d_win"), *FAST)
     assert code == 0 and rep_["verdict_cost_basis"] == "study"
     assert ba.PINNED_STUDY_PRICES == {
-        "inkling-2-mini": {"input": 10.0, "output": 10.0, "cached_input": None},
+        "glm-5.3-flash": {"input": 10.0, "output": 10.0, "cached_input": None},
         "qwen38-cheap-b109": {"input": 1.0, "output": 1.0, "cached_input": None}}
     assert rep_["gates"]["c_A_usd"] == pytest.approx(A_TOK / 1e6)
     assert rep_["gates"]["c_D_usd"] == pytest.approx((D_CHEAP_TOK + D_CAP_TOK * 10) / 1e6)
@@ -1227,33 +1227,45 @@ def test_trial_seal_holds_with_study_prices(tmp_path, capsys, variant):
 
 # ------------------------------------------------------------------ capable model; multi-hop calls
 
-def test_capable_model_is_inkling_and_glm_is_a_violation(tmp_path):
-    assert ba.ARM_MODELS == {"A": {"qwen38-cheap-b109"}, "D": {"qwen38-cheap-b109", "inkling-2-mini"},
-                             "B": {"inkling-2-mini"}}
-    assert ba.LAB_TIERS == {"qwen38-cheap-b109": "cheap", "inkling-2-mini": "mid"}
+@pytest.mark.parametrize("model", ["inkling-2-mini", "some-other-model"])
+def test_capable_model_is_glm_and_inkling_is_a_violation(tmp_path, model):
+    """2027-01-01 amendment: glm-5.3-flash is the capable model again; inkling-2-mini (the
+    superseded 2026-12-29 capable model) and any other model outside the arm sets is a
+    constraint violation."""
+    assert CAP == "glm-5.3-flash"
+    assert ba.ARM_MODELS == {"A": {"qwen38-cheap-b109"}, "D": {"qwen38-cheap-b109", "glm-5.3-flash"},
+                             "B": {"glm-5.3-flash"}}
+    assert ba.LAB_TIERS == {"qwen38-cheap-b109": "cheap", "glm-5.3-flash": "mid"}
     rows, recs = scen("null")
     b = next(o for o in recs if o["application_id"] == "b121-b-capable")
-    b["chosen"] = b["attempts"][0] = "glm-5.3-flash"
+    b["chosen"] = b["attempts"][0] = model
     code, rep_ = full(tmp_path, rows, recs, *FAST)
     assert code == 4
     assert {v["request_id"] for v in rep_["constraint_violations"]["violations"]} == {b["request_id"]}
 
 
-#: The lab: both models metered at $1/$1 live; pinned study qwen $1/$1, inkling $10/$10.
-LAB_LIVE = ["--live-price", f"{CHEAP}=1,1", "--live-price", f"{CAP}=1,1"]
+#: The real lab (2027-01-01): qwen metered at $1/$1 and glm at $10/$10 live, equal to the
+#: pinned study prices, so every study/live ratio is 1.
+REAL_LIVE = ["--live-price", f"{CHEAP}=1,1", "--live-price", f"{CAP}=10,10"]
+#: SYNTHETIC: glm given a live $1/$1 through an explicit --live-price override (the lab's
+#: glm records $10/$10). It keeps the multi-hop correction covered with a live != study
+#: capable model (r = 10), as inkling was under the superseded 2026-12-29 amendment.
+SYNTH_LIVE = ["--live-price", f"{CHEAP}=1,1", "--live-price", f"{CAP}=1,1"]
 
 
-def _lab(recs):
-    """Re-meter every study call at the lab's live $1/$1 (cost_usd = tokens / 1e6)."""
+def _lab(recs, cap_rate=1.0):
+    """Re-meter every study call at a live $1/$1 for qwen and $cap_rate/$cap_rate for glm
+    (1.0: the synthetic live != study glm; 10.0: the real lab)."""
     for o in recs:
         if o["application_id"] in build.APP.values():
-            o["cost_usd"] = round((o["prompt_tokens"] + o["completion_tokens"]) / 1e6, 6)
+            rate = cap_rate if o["chosen"] == CAP else 1.0
+            o["cost_usd"] = round((o["prompt_tokens"] + o["completion_tokens"]) * rate / 1e6, 6)
     return recs
 
 
 def _hop(recs, arm, earlier, spec="S030", extra=(40_000, 500), guard=0.0):
     """Turn `arm`'s capable call on `spec` into a multi-hop call: `earlier` hop models before
-    the served inkling hop, each billed `extra` tokens at the live $1/$1."""
+    the served glm hop, each billed `extra` tokens at the synthetic live $1/$1."""
     app = build.APP[arm]
     o = next(x for x in recs if x["application_id"] == app and x["session"] == f"att-{spec}-{arm}"
              and x["chosen"] == CAP)
@@ -1273,19 +1285,20 @@ def _no_snapshot(tmp_path, rows, recs, *extra, name="ns"):
 
 
 def _unit(o, live=1.0):
-    """apply_study_prices on one record at the pinned prices and live $live/$live."""
+    """apply_study_prices on one record at the pinned prices and live $live/$live (1.0 is the
+    synthetic live != study glm)."""
     cells = {("S030", "X"): {"calls": [o], "cost": o["cost_usd"]}}
     lp = {"input": live, "output": live, "cached_input": None}
     info = ba.apply_study_prices(cells, dict(ba.PINNED_STUDY_PRICES), [], {CHEAP: lp, CAP: lp})
     return cells[("S030", "X")]["study_cost"], info
 
 
-def test_qwen_then_inkling_corrects_the_earlier_hop_at_ratio_one(tmp_path):
+def test_qwen_then_glm_corrects_the_earlier_hop_at_ratio_one(tmp_path):
     rows, recs = scen("d_win")
     recs = _lab(recs)
-    _, single = _no_snapshot(tmp_path, rows, copy.deepcopy(recs), *LAB_LIVE, name="single")
+    _, single = _no_snapshot(tmp_path, rows, copy.deepcopy(recs), *SYNTH_LIVE, name="single")
     o = _hop(recs, "D", [CHEAP])
-    code, rep_ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE, name="multi")
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *SYNTH_LIVE, name="multi")
     assert code == 0
     p = rep_["pricing"]
     assert p["multi_hop_calls"] == 1 and p["multi_hop_calls_corrected"] == 1
@@ -1299,7 +1312,7 @@ def test_qwen_then_inkling_corrects_the_earlier_hop_at_ratio_one(tmp_path):
     assert single["pricing"]["multi_hop_calls_corrected"] == 0
 
 
-def test_inkling_reissue_in_b_scales_the_earlier_hop_by_ten_and_counts_guard_once(tmp_path):
+def test_synthetic_glm_reissue_in_b_scales_the_earlier_hop_by_ten_and_counts_guard_once(tmp_path):
     rows, recs = scen("d_win")
     recs = _lab(recs)
     o = _hop(recs, "B", [CAP], extra=(30_000, 400), guard=0.002)
@@ -1308,14 +1321,14 @@ def test_inkling_reissue_in_b_scales_the_earlier_hop_by_ten_and_counts_guard_onc
     assert cost == pytest.approx(hand, abs=1e-12)
     assert info["earlier_hop_live_cost_usd"] == pytest.approx(30_400 / 1e6, abs=1e-12)
     assert info["live_prices_used"][CAP]["study_over_live"] == 10.0
-    code, rep_ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE)
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *SYNTH_LIVE)
     assert code == 0 and rep_["pricing"]["multi_hop_calls_corrected"] == 1
 
 
 def test_mixed_ratio_earlier_hops_refuse(tmp_path, capsys):
     rows, recs = scen("d_win")
     o = _hop(_lab(recs), "D", [CHEAP, CAP])
-    code, _ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE)
+    code, _ = _no_snapshot(tmp_path, rows, recs, *SYNTH_LIVE)
     err = capsys.readouterr().err
     assert code == 2 and "different study/live ratios" in err and CHEAP in err and CAP in err
     for leak in ("S030", "'D'", o["request_id"], o["session"]):
@@ -1325,7 +1338,7 @@ def test_mixed_ratio_earlier_hops_refuse(tmp_path, capsys):
 def test_non_uniform_ratio_refuses(tmp_path, capsys):
     rows, recs = scen("d_win")
     _hop(_lab(recs), "B", [CAP])
-    code, _ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE, "--study-price", f"{CAP}=10,5", OVR)
+    code, _ = _no_snapshot(tmp_path, rows, recs, *SYNTH_LIVE, "--study-price", f"{CAP}=10,5", OVR)
     err = capsys.readouterr().err
     assert code == 2 and "uniform multiple" in err and CAP in err
 
@@ -1350,7 +1363,7 @@ def test_negative_earlier_hop_cost_refuses(tmp_path, capsys):
     rows, recs = scen("d_win")
     o = _hop(_lab(recs), "D", [CHEAP])
     o["cost_usd"] = 0.001  # below the served hop's own live cost
-    code, _ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE)
+    code, _ = _no_snapshot(tmp_path, rows, recs, *SYNTH_LIVE)
     assert code == 2 and "costs less than its live price" in capsys.readouterr().err
 
 
@@ -1365,14 +1378,14 @@ def test_a_live_price_its_single_hop_calls_contradict(tmp_path, capsys):
     _hop(recs, "D", [CHEAP])
     code, _ = _no_snapshot(tmp_path, rows, recs, *wrong, name="refuse")
     assert code == 2 and "does not reproduce the recorded cost" in capsys.readouterr().err
-    code, rep_ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE, name="right")
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *SYNTH_LIVE, name="right")
     chk = rep_["pricing"]["live_price_check"]
     assert chk[CAP]["mismatched"] == 0 and chk[CAP]["single_hop_calls_checked"] == 199
 
 
 def test_snapshot_live_price_wins_and_a_conflict_is_reported(tmp_path):
     rows, recs = scen("d_win")
-    # Metered at the fixture snapshot's prices: inkling $1/$4, so pinned $10/$10 is not a
+    # Metered at the fixture snapshot's synthetic prices: glm $1/$4, so pinned $10/$10 is not a
     # uniform multiple; $10/$40 is (r = 10).
     o = _hop(recs, "B", [CAP], extra=(0, 0))
     o["cost_usd"] = round(o["cost_usd"] + (30_000 * 1.0 + 400 * 4.0) / 1e6, 6)
@@ -1397,10 +1410,184 @@ def test_failed_hops_are_not_earlier_hops():
     assert ba.earlier_served_hops({"chosen": CAP, "attempts": [CAP]}) == []
 
 
+def test_real_lab_prices_make_the_study_correction_an_identity(tmp_path):
+    """2027-01-01: glm's recorded lab price ($10/$10) equals its pinned study price, and
+    qwen's ($1/$1) too. With the lab's real metering, single-hop and multi-hop calls alike,
+    the study basis reproduces recorded cost exactly: the correction is an identity."""
+    rows, recs = scen("d_win")
+    recs = _lab(recs, cap_rate=10.0)
+    o1 = _hop(recs, "D", [CHEAP], spec="S030", extra=(0, 0))  # qwen hop, then glm served
+    o1["cost_usd"] = round(o1["cost_usd"] + 40_500 * 1 / 1e6, 6)
+    o2 = _hop(recs, "B", [CAP], spec="S031", extra=(0, 0), guard=0.002)  # a glm re-issue
+    o2["cost_usd"] = round(o2["cost_usd"] + 30_400 * 10 / 1e6, 6)
+    for o in (o1, o2):
+        lp = {CHEAP: {"input": 1.0, "output": 1.0, "cached_input": None},
+              CAP: {"input": 10.0, "output": 10.0, "cached_input": None}}
+        cells = {("S030", "X"): {"calls": [copy.deepcopy(o)], "cost": o["cost_usd"]}}
+        ba.apply_study_prices(cells, dict(ba.PINNED_STUDY_PRICES), [], lp)
+        assert cells[("S030", "X")]["study_cost"] == pytest.approx(o["cost_usd"], abs=1e-12)
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *REAL_LIVE)
+    assert code == 0 and rep_["protocol_deviations"] == [] and rep_["verdict_cost_basis"] == "study"
+    p = rep_["pricing"]
+    assert p["multi_hop_calls_corrected"] == 2
+    assert {m: v["study_over_live"] for m, v in p["live_prices_used"].items()} == {CHEAP: 1.0, CAP: 1.0}
+    assert all(v["mismatched"] == 0 for v in p["live_price_check"].values())
+    rec = rep_["sensitivity"]["views"]["recorded_cost"]
+    for key in ("c_A_usd", "c_D_usd"):
+        assert rep_["gates"][key] == pytest.approx(rec[key], abs=1e-9)
+    assert rep_["gates"]["gate2"]["ci90_usd"] == pytest.approx(rec["gate2"]["ci90_usd"], abs=1e-9)
+    b = rep_["secondary"]["overall"]["B"]
+    assert b["cost_per_task_usd"] == pytest.approx(b["recorded_cost_per_task_usd"], abs=1e-9)
+
+
+def _lab_cached(recs, glm_cached_rate=None):
+    """Real lab metering (qwen $1/$1, glm $10/$10) with half of every study call's prompt
+    reported as `cached_prompt_tokens`. `glm_cached_rate` None: no cached price declared,
+    so cached tokens bill at the input rate (price_call); else glm's cached rate."""
+    for o in recs:
+        if o["application_id"] in build.APP.values():
+            o["cached_prompt_tokens"] = c = o["prompt_tokens"] // 2
+            rate = 10.0 if o["chosen"] == CAP else 1.0
+            cr = glm_cached_rate if (glm_cached_rate is not None and o["chosen"] == CAP) else rate
+            o["cost_usd"] = round(((o["prompt_tokens"] - c) * rate + c * cr
+                                   + o["completion_tokens"] * rate) / 1e6, 6)
+    return recs
+
+
+def test_identity_holds_with_reported_cached_tokens_and_no_cached_price(tmp_path):
+    """Review M-2: non-zero cached_prompt_tokens, no cached price on either side: price_call
+    bills them at the input rate both ways, so study cost still equals recorded cost."""
+    rows, recs = scen("d_win")
+    recs = _lab_cached(recs)
+    o = _hop(recs, "D", [CHEAP], spec="S030", extra=(0, 0))
+    o["cost_usd"] = round(o["cost_usd"] + 40_500 / 1e6, 6)
+    assert all(x["cached_prompt_tokens"] for x in recs if x["application_id"] in build.APP.values())
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *REAL_LIVE)
+    assert code == 0 and rep_["protocol_deviations"] == []
+    assert rep_["pricing"]["multi_hop_calls_corrected"] == 1
+    assert all(v["mismatched"] == 0 for v in rep_["pricing"]["live_price_check"].values())
+    rec = rep_["sensitivity"]["views"]["recorded_cost"]
+    for key in ("c_A_usd", "c_D_usd"):
+        assert rep_["gates"][key] == pytest.approx(rec[key], abs=1e-9)
+
+
+def test_cached_price_declared_on_the_live_side_only(tmp_path, capsys):
+    """Review M-2, current behaviour: glm's live row declares a cached rate ($1), the pinned
+    study price does not. A single-hop run is neither refused nor stamped: study cost bills
+    cached tokens at $10 and is simply larger than recorded cost (the recorded-cost
+    sensitivity view shows the gap). A multi-hop glm call refuses (exit 2): the study price
+    is not one uniform multiple of the live price."""
+    rows, recs = scen("d_win")
+    live = ["--live-price", f"{CHEAP}=1,1", "--live-price", f"{CAP}=10,10,1"]
+    code, rep_ = _no_snapshot(tmp_path, rows, _lab_cached(copy.deepcopy(recs), 1.0), *live, name="single")
+    assert code == 0 and rep_["protocol_deviations"] == []
+    assert rep_["pricing"]["live_price_check"][CAP]["mismatched"] == 0
+    assert rep_["gates"]["c_D_usd"] > rep_["sensitivity"]["views"]["recorded_cost"]["c_D_usd"]
+    assert rep_["gates"]["c_A_usd"] == pytest.approx(rep_["sensitivity"]["views"]["recorded_cost"]["c_A_usd"])
+    multi = _lab_cached(copy.deepcopy(recs), 1.0)
+    _hop(multi, "B", [CAP], extra=(0, 0))
+    code, _ = _no_snapshot(tmp_path, rows, multi, *live, name="multi")
+    assert code == 2 and "uniform multiple" in capsys.readouterr().err
+
+
+def test_cached_price_declared_on_the_study_side_only(tmp_path, capsys):
+    """Review M-2, current behaviour: a study cached price the pinned book does not declare
+    refuses without --override-study-prices (exit 2) and is a stamped deviation with it."""
+    rows, recs = scen("d_win")
+    recs = _lab_cached(recs)
+    study = ["--study-price", f"{CAP}=10,10,1"]
+    code, _ = _no_snapshot(tmp_path, rows, copy.deepcopy(recs), *REAL_LIVE, *study, name="refuse")
+    assert code == 2 and "pins the study price of: glm-5.3-flash" in capsys.readouterr().err
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *REAL_LIVE, *study, OVR, name="stamp")
+    assert code == 0 and rep_["verdict_protocol_deviation"]
+    assert any("study price of glm-5.3-flash overridden" in d for d in rep_["protocol_deviations"])
+    assert rep_["gates"]["c_D_usd"] < rep_["sensitivity"]["views"]["recorded_cost"]["c_D_usd"]
+
+
+# ------------------------------------------------------------------ review M-3: violation paths
+
+INK = "inkling-2-mini"
+
+
+def _b_call(recs):
+    return next(o for o in recs if o["application_id"] == "b121-b-capable")
+
+
+def _d_glm_call(recs):
+    return next(o for o in recs if o["application_id"] == "b121-d-switchyard" and o["chosen"] == CAP)
+
+
+def test_inkling_as_an_earlier_hop_is_a_violation(tmp_path):
+    rows, recs = scen("d_win")
+    recs = _lab(recs, cap_rate=10.0)
+    o = _d_glm_call(recs)
+    o["attempts"] = [INK, CAP]
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *REAL_LIVE)
+    assert code == 4
+    assert [(v["request_id"], v["why"]) for v in rep_["constraint_violations"]["violations"]] == [
+        (o["request_id"], f"{INK} outside arm D's models")]
+
+
+def test_inkling_in_trial_mode_fires_the_stop_rule(tmp_path):
+    rows, recs = trial_inputs()
+    b = _b_call(recs)
+    b["chosen"] = b["attempts"][0] = INK
+    code, rep_ = trial(tmp_path, rows, recs)
+    assert code == 3
+    assert rep_["stop_rules"]["constraint_violation"] == {"count": 1, "fires": True}
+
+
+def test_inkling_only_in_backend_errors_is_a_violation(tmp_path):
+    """Review M-3 (b): a failed inkling hop listed only in backend_errors reached a model
+    outside the arm set, so it is a violation like a failed hop listed in attempts."""
+    rows, recs = scen("d_win")
+    o = _b_call(recs)
+    o["backend_errors"] = [{"model": INK, "kind": "timeout"}]
+    code, rep_ = full(tmp_path, rows, recs, *FAST)
+    assert code == 4
+    assert [(v["request_id"], v["why"]) for v in rep_["constraint_violations"]["violations"]] == [
+        (o["request_id"], f"{INK} outside arm B's models")]
+
+
+def test_one_out_of_set_model_listed_twice_is_one_violation(tmp_path):
+    """Review M-3 (c): inkling in attempts (twice), chosen and backend_errors of one call
+    counts once."""
+    rows, recs = scen("d_win")
+    o = _b_call(recs)
+    o["chosen"] = INK
+    o["attempts"] = [INK, INK]
+    o["backend_errors"] = [{"model": INK, "kind": "timeout"}]
+    code, rep_ = full(tmp_path, rows, recs, *FAST)
+    assert code == 4
+    assert len(rep_["constraint_violations"]["violations"]) == 1
+    # A second distinct out-of-set model on the same call is a second violation.
+    o["attempts"] = ["other-model", INK]
+    code, rep_ = full(tmp_path, rows, recs, *FAST, name="two")
+    assert code == 4 and sorted(v["why"] for v in rep_["constraint_violations"]["violations"]) == [
+        f"{INK} outside arm B's models", "other-model outside arm B's models"]
+
+
+def test_multi_hop_correction_with_a_synthetic_live_not_study_model():
+    """The machinery stays general: a synthetic model, study-priced by an explicit override
+    at 10x its live price, has its earlier hop scaled by r = 10 and its guard counted once."""
+    syn = "synthetic-capable"
+    o = {"chosen": syn, "attempts": [syn, syn], "prompt_tokens": 150_000, "completion_tokens": 1000,
+         "cached_prompt_tokens": None, "guard_cost_usd": 0.002,
+         "cost_usd": round((30_400 + 151_000) / 1e6 + 0.002, 6)}
+    cells = {("S030", "X"): {"calls": [o], "cost": o["cost_usd"]}}
+    prices = {**ba.PINNED_STUDY_PRICES, syn: {"input": 10.0, "output": 10.0, "cached_input": None}}
+    live = {syn: {"input": 1.0, "output": 1.0, "cached_input": None}}
+    info = ba.apply_study_prices(cells, prices, [], live)
+    assert info["multi_hop_calls_corrected"] == 1
+    assert info["live_prices_used"][syn]["study_over_live"] == 10.0
+    assert cells[("S030", "X")]["study_cost"] == pytest.approx(
+        10 * 30_400 / 1e6 + 151_000 * 10 / 1e6 + 0.002, abs=1e-12)
+
+
 # ------------------------------------------------------------------ review M-2: ambiguous hop cancellation
 
 def _ambiguous(recs, spec="S030", extra_usd=40_500 / 1e6):
-    """D's capable call on `spec`: attempts [qwen, inkling] with a failed qwen hop in
+    """D's capable call on `spec`: attempts [qwen, glm] with a failed qwen hop in
     backend_errors, so cancelling by name may have removed a SERVED qwen hop that cost
     `extra_usd` (live $1/$1)."""
     o = next(x for x in recs if x["session"] == f"att-{spec}-D" and x["chosen"] == CAP)
@@ -1435,7 +1622,7 @@ def test_ambiguous_call_upper_cost_is_the_uncancelled_correction():
 
 
 def test_ambiguous_upper_falls_back_to_recorded_cost_times_r():
-    # Uncancelled hops [qwen, inkling] mix r = 1 and r = 10: the correction refuses, so the
+    # Uncancelled hops [qwen, glm] mix r = 1 and r = 10 (synthetic glm live): the correction refuses, so the
     # bound is recorded cost x the failed hop model's r (1), or the primary if larger.
     o = _ambiguous(_lab(scen("d_win")[1]), extra_usd=5.0)
     o["attempts"] = [CHEAP, CAP, CAP]
@@ -1458,7 +1645,7 @@ def test_ambiguous_calls_are_counted_in_trial_mode_without_arms(tmp_path):
 def test_ambiguous_calls_add_a_second_v_bound_and_gate2_needs_both(tmp_path):
     rows, recs = scen("d_win")
     recs = _lab(recs)
-    _, clean = _no_snapshot(tmp_path, rows, copy.deepcopy(recs), *LAB_LIVE, name="clean")
+    _, clean = _no_snapshot(tmp_path, rows, copy.deepcopy(recs), *SYNTH_LIVE, name="clean")
     assert clean["v_lb_ambiguous_upper_cost"] is None and clean["pricing"]["ambiguous_hop_calls"] == 0
     assert "v_lb_ambiguous_upper_cost" not in clean["gates"]["gate2"]
     # $5 of possible earlier qwen spend on each of D's 80 capable calls: +$10 a D task in the
@@ -1468,7 +1655,7 @@ def test_ambiguous_calls_add_a_second_v_bound_and_gate2_needs_both(tmp_path):
             o["attempts"] = [CHEAP, CAP]
             o["backend_errors"] = [{"model": CHEAP, "kind": "timeout"}]
             o["cost_usd"] = round(o["cost_usd"] + 5.0, 6)
-    code, rep_ = _no_snapshot(tmp_path, rows, recs, *LAB_LIVE, name="amb")
+    code, rep_ = _no_snapshot(tmp_path, rows, recs, *SYNTH_LIVE, name="amb")
     assert code == 0 and rep_["pricing"]["ambiguous_hop_calls"] == 80
     g2 = rep_["gates"]["gate2"]
     assert g2["ci90_usd"] == clean["gates"]["gate2"]["ci90_usd"]  # primary bound unchanged
@@ -1496,14 +1683,14 @@ def _no_snapshot_mode(tmp_path, mode, rows, recs, *extra, name="nsm"):
 
 @pytest.mark.parametrize("mode", ["full", "trial"])
 def test_ambiguous_call_beside_an_ordinary_escalation_does_not_refuse(tmp_path, capsys, mode):
-    """The reviewer's probe2: one M-2 ambiguous call and one ordinary qwen->inkling D
+    """The reviewer's probe2: one M-2 ambiguous call and one ordinary qwen->glm D
     escalation. The ambiguous call's cost_usd holds a served qwen hop, so it must not be
-    read as a single-hop call contradicting inkling's live price."""
+    read as a single-hop call contradicting glm's live price."""
     rows, recs = trial_inputs() if mode == "trial" else scen("d_win")
     recs = _lab(recs)
     _ambiguous(recs, spec="S003")
     _hop(recs, "D", [CHEAP], spec="S005")
-    extra = (*LAB_LIVE,) if mode == "full" else (*LAB_LIVE, "--study-price", f"{CAP}=10,10")
+    extra = (*SYNTH_LIVE,) if mode == "full" else (*SYNTH_LIVE, "--study-price", f"{CAP}=10,10")
     code, rep_ = _no_snapshot_mode(tmp_path, mode, rows, recs, *extra)
     err = capsys.readouterr().err
     if mode == "trial":
@@ -1517,7 +1704,7 @@ def test_ambiguous_call_beside_an_ordinary_escalation_does_not_refuse(tmp_path, 
     if mode == "full":
         assert p["multi_hop_calls_corrected"] == 1
         assert p["live_price_check"][CAP]["mismatched"] == 0
-        n_cap = 2 * 40 + 3 * 40  # D's and B's inkling calls
+        n_cap = 2 * 40 + 3 * 40  # D's and B's glm calls
         assert p["live_price_check"][CAP]["single_hop_calls_checked"] == n_cap - 2
         assert rep_["v_lb_ambiguous_upper_cost"] is not None
 

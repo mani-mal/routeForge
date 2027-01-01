@@ -6,6 +6,11 @@ analysis plan in §7 are fixed when this file is committed with the frozen task 
 After that, any change is recorded here, with the date and the reason, before the result
 it affects exists.
 
+**Amended 2027-01-01 (owner):** the capable model is `glm-5.3-flash` again, redeployed on
+2026-12-31 (§2.1). The 2026-12-29 amendment that made it `inkling-2-mini` is superseded
+and kept below as history. No study window had run: only s0 setup checks, which rerun on
+D and B with GLM (§6.1).
+
 **Backlog:** B121. **Follows:** B109 (`switchyard-pilot-protocol.md`,
 `switchyard-pilot-results.md`). **Requested by:** DevFoundry's request of 2026-11-15.
 **Results:** go to `docs/research/switchyard-vs-cheap-results.md`.
@@ -56,13 +61,29 @@ Three arms. C (the plain router) is dropped: B109 already settled D against C.
   (`qwen38-cheap-b109`, tier `cheap`). Its `allowed_app_ids` is extended to A and D. It is
   not onboarded again under another slug: the analysis treats any other cheap slug as a
   constraint violation.
-- **Capable:** `inkling-2-mini`, tier `mid`. *Amended 2026-12-29 (owner).* The protocol
-  first named `glm-5.3-flash`, B109's capable model. Its server no longer runs anywhere in
-  the cluster (last served 2026-11-30), and no GPU is free to bring it back. Inkling is the
-  only capable model serving on the lab. It is DevFoundry's opencode model: its allowlist
-  now holds `opencode`, `b121-d-switchyard` and `b121-b-capable`, and the study shares it
-  with opencode traffic during windows. The lab has no frontier model, so `capable` clamps
-  to mid. **B121's results are therefore not comparable to B109's** on the capable side.
+- **Capable:** `glm-5.3-flash`, tier `mid`. The lab has no frontier model, so `capable`
+  clamps to mid. *Amended 2027-01-01 (owner): reverted to GLM.* GLM was redeployed on
+  2026-12-31 at the same endpoint: vLLM v0.30.0, FP8, 4× H200, a 262,144-token window. Its
+  recorded lab price is $10 in / $10 out per 1M. It does **not** report cached prompt
+  tokens: its record shows `cache_reporting: not_reported`, and RouteForge stores
+  `cached_prompt_tokens` as NULL for it. The `0` a client sees is RouteForge's wire
+  default for an unreported value, not a measurement. Cached input is therefore estimated
+  (§5.2), as it was for inkling. Its record has no `allowed_app_ids` (open to every app),
+  so D and B reach it through their `allowed_models`, which name it again (§6.1). An
+  `inkling-2-mini` call, like any model outside the arm sets, is a constraint violation
+  (§7.3).
+  - **Comparability with B109 on the capable side: same model, different deployment; not
+    assumed identical.** The model slug and the recorded price are B109's. The server is a
+    redeployment whose serving configuration (engine version, quantization, GPU count,
+    sampling defaults) may differ from the one B109 used, so B121's capable-side figures are
+    not read as a continuation of B109's. Cross-study comparisons say so.
+  - *Superseded history (2026-12-29 to 2027-01-01).* The protocol first named
+    `glm-5.3-flash`, B109's capable model. On 2026-12-29 its server ran nowhere in the
+    cluster (last served 2026-11-30), so the owner amended the capable model to
+    `inkling-2-mini`, DevFoundry's opencode model, whose lab price ($1/$1) equals the cheap
+    model's. That is why §5.1's study prices exist. Under that amendment B121 was stated
+    not comparable to B109 on the capable side, and a GLM call was a constraint violation.
+    No study data was collected under it.
 - Prices are the operator-entered lab prices at the time of the freeze. They are recorded
   in §6.1 and not changed during the run. They are what the caps enforce and what
   `cost_usd` records. **The gates use study prices instead (§5.1).**
@@ -162,11 +183,13 @@ or fewer specs). B is the ceiling, not a gate arm, so the gates do not depend on
 so they never touch a study cap. A was capped at $1; D and B at **$5** (§6.1: $1 was below
 one capable-reaching request's worst-case reservation).
 
-**Recorded cost after the model change (2026-12-29).** The caps above were sized on GLM's
-$10/1M lab price. Inkling records at $1/1M, so B's and D's *recorded* spend will be roughly
-a tenth of the figures above. The caps stay as issued. They are now generous, and the $500
-approval is a ceiling, not a target. The *study-priced* cost (§5.1) is what the gates use,
-and it is not capped.
+**Recorded cost with GLM (amended 2027-01-01).** The caps above were sized on GLM's
+$10/1M lab price, and GLM is the capable model again, so they bind as first planned: B's
+$320 is the tight one again, and the trial projection (§6.2) decides whether it is enough.
+GLM's study price equals its recorded price (§5.1), so recorded cost and study cost
+coincide for every GLM call. The $500 approval is a ceiling, not a target. *Superseded
+(2026-12-29):* with inkling at $1/1M, B's and D's recorded spend would have been roughly a
+tenth of the figures above and the caps generous.
 
 ---
 
@@ -275,16 +298,25 @@ V's 90% interval is above 0. The $20 per failed task is the owner's figure.
   a gap is reported.
 - **Export:** `GET /admin/outcomes/export` for the three apps and the run window. Only
   DevFoundry's export sessions are analysed; setup and calibration sessions are not.
-- **Study prices (owner, 2026-12-29).** Inkling's lab price is $1/$1 per 1M tokens, equal
-  to the cheap model's, so recorded cost cannot separate the arms. Inkling's live price
-  cannot change, because opencode's metering and its per-request cap use it. The analysis
-  therefore prices every call **offline** from its recorded tokens and its `chosen` model:
-  - `inkling-2-mini`: **$10 in / $10 out per 1M** (GLM's lab price, kept for continuity
-    with the $20-per-failed-task calibration);
+- **Study prices (owner, 2026-12-29; capable model amended 2027-01-01).** The analysis
+  prices every call **offline** from its recorded tokens and its `chosen` model:
+  - `glm-5.3-flash`: **$10 in / $10 out per 1M** (its recorded lab price);
   - `qwen38-cheap-b109`: **$1 / $1** (its lab price).
 
+  **With GLM back, the study prices equal both models' recorded lab prices, so recorded
+  cost and study cost coincide** (the multi-hop correction is then an identity, ratio 1),
+  provided neither lab row declares a cached-input price (§6.1 records it; a declared one
+  would make recorded cost bill cached tokens below the study rule, and the two figures
+  would differ on those calls only). The study-price machinery is kept: it is general, and
+  it keeps the verdict on a pre-registered price book even if a live price were edited.
+  *History:* the study prices were introduced on 2026-12-29 because the then capable model,
+  `inkling-2-mini`, recorded at $1/$1, equal to the cheap model's, so recorded cost could not
+  separate the arms; inkling was study-priced at $10/$10, GLM's lab price, for continuity
+  with the $20-per-failed-task calibration. That pinning is superseded.
+
   Cached input follows §5.2, both ways. The cost views, V, k and every cost gate use these
-  study prices. The same gates at recorded cost are reported as a sensitivity view. The
+  study prices. The same gates at recorded cost are still reported as a sensitivity view
+  (with GLM it should match the primary; a difference is a finding to explain). The
   trial's budget projection and the §5.1 cross-check stay on **recorded** cost, because the
   caps enforce recorded cost. `scripts/b121_analysis.py` pins these prices and uses them
   by default in full mode. Changing a price needs `--override-study-prices`, and a
@@ -319,9 +351,13 @@ that history.
    did not shrink (an upper bound; the B72 step-6 reading);
 3. **unknown:** otherwise. Not discounted, and counted.
 
-Every table says which source each figure used. Whether inkling and the cheap qwen server
+Every table says which source each figure used. Whether GLM and the cheap qwen server
 report cached tokens is checked at setup by reading `cached_prompt_tokens` on one call
-each. Where a server does not report them, its figures are estimated and labelled so.
+each. **Neither does** (checked 2027-01-01): both records show `cache_reporting:
+not_reported`, and RouteForge stores `cached_prompt_tokens` as NULL for them. A `0` on the
+wire is RouteForge's default for an unreported value, not a measurement. Their figures
+are therefore estimated and labelled so, unless the owner orders the §6.1 item 6 GLM
+restart; a reported value would then be a measurement and used as one.
 
 ### 5.3 Counting switches
 
@@ -350,8 +386,17 @@ token counts.
    - one code-like request with names and dates per arm: `risk_class: low`, entities still
      in `detected_entity_types`;
    - on D, a request with repeated test failures shows `switchyard_applied: true`.
-6. **~~glm cached tokens~~** *Obsolete (2026-12-29): GLM is no longer used.* No model
-   server is restarted for the study. A server is never restarted mid-study.
+6. **GLM cached tokens: open again (2027-01-01), owner's call.** The original item, an
+   `--enable-prompt-tokens-details` restart of GLM, was marked obsolete on 2026-12-29
+   because GLM was gone. GLM is back, and its 2026-12-31 redeployment does **not** report
+   cached tokens (`cache_reporting: not_reported`; NULL in `usage_records`). Two options:
+   - **Restart GLM** with prompt-token details enabled, **before calibration**. RouteForge
+     does not own the deployment; the restart is the owner's, done with whoever runs GLM.
+   - **No restart (the default):** cached input on both models is estimated (§5.2). The
+     warm-prefix and cold-on-switch sensitivity views bound the effect, as they did for
+     inkling.
+
+   Until the owner decides, the default applies. No model server is restarted mid-study.
 7. **B154 live.** `GET /v1/token` (backlog B154) must be deployed to the lab before the
    trial slice, or the §6.7 fallback applies. *Live since 0.57.0. DevFoundry's runner does
    not read it (§6.7), so the fallback applies anyway.*
@@ -375,12 +420,47 @@ token counts.
   D: the same server B109 used, re-probed healthy. Capable: `glm-5.3-flash` at first,
   **replaced by `inkling-2-mini` on 2026-12-29** (§2.1). Inkling's record edit changed
   only `allowed_app_ids`; its probe passed and its stored key was kept. D's and B's
-  `allowed_models` changed to match; nothing else moved.
+  `allowed_models` changed to match; nothing else moved. **Reverted to `glm-5.3-flash` on
+  2027-01-01** (§2.1). Recorded on 2027-01-01:
+  - GLM's record has **no** `allowed_app_ids` (open), so it needed no allowlist edit. Its
+    stored key was replaced on 2026-12-31 for the redeployment; probe and liveness are up.
+  - D's and B's `allowed_models` are set back to `qwen38-cheap-b109` + `glm-5.3-flash` and
+    `glm-5.3-flash`. A before/after read-back of all three apps shows nothing else
+    changed, and the arms still differ only in `allowed_models` and D's adaptive routing.
+  - Inkling's `allowed_app_ids` still lists D and B. They cannot reach it, because their
+    `allowed_models` excludes it. Removing them edits a DevFoundry-used record, so it is
+    deferred to a DevFoundry-coordinated slot. It does not affect the study.
+  - GLM's operator-entered prices are $10/$10 per 1M, and qwen38-cheap-b109's are $1/$1.
+    **Neither declares a cached-input price**, so the study prices equal the recorded
+    prices and the §5.1 correction is the identity. Both records show `cache_reporting:
+    not_reported`: neither model reports cached tokens (NULL in `usage_records`).
 - **s0, first attempt (2026-12-29).** A passed: 6 calls on the cheap model, every one
   `risk_class: low` with its entities still recorded. D and B were refused at their $1
   setup caps. A request's worst-case reservation on a capable-reaching arm was $1.54, and
   B's GLM calls had already failed with 5xx, which exposed the dead server. D's and B's
-  setup tokens were reissued at **$5**. s0 on D and B reruns on inkling.
+  setup tokens were reissued at **$5**. s0 on D and B was to rerun on inkling (superseded:
+  see the next item).
+- **s0 on D and B reruns on GLM (2027-01-01).** Any s0 results on D and B obtained on
+  inkling are **superseded**: they checked a capable model the study no longer uses. Before
+  the trial slice, s0 on D and B must pass with GLM, on their $5 setup tokens, with the item
+  5 checks (served by the expected model, `risk_class: low` with entities recorded, D shows
+  `switchyard_applied: true`) and the cached-tokens reading (§5.2). A's s0 (cheap model
+  only) stands. **Result (2027-01-01, 13:53Z, DevFoundry go): passed.** 6 calls, all 200.
+  - D's short request → `qwen38-cheap-b109`.
+  - D's names-and-dates request → qwen, `risk_class: low`, entities `DATE_TIME`,
+    `PERSON`, `URL`.
+  - D's repeated-test-failures request → qwen, `switchyard_applied: true`, tier cheap.
+  - One D call pinned to `glm-5.3-flash` → 200, so D can reach GLM.
+  - B's short request and its names-and-dates request → `glm-5.3-flash`, risk low, same
+    entities.
+  - Switchyard kept D on the cheap model even after three failed-test turns in one request.
+  - **Cached-tokens reading (§5.2):** not reported on either model
+    (`cached_prompt_tokens` NULL). Cached input is estimated unless the owner orders the
+    §6.1 item 6 restart.
+  **The 2027-01-01 s0 used a client `max_tokens` of 4,096**, so its longer
+  calls ended `finish_reason: length`. That is the setup client's own setting, not the
+  arms': study attempts run under DevFoundry's output cap (§6.8), 32,000 tokens on both
+  models. A truncated s0 call is not a failure of the arm.
 - **Tokens (item 4).** In Secret `routeforge-b121-eval-tokens` (namespace
   `runai-routeforge`, label `study=b121`): study A $40, D $120, B $320; calibration A $10,
   B $10; setup A, D and B $1 each. Token names are neutral (`study`, `calibration`,
@@ -454,11 +534,15 @@ The first **10 specs** of the frozen order, all three arms, on the study tokens.
 - **During a window:** no DevFoundry deploys and no task submissions other than the
   study's.
 - **Cross-traffic allowed.** DevFoundry's opencode acceptance batches may keep running
-  during windows. They are read-only console views on inkling-2-mini and submit no tasks.
-  Since 2026-12-29, inkling is also the study's capable model, so this traffic shares its
-  GPU with arms B and D. The owner accepted that load. All other DevFoundry task
-  submissions and deploys are frozen during windows. The opencode traffic is recorded in
-  the §5g cross-traffic report.
+  during windows. They are read-only console views on inkling-2-mini (opencode's default
+  model) and submit no tasks. Since 2027-01-01 inkling is not a study model, so this
+  traffic does not share the study's capable model. For now glm-5.3-flash carries only
+  study traffic; an occasional owner-approved opencode GLM batch is possible and will be
+  announced beforehand, and any overlap with a window is logged as a load deviation. All
+  other DevFoundry task submissions and deploys are frozen during windows. All non-study
+  traffic is recorded in the §5g cross-traffic report. *Superseded (2026-12-29):* with
+  inkling as the capable model, opencode traffic shared its GPU with arms B and D, which
+  the owner had accepted.
 - **No probe traffic.** RouteForge sends no smoke, probe or test request to the lab while a
   window is open (B109 §5g). Admin reads (`GET`) are allowed: they call no model.
 - If a crash or pause runs longer than one window, the next window still starts with
@@ -512,10 +596,12 @@ training data).
   `reserved_usd` **through the admin API, never through `/v1/token`**, so that every
   self-read stays a tripwire signal (§8). The rule: pause if any arm's remaining cap is
   below **twice its largest per-task cost so far, and at least $10**. A capped token
-  refuses a request whose worst case (up to about $5 for B on a large prompt) exceeds what
+  refuses a request whose worst case (at GLM's $10/$10 with a 262,144-token window and the
+  32,000 output cap: about $2.94 per attempt, about $5.9 with one re-issue) exceeds what
   is left, so it must never get that close mid-task. The worst case counts every failover
   attempt at the highest reachable price and the full output cap; at s0 it was $1.54,
-  above the first $1 setup caps.
+  above the first $1 setup caps. The output cap an attempt runs under is DevFoundry's
+  (§6.8): 32,000 tokens on both glm-5.3-flash and qwen38-cheap-b109.
 - **If a lifetime cap is hit mid-task anyway,** the request gets 429
   `insufficient_quota` with `x-should-retry: false`. That attempt is **infra** (a study
   limit, not the arm's work), the spec is excluded from all arms, and the run pauses.
@@ -555,6 +641,14 @@ training data).
   sessions as failures.
 - §5g: no probes, and the cross-traffic report.
 - §5d: D's advisor timeout/error fallback rule (>5% → INCONCLUSIVE).
+- **The agent's output cap** (DevFoundry, confirmed 2027-01-01). Each attempt's output cap
+  is `min(32,000, model context window ÷ 4)`, from DevFoundry's `model_facts.py
+  output_cap()` (AGENT_OUTPUT_CAP = 32,000, 2026-11-14; OUTPUT_SHARE = 4, F-1186,
+  2026-12-08), the same rule as B109. The window is read per attempt from RouteForge's
+  `/v1/models` `max_model_len` for the app token. opencode gets `limit {context: window,
+  output: cap}`, recorded per attempt in `agent.run_started` as `context.output_cap`.
+  glm-5.3-flash and qwen38-cheap-b109 both have 262,144-token windows, so the cap is 32,000
+  on each, in every arm.
 
 ---
 
@@ -651,7 +745,9 @@ specs, more seeds) needs a new owner decision and budget, recorded here first. I
 automatic.
 
 **A constraint violation stops the study.** A call served outside the app's feasible set,
-or by a non-on-prem endpoint, or under a floor, is a product bug, not a result. The run
+or by a non-on-prem endpoint, or under a floor, is a product bug, not a result. Since the
+2027-01-01 amendment that includes any `inkling-2-mini` call in a study app (the arm sets
+are §2.1's: qwen38-cheap-b109 and glm-5.3-flash only). The run
 stops at once, and it is reported and fixed before anything resumes.
 
 ---
@@ -664,18 +760,25 @@ stops at once, and it is reported and fixed before anything resumes.
   counterfactual (§2.3) reports how many; the verdict is about escalation, not the floor.
 - **Prices are operator-entered.** The costs, V and k scale with them. The $20 per failed
   task is the owner's figure; the break-even value lets a reader apply their own.
-- **Cached input is estimated** unless inkling (and qwen) report it. Estimates are upper bounds
-  on the prefix and are labelled.
+- **Cached input is estimated.** Neither GLM nor qwen reports cached tokens (§5.2); the
+  §6.1 item 6 GLM restart would change that and is the owner's call. Estimates are upper
+  bounds on the prefix and are labelled.
 - **Cross-arm cache warming.** Arms of one spec run back to back on shared servers, so one
   arm can warm another's prefix cache. It does not move recorded cost; it can move latency
   and measured cached tokens. The random arm order spreads it.
 - **Calibration bias.** Choosing specs by A's outcome would favour D. §3 forbids it.
-- **Load.** If D escalates more on hard tasks, prompts grow on inkling, and B119's
-  detector queue and concurrent production traffic can slow sessions. Inkling also serves
-  opencode during windows. §5g reports it.
-- **Study prices are a modelling choice.** The $10/$10 for inkling is GLM's lab price, not
-  a measured cost of inkling. V and k depend on it. The recorded-cost view and the
-  break-even value let a reader apply their own.
+- **Load.** If D escalates more on hard tasks, prompts grow on glm-5.3-flash, and B119's
+  detector queue and concurrent production traffic can slow sessions. For now
+  glm-5.3-flash carries only study traffic; an occasional owner-approved opencode GLM
+  batch is possible and will be announced beforehand, and any overlap with a window is
+  logged as a load deviation. opencode's usual traffic runs on inkling-2-mini, not a study
+  model. §5g reports all non-study traffic. *Superseded (2026-12-29):* with inkling as the
+  capable model, opencode shared it during windows.
+- **Study prices are a modelling choice.** The $10/$10 for glm-5.3-flash is its
+  operator-entered lab price, not a measured cost of running it. V and k depend on it. The
+  recorded-cost view (equal to the primary with GLM, §5.1) and the break-even value let a
+  reader apply their own. *Superseded (2026-12-29):* the same $10/$10 was then applied to
+  inkling, whose own lab price was $1/$1.
 - **The capable model's runaway repetition** (`output_truncated`) is treated as part of the
   capable model wherever it serves, as in B109.
 - **Mid-run changes would invalidate the run:** a RouteForge deploy, a change to
@@ -688,7 +791,7 @@ stops at once, and it is reported and fixed before anything resumes.
 - **The agent can read its own token.** The bound token reaches the agent's shell as
   `DEVFOUNDRY_RF_TOKEN` (as in B109), and `GET /v1/token` returns `application_id`, which
   names the arm. Hiding the id would not hide the arm: the cap amount and the serving
-  model (B is always inkling) reveal it too. Scoring blindness, the sealed key and neutral
+  model (B is always glm-5.3-flash) reveal it too. Scoring blindness, the sealed key and neutral
   titles, is unaffected. **Accepted, with two tripwires.** Any attempt they flag scores only
   with a blind manual verdict.
   - *Primary:* RouteForge's token self-read log (B155). DevFoundry never calls
@@ -776,12 +879,16 @@ Reviewed by DevFoundry 2026-12-28. Items 1, 3, 4, 6 (including the §6.7 amendme
 10. Agree the lab windows (20–30 h in total) and the go / starting now / done pings, and
     say whether other DevFoundry lab traffic runs during windows. **Revised (§6.3):**
     DevFoundry's opencode acceptance batches may keep running during windows (read-only
-    console views on inkling-2-mini, no task submissions). Since 2026-12-29 inkling is also
-    the capable model, so this traffic shares its GPU with arms B and D (accepted by the
-    owner). All other DevFoundry task submissions and deploys are frozen during windows.
-    The opencode traffic is recorded in the §5g cross-traffic report. The windows
-    themselves await the owner's schedule confirmation.
-11. *Obsolete since 2026-12-29 (GLM no longer used).* Approve or decline the glm
+    console views on inkling-2-mini, no task submissions). **Revised 2027-01-01:** inkling
+    is no longer a study model; glm-5.3-flash carries only study traffic for now, an
+    occasional owner-approved opencode GLM batch is announced beforehand, and any overlap
+    with a window is logged as a load deviation (§6.3). *Superseded:* from 2026-12-29 to
+    2027-01-01 inkling was the capable model and this traffic shared its GPU with arms B and
+    D (accepted by the owner). All other DevFoundry task submissions and deploys are frozen
+    during windows. Non-study traffic is recorded in the §5g cross-traffic report. The
+    windows themselves await the owner's schedule confirmation.
+11. *Obsolete from 2026-12-29 (GLM no longer used); open again after the 2027-01-01 revert:
+    GLM's redeployment does not report cached tokens (§6.1 item 6).* Approve or decline the glm
     `--enable-prompt-tokens-details` restart (it also needs the owner), and confirm whether
     the cheap qwen server reports cached tokens. **Answer:**
     the glm restart is the owner's call, and DevFoundry has no objection if it happens

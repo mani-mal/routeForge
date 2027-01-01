@@ -18,7 +18,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BASE = datetime(2027, 1, 10, 8, 0, tzinfo=timezone.utc)
-CHEAP, CAPABLE = "qwen38-cheap-b109", "inkling-2-mini"
+CHEAP, CAPABLE = "qwen38-cheap-b109", "glm-5.3-flash"
+# Synthetic live prices, deliberately unlike the lab's (qwen $1/$1, glm $10/$10) so that
+# recorded cost and the pinned study prices differ in the fixtures.
 PRICE = {CHEAP: (0.2, 0.8), CAPABLE: (1.0, 4.0)}  # USD per 1M input, output
 APP = {"A": "b121-a-cheap", "D": "b121-d-switchyard", "B": "b121-b-capable"}
 SEED = "12345"
@@ -97,7 +99,8 @@ def scenario(n: int, a_pass: set[int], d_pass: set[int], b_pass: set[int], *,
                     "cached_prompt_tokens": None, "cache_hit": False,
                     "switchyard_role": ("efficient" if model == CHEAP else "capable") if arm == "D" else None,
                     "switchyard_fallback_cause": None, "route_reason": None})
-    # Cross-traffic: two opencode calls inside the window, one of them >= 50k tokens.
+    # Cross-traffic: two opencode calls inside the window, one of them >= 50k tokens. opencode
+    # runs on inkling-2-mini (not a study model); §5g counts non-study calls whatever the model.
     for k, p in enumerate((60_000, 2_000)):
         recs.append({"request_id": f"req-x{k:031x}", "application_id": "opencode", "session": None,
                      "ts": (BASE + timedelta(minutes=2 + k)).isoformat(), "status": "ok",
