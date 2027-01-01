@@ -413,12 +413,19 @@ token counts.
   **replaced by `inkling-2-mini` on 2026-12-29** (§2.1). Inkling's record edit changed
   only `allowed_app_ids`; its probe passed and its stored key was kept. D's and B's
   `allowed_models` changed to match; nothing else moved. **Reverted to `glm-5.3-flash` on
-  2027-01-01** (§2.1). *To record here before the trial:* GLM's `allowed_app_ids` extended
-  to D and B (probe passed, stored key kept); D's and B's `allowed_models` set back to
-  `qwen38-cheap-b109` + `glm-5.3-flash` and `glm-5.3-flash`, read back with the new
-  `app_policy_version`; D and B removed from inkling's `allowed_app_ids`; GLM's
-  operator-entered prices (expected $10/$10, and whether a cached-input price is declared)
-  per item 2.
+  2027-01-01** (§2.1). Recorded on 2027-01-01:
+  - GLM's record has **no** `allowed_app_ids` (open), so it needed no allowlist edit. Its
+    stored key was replaced on 2026-12-31 for the redeployment; probe and liveness are up.
+  - D's and B's `allowed_models` are set back to `qwen38-cheap-b109` + `glm-5.3-flash` and
+    `glm-5.3-flash`. A before/after read-back of all three apps shows nothing else
+    changed, and the arms still differ only in `allowed_models` and D's adaptive routing.
+  - Inkling's `allowed_app_ids` still lists D and B. They cannot reach it, because their
+    `allowed_models` excludes it. Removing them edits a DevFoundry-used record, so it is
+    deferred to a DevFoundry-coordinated slot. It does not affect the study.
+  - GLM's operator-entered prices are $10/$10 per 1M, and qwen38-cheap-b109's are $1/$1.
+    **Neither declares a cached-input price**, so the study prices equal the recorded
+    prices and the §5.1 correction is the identity. Both records show `cache_reporting:
+    not_reported`; GLM returned `cached_prompt_tokens: 0` on cold calls.
 - **s0, first attempt (2026-12-29).** A passed: 6 calls on the cheap model, every one
   `risk_class: low` with its entities still recorded. D and B were refused at their $1
   setup caps. A request's worst-case reservation on a capable-reaching arm was $1.54, and
@@ -430,7 +437,15 @@ token counts.
   the trial slice, s0 on D and B must pass with GLM, on their $5 setup tokens, with the item
   5 checks (served by the expected model, `risk_class: low` with entities recorded, D shows
   `switchyard_applied: true`) and the cached-tokens reading (§5.2). A's s0 (cheap model
-  only) stands. The GLM s0 results are recorded here by the session that runs them.
+  only) stands. **Result (2027-01-01, 13:53Z, DevFoundry go): passed.** 6 calls, all 200.
+  - D's short request → `qwen38-cheap-b109`.
+  - D's names-and-dates request → qwen, `risk_class: low`, entities `DATE_TIME`,
+    `PERSON`, `URL`.
+  - D's repeated-test-failures request → qwen, `switchyard_applied: true`, tier cheap.
+  - One D call pinned to `glm-5.3-flash` → 200, so D can reach GLM.
+  - B's short request and its names-and-dates request → `glm-5.3-flash`, risk low, same
+    entities.
+  - Switchyard kept D on the cheap model even after three failed-test turns in one request.
   **The 2027-01-01 s0 used a client `max_tokens` of 4,096**, so its longer
   calls ended `finish_reason: length`. That is the setup client's own setting, not the
   arms': study attempts run under DevFoundry's output cap (§6.8), 32,000 tokens on both
