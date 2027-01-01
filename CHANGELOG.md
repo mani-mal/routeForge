@@ -3,7 +3,7 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
-## Unreleased - B156 model liveness
+## 0.59.0 - B156 model liveness
 
 ### Added
 
@@ -36,7 +36,7 @@ Notable changes to RouteForge. Versions follow the serving-plane image tags
   shared with other teams, agree on that traffic first, or set
   `SP_MODEL_LIVENESS_ENABLED=false` until it is agreed.
 
-## Unreleased - B121 study prices
+## 0.59.0 - B121 study prices
 
 Offline analysis only; no serving-plane, schema or config change.
 
