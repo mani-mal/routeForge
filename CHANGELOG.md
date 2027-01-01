@@ -3,6 +3,31 @@
 Notable changes to RouteForge. Versions follow the serving-plane image tags
 (the lab was last deployed at 0.56.0).
 
+## Unreleased - B121 capable model back to GLM
+
+Offline analysis and protocol only; no serving-plane, schema or config change.
+
+### Changed
+
+- **B121's capable model is `glm-5.3-flash` again** (protocol §2.1, amended 2027-01-01;
+  the 2026-12-29 `inkling-2-mini` amendment is superseded and kept as history). GLM was
+  redeployed on 2026-12-31 (vLLM v0.30.0, FP8, 4x H200, same endpoint, $10/$10 per 1M).
+  In `scripts/b121_analysis.py`: arm A = {`qwen38-cheap-b109`}, D = {`qwen38-cheap-b109`,
+  `glm-5.3-flash`}, B = {`glm-5.3-flash`}; an `inkling-2-mini` call is now a constraint
+  violation (exit 4), as any model outside the arm sets.
+- **Pinned study prices:** `glm-5.3-flash` $10/$10 and `qwen38-cheap-b109` $1/$1 per 1M,
+  no cached-input price. Both equal the models' recorded lab prices, so the study basis
+  reproduces recorded cost and the multi-hop correction is an identity (ratio 1); a test
+  pins that. The study-price machinery is unchanged and stays covered with a live != study
+  model through an explicit `--live-price` override and a synthetic slug.
+- **Protocol:** s0 reruns on D and B with GLM before the trial (the inkling s0 results are
+  superseded); the §8 load note says GLM carries only study traffic for now (opencode runs
+  on inkling; an occasional owner-approved opencode GLM batch is announced beforehand and
+  logged as a load deviation if it overlaps a window); comparability with B109 is "same
+  model, different deployment; not assumed identical"; the GLM cached-token restart item
+  stays unneeded because the redeployment already reports `cached_prompt_tokens`; the
+  agent output cap (`min(32,000, window / 4)`, 32,000 on both models) is recorded.
+
 ## 0.59.0 - B156 model liveness
 
 ### Added

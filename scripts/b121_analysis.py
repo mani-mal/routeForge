@@ -14,7 +14,7 @@ switch prefix, price book, and the `--switch-cost` report as a cross-check, §5.
         [--usage-export usage.csv] [--token-spend spend.json] --out results/run1
     # Study prices (owner decision 2026-12-29), either mode, repeatable, USD per 1M tokens:
     uv run python scripts/b121_analysis.py --mode full ... \
-        --study-price qwen38-cheap-b109=1,1 --study-price inkling-2-mini=IN,OUT[,CACHED] \
+        --study-price qwen38-cheap-b109=1,1 --study-price glm-5.3-flash=IN,OUT[,CACHED] \
         [--study-prices prices.json] [--override-study-prices] [--allow-recorded-price-for MODEL] \\
         [--live-price MODEL=IN,OUT[,CACHED]] [--recorded-cost-primary]
 
@@ -34,9 +34,13 @@ missing (unless --allow-missing-isolation), a pinned study price is changed with
 --override-study-prices, or study prices cannot be applied (see below); 3 a trial stop
 rule fired; 4 full mode found a constraint violation (§7.3: the study stops).
 
-Study prices (protocol §5.1, owner decision 2026-12-29). The lab's live price for the
-capable model equals the cheap model's, so recorded cost cannot separate the arms. The
-protocol's study prices are pinned in PINNED_STUDY_PRICES (inkling-2-mini $10/$10,
+Study prices (protocol §5.1, owner decisions 2026-12-29 and 2027-01-01). They were added
+when the capable model was inkling-2-mini, whose live price equalled the cheap model's.
+Since the 2027-01-01 amendment the capable model is glm-5.3-flash again, whose recorded lab
+price ($10/$10) equals its study price, so for glm (and for qwen at $1/$1) the study basis
+reproduces recorded cost and every correction below is an identity (ratio 1). The
+machinery is kept because it is general: it still applies if a live price ever differs.
+The protocol's study prices are pinned in PINNED_STUDY_PRICES (glm-5.3-flash $10/$10,
 qwen38-cheap-b109 $1/$1 per 1M; no cached-input price, so cached input follows §5.2):
   - full mode uses them by default. `--recorded-cost-primary` gives the verdict on recorded
     cost instead, labelled "recorded-cost primary (protocol deviation)";
@@ -169,10 +173,11 @@ TRIAL_LABEL = "t1"
 RUN_LABEL = "r1"
 ARMS = ("A", "D", "B")
 APP = {"A": "b121-a-cheap", "D": "b121-d-switchyard", "B": "b121-b-capable"}
-# §2.1 as amended (2026-12-29): inkling-2-mini replaces glm-5.3-flash as the capable model.
-# No glm alias: a glm call is now a constraint violation.
+# §2.1 as amended (2027-01-01): the capable model is glm-5.3-flash again (redeployed
+# 2026-12-31); the 2026-12-29 inkling-2-mini amendment is superseded. No inkling alias: an
+# inkling call (like any model outside the arm sets) is a constraint violation.
 CHEAP_MODELS = frozenset({"qwen38-cheap-b109"})
-CAPABLE_MODELS = frozenset({"inkling-2-mini"})
+CAPABLE_MODELS = frozenset({"glm-5.3-flash"})
 ARM_MODELS = {"A": CHEAP_MODELS, "B": CAPABLE_MODELS, "D": CHEAP_MODELS | CAPABLE_MODELS}
 LAB_TIERS = {**{m: "cheap" for m in CHEAP_MODELS}, **{m: "mid" for m in CAPABLE_MODELS}}
 TIER_RANK = {"cheap": 0, "mid": 1, "frontier": 2}
@@ -634,12 +639,14 @@ STUDY_PRICE_RULE = ("study price: prompt_tokens x IN + completion_tokens x OUT p
                     "chosen model keeps its recorded cost_usd")
 RECORDED_BASIS_NOTE = ("recorded cost_usd: budget caps are enforced on recorded cost (§2.4), so the "
                        "trial projection and stop rules never use study prices")
-#: Protocol §5.1 study prices (owner, 2026-12-29), USD per 1M tokens. Pre-registered like the
-#: $20 and B = 20 000: full mode applies them by default. No cached-input price is declared,
-#: so cached input follows §5.2: billed at the input rate in the primary view, at
-#: CACHED_INPUT_RATIO of it in the warm-prefix and cold-on-switch views.
+#: Protocol §5.1 study prices (owner, 2026-12-29; capable model re-amended 2027-01-01), USD
+#: per 1M tokens. Pre-registered like the $20 and B = 20 000: full mode applies them by
+#: default. Both equal the models' recorded lab prices, so study cost = recorded cost unless a
+#: lab row declares a cached-input price. No cached-input price is declared, so cached input
+#: follows §5.2: billed at the input rate in the primary view, at CACHED_INPUT_RATIO of it in
+#: the warm-prefix and cold-on-switch views.
 PINNED_STUDY_PRICES = {
-    "inkling-2-mini": {"input": 10.0, "output": 10.0, "cached_input": None},
+    "glm-5.3-flash": {"input": 10.0, "output": 10.0, "cached_input": None},
     "qwen38-cheap-b109": {"input": 1.0, "output": 1.0, "cached_input": None},
 }
 RECORDED_PRIMARY_LABEL = "recorded-cost primary (protocol deviation)"
